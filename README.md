@@ -1,10 +1,10 @@
 # API-Manger
 
-渠道运营与模型质量管理系统，当前交付 M1 工程底座。首发为**单组织独立安装、可连接多个 NewAPI 下游实例**；尚无渠道业务接口、认证、实际任务执行或下游同步。管理端由独立 PR 提供，两个入口共用下述健康检查契约。
+渠道运营与模型质量管理系统。首发为**单组织独立安装、可连接多个 NewAPI 下游实例**；本阶段包含 API、Worker 与管理端应用，各自职责和启动步骤见下文。
 
 ## 从干净克隆启动
 
-前置工具：Git、Rust **1.99.1**（见 `rust-toolchain.toml`，含 rustfmt/clippy）、已有的 PostgreSQL **18** 本机工具。不要使用生产或共享数据库；本仓库不要求全局安装 SQLx CLI，也不要求 Docker/WSL。`Cargo.lock` 跟踪完整 Rust 依赖版本。管理端 Node/包管理器版本及安装命令以合并后的 `apps/admin-web/README.md` 和锁文件为准，不用本 PR 猜测其配置。
+前置工具：Git、Rust **1.99.1**（见 `rust-toolchain.toml`，含 rustfmt/clippy）、已有的 PostgreSQL **18** 本机工具，以及管理端 README 指定版本的 Node.js 与 pnpm。不要使用生产或共享数据库；本仓库不要求全局安装 SQLx CLI，也不要求 Docker/WSL。`Cargo.lock` 和 `apps/admin-web/pnpm-lock.yaml` 分别锁定后端与管理端依赖。
 
 ```powershell
 gh repo clone moeacgx/API-Manger
@@ -50,7 +50,15 @@ $env:DATABASE_URL = 'postgres://api_manger_dev:local_dev_only@127.0.0.1:55432/ap
 cargo run --locked -p worker
 ```
 
-第三个终端按管理端 README 启动前端；其开发代理目标是 `http://127.0.0.1:8080`。本 PR 不包含管理端，因此统一启动验收应在两个 PR 合并到同一预览后由协调者执行。
+第三个终端启动管理端。Node.js 和 pnpm 版本以 `apps/admin-web/README.md` 为准；配置必须与 `apps/admin-web/pnpm-lock.yaml` 一致。
+
+```powershell
+Set-Location apps/admin-web
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+管理端开发代理目标为 `http://127.0.0.1:8080`。保持 API、Worker 与管理端三个进程运行；所有终端使用同一个独立开发数据库配置。
 
 按 Ctrl+C 正常停止角色，再用 `pg_ctl -D .local/pgdata -m fast -w -t 10 stop` 停止专属数据库。Windows 也支持 Ctrl+Break；Linux 支持 SIGTERM/SIGINT。需要移除本地数据时，先确认数据库已停止并核对 `.local` 的绝对路径，再手动删除，不能删除共享数据库目录。
 

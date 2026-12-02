@@ -191,7 +191,7 @@ async fn fake_provider_and_failed_provider_never_invent_matches() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_provider_times_out_without_a_suggestion() {
     struct Stalled;
     impl AnalysisProvider for Stalled {

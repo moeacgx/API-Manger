@@ -624,19 +624,19 @@ pub(crate) fn safe_catalog_source(payload: &Value) -> Value {
         Value::Object(o)
     }
     fn url(v: &Value) -> Value {
-        v.as_str()
-            .and_then(|s| url::Url::parse(s).ok())
-            .filter(|u| {
-                matches!(u.scheme(), "http" | "https")
-                    && u.username().is_empty()
-                    && u.password().is_none()
-            })
-            .map(|mut u| {
-                u.set_query(None);
-                u.set_fragment(None);
-                Value::String(u.to_string())
-            })
-            .unwrap_or(Value::Null)
+        let Some(raw) = v.as_str().filter(|s| s.len() <= 2048) else {
+            return Value::Null;
+        };
+        let valid = url::Url::parse(raw).ok().is_some_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.has_host()
+                && u.username().is_empty()
+                && u.password().is_none()
+        });
+        if !valid {
+            return Value::Null;
+        }
+        Value::String(raw.split(['?', '#']).next().unwrap_or_default().into())
     }
     let mut out = serde_json::Map::new();
     for key in [

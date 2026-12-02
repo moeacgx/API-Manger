@@ -6,7 +6,7 @@ use api_manger_catalog::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -19,6 +19,8 @@ use sqlx::PgPool;
 struct AppState {
     pool: PgPool,
     catalog: Catalog,
+    discovery: api_manger_discovery::Discovery,
+    discovery_sources: Arc<Vec<api_manger_discovery::SourceConfig>>,
     admin_token: Option<Arc<str>>,
     allow_authorization_fixture: bool,
 }
@@ -76,18 +78,53 @@ pub fn router(pool: PgPool) -> Router {
         .ok()
         .filter(|v| !v.is_empty())
         .map(Arc::from);
-    router_with_admin(pool, admin_token)
+    let sources = std::env::var("API_MANGER_DISCOVERY_SOURCES_JSON")
+        .ok()
+        .filter(|text| text.len() <= 32768)
+        .and_then(|text| {
+            serde_json::from_str::<Vec<api_manger_discovery::SourceConfig>>(&text).ok()
+        })
+        .filter(|sources| {
+            let mut ids = std::collections::BTreeSet::new();
+            sources.len() <= 32
+                && sources
+                    .iter()
+                    .all(|s| s.validate().is_ok() && ids.insert(&s.id))
+        })
+        .unwrap_or_default();
+    router_with_discovery(pool, admin_token, sources)
 }
 
+#[cfg(test)]
 fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
+    router_with_discovery(pool, admin_token, Vec::new())
+}
+fn router_with_discovery(
+    pool: PgPool,
+    admin_token: Option<Arc<str>>,
+    sources: Vec<api_manger_discovery::SourceConfig>,
+) -> Router {
     let state = AppState {
         catalog: Catalog::new(pool.clone()),
+        discovery: api_manger_discovery::Discovery::new(pool.clone()),
+        discovery_sources: Arc::new(sources),
         pool,
         admin_token,
         allow_authorization_fixture: std::env::var("API_MANGER_ENABLE_AUTH_FIXTURE").as_deref()
             == Ok("true"),
     };
+    let discovery = Router::new()
+        .route(
+            "/api/v1/discovery/sources/{id}/imports",
+            post(import_discovery),
+        )
+        .route(
+            "/api/v1/discovery/sources/{id}/receipts",
+            get(discovery_receipts),
+        )
+        .layer(DefaultBodyLimit::max(1_048_576));
     let admin = Router::new()
+        .merge(discovery)
         .route("/api/v1/catalog/sites", get(sites).post(create_site))
         .route("/api/v1/catalog/sites/{id}", get(site_detail))
         .route("/api/v1/catalog/sites/{id}/collect", post(collect_site))
@@ -115,6 +152,34 @@ fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
         .route("/api/v1/health/ready", get(ready))
         .merge(admin)
         .with_state(state)
+}
+
+async fn import_discovery(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<api_manger_discovery::ImportRequest>,
+) -> Result<impl IntoResponse, HttpError> {
+    let config = state
+        .discovery_sources
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or(Error::NotFound)?;
+    let receipt = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        state.discovery.import(config, request),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)??;
+    Ok(Json(receipt))
+}
+async fn discovery_receipts(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, HttpError> {
+    if !state.discovery_sources.iter().any(|s| s.id == id) {
+        return Err(Error::NotFound.into());
+    }
+    Ok(Json(state.discovery.receipts(&id).await?))
 }
 
 async fn require_admin(
@@ -441,6 +506,48 @@ mod tests {
             let body = to_bytes(response.into_body(), 1024).await.unwrap();
             assert!(!String::from_utf8_lossy(&body).contains("secret"));
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_http_is_admin_only_bounded_and_requires_configured_source() {
+        let pool = DatabaseConfig::parse("postgres://dev:fixture@127.0.0.1/dev")
+            .unwrap()
+            .pool();
+        pool.close().await;
+        let app = router_with_admin(pool, Some(Arc::from("discovery-fixture")));
+        let req = |token: &str, body: String| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/discovery/sources/missing/imports")
+                .header("authorization", token)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let body = serde_json::json!({"operation_id":"one","captured_at":"2026-12-01T00:00:00Z","status":"forbidden"}).to_string();
+        assert_eq!(
+            app.clone()
+                .oneshot(req("Bearer wrong", body.clone()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(req("Bearer discovery-fixture", body))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            app.oneshot(req("Bearer discovery-fixture", "x".repeat(1_048_577)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 
     #[tokio::test]

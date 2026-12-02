@@ -288,7 +288,7 @@ pub(crate) async fn audit(
     event: &str,
     details: Value,
 ) -> Result<(), Error> {
-    sqlx::query("INSERT INTO intake_approval_audit(job_id,approval_version,instance_id,event,safe_details) VALUES($1,$2,$3,$4,$5,$6)")
+    sqlx::query("INSERT INTO intake_approval_audit(job_id,approval_version,instance_id,event,safe_details) VALUES($1,$2,$3,$4,$5)")
         .bind(job).bind(version).bind(instance).bind(event).bind(details).execute(conn).await?;
     Ok(())
 }

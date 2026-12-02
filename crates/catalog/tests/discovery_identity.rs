@@ -169,6 +169,8 @@ async fn source_history_pagination_is_bounded_and_ignores_later_snapshots() {
     tx.commit().await.unwrap();
     let site_id = site_id.unwrap();
     let png = b"\x89PNG\r\n\x1a\nfixture";
+    sqlx::query("INSERT INTO discovery_source_authorizations(source_id,config_version,enabled,permission_valid,icon_valid) VALUES('history_source',$1,true,true,true)")
+        .bind("a".repeat(64)).execute(&pool).await.unwrap();
     let icon_hash = catalog
         .store_site_icon(api_manger_catalog::StoreSiteIcon {
             site_id: &site_id,

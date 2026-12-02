@@ -1,0 +1,332 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { ExternalLink, ImageOff, X } from '@lucide/vue'
+import type { CheckEvidence, EvidenceItem } from '@/api/quality'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { formatTimestamp } from '@/lib/catalog-format'
+import {
+  checkKindLabel,
+  describeReason,
+  formatCoverage,
+  formatEpochMs,
+  formatInt,
+  formatMs,
+  outcomeCopy,
+  sourceCopy,
+} from '@/lib/quality-format'
+
+// 证据详情：只展示服务端保存的摘要。不含密钥、响应原文或第三方错误正文。
+// 作品端只识别受限引用与媒体类型；这里不执行 HTML，也不加载任意外链。
+
+const props = defineProps<{
+  item: EvidenceItem | null
+  lineName?: string | null
+}>()
+
+const emit = defineEmits<{ close: [] }>()
+
+const evidence = computed(() => props.item?.evidence ?? null)
+const source = computed(() => (props.item ? sourceCopy(props.item.source) : null))
+const outcome = computed(() => (props.item ? outcomeCopy(props.item.outcome) : null))
+
+const artifactChecks = computed<CheckEvidence[]>(() =>
+  (evidence.value?.checks ?? []).filter((check) =>
+    check.kind === 'veridrop' || check.kind === 'html_drawing' || check.kind === 'image_generation',
+  ),
+)
+
+function close(open: boolean) {
+  if (!open) emit('close')
+}
+
+function sampleReason(check: CheckEvidence, index: number): string {
+  const sample = check.samples[index]
+  if (!sample) return '—'
+  return describeReason(sample.reason).title
+}
+
+function shortHash(value: string | null): string {
+  if (!value) return '—'
+  return `${value.slice(0, 12)}…`
+}
+</script>
+
+<template>
+  <Dialog :open="item !== null" @update:open="close">
+    <DialogContent side="right">
+      <header class="flex shrink-0 items-start justify-between gap-4 border-b p-4">
+        <div class="min-w-0">
+          <DialogTitle>
+            <template v-if="item">第 {{ item.round }} 轮证据</template>
+            <template v-else>证据详情</template>
+          </DialogTitle>
+          <DialogDescription class="mt-1">
+            只读证据摘要；服务端不保存密钥或响应原文。
+          </DialogDescription>
+          <div v-if="item" class="mt-2 flex flex-wrap items-center gap-2">
+            <Badge v-if="source" :variant="source.tone">
+              <component :is="source.icon" aria-hidden="true" />
+              {{ source.text }}
+            </Badge>
+            <Badge v-if="outcome" :variant="outcome.tone">
+              <component :is="outcome.icon" aria-hidden="true" />
+              {{ outcome.text }}
+            </Badge>
+          </div>
+        </div>
+        <DialogClose as-child>
+          <Button variant="ghost" size="sm">
+            <X aria-hidden="true" />
+            <span class="sr-only">关闭证据详情</span>
+          </Button>
+        </DialogClose>
+      </header>
+
+      <div v-if="item && evidence" class="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
+        <dl class="grid gap-2 text-sm sm:grid-cols-2">
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">记录时间</dt>
+            <dd>{{ formatTimestamp(item.recorded_at) }}</dd>
+          </div>
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">线路</dt>
+            <dd class="break-all">
+              {{ lineName || evidence.binding.request_model || item.line_id }}
+              <span class="block font-mono text-xs text-muted-foreground">{{ item.line_id }}</span>
+            </dd>
+          </div>
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">方案版本</dt>
+            <dd class="tabular-nums">
+              {{ evidence.plan_key }} · v{{ evidence.plan_version }} · 第 {{ evidence.round }} 轮
+            </dd>
+          </div>
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">执行器版本</dt>
+            <dd class="font-mono">{{ evidence.executor_version }}</dd>
+          </div>
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">请求数</dt>
+            <dd class="tabular-nums">{{ formatInt(evidence.requests_used) }}</dd>
+          </div>
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">入库资格</dt>
+            <dd>否（本片不签发；不会自动入库）</dd>
+          </div>
+        </dl>
+
+        <section aria-labelledby="evidence-binding" class="space-y-2">
+          <h3 id="evidence-binding" class="text-sm font-semibold">绑定与时间</h3>
+          <dl class="grid gap-1 rounded-md border bg-muted/30 p-3 text-xs sm:grid-cols-2">
+            <div>
+              <dt class="text-muted-foreground">请求模型</dt>
+              <dd class="font-mono break-all">{{ evidence.binding.request_model }}</dd>
+            </div>
+            <div>
+              <dt class="text-muted-foreground">期望标准模型</dt>
+              <dd class="font-mono break-all">{{ evidence.binding.expected_model }}</dd>
+            </div>
+            <div>
+              <dt class="text-muted-foreground">映射版本</dt>
+              <dd class="font-mono">{{ evidence.binding.mapping_version }}</dd>
+            </div>
+            <div>
+              <dt class="text-muted-foreground">分组</dt>
+              <dd class="font-mono break-all">{{ evidence.binding.group_id }}</dd>
+            </div>
+            <div>
+              <dt class="text-muted-foreground">开始</dt>
+              <dd>{{ formatEpochMs(evidence.started_at_ms) }}</dd>
+            </div>
+            <div>
+              <dt class="text-muted-foreground">结束</dt>
+              <dd>{{ formatEpochMs(evidence.ended_at_ms) }}</dd>
+            </div>
+            <div>
+              <dt class="text-muted-foreground">整轮用时</dt>
+              <dd>{{ formatMs(evidence.duration_ms) }} / 上限 {{ formatMs(evidence.maximum_duration_ms) }}</dd>
+            </div>
+            <div>
+              <dt class="text-muted-foreground">证据 ID</dt>
+              <dd class="font-mono tabular-nums">{{ item.id }} · 任务 {{ item.job_id }}</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section aria-labelledby="evidence-checks" class="space-y-3">
+          <h3 id="evidence-checks" class="text-sm font-semibold">
+            测项（{{ evidence.checks.length }}）
+          </h3>
+
+          <div
+            v-for="check in evidence.checks"
+            :key="check.kind"
+            class="rounded-lg border bg-card"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b p-3">
+              <div>
+                <p class="text-sm font-medium">
+                  {{ checkKindLabel(check.kind) }}
+                  <span v-if="check.required" class="ml-1 text-xs text-muted-foreground">必测</span>
+                  <span v-else class="ml-1 text-xs text-muted-foreground">可选</span>
+                </p>
+                <p class="text-xs text-muted-foreground">
+                  测项版本 {{ check.check_version }} · 题库 {{ check.sample_bank_version }}
+                </p>
+              </div>
+              <Badge :variant="outcomeCopy(check.outcome).tone">
+                <component :is="outcomeCopy(check.outcome).icon" aria-hidden="true" />
+                {{ outcomeCopy(check.outcome).text }}
+              </Badge>
+            </div>
+
+            <div class="space-y-2 p-3">
+              <p class="text-sm">{{ describeReason(check.reason).title }}</p>
+              <p class="text-xs text-muted-foreground">{{ describeReason(check.reason).detail }}</p>
+              <p class="font-mono text-xs text-muted-foreground">{{ check.reason }}</p>
+
+              <dl class="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                <div>
+                  <dt class="text-muted-foreground">样本覆盖</dt>
+                  <dd class="tabular-nums">
+                    {{ formatCoverage(check.statistics.successful, check.statistics.attempted) }}
+                  </dd>
+                </div>
+                <div>
+                  <dt class="text-muted-foreground">缓存命中/字段</dt>
+                  <dd class="tabular-nums">
+                    {{
+                      check.statistics.cache_fields_present === 0
+                        ? '—'
+                        : `${check.statistics.cache_hits} / ${check.statistics.cache_fields_present}`
+                    }}
+                  </dd>
+                </div>
+                <div>
+                  <dt class="text-muted-foreground">延迟范围</dt>
+                  <dd class="tabular-nums">
+                    {{
+                      check.statistics.minimum_latency_ms === null ||
+                      check.statistics.maximum_latency_ms === null
+                        ? '—'
+                        : `${formatMs(check.statistics.minimum_latency_ms)} – ${formatMs(
+                            check.statistics.maximum_latency_ms,
+                          )}`
+                    }}
+                  </dd>
+                </div>
+                <div>
+                  <dt class="text-muted-foreground">观察时长</dt>
+                  <dd class="tabular-nums">{{ formatMs(check.statistics.observation_ms) }}</dd>
+                </div>
+              </dl>
+
+              <details v-if="check.samples.length > 0" class="rounded-md border">
+                <summary
+                  class="cursor-pointer rounded-md px-3 py-2 text-xs font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                >
+                  查看样本明细（{{ check.samples.length }}）
+                </summary>
+                <div class="overflow-x-auto border-t">
+                  <table class="w-full min-w-[42rem] border-collapse text-xs">
+                    <thead>
+                      <tr class="bg-muted/60 text-left text-muted-foreground">
+                        <th scope="col" class="px-2 py-1.5 font-medium">样本</th>
+                        <th scope="col" class="px-2 py-1.5 font-medium">结果</th>
+                        <th scope="col" class="px-2 py-1.5 font-medium">原因</th>
+                        <th scope="col" class="px-2 py-1.5 font-medium">请求</th>
+                        <th scope="col" class="px-2 py-1.5 font-medium">HTTP</th>
+                        <th scope="col" class="px-2 py-1.5 font-medium">延迟</th>
+                        <th scope="col" class="px-2 py-1.5 font-medium">tokens（缓存/提示）</th>
+                        <th scope="col" class="px-2 py-1.5 font-medium">分数</th>
+                        <th scope="col" class="px-2 py-1.5 font-medium">响应摘要</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        v-for="(sample, index) in check.samples"
+                        :key="sample.sample_id"
+                        class="border-t"
+                      >
+                        <td class="px-2 py-1.5 font-mono break-all">{{ sample.sample_id }}</td>
+                        <td class="px-2 py-1.5 whitespace-nowrap">
+                          {{ outcomeCopy(sample.outcome).text }}
+                        </td>
+                        <td class="px-2 py-1.5">
+                          {{ sampleReason(check, index) }}
+                          <span class="block font-mono text-muted-foreground">{{ sample.reason }}</span>
+                        </td>
+                        <td class="px-2 py-1.5 whitespace-nowrap">
+                          {{ sample.request_attempted ? '已发出' : '未发出' }}
+                          <span v-if="sample.concurrency_wait_ms > 0" class="block text-muted-foreground">
+                            排队 {{ formatMs(sample.concurrency_wait_ms) }}
+                          </span>
+                        </td>
+                        <td class="px-2 py-1.5 tabular-nums">
+                          {{ sample.http_status ?? '—' }}
+                        </td>
+                        <td class="px-2 py-1.5 tabular-nums">
+                          {{ sample.latency_ms === null ? '—' : formatMs(sample.latency_ms) }}
+                        </td>
+                        <td class="px-2 py-1.5 tabular-nums">
+                          {{
+                            sample.cached_tokens === null && sample.prompt_tokens === null
+                              ? '—'
+                              : `${sample.cached_tokens ?? '—'} / ${sample.prompt_tokens ?? '—'}`
+                          }}
+                        </td>
+                        <td class="px-2 py-1.5 tabular-nums">{{ sample.score ?? '—' }}</td>
+                        <td class="px-2 py-1.5 font-mono">
+                          <span :title="sample.response_sha256 ?? undefined">
+                            {{ shortHash(sample.response_sha256) }}
+                          </span>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+              <p v-else class="text-xs text-muted-foreground">
+                这个测项没有样本：可能是未配置、不适用，或在发送前就被阻止。
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <section v-if="artifactChecks.length > 0" aria-labelledby="evidence-artifacts" class="space-y-2">
+          <h3 id="evidence-artifacts" class="text-sm font-semibold">作品端口</h3>
+          <div class="rounded-md border border-dashed p-3">
+            <p class="flex items-center gap-2 text-sm font-medium">
+              <ImageOff class="size-4 text-muted-foreground" aria-hidden="true" />
+              没有可读取的作品证据
+            </p>
+            <p class="mt-1 text-xs text-muted-foreground">
+              Veridrop、绘画和生图只定义受限作品引用（摘要、受限存储引用、媒体类型、规则版本）。
+              当前基点没有授权作品端口，因此这里没有内容；页面不会执行 HTML，也不会加载任意外链或 iframe。
+            </p>
+            <p
+              v-for="check in artifactChecks"
+              :key="`artifact-${check.kind}`"
+              class="mt-2 text-xs text-muted-foreground"
+            >
+              {{ checkKindLabel(check.kind) }}：{{ describeReason(check.reason).title }}
+            </p>
+          </div>
+        </section>
+
+        <p class="flex items-start gap-1.5 border-t pt-3 text-xs text-muted-foreground">
+          <ExternalLink class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          证据只保留脱敏摘要与受限引用；不含密钥、请求头、第三方原始错误或客户原文。
+        </p>
+      </div>
+    </DialogContent>
+  </Dialog>
+</template>

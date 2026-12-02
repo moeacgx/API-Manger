@@ -120,7 +120,8 @@ export interface LineQuery {
   category_key?: string
   tag_key?: string
   q?: string
-  sort?: 'multiplier'
+  /** 服务端支持 multiplier 与 name；名称排序适合从目录挑选线路。 */
+  sort?: 'multiplier' | 'name'
   page?: number
   limit?: number
 }

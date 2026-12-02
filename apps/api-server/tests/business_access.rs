@@ -645,18 +645,19 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         .bind(manual_id).bind(&a).execute(&pool).await.unwrap();
     let approval_path = format!("/api/v1/intake/jobs/{manual_id}/approval");
     let before_approval = fingerprint(&pool).await;
+    let (reader_approval_status, reader_approval_body) = call(
+        &app,
+        "POST",
+        &approval_path,
+        Some(&reader),
+        origin,
+        json!({"expected_version":0,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(
-        call(
-            &app,
-            "POST",
-            &approval_path,
-            Some(&reader),
-            origin,
-            json!({"expected_version":0,"decision":"approve"})
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
+        reader_approval_status,
+        StatusCode::FORBIDDEN,
+        "{reader_approval_body}"
     );
     assert_eq!(
         call(

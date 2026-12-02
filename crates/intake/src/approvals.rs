@@ -194,6 +194,9 @@ impl Intake {
         let identity = self.identity.as_ref().ok_or(Error::Unauthenticated)?;
         let mut tx = self.transaction(true).await?;
         let actor = identity.lock(&mut tx).await?;
+        if !actor.role.allows(Permission::ApproveBind) {
+            return Err(Error::Forbidden);
+        }
         lock_rules(&mut tx, false).await?;
         let job = load_job(&mut tx, id).await?;
         let instance = scope(&mut tx, &job).await?;

@@ -6,6 +6,76 @@ use axum::{
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn setup_and_credentials_require_same_origin_cookie_without_database() {
+    let pool = DatabaseConfig::parse("postgres://fixture:fixture@127.0.0.1/fixture")
+        .unwrap()
+        .pool();
+    pool.close().await;
+    let app = api_server::router(pool);
+    for path in [
+        "/api/v1/access/setup/commands",
+        "/api/v1/access/credentials",
+    ] {
+        for (origin, cookie, expected) in [
+            (
+                "https://foreign.example",
+                "__Host-api_manger_session=ignored",
+                StatusCode::FORBIDDEN,
+            ),
+            ("https://localhost", "", StatusCode::UNAUTHORIZED),
+            (
+                "https://localhost",
+                "__Host-api_manger_session=a; __Host-api_manger_session=b",
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("origin", origin)
+                        .header("cookie", cookie)
+                        .header("authorization", "Bearer cannot-authorize")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"candidate":"never-echo-candidate"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert!(
+                !std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("never-echo-candidate")
+            );
+        }
+    }
+    for path in [
+        "/api/v1/access/setup",
+        "/api/v1/access/credentials?instance_id=1&purpose=downstream_admin",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("authorization", "Bearer cannot-authorize")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
 async fn current_session_requires_authentication_without_contacting_database() {
     let pool = DatabaseConfig::parse("postgres://fixture:fixture@127.0.0.1/fixture")
         .unwrap()

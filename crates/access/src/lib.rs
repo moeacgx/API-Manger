@@ -2,6 +2,7 @@ pub mod authorization;
 pub mod credentials;
 mod domain;
 pub mod postgres;
+pub mod setup;
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 pub use domain::{Actor, Error, Permission, Role};

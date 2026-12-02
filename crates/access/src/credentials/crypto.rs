@@ -8,7 +8,7 @@ use rand_core::{OsRng, RngCore};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-/// 唯一配置入口 CREDENTIAL_STORE_KEYS：active_version;version:64位小写十六进制密钥,...。
+/// 受限文件或受管环境：active_version;version:64位小写十六进制密钥,...。
 /// 旧版本仅用于解密，轮换不自动重加密其他行。禁止 Debug/Serialize。
 pub struct KeyRing {
     active: i32,
@@ -16,8 +16,42 @@ pub struct KeyRing {
 }
 impl KeyRing {
     pub fn from_env() -> Result<Self, Reason> {
+        if let Some(path) = std::env::var_os("CREDENTIAL_STORE_KEYS_FILE") {
+            if std::env::var_os("CREDENTIAL_STORE_KEYS").is_some() {
+                return Err(Reason::Unavailable);
+            }
+            return Self::from_file(std::path::Path::new(&path));
+        }
         let raw = std::env::var("CREDENTIAL_STORE_KEYS").map_err(|_| Reason::Unavailable)?;
         Self::parse(Secret::new(raw))
+    }
+    /// 部署器负责限制文件目录与 Windows ACL；文件不得随安装包发布。
+    pub fn from_file(path: &std::path::Path) -> Result<Self, Reason> {
+        use std::io::Read;
+        let metadata = std::fs::symlink_metadata(path).map_err(|_| Reason::Unavailable)?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return Err(Reason::Unavailable);
+        }
+        let file = std::fs::File::open(path).map_err(|_| Reason::Unavailable)?;
+        let metadata = file.metadata().map_err(|_| Reason::Unavailable)?;
+        if !metadata.is_file() {
+            return Err(Reason::Unavailable);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(Reason::Unavailable);
+            }
+        }
+        let mut raw = Zeroizing::new(String::new());
+        file.take(4097)
+            .read_to_string(&mut raw)
+            .map_err(|_| Reason::Unavailable)?;
+        if raw.len() > 4096 {
+            return Err(Reason::Unavailable);
+        }
+        Self::parse(Secret::new(raw.trim_end_matches(['\r', '\n']).to_owned()))
     }
     #[cfg(any(test, feature = "postgres-integration"))]
     /// 仅 CI 隔离集成测试可用，禁止产品调用。
@@ -25,6 +59,9 @@ impl KeyRing {
         Self::parse(config)
     }
     fn parse(config: Secret) -> Result<Self, Reason> {
+        if config.len() > 4096 {
+            return Err(Reason::Unavailable);
+        }
         let (active, entries) = config.split_once(';').ok_or(Reason::Unavailable)?;
         let active = version(active)?;
         let mut keys = BTreeMap::new();

@@ -56,6 +56,8 @@ pub enum Error {
     Unauthenticated,
     Forbidden,
     AlreadyInitialized,
+    StaleVersion,
+    LastAdministrator,
     RateLimited,
     Unavailable,
 }

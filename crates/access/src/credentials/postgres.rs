@@ -137,6 +137,16 @@ impl CredentialStore for PostgresStore {
             Err(reason) => Err(reason),
         };
         let result = result.and_then(|()| reference.next());
+        let authorization_stamp = if result.is_ok() {
+            authorization_stamp(
+                &mut tx,
+                actor_id.ok_or(Reason::Unauthenticated)?,
+                reference.scope,
+            )
+            .await?
+        } else {
+            (0, 0, 0)
+        };
         let status = result.err().map(Reason::as_str).unwrap_or("validating");
         let id = sqlx::query_scalar("INSERT INTO access_credential_operations(actor_id,credential_id,purpose,instance_id,target_id,expected_version,result,finished_at) VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $7='validating' THEN NULL ELSE clock_timestamp() END) RETURNING id")
             .bind(actor_id).bind(reference.id).bind(reference.purpose.as_str()).bind(reference.scope.instance_id).bind(reference.scope.upstream_target_id).bind(reference.version).bind(status).fetch_one(&mut *tx).await.map_err(unavailable)?;
@@ -147,6 +157,7 @@ impl CredentialStore for PostgresStore {
                 actor_id: actor_id.ok_or(Reason::Unauthenticated)?,
                 reference,
                 committed_reference,
+                authorization_stamp,
             }),
             Err(reason) => Err(Failure {
                 operation_id: Some(id),
@@ -174,7 +185,7 @@ impl CredentialStore for PostgresStore {
         let mut tx = begin_tx(&self.pool).await?;
         let actor = identity(&mut tx, digest).await?;
         scope_authorized(&mut tx, &actor, reference.scope, Some(reference.purpose)).await?;
-        let row = sqlx::query("SELECT key_version,nonce,ciphertext FROM access_credentials WHERE id=$1 AND purpose=$2 AND instance_id=$3 AND target_id IS NOT DISTINCT FROM $4 AND version=$5 FOR SHARE")
+        let row = sqlx::query("SELECT key_version,nonce,ciphertext FROM access_credentials WHERE id=$1 AND purpose=$2 AND instance_id=$3 AND target_id IS NOT DISTINCT FROM $4 AND version=$5 AND NOT revoked FOR SHARE")
             .bind(reference.id).bind(reference.purpose.as_str()).bind(reference.scope.instance_id).bind(reference.scope.upstream_target_id).bind(reference.version).fetch_optional(&mut *tx).await.map_err(unavailable)?.ok_or(Reason::StaleVersion)?;
         let envelope = Envelope {
             key_version: row.try_get("key_version").map_err(unavailable)?,
@@ -232,6 +243,12 @@ impl CredentialStore for PostgresStore {
         granted: bool,
     ) -> Result<(), Reason> {
         let mut tx = begin_tx(&self.pool).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(1481203)")
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        sqlx::query("SELECT id FROM access_users WHERE id=(SELECT actor_id FROM access_sessions WHERE token_digest=$1) OR id=$2 ORDER BY id FOR UPDATE")
+            .bind(digest).bind(grantee_id).fetch_all(&mut *tx).await.map_err(unavailable)?;
         let actor = identity(&mut tx, digest).await?;
         if actor.1 != "administrator" {
             return Err(Reason::Forbidden);
@@ -247,7 +264,92 @@ impl CredentialStore for PostgresStore {
             sqlx::query("DELETE FROM access_credential_grants WHERE actor_id=$1 AND instance_id=$2 AND target_id IS NOT DISTINCT FROM $3 AND purpose=$4").bind(grantee_id).bind(scope.instance_id).bind(scope.upstream_target_id).bind(purpose.as_str()).execute(&mut *tx).await.map_err(unavailable)?;
         }
         sqlx::query("INSERT INTO access_credential_grant_audit(actor_id,grantee_id,instance_id,target_id,purpose,granted) VALUES ($1,$2,$3,$4,$5,$6)").bind(actor.0).bind(grantee_id).bind(scope.instance_id).bind(scope.upstream_target_id).bind(purpose.as_str()).bind(granted).execute(&mut *tx).await.map_err(unavailable)?;
+        sqlx::query("UPDATE access_users SET management_version=management_version+1 WHERE id=$1")
+            .bind(grantee_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)
+    }
+}
+
+async fn authorization_stamp(
+    db: &mut PgConnection,
+    actor: i64,
+    scope: Scope,
+) -> Result<(i64, i64, i64), Reason> {
+    sqlx::query_as("SELECT u.management_version,i.version,coalesce(t.version,0) FROM access_users u CROSS JOIN access_instances i LEFT JOIN access_credential_targets t ON t.id=$3 AND t.instance_id=i.id WHERE u.id=$1 AND i.id=$2")
+        .bind(actor).bind(scope.instance_id).bind(scope.upstream_target_id).fetch_one(db).await.map_err(unavailable)
+}
+
+impl PostgresStore {
+    /// 元数据也通过用途授权；不加载密文、nonce、密钥版本或候选正文。
+    pub async fn credential_metadata(
+        &self,
+        token: &str,
+        scope: Scope,
+        purpose: Purpose,
+    ) -> Result<super::Metadata, Reason> {
+        if !scope.valid(purpose) {
+            return Err(Reason::InvalidInput);
+        }
+        let digest = super::digest(token)?;
+        let mut tx = begin_tx(&self.pool).await?;
+        let actor = identity(&mut tx, &digest).await?;
+        scope_authorized(&mut tx, &actor, scope, Some(purpose)).await?;
+        let row=sqlx::query("SELECT id,version,revoked FROM access_credentials WHERE instance_id=$1 AND target_id IS NOT DISTINCT FROM $2 AND purpose=$3 FOR SHARE")
+            .bind(scope.instance_id).bind(scope.upstream_target_id).bind(purpose.as_str()).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+        let metadata = match row {
+            Some(row) => super::Metadata {
+                status: if row.try_get::<bool, _>("revoked").map_err(unavailable)? {
+                    "revoked"
+                } else {
+                    "present"
+                },
+                reference: Some(Reference {
+                    id: row.try_get("id").map_err(unavailable)?,
+                    version: row.try_get("version").map_err(unavailable)?,
+                    scope,
+                    purpose,
+                }),
+            },
+            None => super::Metadata {
+                status: "empty",
+                reference: None,
+            },
+        };
+        tx.commit().await.map_err(unavailable)?;
+        Ok(metadata)
+    }
+
+    /// 保留单调版本墓碑，旧候选、旧引用均不能在撤销之后复活。
+    pub async fn revoke_credential(
+        &self,
+        token: &str,
+        reference: Reference,
+    ) -> Result<super::Receipt, Reason> {
+        if !reference.valid() || reference.version == 0 {
+            return Err(Reason::InvalidInput);
+        }
+        let digest = super::digest(token)?;
+        let mut tx = begin_tx(&self.pool).await?;
+        let actor = identity(&mut tx, &digest).await?;
+        scope_authorized(&mut tx, &actor, reference.scope, Some(reference.purpose)).await?;
+        check_version(&mut tx, reference).await?;
+        let next = reference.next()?;
+        sqlx::query("UPDATE access_credentials SET revoked=true,version=$2 WHERE id=$1")
+            .bind(reference.id)
+            .bind(next.version)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        let operation_id=sqlx::query_scalar("INSERT INTO access_setup_audit(actor_id,operation,object_kind,object_id,instance_id,target_id,capability,expected_version,committed_version) VALUES($1,'credential_revoke','credential',$2,$3,$4,$5,$6,$7) RETURNING id")
+            .bind(actor.0).bind(reference.id).bind(reference.scope.instance_id).bind(reference.scope.upstream_target_id).bind(reference.purpose.as_str()).bind(reference.version).bind(next.version).fetch_one(&mut *tx).await.map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(super::Receipt {
+            operation_id,
+            reference: next,
+        })
     }
 }
 
@@ -265,6 +367,11 @@ async fn finish(
             return Err(Reason::Forbidden);
         }
         scope_authorized(&mut tx, &actor, reference.scope, Some(reference.purpose)).await?;
+        if authorization_stamp(&mut tx, actor.0, reference.scope).await?
+            != pending.authorization_stamp
+        {
+            return Err(Reason::Forbidden);
+        }
         check_version(&mut tx, reference).await
     }
     .await;
@@ -272,7 +379,7 @@ async fn finish(
     let next_version = pending.committed_reference.version;
     let failure = envelope.as_ref().err().copied();
     if let Ok(envelope) = envelope {
-        sqlx::query("INSERT INTO access_credentials(id,purpose,instance_id,target_id,version,key_version,nonce,ciphertext) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET version=EXCLUDED.version,key_version=EXCLUDED.key_version,nonce=EXCLUDED.nonce,ciphertext=EXCLUDED.ciphertext")
+        sqlx::query("INSERT INTO access_credentials(id,purpose,instance_id,target_id,version,key_version,nonce,ciphertext) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET version=EXCLUDED.version,key_version=EXCLUDED.key_version,nonce=EXCLUDED.nonce,ciphertext=EXCLUDED.ciphertext,revoked=false")
             .bind(reference.id).bind(reference.purpose.as_str()).bind(reference.scope.instance_id).bind(reference.scope.upstream_target_id).bind(next_version).bind(envelope.key_version).bind(envelope.nonce).bind(envelope.ciphertext).execute(&mut *tx).await.map_err(unavailable)?;
     }
     let updated = sqlx::query("UPDATE access_credential_operations SET result=$1,committed_version=$2,finished_at=clock_timestamp() WHERE id=$3 AND result='validating'")

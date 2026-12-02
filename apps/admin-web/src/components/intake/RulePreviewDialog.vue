@@ -1,0 +1,192 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { Eye, LoaderCircle, TriangleAlert } from '@lucide/vue'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import type { PreviewState } from '@/composables/useIntake'
+import { describeIntakeError, isIntakeRetryable } from '@/lib/intake-error'
+import { formatSnapshot, reasonLabel } from '@/lib/intake-format'
+
+// 预览是只读的：这里没有任何写操作入口，命中、可入队与原因逐条列出。
+// 原因码由后端给出；命中的分组数、可入队与受阻数量同样取自后端。
+const props = defineProps<{
+  open: boolean
+  state: PreviewState
+}>()
+
+const emit = defineEmits<{
+  'update:open': [open: boolean]
+  retry: [ruleId: string]
+}>()
+
+const ready = computed(() => (props.state.phase === 'ready' ? props.state.preview : null))
+
+const rows = computed(() =>
+  (ready.value?.items ?? []).map((item) => ({
+    key: item.candidate.line_id,
+    modelName:
+      (typeof item.candidate.model_name === 'string' && item.candidate.model_name.trim()) ||
+      item.candidate.model_key,
+    modelKey: item.candidate.model_key,
+    siteName: typeof item.candidate.site_name === 'string' ? item.candidate.site_name : item.candidate.site_id,
+    groupName: typeof item.candidate.group_name === 'string' ? item.candidate.group_name : item.candidate.group_id,
+    matched: item.matched,
+    eligible: item.eligible,
+    reasons: item.reasons,
+    conflicts: item.conflicts,
+    suggestedOnly: item.suggested_only,
+    multiplier: item.effective_multiplier,
+  })),
+)
+
+function errorCopy() {
+  return describeIntakeError(props.state.phase === 'error' ? props.state.error : null)
+}
+</script>
+
+<template>
+  <Dialog :open="open" @update:open="emit('update:open', $event)">
+    <DialogContent class="w-[min(94vw,60rem)]">
+      <div class="grid gap-4 p-5">
+        <header class="grid gap-1 pr-8">
+          <DialogTitle>规则预览</DialogTitle>
+          <DialogDescription>
+            只读预览：不会创建任务、不会改变规则版本，也不会启用规则。入队时后端会重新计算资格，不采用这里的结论。
+          </DialogDescription>
+        </header>
+
+        <div
+          v-if="state.phase === 'loading'"
+          role="status"
+          class="flex items-center gap-2 rounded-md border bg-card p-4 text-sm text-muted-foreground"
+        >
+          <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          正在计算命中与拦截原因…
+        </div>
+
+        <Alert v-else-if="state.phase === 'error'" variant="destructive">
+          <TriangleAlert class="mt-0.5 size-5 shrink-0 text-danger" aria-hidden="true" />
+          <div class="grid gap-1">
+            <AlertTitle>{{ errorCopy().title }}</AlertTitle>
+            <AlertDescription>{{ errorCopy().detail }}</AlertDescription>
+            <div v-if="isIntakeRetryable(state.error)" class="mt-2">
+              <Button variant="outline" size="sm" @click="emit('retry', state.ruleId)">
+                重新预览
+              </Button>
+            </div>
+          </div>
+        </Alert>
+
+        <template v-else-if="ready">
+          <dl class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div class="rounded-md border bg-card p-3">
+              <dt class="text-xs text-muted-foreground">规则版本</dt>
+              <dd class="mt-0.5 text-sm font-semibold tabular-nums">v{{ ready.rule_version }}</dd>
+            </div>
+            <div class="rounded-md border bg-card p-3">
+              <dt class="text-xs text-muted-foreground">命中分组</dt>
+              <dd class="mt-0.5 text-sm font-semibold tabular-nums">{{ ready.matched_groups }}</dd>
+            </div>
+            <div class="rounded-md border bg-card p-3">
+              <dt class="text-xs text-muted-foreground">可入队模型</dt>
+              <dd class="mt-0.5 text-sm font-semibold tabular-nums">{{ ready.eligible_models }}</dd>
+            </div>
+            <div class="rounded-md border bg-card p-3">
+              <dt class="text-xs text-muted-foreground">不可入队模型</dt>
+              <dd class="mt-0.5 text-sm font-semibold tabular-nums">{{ ready.blocked_models }}</dd>
+            </div>
+          </dl>
+
+          <p v-if="ready.simulated" class="text-xs text-muted-foreground">
+            这些结论来自模拟执行器的确定性夹具；通过也只到「模拟测试达标 · 待管理员确认」。
+          </p>
+          <p class="text-xs text-muted-foreground">
+            规则的用途分类、筛选与折叠只影响浏览，不改变这里的匹配范围。
+          </p>
+
+          <div
+            v-if="rows.length === 0"
+            class="rounded-md border border-dashed bg-card p-6 text-center"
+          >
+            <p class="font-medium">当前规则没有命中任何模型线路</p>
+            <p class="mt-1 text-sm text-muted-foreground">
+              核对标签、匹配方式、目标实例/分组与倍率上限后重新预览。
+            </p>
+          </div>
+
+          <div v-else class="max-h-[50dvh] overflow-auto rounded-md border">
+            <table class="w-full min-w-[44rem] border-collapse text-sm">
+              <caption class="sr-only">
+                预览命中结果：区分可入队、命中但被拦截与未命中；每条都给出原因码。
+              </caption>
+              <thead class="sticky top-0 bg-muted/90 text-left text-xs text-muted-foreground backdrop-blur">
+                <tr>
+                  <th scope="col" class="px-3 py-2 font-medium">模型</th>
+                  <th scope="col" class="px-3 py-2 font-medium">站点与分组</th>
+                  <th scope="col" class="px-3 py-2 font-medium">倍率</th>
+                  <th scope="col" class="px-3 py-2 font-medium">结果</th>
+                  <th scope="col" class="px-3 py-2 font-medium">原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="row in rows"
+                  :key="row.key"
+                  class="border-t align-top"
+                  :class="row.eligible ? '' : 'bg-muted/30'"
+                >
+                  <td class="px-3 py-2">
+                    <p class="font-medium">{{ row.modelName }}</p>
+                    <p class="font-mono text-xs break-all text-muted-foreground">{{ row.modelKey }}</p>
+                  </td>
+                  <td class="px-3 py-2">
+                    <p>{{ row.siteName }}</p>
+                    <p class="text-xs text-muted-foreground">{{ row.groupName }}</p>
+                  </td>
+                  <td class="px-3 py-2 tabular-nums">{{ formatSnapshot(row.multiplier) }}</td>
+                  <td class="px-3 py-2">
+                    <Badge v-if="row.eligible" variant="success">可入队</Badge>
+                    <Badge v-else-if="row.matched" variant="warning">
+                      <Eye aria-hidden="true" />
+                      命中但被拦截
+                    </Badge>
+                    <Badge v-else variant="neutral">未命中</Badge>
+                    <p v-if="row.suggestedOnly" class="mt-1 text-xs text-muted-foreground">
+                      仅建议标签命中
+                    </p>
+                  </td>
+                  <td class="px-3 py-2">
+                    <ul v-if="row.reasons.length" class="grid gap-1">
+                      <li v-for="code in row.reasons" :key="code" class="text-xs">
+                        <code class="text-foreground">{{ reasonLabel(code) }}</code>
+                        <span class="ml-1 text-muted-foreground">{{ code }}</span>
+                      </li>
+                    </ul>
+                    <p v-if="row.conflicts.length" class="mt-1 text-xs text-warning">
+                      冲突规则：{{ row.conflicts.join('、') }}
+                    </p>
+                    <span v-if="!row.reasons.length && !row.conflicts.length" class="text-xs text-muted-foreground">—</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+
+        <footer class="flex justify-end">
+          <DialogClose as-child>
+            <Button variant="outline" type="button">关闭</Button>
+          </DialogClose>
+        </footer>
+      </div>
+    </DialogContent>
+  </Dialog>
+</template>

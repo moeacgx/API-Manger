@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { Database, Globe, KeyRound, ListChecks, Plus, ShieldCheck, Tags, TriangleAlert, X } from '@lucide/vue'
-import type { CreateSiteInput, CreateTagInput } from '@/api/catalog'
+import type { CreateSiteInput, CreateTagInput, LineItem } from '@/api/catalog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import ManualIntakeDialog from '@/components/intake/ManualIntakeDialog.vue'
 import { useCatalog, type CatalogTab } from '@/composables/useCatalog'
 import { describeCatalogError } from '@/lib/catalog-error'
 import AddSiteDialog from './AddSiteDialog.vue'
@@ -19,6 +20,7 @@ import TagManagerDialog from './TagManagerDialog.vue'
 
 const {
   view,
+  token,
   hasToken,
   lines,
   sites,
@@ -61,6 +63,18 @@ const addOpen = ref(false)
 const tagOpen = ref(false)
 const addError = ref<string | null>(null)
 const tagError = ref<string | null>(null)
+/** 手动加入试测的目标线路；为 null 时对话框关闭。 */
+const manualLine = ref<LineItem | null>(null)
+/**
+ * 手动试测的倍率上限：取该线路当前的折算倍率。
+ * 只有可比且有有效数值的报价才给上限；缺项保留 null，由对话框提示管理员补齐，不补 0。
+ */
+const manualMaxMultiplier = computed(() => {
+  const quote = manualLine.value?.quote
+  if (!quote || quote.state !== 'comparable') return null
+  const value = quote.effective_multiplier?.trim()
+  return value && /^\d+(?:\.\d+)?$/.test(value) ? value : null
+})
 
 function applyToken() {
   const value = tokenDraft.value.trim()
@@ -228,6 +242,7 @@ async function onSaveClassification(payload: {
             :busy="mutating"
             @open-site="openSite"
             @focus-model="focusModel"
+            @manual-intake="manualLine = $event"
             @clear-filters="clearFilters"
             @retry="reload"
           />
@@ -320,6 +335,18 @@ async function onSaveClassification(payload: {
       :error-text="tagError"
       @create="submitTag"
       @retry="retryTags"
+    />
+
+    <!-- 目录模型行的试测入口：与入库规则共用同一后端资格检查。 -->
+    <!-- 倍率上限取该线路当前的折算倍率；不参与比较的报价不给上限，由对话框要求管理员补齐。 -->
+    <ManualIntakeDialog
+      :open="manualLine !== null"
+      :token="token"
+      :line-id="manualLine?.id ?? ''"
+      :model-name="manualLine?.model_name ?? ''"
+      :model-key="manualLine?.model_key ?? ''"
+      :max-multiplier="manualMaxMultiplier"
+      @update:open="!$event && (manualLine = null)"
     />
   </section>
 </template>

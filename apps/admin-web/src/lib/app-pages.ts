@@ -1,7 +1,8 @@
 import type { Component } from 'vue'
-import { Activity, FolderTree } from '@lucide/vue'
+import { Activity, FolderTree, Tags } from '@lucide/vue'
 
-export type AppPage = 'readiness' | 'catalog'
+// 入库页承载规则、只读预览与试测队列，与目录页分开展示但共用同一后端资格口径。
+export type AppPage = 'readiness' | 'catalog' | 'intake'
 
 export interface AppPageItem {
   id: AppPage
@@ -13,4 +14,5 @@ export interface AppPageItem {
 export const APP_PAGES: AppPageItem[] = [
   { id: 'readiness', label: '运行状态', icon: Activity },
   { id: 'catalog', label: '渠道与分组', icon: FolderTree },
+  { id: 'intake', label: '渠道入库', icon: Tags },
 ]

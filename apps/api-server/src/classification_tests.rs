@@ -1,6 +1,8 @@
 use super::*;
 use api_manger_runtime::DatabaseConfig;
-use axum::{body::to_bytes, http::Request};
+#[cfg(feature = "postgres-integration")]
+use axum::body::to_bytes;
+use axum::http::Request;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 

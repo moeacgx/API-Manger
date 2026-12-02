@@ -159,7 +159,8 @@ impl QualityJobs {
     async fn gate(&self, claim: &Claim, sample: Option<&str>) -> Result<bool, Error> {
         let mut tx = transaction(&self.pool).await?;
         // 顺序与 #29 会话写命令一致：用户 → 实例 → 授权 → 计划 → 任务。
-        let authority = worker_authority(&mut tx, claim.actor, claim.snapshot.instance_id).await?;
+        let authority = worker_authority(&mut tx, claim.actor, claim.snapshot.instance_id).await?
+            && credential_authority(&mut tx, claim.actor, &claim.snapshot).await?;
         let (version, spec) = lock_plan(&mut tx, &claim.key).await?;
         let row=sqlx::query("SELECT *,lease_until>clock_timestamp() lease_valid FROM quality_jobs WHERE id=$1 FOR UPDATE").bind(&claim.id).fetch_one(&mut *tx).await?;
         if row.try_get::<i64, _>("fence")? != claim.fence
@@ -377,6 +378,41 @@ pub(crate) async fn worker_authority(
         }
     }
     Ok(true)
+}
+
+/// 密钥正文仍只在凭据端口内部读取；发送栅栏及候选复验只锁权威元数据。
+pub(crate) async fn credential_authority(
+    conn: &mut PgConnection,
+    actor: i64,
+    snapshot: &TargetSnapshot,
+) -> Result<bool, Error> {
+    if snapshot.source == Source::ProtocolFixture {
+        return Ok(true);
+    }
+    let (Some(instance), Some(target), Some(id), Some(version)) = (
+        snapshot.instance_id,
+        snapshot.upstream_target_id,
+        snapshot.credential_id,
+        snapshot.credential_version,
+    ) else {
+        return Ok(false);
+    };
+    let enabled: Option<bool> = sqlx::query_scalar(
+        "SELECT enabled FROM access_credential_targets WHERE id=$1 AND instance_id=$2 FOR SHARE",
+    )
+    .bind(target)
+    .bind(instance)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if enabled != Some(true) {
+        return Ok(false);
+    }
+    let grant:Option<i64>=sqlx::query_scalar("SELECT actor_id FROM access_credential_grants WHERE actor_id=$1 AND instance_id=$2 AND target_id=$3 AND purpose='model_test' FOR SHARE").bind(actor).bind(instance).bind(target).fetch_optional(&mut *conn).await?;
+    if grant.is_none() {
+        return Ok(false);
+    }
+    let current:Option<i64>=sqlx::query_scalar("SELECT version FROM access_credentials WHERE id=$1 AND instance_id=$2 AND target_id=$3 AND purpose='model_test' FOR SHARE").bind(id).bind(instance).bind(target).fetch_optional(conn).await?;
+    Ok(current == Some(version))
 }
 async fn stop(conn: &mut PgConnection, id: &str, status: &str, reason: &str) -> Result<(), Error> {
     sqlx::query(

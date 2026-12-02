@@ -316,6 +316,11 @@ impl QualityJobs {
             snapshot.as_ref().and_then(|s| s.instance_id),
         )
         .await?;
+        let authority = if let Some(snapshot) = &snapshot {
+            authority && crate::worker::credential_authority(&mut tx, actor, snapshot).await?
+        } else {
+            false
+        };
         let (current, spec) = lock_plan(&mut tx, &key).await?;
         let mut reason = "insufficient_evidence";
         let mut evidence_ids = Vec::new();

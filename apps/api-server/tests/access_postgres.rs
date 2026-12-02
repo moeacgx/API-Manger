@@ -436,17 +436,52 @@ mod credential_rotation {
             .unwrap();
         assert_eq!(first.reference.version, 1);
         concurrent_reads(&pool, token, first.reference).await;
-        let rejected = Credentials::new(
+        let closed = api_server::credential_commands::CredentialCommands::closed(
+            PostgresStore::new(pool.clone()),
+            keys(),
+            FixedValidator(Verdict::Approved),
+        )
+        .unwrap();
+        assert_eq!(
+            closed
+                .rotate(
+                    token,
+                    first.reference,
+                    scope,
+                    Purpose::ModelTest,
+                    Secret::new("synthetic-closed".into())
+                )
+                .await
+                .unwrap_err()
+                .reason,
+            Reason::Forbidden
+        );
+        let rejected = api_server::credential_commands::CredentialCommands::isolated(
             PostgresStore::new(pool.clone()),
             keys(),
             FixedValidator(Verdict::Rejected),
-            Duration::from_secs(2),
+            Purpose::ModelTest,
         )
         .unwrap();
+        // 真实凭据读取与业务事务同会话并发，使用统一用户/会话锁顺序。
+        let identity =
+            api_manger_access::authorization::RequestIdentity::from_cookie(token).unwrap();
+        let (read, business) = tokio::join!(
+            credentials.read_for_command(token, first.reference, scope, Purpose::ModelTest),
+            async {
+                let mut tx = pool.begin().await.unwrap();
+                identity.installation(&mut tx, true).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+        );
+        assert!(read.is_ok());
+        let () = business;
         let error = rejected
             .rotate(
                 token,
                 first.reference,
+                scope,
+                Purpose::ModelTest,
                 Secret::new("synthetic-rejected-candidate".into()),
             )
             .await
@@ -527,14 +562,25 @@ mod credential_rotation {
                 == "synthetic-first-candidate"
         );
 
-        let race_a = credentials.rotate(
+        let commands = api_server::credential_commands::CredentialCommands::isolated(
+            PostgresStore::new(pool.clone()),
+            keys(),
+            FixedValidator(Verdict::Approved),
+            Purpose::ModelTest,
+        )
+        .unwrap();
+        let race_a = commands.rotate(
             token,
             first.reference,
+            scope,
+            Purpose::ModelTest,
             Secret::new("synthetic-race-a".into()),
         );
-        let race_b = credentials.rotate(
+        let race_b = commands.rotate(
             token,
             first.reference,
+            scope,
+            Purpose::ModelTest,
             Secret::new("synthetic-race-b".into()),
         );
         let (race_a, race_b) = tokio::join!(race_a, race_b);

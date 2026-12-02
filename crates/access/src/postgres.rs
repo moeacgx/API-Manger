@@ -1,5 +1,5 @@
 //! PostgreSQL 适配器。驱动错误只映射固定错误，不把 SQL、绑定参数或 DSN 交给调用者。
-use crate::{Actor, Credential, Error, Permission, Role, Secret, Store};
+use crate::{Actor, Credential, Error, Permission, Secret, Store};
 use sqlx::{PgPool, Row};
 
 #[derive(Clone)]
@@ -108,34 +108,43 @@ impl Store for PostgresStore {
         digest: &str,
         scope: Option<(i64, Permission)>,
     ) -> Result<(Actor, bool), Error> {
-        let (instance_id, permission) = scope
-            .map(|(id, p)| (Some(id), Some(p.as_str())))
-            .unwrap_or((None, None));
-        // 身份、到期、角色、实例和授权在同一语句的服务端快照读取；无进程内权限缓存。
-        let row = sqlx::query("WITH active AS (UPDATE access_sessions s SET last_seen_at=now() FROM access_users u WHERE s.token_digest=$1 AND s.actor_id=u.id AND u.enabled AND s.session_version=u.session_version AND s.created_at>now()-interval '12 hours' AND s.last_seen_at>now()-interval '30 minutes' RETURNING u.id,u.login,u.role) SELECT active.*, EXISTS(SELECT 1 FROM access_grants g JOIN access_instances i ON i.id=g.instance_id WHERE g.actor_id=active.id AND i.enabled AND i.id=$2 AND g.permission=$3) AS granted FROM active")
-            .bind(digest).bind(instance_id).bind(permission).fetch_optional(&self.pool).await.map_err(unavailable)?.ok_or(Error::Unauthenticated)?;
-        let role = match row.try_get::<&str, _>("role").map_err(unavailable)? {
-            "administrator" => Role::Administrator,
-            "reader" => Role::Reader,
-            "configurator" => Role::Configurator,
-            "approver" => Role::Approver,
-            "agent" => Role::Agent,
-            _ => return Err(Error::Forbidden),
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        sqlx::query("SET LOCAL lock_timeout='3s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        let actor = crate::authorization::lock_digest(&mut tx, digest).await?;
+        let granted = if let Some((instance, permission)) = scope {
+            let enabled: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM access_instances WHERE id=$1 AND enabled FOR SHARE",
+            )
+            .bind(instance)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            let grant:Option<i64>=sqlx::query_scalar("SELECT actor_id FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission=$3 FOR SHARE").bind(actor.id).bind(instance).bind(permission.as_str()).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+            enabled.is_some() && grant.is_some()
+        } else {
+            false
         };
-        Ok((
-            Actor {
-                id: row.try_get("id").map_err(unavailable)?,
-                login: row.try_get("login").map_err(unavailable)?,
-                role,
-            },
-            row.try_get("granted").map_err(unavailable)?,
-        ))
+        // 会话查询和自动 GET 轮询不续命；明确授权的业务命令才刷新闲置时间。
+        tx.commit().await.map_err(unavailable)?;
+        Ok((actor, granted))
     }
 
     async fn logout(&self, digest: &str) -> Result<(), Error> {
-        // 删除与审计同一条语句，失败时不发生部分注销。
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        sqlx::query("SET LOCAL lock_timeout='3s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        match crate::authorization::lock_digest(&mut tx, digest).await {
+            Ok(_) => {}
+            Err(Error::Unauthenticated) => return Ok(()),
+            Err(error) => return Err(error),
+        }
         sqlx::query("WITH removed AS (DELETE FROM access_sessions WHERE token_digest=$1 RETURNING actor_id) INSERT INTO access_audit(actor_id,event) SELECT actor_id,'logout' FROM removed")
-            .bind(digest).execute(&self.pool).await.map_err(unavailable)?;
-        Ok(())
+            .bind(digest).execute(&mut *tx).await.map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)
     }
 }

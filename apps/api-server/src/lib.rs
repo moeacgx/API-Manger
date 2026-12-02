@@ -15,7 +15,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 pub mod auth;
+pub mod credential_commands;
 mod intake_http;
+pub mod static_assets;
 
 #[cfg(test)]
 mod classification_tests;

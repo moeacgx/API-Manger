@@ -9,7 +9,7 @@ async fn empty_and_catalog_only_upgrade_repeat_without_version_collision() {
         .expect("仅 CI 隔离 PostgreSQL")
         .pool();
     let mut conn = pool.acquire().await.unwrap();
-    for base in [0, 202612020002, 202612030003, 202612060002] {
+    for base in [0, 202612020002, 202612030003, 202612060002, 202612060003] {
         let old_catalog = base != 0;
         let schema = format!(
             "intake_migration_{}_{}",
@@ -29,8 +29,14 @@ async fn empty_and_catalog_only_upgrade_repeat_without_version_collision() {
         assert_eq!(versions.len(), all.iter().count());
         if old_catalog {
             let mut old = sqlx::migrate!("../../migrations");
-            old.migrations =
-                Cow::Owned(old.iter().filter(|m| m.version <= base).cloned().collect());
+            old.migrations = Cow::Owned(
+                old.iter()
+                    .filter(|m| {
+                        m.version <= base && (base != 202612060003 || m.version != 202612050002)
+                    })
+                    .cloned()
+                    .collect(),
+            );
             old.run(&mut *conn).await.unwrap();
             sqlx::raw_sql("INSERT INTO catalog_sites(id,name,entry_url,collected,authorization_state) VALUES('legacy-site','旧目录','https://legacy.example.test',true,'authorized'); INSERT INTO catalog_groups(id,site_id,upstream_key,name,listed) VALUES('legacy-group','legacy-site','g','旧分组',true); INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) VALUES('legacy-line','legacy-group','simulation/pass','旧线路',true);")
                 .execute(&mut *conn).await.unwrap();

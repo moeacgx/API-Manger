@@ -59,7 +59,11 @@ async fn run() -> Result<(), &'static str> {
         .map_err(|_| "HTTP 监听失败，请检查地址和端口")?;
     let pool = config.pool();
     println!("管理 API 已监听 {addr}");
-    let result = axum::serve(listener, api_server::router_with_auth(pool.clone(), auth))
+    let mut app = api_server::router_with_auth(pool.clone(), auth);
+    if let Some(root) = std::env::var_os("ADMIN_WEB_ROOT") {
+        app = api_server::static_assets::mount(app, std::path::Path::new(&root))?;
+    }
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown.wait())
         .await;
     close_pool(&pool).await?;

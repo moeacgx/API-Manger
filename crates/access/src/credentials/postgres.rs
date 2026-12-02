@@ -10,29 +10,23 @@ fn unavailable(_: sqlx::Error) -> Reason {
 }
 
 async fn identity(db: &mut PgConnection, digest: &str) -> Result<(i64, String), Reason> {
-    // 与 access 会话签发一致：先用户、后会话。会话一开始取得更新锁，
-    // 避免两个读取者持有共享锁后同时续期产生锁升级死锁。
-    let row = sqlx::query("SELECT u.id,u.role,u.session_version FROM access_users u WHERE u.id=(SELECT actor_id FROM access_sessions WHERE token_digest=$1) AND u.enabled FOR SHARE OF u")
-        .bind(digest).fetch_optional(&mut *db).await.map_err(unavailable)?.ok_or(Reason::Unauthenticated)?;
-    let actor_id: i64 = row.try_get("id").map_err(unavailable)?;
-    let version: i64 = row.try_get("session_version").map_err(unavailable)?;
-    let session: Option<i64> =
-        sqlx::query_scalar("SELECT actor_id FROM access_sessions WHERE token_digest=$1 FOR UPDATE")
-            .bind(digest)
-            .fetch_optional(&mut *db)
-            .await
-            .map_err(unavailable)?;
-    if session != Some(actor_id) {
-        return Err(Reason::Unauthenticated);
-    }
-    // 获锁可能等待其他事务；获锁后再用数据库当前时间检查，不能复用等待前的有效期。
-    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM access_sessions WHERE token_digest=$1 AND actor_id=$2 AND session_version=$3 AND created_at>clock_timestamp()-interval '12 hours' AND last_seen_at>clock_timestamp()-interval '30 minutes')")
-        .bind(digest).bind(actor_id).bind(version).fetch_one(&mut *db).await.map_err(unavailable)?;
-    if !active {
-        return Err(Reason::Unauthenticated);
-    }
-    Ok((actor_id, row.try_get("role").map_err(unavailable)?))
+    let actor = crate::authorization::lock_digest(db, digest)
+        .await
+        .map_err(|error| match error {
+            crate::Error::Unauthenticated => Reason::Unauthenticated,
+            crate::Error::Forbidden => Reason::Forbidden,
+            _ => Reason::Unavailable,
+        })?;
+    let role = match actor.role {
+        crate::Role::Administrator => "administrator",
+        crate::Role::Configurator => "configurator",
+        crate::Role::Reader => "reader",
+        crate::Role::Approver => "approver",
+        crate::Role::Agent => "agent",
+    };
+    Ok((actor.id, role.into()))
 }
+
 async fn scope_authorized(
     db: &mut PgConnection,
     actor: &(i64, String),

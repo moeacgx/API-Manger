@@ -5,7 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "m2-seed"
+path = "src/bin/m2-seed.rs"
+required-features = ["isolated-fixture"]
+
 [features]
+isolated-fixture = ["postgres-integration"]
 postgres-integration = ["api-manger-catalog/postgres-integration", "api-manger-intake/postgres-integration", "api-manger-access/postgres-integration"]
 
 [dependencies]

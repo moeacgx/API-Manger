@@ -836,6 +836,72 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
             .0,
         StatusCode::UNAUTHORIZED
     );
+    // 专门会话查询/自动 GET 不续命；已授权写入刷新闲置时钟但不重置绝对期限。
+    sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '29 minutes' WHERE actor_id=$1").bind(admin).execute(&pool).await.unwrap();
+    let created: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT created_at FROM access_sessions WHERE actor_id=$1")
+            .bind(admin)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/api/v1/auth/session",
+            Some(&admin_cookie),
+            None,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let old:bool=sqlx::query_scalar("SELECT last_seen_at<clock_timestamp()-interval '28 minutes' FROM access_sessions WHERE actor_id=$1").bind(admin).fetch_one(&pool).await.unwrap();
+    assert!(old);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/api/v1/catalog/sites/{site_id}/collect"),
+            Some(&admin_cookie),
+            origin,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let refreshed:bool=sqlx::query_scalar("SELECT last_seen_at>clock_timestamp()-interval '1 minute' AND created_at=$2 FROM access_sessions WHERE actor_id=$1").bind(admin).bind(created).fetch_one(&pool).await.unwrap();
+    assert!(refreshed);
+    for column in ["last_seen_at", "created_at"] {
+        let interval = if column == "last_seen_at" {
+            "31 minutes"
+        } else {
+            "13 hours"
+        };
+        sqlx::query(&format!("UPDATE access_sessions SET {column}=clock_timestamp()-interval '{interval}' WHERE actor_id=$1")).bind(admin).execute(&pool).await.unwrap();
+        let before = fingerprint(&pool).await;
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/v1/catalog/sites/{site_id}/collect"),
+                Some(&admin_cookie),
+                origin,
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(before, fingerprint(&pool).await);
+        sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp(),created_at=$2 WHERE actor_id=$1").bind(admin).bind(created).execute(&pool).await.unwrap();
+    }
+    let incomplete:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE resource_ref IS NULL OR resource_version IS NULL OR result_code IS NULL").fetch_one(&pool).await.unwrap();
+    assert_eq!(incomplete, 0);
+    let version_audited:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM access_business_audit WHERE operation='rule_update' AND resource_ref=$1 AND resource_version=2 AND result_code='committed')").bind(&a).fetch_one(&pool).await.unwrap();
+    assert!(version_audited);
     let audit_count: i64 = sqlx::query_scalar("SELECT count(*) FROM access_business_audit")
         .fetch_one(&pool)
         .await

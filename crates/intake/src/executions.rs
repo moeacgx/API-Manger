@@ -101,9 +101,6 @@ impl Intake {
         if rule.version != input.expected_version {
             return Err(Error::Conflict);
         }
-        if let Some(identity) = &self.identity {
-            identity.audit(&mut tx, scope, "rule_enqueue").await?;
-        }
         let request_key = match input.request_key {
             Some(k) => k,
             None => {
@@ -126,6 +123,18 @@ impl Intake {
             if execution.rule_id != id || execution.rule_version != input.expected_version {
                 return Err(Error::Conflict);
             }
+            if let Some(identity) = &self.identity {
+                identity
+                    .audit_resource(
+                        &mut tx,
+                        scope,
+                        "rule_enqueue",
+                        &execution.id,
+                        execution.rule_version,
+                        "committed",
+                    )
+                    .await?;
+            }
             tx.commit().await?;
             return Ok(ExecutionReceipt {
                 execution,
@@ -141,6 +150,18 @@ impl Intake {
         let row=sqlx::query("INSERT INTO intake_executions(request_key,rule_id,rule_version,catalog_snapshot,total) VALUES($1,$2,$3,$4,$5) RETURNING *")
             .bind(request_key).bind(id).bind(input.expected_version).bind(snapshot).bind(total).fetch_one(&mut *tx).await?;
         let execution = execution(&row)?;
+        if let Some(identity) = &self.identity {
+            identity
+                .audit_resource(
+                    &mut tx,
+                    scope,
+                    "rule_enqueue",
+                    &execution.id,
+                    execution.rule_version,
+                    "committed",
+                )
+                .await?;
+        }
         tx.commit().await?;
         Ok(ExecutionReceipt {
             execution,

@@ -173,7 +173,16 @@ impl Intake {
             .bind(instance)
             .execute(&mut *conn)
             .await?;
-            identity.audit(conn, Some(instance), event).await?;
+            identity
+                .audit_resource(
+                    conn,
+                    Some(instance),
+                    event,
+                    &rule.id,
+                    rule.version,
+                    "committed",
+                )
+                .await?;
         }
         Ok(())
     }
@@ -351,7 +360,16 @@ impl Intake {
                 .rule_scope(&mut tx, &rule.id, rule.version, Permission::Configure)
                 .await?;
             if let Some(identity) = &self.identity {
-                identity.audit(&mut tx, scope, "rule_preview").await?;
+                identity
+                    .audit_resource(
+                        &mut tx,
+                        scope,
+                        "rule_preview",
+                        &rule.id,
+                        rule.version,
+                        "observed",
+                    )
+                    .await?;
             }
             let now = Utc::now();
             let mut cursor: Option<(String, String)> = None;
@@ -419,7 +437,6 @@ impl Intake {
         let mut tx = self.transaction(true).await?;
         if let Some(identity) = &self.identity {
             identity.installation(&mut tx, true).await?;
-            identity.audit(&mut tx, None, "manual_test").await?;
         }
         register_plan(&mut tx, &input.plan).await?;
         let mut result = EnqueueResult {
@@ -461,6 +478,24 @@ impl Intake {
                     reasons: qualification.reasons.iter().map(|s| (*s).into()).collect(),
                     conflicts: vec![],
                 });
+            }
+        }
+        if let Some(identity) = &self.identity {
+            for item in &result.items {
+                identity
+                    .audit_resource(
+                        &mut tx,
+                        None,
+                        "manual_test",
+                        &item.job.id,
+                        1,
+                        if item.created {
+                            "committed"
+                        } else {
+                            "replayed"
+                        },
+                    )
+                    .await?;
             }
         }
         tx.commit().await?;

@@ -576,7 +576,6 @@ impl Discovery {
             .await?;
         if let Some(identity) = &self.identity {
             identity.installation(&mut tx, true).await?;
-            identity.audit(&mut tx, None, "discovery_import").await?;
         }
         // 先串行化操作重放，再取得目录身份锁，固定加锁顺序。
         sqlx::query("SELECT pg_advisory_xact_lock(20003)")
@@ -589,6 +588,19 @@ impl Discovery {
                 return Err(Error::Conflict);
             }
             let receipt = serde_json::from_value(receipt).map_err(|_| Error::Unavailable)?;
+            if let Some(identity) = &self.identity {
+                let version:i64=sqlx::query_scalar("SELECT import_order FROM discovery_operations WHERE source_id=$1 AND operation_id=$2").bind(&config.id).bind(&request.operation_id).fetch_one(&mut *tx).await?;
+                identity
+                    .audit_resource(
+                        &mut tx,
+                        None,
+                        "discovery_import",
+                        &format!("{}:{}", config.id, request.operation_id),
+                        version,
+                        "replayed",
+                    )
+                    .await?;
+            }
             tx.commit().await?;
             return Ok(receipt);
         }
@@ -631,6 +643,19 @@ impl Discovery {
         // import_order 的数据库默认序列只在已持有导入锁后分配，锁一直保留到提交。
         sqlx::query("INSERT INTO discovery_operations(source_id,operation_id,request_hash,status,receipt) VALUES($1,$2,$3,$4,$5)")
             .bind(&config.id).bind(&request.operation_id).bind(request_hash).bind(status.as_str()).bind(value).execute(&mut *tx).await?;
+        if let Some(identity) = &self.identity {
+            let version:i64=sqlx::query_scalar("SELECT import_order FROM discovery_operations WHERE source_id=$1 AND operation_id=$2").bind(&config.id).bind(&request.operation_id).fetch_one(&mut *tx).await?;
+            identity
+                .audit_resource(
+                    &mut tx,
+                    None,
+                    "discovery_import",
+                    &format!("{}:{}", config.id, request.operation_id),
+                    version,
+                    "committed",
+                )
+                .await?;
+        }
         tx.commit().await?;
         Ok(receipt)
     }

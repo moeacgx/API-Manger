@@ -265,11 +265,32 @@ impl Catalog {
             .await?;
         if let Some(identity) = &self.identity {
             identity.installation(&mut tx, true).await?;
-            identity.audit(&mut tx, None, "catalog_write").await?;
         }
         Ok(tx)
     }
 
+    async fn audit_write(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        resource: &str,
+        version: Option<i64>,
+    ) -> Result<(), Error> {
+        if let Some(identity) = &self.identity {
+            let version = match version {
+                Some(v) => v,
+                None => {
+                    sqlx::query_scalar("SELECT version FROM catalog_sites WHERE id=$1")
+                        .bind(resource)
+                        .fetch_one(&mut *conn)
+                        .await?
+                }
+            };
+            identity
+                .audit_resource(conn, None, "catalog_write", resource, version, "committed")
+                .await?;
+        }
+        Ok(())
+    }
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
@@ -357,6 +378,7 @@ impl Catalog {
                 .bind(&entry).bind(&id).execute(&mut *tx).await?;
             id
         };
+        self.audit_write(&mut tx, &id, None).await?;
         tx.commit().await?;
         self.site(&id).await
     }
@@ -371,6 +393,7 @@ impl Catalog {
         if updated.rows_affected() == 0 {
             return Err(Error::NotFound);
         }
+        self.audit_write(&mut tx, id, None).await?;
         tx.commit().await?;
         self.site(id).await
     }
@@ -399,6 +422,7 @@ impl Catalog {
         {
             return Err(Error::NotFound);
         }
+        self.audit_write(&mut tx, id, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -521,6 +545,7 @@ impl Catalog {
         }
         sqlx::query("UPDATE catalog_sites SET entry_url=$2,review_required=false,version=version+1 WHERE id=$1").bind(id).bind(&entry).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO catalog_identities(entry_url,site_id,confirmed_by) VALUES($1,$2,'administrator') ON CONFLICT(entry_url) DO NOTHING").bind(entry).bind(id).execute(&mut *tx).await?;
+        self.audit_write(&mut tx, id, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -556,6 +581,7 @@ impl Catalog {
         let mut tx = self.write_transaction().await?;
         let result=sqlx::query_as::<_,Tag>("INSERT INTO catalog_tags(key,name,category_key,description,match_prompt,exclude_prompt) VALUES($1,$2,$3,$4,$5,$6) RETURNING key,name,category_key,active,description,match_prompt,exclude_prompt")
             .bind(input.key).bind(input.name).bind(input.category_key).bind(input.description).bind(input.match_prompt).bind(input.exclude_prompt).fetch_one(&mut *tx).await?;
+        self.audit_write(&mut tx, &result.key, Some(1)).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -630,6 +656,8 @@ impl Catalog {
                 .execute(&mut *tx)
                 .await?;
         }
+        self.audit_write(&mut tx, id, Some(expected_version + 1))
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -845,6 +873,8 @@ impl Catalog {
             .bind(id)
             .bind(quote_id)
             .execute(&mut *tx)
+            .await?;
+        self.audit_write(&mut tx, id, Some(expected_version + 1))
             .await?;
         tx.commit().await?;
         Ok(())

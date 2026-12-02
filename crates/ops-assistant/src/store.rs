@@ -72,6 +72,16 @@ pub trait VerifiedEvidence: Send + Sync {
     ) -> impl Future<Output = Result<bool, Error>> + Send {
         async { Ok(false) }
     }
+    /// 回退写入只能引用明确选中的旧版本；不以本次快照中的新引用替代。
+    fn lock_historical_use(
+        &self,
+        _conn: &mut PgConnection,
+        _target: &Target,
+        _access: &EvidenceAccess,
+        _refs: &[EvidenceRef],
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        async { Ok(false) }
+    }
 }
 pub struct VerifiedSnapshot {
     pub snapshot: Snapshot,
@@ -208,11 +218,12 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         if write.expected_head == 0 && matches!(write.operation, Operation::Rollback { .. }) {
             return Err(Error::Conflict);
         }
-        let (grant, operation) = operation_names(write.operation);
+        let (_, operation) = operation_names(write.operation);
         let mut tx = self.pool.begin().await.map_err(db)?;
         configure(&mut tx).await?;
         let (actor, principal, kind) = if let Some(identity) = human {
-            let principal = authorize(identity, &mut tx, &write.target, grant).await?;
+            let principal =
+                authorize_operation(identity, &mut tx, &write.target, write.operation).await?;
             (Actor::User(principal.clone()), principal, "human")
         } else {
             let principal = agent.lock_proposer(&mut tx, &write.target).await?;
@@ -266,9 +277,19 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
             if source != head {
                 loaded.insert(0, load_revision(&mut tx, &write.id, source).await?.revision);
             }
+            let refs = load_disclosure_refs(&mut tx, &write.id, source)
+                .await?
+                .ok_or(Error::Forbidden)?;
+            if !self
+                .evidence
+                .lock_historical_use(&mut tx, &write.target, &source_access, &refs)
+                .await?
+            {
+                return Err(Error::Forbidden);
+            }
         }
         if let Some(identity) = human {
-            authorize(identity, &mut tx, &write.target, grant).await?;
+            authorize_operation(identity, &mut tx, &write.target, write.operation).await?;
         } else if agent.lock_proposer(&mut tx, &write.target).await? != principal {
             return Err(Error::Forbidden);
         }
@@ -287,7 +308,11 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         }
         let mut domain = Knowledge::restore(write.id.clone(), write.target.clone(), loaded, head);
         let reader = Frozen(verified.snapshot);
-        let permits = TransactionGrant;
+        let permits = TransactionGrant {
+            actor: actor.clone(),
+            target: write.target.clone(),
+            permissions: domain_permissions(write.operation),
+        };
         let access = Access {
             reader: &reader,
             authorizer: &permits,
@@ -382,17 +407,15 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         };
         let mut revisions = Vec::with_capacity(stored.len());
         for archive in stored {
-            let refs: Vec<_> = archive
-                .revision
-                .evidence
-                .evidence
-                .iter()
-                .map(|e| e.reference.clone())
-                .collect();
-            let visible = self
-                .evidence
-                .lock_disclosure(&mut tx, target, &access, &refs)
-                .await?;
+            let refs = load_disclosure_refs(&mut tx, id, archive.revision.number).await?;
+            let visible = match refs {
+                Some(refs) => {
+                    self.evidence
+                        .lock_disclosure(&mut tx, target, &access, &refs)
+                        .await?
+                }
+                None => false,
+            };
             revisions.push(RevisionView {
                 number: archive.revision.number,
                 business_version: archive.business_version,
@@ -419,6 +442,20 @@ fn operation_kind(operation: Operation) -> OperationKind {
             Status::NeedsCheck => OperationKind::Check,
             Status::Invalidated => OperationKind::Invalidate,
         },
+    }
+}
+fn domain_permissions(operation: Operation) -> Vec<Permission> {
+    match operation {
+        Operation::Rollback { .. } => {
+            vec![Permission::RollbackKnowledge, Permission::EditKnowledge]
+        }
+        Operation::Append(change) => vec![match change.status {
+            Status::Hypothesis => Permission::SuggestKnowledge,
+            Status::ObservedSupport => Permission::EditKnowledge,
+            Status::Reviewed => Permission::ConfirmKnowledge,
+            Status::Invalidated => Permission::InvalidateKnowledge,
+            Status::NeedsCheck => Permission::ConfirmKnowledge,
+        }],
     }
 }
 fn operation_names(operation: Operation) -> (&'static str, &'static str) {
@@ -453,6 +490,28 @@ async fn authorize(
         return Err(Error::Forbidden);
     }
     Id::new(&actor.id.to_string())
+}
+/// Rollback uses both domain capabilities, acquired and rechecked in the same fixed order.
+async fn authorize_operation(
+    identity: &RequestIdentity,
+    conn: &mut PgConnection,
+    target: &Target,
+    operation: Operation,
+) -> Result<Id, Error> {
+    match operation {
+        Operation::Rollback { .. } => {
+            let principal = authorize(identity, conn, target, "rollback").await?;
+            let edit = authorize(identity, conn, target, "edit").await?;
+            if principal != edit {
+                return Err(Error::Forbidden);
+            }
+            Ok(principal)
+        }
+        _ => {
+            let (grant, _) = operation_names(operation);
+            authorize(identity, conn, target, grant).await
+        }
+    }
 }
 fn auth_error(error: api_manger_access::Error) -> Error {
     match error {
@@ -542,6 +601,41 @@ async fn load_revision(
         .bind(id.as_str()).bind(number(version)?).fetch_optional(conn).await.map_err(db)?.ok_or(Error::NotFound)?;
     decode(row)
 }
+/// Fixed bound and exact revision lookup preserve provenance; impossible or deep lineage is denied.
+async fn load_disclosure_refs(
+    conn: &mut PgConnection,
+    id: &Id,
+    version: u64,
+) -> Result<Option<Vec<EvidenceRef>>, Error> {
+    let mut cursor = Some(version);
+    let mut visited = Vec::new();
+    let mut refs = Vec::new();
+    while let Some(version) = cursor {
+        if visited.len() == 32 || visited.contains(&version) {
+            return Ok(None);
+        }
+        visited.push(version);
+        let revision = match load_revision(conn, id, version).await {
+            Ok(archive) => archive.revision,
+            Err(Error::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        refs.extend(
+            revision
+                .evidence
+                .evidence
+                .iter()
+                .map(|item| item.reference.clone()),
+        );
+        cursor = revision.rollback_of;
+    }
+    refs.sort();
+    refs.dedup();
+    if refs.len() > 32 {
+        return Ok(None);
+    }
+    Ok(Some(refs))
+}
 fn decode(row: sqlx::postgres::PgRow) -> Result<StoredRevision, Error> {
     Ok(StoredRevision {
         revision: serde_json::from_value(row.try_get("revision").map_err(db)?)
@@ -563,9 +657,13 @@ impl EvidenceRead for Frozen {
         Ok(self.0.clone())
     }
 }
-struct TransactionGrant;
+struct TransactionGrant {
+    actor: Actor,
+    target: Target,
+    permissions: Vec<Permission>,
+}
 impl CommandAuthorizer for TransactionGrant {
-    fn allows(&self, _: &Actor, _: Permission, _: &Target) -> bool {
-        true
+    fn allows(&self, actor: &Actor, permission: Permission, target: &Target) -> bool {
+        actor == &self.actor && target == &self.target && self.permissions.contains(&permission)
     }
 }

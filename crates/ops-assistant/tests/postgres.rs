@@ -845,12 +845,8 @@ async fn rollback_lineage_regressions(
             .rollback_of,
         Some(2)
     );
-    for _ in 0..31 {
-        let head = store
-            .history(owner, &id("rollback-lineage"), target, 0, None, 100)
-            .await
-            .unwrap()
-            .head;
+    let mut head = 3;
+    for _ in 0..29 {
         let mut rollback = request(
             target,
             "rollback-lineage",
@@ -859,16 +855,42 @@ async fn rollback_lineage_regressions(
             Reason::Rollback,
         );
         rollback.operation = Operation::Rollback { source: head };
-        store.write_human(owner, rollback).await.unwrap();
+        head = store.write_human(owner, rollback).await.unwrap().number;
     }
     assert!(
-        matches!(
-            store
-                .history(owner, &id("rollback-lineage"), target, 0, None, 100)
-                .await,
-            Err(Error::Conflict)
-        ),
-        "超过固定历史深度必须拒绝详情"
+        store
+            .history(owner, &id("rollback-lineage"), target, 0, None, 100)
+            .await
+            .is_ok(),
+        "最大支持深度仍可复核"
+    );
+    // 制作超出可写端口上限的隔离历史分支，模拟已有损坏/旧版本数据；读取必须拒绝详情。
+    let mut tx = pool.begin().await.unwrap();
+    for _ in 0..2 {
+        let next = head + 1;
+        sqlx::query("INSERT INTO ops_knowledge_revisions(entry_id,version,business_version,evidence_version,revision,qualified_refs,rollback_of) SELECT entry_id,$2,business_version,evidence_version,jsonb_set(revision,'{number}',to_jsonb($2::bigint)),qualified_refs,$3 FROM ops_knowledge_revisions WHERE entry_id=$1 AND version=$3")
+            .bind("rollback-lineage").bind(next as i64).bind(head as i64).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO ops_knowledge_audit(entry_id,version,principal_kind,principal_ref,operation) VALUES($1,$2,'human',$3,'rollback')")
+            .bind("rollback-lineage").bind(next as i64).bind(owner_id.to_string()).execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "UPDATE ops_knowledge_entries SET head=$1 WHERE id='rollback-lineage' AND head=$2",
+        )
+        .bind(next as i64)
+        .bind(head as i64)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        head = next;
+    }
+    tx.commit().await.unwrap();
+    let deep = store
+        .history(owner, &id("rollback-lineage"), target, 0, None, 100)
+        .await
+        .unwrap();
+    assert_eq!(deep.revisions.last().unwrap().number, head);
+    assert!(
+        deep.revisions.last().unwrap().details.is_none(),
+        "超过固定历史深度保留版本信封并隐藏详情"
     );
 }
 struct ControlledClock {
@@ -908,6 +930,12 @@ async fn review_regressions(pool: &PgPool, identity: &RequestIdentity, target: &
         .await
         .unwrap();
     sqlx::query("INSERT INTO ops_knowledge_grants SELECT $1,instance_id,channel_id,group_id,model_id,action,expires_at,enabled FROM ops_knowledge_grants WHERE actor_id=$2 AND action='confirm'").bind(second).bind(user).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO ops_knowledge_grants SELECT $1,instance_id,channel_id,group_id,model_id,action,expires_at,enabled FROM ops_knowledge_grants WHERE actor_id=$2 AND action IN ('rollback','edit')")
+        .bind(second)
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
     let store = KnowledgeStore::with_trusted_evidence(pool.clone(), FixtureEvidence);
     payload(pool, target, vec![evidence(target)]).await;
     let before = counts(pool).await;
@@ -1112,7 +1140,6 @@ async fn review_regressions(pool: &PgPool, identity: &RequestIdentity, target: &
         restored.revisions[0].details.as_ref().unwrap().revision,
         archived
     );
-    rollback_lineage_regressions(pool, &store, identity, &confirmer, target, second, user).await;
     rollback_lineage_regressions(pool, &store, identity, &confirmer, target, second, user).await;
     for (key, all_expired) in [("partial-expiry", false), ("all-expired", true)] {
         let mut older = evidence(target);

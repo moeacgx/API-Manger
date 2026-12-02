@@ -581,7 +581,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_rejects_unsafe_source_url_before_database_access() {
+    async fn retired_snapshot_route_has_no_database_access() {
         let pool = DatabaseConfig::parse("postgres://dev:secret_marker@127.0.0.1/dev")
             .unwrap()
             .pool();
@@ -598,7 +598,7 @@ mod tests {
             "not a url",
         ] {
             let body = serde_json::json!({
-                "source": "fixture",
+                "source": "discovery:configured_source",
                 "stable_id": "unsafe-url-test",
                 "revision_key": "1",
                 "name": "仅测试",
@@ -621,14 +621,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "{source_url}"
-            );
-            let body = to_bytes(response.into_body(), 1024).await.unwrap();
-            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(error["error"]["code"], "invalid_input");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{source_url}");
         }
     }
 

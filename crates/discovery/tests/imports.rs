@@ -169,3 +169,93 @@ async fn endpoint_only_stays_unconfirmed_and_invalid_batch_has_no_partial_writes
     assert_eq!(count, 1);
     pool.close().await;
 }
+
+#[tokio::test]
+async fn receipt_order_follows_serialized_writes_not_transaction_start_or_observation_time() {
+    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let service = Discovery::new(pool.clone());
+    let cfg = config("receipt_order_fixture", "price_ai");
+    // 模拟先启动、最后取得导入锁的事务，旧 now() 默认值会让它排在前次写入之前。
+    let mut early = pool.begin().await.unwrap();
+    let early_start: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *early)
+        .await
+        .unwrap();
+    let mut first_request = request("z_first", price_record());
+    first_request.captured_at += chrono::Duration::days(30);
+    let first = service.import(&cfg, first_request).await.unwrap();
+    let first_recorded: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT recorded_at FROM discovery_operations WHERE source_id=$1 AND operation_id='z_first'").bind(&cfg.id).fetch_one(&pool).await.unwrap();
+    assert!(early_start < first_recorded);
+    sqlx::query("SELECT pg_advisory_xact_lock(20003)")
+        .execute(&mut *early)
+        .await
+        .unwrap();
+    let mut second = serde_json::to_value(&first).unwrap();
+    second["operation_id"] = json!("a_second");
+    second["captured_at"] = json!("2025-01-01T00:00:00Z");
+    // 只在隔离夹具中控制事务开始时间；使用真实表默认值模拟晚取得写锁的服务提交。
+    sqlx::query("INSERT INTO discovery_operations(source_id,operation_id,request_hash,status,receipt) VALUES($1,'a_second','fixture','success',$2)")
+        .bind(&cfg.id).bind(&second).execute(&mut *early).await.unwrap();
+    early.commit().await.unwrap();
+    let receipts = service.receipts(&cfg.id).await.unwrap();
+    assert_eq!(
+        receipts["latest"], second,
+        "晚取得导入锁并提交的操作必须排在前面"
+    );
+    assert_eq!(receipts["last_success"], second);
+    let failure = ImportRequest {
+        operation_id: "a_failed".into(),
+        captured_at: "2024-01-01T00:00:00Z".parse().unwrap(),
+        status: Status::Forbidden,
+        items: vec![],
+    };
+    service.import(&cfg, failure).await.unwrap();
+    let receipts = service.receipts(&cfg.id).await.unwrap();
+    assert_eq!(receipts["latest"]["operation_id"], "a_failed");
+    assert_eq!(receipts["last_success"], second);
+    let replay = service
+        .import(&cfg, request("z_first", price_record()))
+        .await
+        .unwrap();
+    assert_eq!(replay.captured_at, first.captured_at);
+    assert_eq!(service.receipts(&cfg.id).await.unwrap(), receipts);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_receipt_reads_never_mix_two_committed_snapshots() {
+    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let service = Discovery::new(pool.clone());
+    let cfg = config("receipt_snapshot_fixture", "price_ai");
+    service
+        .import(&cfg, request("seed", price_record()))
+        .await
+        .unwrap();
+    let writer = async {
+        for n in 0..30 {
+            service
+                .import(&cfg, request(&format!("operation_{n}"), price_record()))
+                .await
+                .unwrap();
+        }
+    };
+    let reader = async {
+        for _ in 0..60 {
+            let receipts = service.receipts(&cfg.id).await.unwrap();
+            assert_eq!(
+                receipts["latest"], receipts["last_success"],
+                "只有成功写入时两个字段必须来自同一可见数据库快照"
+            );
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(writer, reader);
+    })
+    .await
+    .unwrap();
+    pool.close().await;
+}

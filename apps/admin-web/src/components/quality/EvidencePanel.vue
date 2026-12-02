@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { FileText, LoaderCircle, TriangleAlert } from '@lucide/vue'
-import type { EvidenceItem, Source } from '@/api/quality'
+import { EyeOff, FileText, LoaderCircle, TriangleAlert } from '@lucide/vue'
+import { isVisibleEvidence, type EvidenceItem, type Source } from '@/api/quality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -96,10 +96,20 @@ function lineLabel(item: EvidenceItem): string {
 }
 
 function checksPassed(item: EvidenceItem): string {
+  if (!isVisibleEvidence(item)) return '—'
   const checks = item.evidence.checks ?? []
   const passed = checks.filter((check) => check.outcome === 'passed').length
   return `${passed} / ${checks.length}`
 }
+
+function requestsOf(item: EvidenceItem): string {
+  return isVisibleEvidence(item) ? formatInt(item.evidence.requests_used) : '—'
+}
+
+/** 后端对越界历史回执不给来源和证据；这里不推断，也不显示为正式或夹具。 */
+const hiddenCount = computed(
+  () => props.state.items.filter((item) => !isVisibleEvidence(item)).length,
+)
 
 function apply() {
   if (windowError.value) return
@@ -238,6 +248,15 @@ function errorCopy() {
         </div>
       </Alert>
 
+      <p
+        v-if="hiddenCount > 0"
+        class="rounded-md border border-dashed bg-muted/30 p-2 text-xs text-muted-foreground"
+        data-testid="hidden-evidence-note"
+      >
+        本页有 {{ hiddenCount }} 条记录无可展示证据（服务端未返回来源、快照与证据，例如当前账号对该历史版本不再有范围）。
+        它们保留在列表和分页里，但不计入下方趋势与统计。
+      </p>
+
       <EvidenceTrend :items="state.items" :has-more="state.hasMore" />
 
       <div class="overflow-x-auto rounded-lg border bg-card">
@@ -264,9 +283,17 @@ function errorCopy() {
               </td>
               <td class="px-3 py-2 text-xs tabular-nums">第 {{ item.round }} 轮</td>
               <td class="px-3 py-2">
-                <Badge :variant="sourceCopy(item.source).tone" class="px-2 py-0 text-xs">
+                <Badge
+                  v-if="item.source !== null"
+                  :variant="sourceCopy(item.source).tone"
+                  class="px-2 py-0 text-xs"
+                >
                   <component :is="sourceCopy(item.source).icon" aria-hidden="true" />
                   {{ sourceCopy(item.source).text }}
+                </Badge>
+                <Badge v-else variant="neutral" class="px-2 py-0 text-xs">
+                  <EyeOff aria-hidden="true" />
+                  无可展示证据
                 </Badge>
               </td>
               <td class="px-3 py-2 text-xs">
@@ -280,9 +307,7 @@ function errorCopy() {
                 </Badge>
               </td>
               <td class="px-3 py-2 text-xs tabular-nums">{{ checksPassed(item) }}</td>
-              <td class="px-3 py-2 text-xs tabular-nums">
-                {{ formatInt(item.evidence.requests_used) }}
-              </td>
+              <td class="px-3 py-2 text-xs tabular-nums">{{ requestsOf(item) }}</td>
               <td class="px-3 py-2">
                 <Button variant="ghost" size="sm" @click="selected = item">详情</Button>
               </td>
@@ -306,12 +331,20 @@ function errorCopy() {
               </Badge>
             </div>
             <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <Badge :variant="sourceCopy(item.source).tone" class="px-2 py-0 text-xs">
+              <Badge
+                v-if="item.source !== null"
+                :variant="sourceCopy(item.source).tone"
+                class="px-2 py-0 text-xs"
+              >
                 <component :is="sourceCopy(item.source).icon" aria-hidden="true" />
                 {{ sourceCopy(item.source).text }}
               </Badge>
+              <Badge v-else variant="neutral" class="px-2 py-0 text-xs">
+                <EyeOff aria-hidden="true" />
+                无可展示证据
+              </Badge>
               <span class="text-xs text-muted-foreground tabular-nums">
-                测项 {{ checksPassed(item) }} · 请求 {{ formatInt(item.evidence.requests_used) }}
+                测项 {{ checksPassed(item) }} · 请求 {{ requestsOf(item) }}
               </span>
             </div>
             <Button variant="outline" size="sm" class="mt-2" @click="selected = item">

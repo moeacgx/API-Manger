@@ -78,7 +78,18 @@ function evidenceItem(id: number): EvidenceItem {
     round: 1,
     source: 'authorized_trial',
     outcome: 'passed',
-    snapshot: {} as EvidenceItem['snapshot'],
+    snapshot: {
+      binding: {
+        line_id: 'l1',
+        group_id: 'g1',
+        request_model: 'm',
+        expected_model: 'm',
+        mapping_version: '1',
+      },
+      source: 'authorized_trial',
+      registration_version: 1,
+      expires_at: '2026-12-31T00:00:00Z',
+    },
     evidence: {
       binding: {
         line_id: 'l1',

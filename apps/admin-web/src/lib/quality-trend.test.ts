@@ -6,13 +6,13 @@ import type {
   EvidenceSample,
   Outcome,
   Source,
-  TargetSnapshot,
+  PublicTargetSnapshot,
 } from '@/api/quality'
 import { chartMaximum, percentile, trendFromEvidence } from '@/lib/quality-trend'
 
 // 趋势口径：轮次桶与测项桶分开；不同来源不合并；缺失统计保持 null。
 
-const SNAPSHOT: TargetSnapshot = {
+const SNAPSHOT: PublicTargetSnapshot = {
   binding: {
     line_id: 'l1',
     group_id: 'g1',
@@ -20,32 +20,14 @@ const SNAPSHOT: TargetSnapshot = {
     expected_model: 'gpt-x-2026',
     mapping_version: 'm1',
   },
-  site_id: 's1',
-  site_version: 1,
-  line_version: 1,
-  classification_version: 1,
-  authorization_version: 1,
-  quote_id: 'q1',
-  registration_version: 1,
-  instance_id: 1,
-  upstream_target_id: 1,
-  credential_id: 1,
-  credential_version: 1,
   source: 'authorized_trial',
-  authorized: true,
-  periodic_allowed: false,
-  validator_configured: true,
-  credential_ready: true,
-  request_token_ceiling: 4096,
-  request_cost_micros_cny: 10,
-  billing_version: 'b1',
+  registration_version: 1,
   expires_at: '2026-12-31T00:00:00Z',
 }
 
 function sample(latency: number | null): EvidenceSample {
   return {
     sample_id: `s-${latency ?? 'none'}`,
-    concurrency_wait_ms: 0,
     started_at_ms: 1,
     ended_at_ms: 2,
     latency_ms: latency,
@@ -193,6 +175,36 @@ describe('trendFromEvidence：轮次口径', () => {
     expect(chartMaximum(trendFromEvidence([]))).toBe(1)
     const one = trendFromEvidence([evidenceItem({ id: 1, recordedAt: '2026-12-01T10:00:00Z' })])
     expect(chartMaximum(one)).toBe(1)
+  })
+})
+
+describe('trendFromEvidence：后端隐藏的历史行', () => {
+  it('source/snapshot/evidence 全为 null 的行只计 hidden，不进入桶、合计或请求数', () => {
+    const hiddenRow: EvidenceItem = {
+      id: 2,
+      job_id: 'j-hidden',
+      line_id: 'l-hidden',
+      round: 1,
+      source: null,
+      outcome: 'insufficient_evidence',
+      snapshot: null,
+      evidence: null,
+      recorded_at: '2026-12-01T10:05:00Z',
+    }
+    const trend = trendFromEvidence([
+      evidenceItem({ id: 1, recordedAt: '2026-12-01T10:00:00Z', requests: 3 }),
+      hiddenRow,
+    ])
+    expect(trend.hidden).toBe(1)
+    expect(trend.used).toBe(1)
+    expect(trend.roundBuckets).toHaveLength(1)
+    expect(trend.roundBuckets[0]).toMatchObject({ rounds: 1, other: 0, requests: 3 })
+    expect(trend.totals).toHaveLength(1)
+
+    const onlyHidden = trendFromEvidence([hiddenRow])
+    expect(onlyHidden.used).toBe(0)
+    expect(onlyHidden.hidden).toBe(1)
+    expect(onlyHidden.totals).toEqual([])
   })
 })
 

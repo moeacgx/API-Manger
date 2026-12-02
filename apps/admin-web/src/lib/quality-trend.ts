@@ -1,4 +1,11 @@
-import type { CheckKind, EvidenceItem, Outcome, Source } from '@/api/quality'
+import {
+  isVisibleEvidence,
+  type CheckKind,
+  type EvidenceItem,
+  type Outcome,
+  type Source,
+  type VisibleEvidenceItem,
+} from '@/api/quality'
 
 // 证据趋势：只用当前查询已经加载的分页数据计算，绝不声称是完整聚合。
 //
@@ -58,6 +65,11 @@ export interface EvidenceTrend {
   used: number
   /** recorded_at 无法解析的条数；界面要显式说明这些没有计入。 */
   invalid: number
+  /**
+   * 后端对越界历史回执返回的“无可展示证据”行数。它们没有来源与证据，
+   * 不进入任何桶、合计或分母，也不能被当成 0 次请求。
+   */
+  hidden: number
   sources: Source[]
   startMs: number | null
   endMs: number | null
@@ -131,7 +143,7 @@ interface CheckAccumulator extends CheckBucket {
   latencies: number[]
 }
 
-const EMPTY_TREND: Omit<EvidenceTrend, 'invalid'> = {
+const EMPTY_TREND: Omit<EvidenceTrend, 'invalid' | 'hidden'> = {
   granularity: 'day',
   roundBuckets: [],
   checkBuckets: [],
@@ -143,9 +155,14 @@ const EMPTY_TREND: Omit<EvidenceTrend, 'invalid'> = {
 }
 
 export function trendFromEvidence(items: readonly EvidenceItem[]): EvidenceTrend {
-  const parsed: { item: EvidenceItem; ms: number }[] = []
+  const parsed: { item: VisibleEvidenceItem; ms: number }[] = []
   let invalid = 0
+  let hidden = 0
   for (const item of items) {
+    if (!isVisibleEvidence(item)) {
+      hidden += 1
+      continue
+    }
     const ms = Date.parse(item.recorded_at)
     if (Number.isNaN(ms)) {
       invalid += 1
@@ -154,7 +171,7 @@ export function trendFromEvidence(items: readonly EvidenceItem[]): EvidenceTrend
     parsed.push({ item, ms })
   }
 
-  if (parsed.length === 0) return { ...EMPTY_TREND, invalid }
+  if (parsed.length === 0) return { ...EMPTY_TREND, invalid, hidden }
 
   const times = parsed.map((entry) => entry.ms)
   const startMs = Math.min(...times)
@@ -267,6 +284,7 @@ export function trendFromEvidence(items: readonly EvidenceItem[]): EvidenceTrend
     totals: [...totals.values()].sort((a, b) => sourceRank(a.source) - sourceRank(b.source)),
     used: parsed.length,
     invalid,
+    hidden,
     sources: [...new Set(parsed.map((entry) => entry.item.source))].sort(
       (a, b) => sourceRank(a) - sourceRank(b),
     ),

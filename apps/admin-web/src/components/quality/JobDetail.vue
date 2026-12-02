@@ -3,17 +3,11 @@ import { computed } from 'vue'
 import { ShieldAlert } from '@lucide/vue'
 import type { QualityJob } from '@/api/quality'
 import { Badge } from '@/components/ui/badge'
-import {
-  describeReason,
-  formatBudget,
-  formatEpochMs,
-  formatInt,
-  jobStatusCopy,
-  sourceCopy,
-} from '@/lib/quality-format'
+import { formatTimestamp } from '@/lib/catalog-format'
+import { describeReason, formatBudget, jobStatusCopy, sourceCopy } from '@/lib/quality-format'
 
 // 单线路回执详情：状态、原因、栅栏、预留与冻结快照。
-// 快照只展示绑定与版本；不展示实例/凭据内部 ID，也没有 URL 或密钥。
+// 快照只有 binding/source/registration_version/expires_at 四个公开字段。
 
 const props = defineProps<{
   job: QualityJob
@@ -83,7 +77,7 @@ const snapshot = computed(() => props.job.snapshot)
 
     <div v-if="snapshot" class="rounded-md border bg-muted/30 p-3">
       <div class="flex flex-wrap items-center gap-2">
-        <span class="text-xs font-medium text-muted-foreground">冻结快照</span>
+        <span class="text-xs font-medium text-muted-foreground">任务快照</span>
         <Badge v-if="source" :variant="source.tone" class="px-2 py-0 text-xs">
           <component :is="source.icon" aria-hidden="true" />
           {{ source.text }}
@@ -104,28 +98,17 @@ const snapshot = computed(() => props.job.snapshot)
         </div>
         <div>
           <dt class="text-muted-foreground">登记版本</dt>
-          <dd class="tabular-nums">
-            {{ snapshot.registration_version }} · 目录线路 {{ snapshot.line_version }} ·
-            分类 {{ snapshot.classification_version }}
-          </dd>
-        </div>
-        <div>
-          <dt class="text-muted-foreground">授权</dt>
-          <dd>{{ snapshot.authorized ? '已授权' : '未授权' }}</dd>
-        </div>
-        <div>
-          <dt class="text-muted-foreground">快照到期</dt>
-          <dd>{{ formatEpochMs(Date.parse(snapshot.expires_at) || null) }}</dd>
+          <dd class="tabular-nums">登记版本 {{ snapshot.registration_version }}</dd>
         </div>
         <div class="sm:col-span-2">
-          <dt class="text-muted-foreground">计费与令牌上界</dt>
-          <dd class="tabular-nums">
-            {{ formatInt(snapshot.request_token_ceiling) }} tokens ·
-            {{ formatInt(snapshot.request_cost_micros_cny) }} 微元 · 口径
-            <span class="font-mono">{{ snapshot.billing_version }}</span>
-          </dd>
+          <dt class="text-muted-foreground">快照到期</dt>
+          <dd>{{ formatTimestamp(snapshot.expires_at) }}</dd>
         </div>
       </dl>
+      <p class="mt-2 text-xs text-muted-foreground">
+        这是创建任务时登记的来源与绑定，只说明数据从哪里来；回执不含授权、凭据或计费口径，
+        当前是否仍有权限由服务端在每次执行和候选重验时判定。
+      </p>
       <p
         v-if="snapshot.source !== 'authorized_trial'"
         class="mt-2 flex items-start gap-1.5 text-xs text-warning"
@@ -135,7 +118,8 @@ const snapshot = computed(() => props.job.snapshot)
       </p>
     </div>
     <p v-else class="rounded-md border border-dashed p-3 text-xs text-muted-foreground">
-      没有冻结快照：线路未登记为受信目标，或任务在登记前就被阻断。界面不能代替登记。
+      回执里没有快照：按上方服务端给出的状态与原因理解（例如目标未登记、登记范围已变化，或任务在登记前被阻断），
+      界面不据此推断具体原因。
     </p>
   </div>
 </template>

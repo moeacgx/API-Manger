@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ExternalLink, ImageOff, X } from '@lucide/vue'
+import { ExternalLink, EyeOff, ImageOff, X } from '@lucide/vue'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import type { CheckEvidence, EvidenceItem } from '@/api/quality'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -34,7 +35,9 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [] }>()
 
 const evidence = computed(() => props.item?.evidence ?? null)
-const source = computed(() => (props.item ? sourceCopy(props.item.source) : null))
+const source = computed(() =>
+  props.item && props.item.source !== null ? sourceCopy(props.item.source) : null,
+)
 const outcome = computed(() => (props.item ? outcomeCopy(props.item.outcome) : null))
 
 const artifactChecks = computed<CheckEvidence[]>(() =>
@@ -266,9 +269,6 @@ function shortHash(value: string | null): string {
                         </td>
                         <td class="px-2 py-1.5 whitespace-nowrap">
                           {{ sample.request_attempted ? '已发出' : '未发出' }}
-                          <span v-if="sample.concurrency_wait_ms > 0" class="block text-muted-foreground">
-                            排队 {{ formatMs(sample.concurrency_wait_ms) }}
-                          </span>
                         </td>
                         <td class="px-2 py-1.5 tabular-nums">
                           {{ sample.http_status ?? '—' }}
@@ -326,6 +326,40 @@ function shortHash(value: string | null): string {
           <ExternalLink class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
           证据只保留脱敏摘要与受限引用；不含密钥、请求头、第三方原始错误或客户原文。
         </p>
+      </div>
+
+      <div v-else-if="item" class="min-h-0 flex-1 space-y-4 overflow-y-auto p-4" data-testid="hidden-evidence">
+        <Alert variant="warning">
+          <EyeOff class="mt-0.5 size-5 shrink-0 text-warning" aria-hidden="true" />
+          <div class="grid gap-1">
+            <AlertTitle>没有可展示的证据</AlertTitle>
+            <AlertDescription>
+              服务端没有为这条记录返回来源、快照和证据内容（例如当前账号对该历史版本已不在范围内）。
+              界面不会从记录 ID 推断来源，这一轮也不计入趋势或统计。
+            </AlertDescription>
+          </div>
+        </Alert>
+        <dl class="grid gap-2 text-sm sm:grid-cols-2">
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">记录时间</dt>
+            <dd>{{ formatTimestamp(item.recorded_at) }}</dd>
+          </div>
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">线路</dt>
+            <dd class="break-all">
+              {{ lineName || item.line_id }}
+              <span v-if="lineName" class="block font-mono text-xs text-muted-foreground">{{ item.line_id }}</span>
+            </dd>
+          </div>
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">轮次</dt>
+            <dd class="tabular-nums">第 {{ item.round }} 轮</dd>
+          </div>
+          <div>
+            <dt class="text-xs font-medium text-muted-foreground">证据 ID</dt>
+            <dd class="font-mono tabular-nums">{{ item.id }} · 任务 {{ item.job_id }}</dd>
+          </div>
+        </dl>
       </div>
     </DialogContent>
   </Dialog>

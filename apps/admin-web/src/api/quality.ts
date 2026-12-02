@@ -113,30 +113,14 @@ export interface ModelBinding {
 }
 
 /**
- * 服务端登记的冻结快照，只读展示。
- * 这里没有 URL、密钥或响应正文；credential_id 等内部标识不展示给界面。
+ * 浏览器可见的快照白名单（后端 presentation::snapshot）：只有这四个字段。
+ * 授权状态、凭据、实例、各类版本、报价与计费口径都不会下发，
+ * 因此界面既不能显示“已授权/未授权”，也不能显示这些字段的数值。
  */
-export interface TargetSnapshot {
+export interface PublicTargetSnapshot {
   binding: ModelBinding
-  site_id: string
-  site_version: number
-  line_version: number
-  classification_version: number
-  authorization_version: number
-  quote_id: string
-  registration_version: number
-  instance_id: number | null
-  upstream_target_id: number | null
-  credential_id: number | null
-  credential_version: number | null
   source: Source
-  authorized: boolean
-  periodic_allowed: boolean
-  validator_configured: boolean
-  credential_ready: boolean
-  request_token_ceiling: number
-  request_cost_micros_cny: number
-  billing_version: string
+  registration_version: number
   expires_at: string
 }
 
@@ -162,7 +146,8 @@ export interface QualityJob {
   status: JobStatus
   reason: string
   fence: number
-  snapshot: TargetSnapshot | null
+  /** 范围内才有；未登记、越界或旧任务为 null，原因看 status/reason。 */
+  snapshot: PublicTargetSnapshot | null
   reserved: Budget
 }
 
@@ -175,7 +160,6 @@ export interface Operation {
 
 export interface EvidenceSample {
   sample_id: string
-  concurrency_wait_ms: number
   started_at_ms: number
   ended_at_ms: number
   /** 只有成功且可计时的请求才有延迟；失败或超时为 null。 */
@@ -232,17 +216,38 @@ export interface RoundEvidence {
   qualifies_for_intake: boolean
 }
 
-/** 分页证据条目：id 是数字游标，recorded_at 是服务端记录时间。 */
-export interface EvidenceItem {
+/**
+ * 分页证据条目。后端对越界历史回执返回 source/snapshot/evidence 全部 null，
+ * outcome 固定为 insufficient_evidence；这类行没有任何可展示的证据，
+ * 不能从行 ID、job_id 或 line_id 反推来源，也不进入趋势或统计分母。
+ */
+interface EvidenceItemBase {
   id: number
   job_id: string
   line_id: string
   round: number
+  recorded_at: string
+}
+
+export interface VisibleEvidenceItem extends EvidenceItemBase {
   source: Source
   outcome: Outcome
-  snapshot: TargetSnapshot
+  snapshot: PublicTargetSnapshot
   evidence: RoundEvidence
-  recorded_at: string
+}
+
+export interface HiddenEvidenceItem extends EvidenceItemBase {
+  source: null
+  outcome: 'insufficient_evidence'
+  snapshot: null
+  evidence: null
+}
+
+export type EvidenceItem = VisibleEvidenceItem | HiddenEvidenceItem
+
+/** 合规行才有可展示证据；判定只看服务端返回的 evidence/snapshot/source 是否齐全。 */
+export function isVisibleEvidence(item: EvidenceItem): item is VisibleEvidenceItem {
+  return item.evidence !== null && item.snapshot !== null && item.source !== null
 }
 
 export interface EvidencePage {
@@ -256,6 +261,7 @@ export type CandidateStatus =
   | 'insufficient_evidence'
   | 'simulated_evidence'
   | 'scope_revoked'
+  | 'scope_changed'
   | 'plan_changed'
   | 'authorization_expired'
   | 'authorization_denied'
@@ -276,7 +282,7 @@ export interface CandidateProof {
   plan_version: number
   rule_version: string
   evidence_ids: number[]
-  snapshot: TargetSnapshot
+  snapshot: PublicTargetSnapshot
   automatic_sync: false
 }
 
@@ -552,3 +558,6 @@ export const qualityApi: QualityApi = {
 //    不是“更新的证据优先”；界面据此说明分页方向，不做倒序假象。
 // 7. 方案范围（quality_plan_scopes）与登记状态没有在读接口里返回；
 //    线路是否已登记只能在执行回执的 blocked/target_not_registered 里看到。
+// 8. 浏览器可见快照只有 binding/source/registration_version/expires_at（presentation.rs）；
+//    证据样本不再投影 concurrency_wait_ms；历史越界回执的 source/snapshot/evidence 为 null，
+//    outcome 为 insufficient_evidence；候选可能返回 scope_changed（候选为 null）。

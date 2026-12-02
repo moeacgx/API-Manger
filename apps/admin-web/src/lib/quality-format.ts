@@ -341,6 +341,8 @@ export function candidateCopy(status: CandidateStatus | string): CopyWithIcon {
       return { text: '只有模拟或夹具证据', tone: 'warning', icon: FlaskConical }
     case 'scope_revoked':
       return { text: '范围或授权已撤回', tone: 'danger', icon: Ban }
+    case 'scope_changed':
+      return { text: '登记范围已变化', tone: 'warning', icon: Ban }
     default:
       // 其余状态复用任务原因码的说明；未收录的码原样显示。
       return { text: describeReason(status).title, tone: 'warning', icon: CircleHelp }
@@ -356,6 +358,8 @@ export function candidateDetail(status: CandidateStatus | string): string {
       return '同一线路同一冻结快照至少需要两轮连续通过、适用必要项全部通过，并达到方案观察窗，才会出现候选。'
     case 'scope_revoked':
       return '执行后实例授权或目的限定凭据已变化；需要重新登记授权后再执行。'
+    case 'scope_changed':
+      return '这个任务冻结的登记范围与方案当前范围不一致，服务端不给出候选。请重新核对线路、分组与实例范围，并显式改版后再执行；这里没有自动同步，也不会沿用旧结果。'
     case 'plan_changed':
       return '方案已改版或停用；旧版本证据不能作为候选。'
     case 'simulated_evidence':

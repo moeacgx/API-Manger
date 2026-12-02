@@ -87,6 +87,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "api-manger-ops-assistant"
+version = "0.1.0"
+dependencies = [
+ "api-manger-access",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "api-manger-runtime"
 version = "0.1.0"
 dependencies = [

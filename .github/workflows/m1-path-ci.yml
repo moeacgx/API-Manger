@@ -20,7 +20,8 @@ concurrency:
 jobs:
   application-path:
     # 候选 push 已覆盖同一 SHA；PR 门禁保留给其他分支，避免重复浏览器验收。
-    if: github.event_name == 'push' || (github.head_ref != 'feat/integration-m1-candidate' && github.head_ref != 'feat/integration-m2-candidate')
+    # 本知识持久分支基于 Cookie 候选；旧 M1 Bearer job 不适用，正式 Cookie 验收保持独立。
+    if: github.event_name == 'push' || (github.head_ref != 'feat/integration-m1-candidate' && github.head_ref != 'feat/integration-m2-candidate' && github.head_ref != 'feat/issue-20-knowledge-store')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:

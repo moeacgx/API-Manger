@@ -343,6 +343,10 @@ async fn contract(pool: &PgPool) {
             .await
             .unwrap();
     }
+    sqlx::query("UPDATE ops_knowledge_grants SET enabled=false WHERE action='read'")
+        .execute(pool)
+        .await
+        .unwrap();
     let confirmed = store
         .write_human(
             &identity,
@@ -354,6 +358,14 @@ async fn contract(pool: &PgPool) {
                 Reason::UserConfirmation,
             ),
         )
+        .await
+        .unwrap();
+    assert!(
+        !format!("{confirmed:?}").contains("traffic-observation"),
+        "确认回执不应泄露没有读取许可的证据引用"
+    );
+    sqlx::query("UPDATE ops_knowledge_grants SET enabled=true WHERE action='read'")
+        .execute(pool)
         .await
         .unwrap();
     assert_eq!(confirmed.revision.number, 2);

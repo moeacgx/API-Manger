@@ -46,6 +46,26 @@ async function loadToken(wrapper: ReturnType<typeof mount>) {
 }
 
 describe('ChannelCatalog 页面', () => {
+  it('先载入令牌再打开手动试测，使用当前令牌与后端嵌套报价', async () => {
+    const calls: RequestInit[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/eligibility')) {
+        calls.push(init ?? {})
+        return json({ eligible: true, reasons: [], quote: { effective_multiplier: '0.2' } })
+      }
+      if (url.includes('/tags')) return json({ items: [] })
+      return json({ items: [makeLine('pass', '0.2')], total: 1, page: 1, limit: 25 })
+    }))
+    const wrapper = mount(ChannelCatalog, { attachTo: document.body })
+    await loadToken(wrapper)
+    await wrapper.get('[aria-label="把 M-pass 手动加入试测"]').trigger('click')
+    await flushPromises()
+    expect(calls).toHaveLength(1)
+    expect(new Headers(calls[0]!.headers).get('Authorization')).toBe('Bearer tok-for-test')
+    expect(document.body.textContent).toContain('当前折算倍率 0.2×')
+    wrapper.unmount()
+  })
   afterEach(() => {
     vi.unstubAllGlobals()
     document.body.innerHTML = ''

@@ -1,0 +1,92 @@
+name: M1 isolated application path
+
+on:
+  push:
+    branches: ['feat/integration-m1-candidate']
+  pull_request:
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'migrations/**'
+      - '.github/workflows/m1-path-ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m1-path-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  application-path:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: m1_fixture
+          POSTGRES_PASSWORD: m1-synthetic-ci-only
+          POSTGRES_DB: m1_fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U m1_fixture -d m1_fixture"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://m1_fixture:m1-synthetic-ci-only@127.0.0.1:5432/m1_fixture
+      API_MANGER_ADMIN_TOKEN: m1-synthetic-admin-only
+      API_MANGER_ENABLE_AUTH_FIXTURE: 'true'
+      ADMIN_API_PROXY_TARGET: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          package_json_file: apps/admin-web/package.json
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: apps/admin-web/.nvmrc
+          cache: pnpm
+          cache-dependency-path: apps/admin-web/pnpm-lock.yaml
+      - name: 冻结安装并安装固定 Chromium
+        working-directory: apps/admin-web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+      - name: 编译 Rust 与真实 Vue
+        run: |
+          cargo build --workspace --locked
+          pnpm --dir apps/admin-web build
+      - name: 显式迁移隔离库
+        run: timeout --signal=TERM --kill-after=5s 55s target/debug/api-server --migrate
+      - name: 同应用真实路径（最多 60 秒，不保存 trace 或令牌）
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp/m1-path
+          api_pid='' worker_pid='' web_pid=''
+          cleanup() {
+            trap - EXIT
+            if [ -n "$worker_pid" ]; then kill -CONT "$worker_pid" 2>/dev/null || true; fi
+            for pid in "$web_pid" "$worker_pid" "$api_pid"; do
+              if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; fi
+            done
+            for pid in "$web_pid" "$worker_pid" "$api_pid"; do
+              if [ -n "$pid" ]; then
+                timeout 8s tail --pid="$pid" -f /dev/null || kill -KILL "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+              fi
+            done
+            rm -f .tmp/m1-path/api.log .tmp/m1-path/worker.log .tmp/m1-path/web.log
+          }
+          trap cleanup EXIT
+          target/debug/api-server > .tmp/m1-path/api.log 2>&1 & api_pid=$!
+          target/debug/worker > .tmp/m1-path/worker.log 2>&1 & worker_pid=$!
+          (cd apps/admin-web && exec node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --strictPort) > .tmp/m1-path/web.log 2>&1 & web_pid=$!
+          export M1_WORKER_PID="$worker_pid"
+          for attempt in {1..30}; do
+            if curl --silent --fail --max-time 1 http://127.0.0.1:4173/api/v1/health/ready > /dev/null; then break; fi
+            sleep 0.2
+          done
+          timeout --signal=TERM --kill-after=5s 55s node apps/admin-web/e2e/m1-path.mjs

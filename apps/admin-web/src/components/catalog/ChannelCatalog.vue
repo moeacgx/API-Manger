@@ -350,6 +350,7 @@ async function onSaveClassification(payload: {
     <!-- 目录模型行的试测入口：与入库规则共用同一后端资格检查。 -->
     <!-- 倍率上限取该线路当前的折算倍率；不参与比较的报价不给上限，由对话框要求管理员补齐。 -->
     <ManualIntakeDialog
+      v-if="manualLine"
       :open="manualLine !== null"
       :token="token"
       :line-id="manualLine?.id ?? ''"

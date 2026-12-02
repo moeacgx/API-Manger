@@ -581,7 +581,17 @@ export async function fetchLineEligibility(
     }
     const text = await response.text()
     try {
-      return JSON.parse(text) as LineEligibility
+      // Rust 目录契约将倍率放在 quote 内；只映射展示字段，资格仍由后端决定。
+      const result = JSON.parse(text) as {
+        eligible: boolean
+        reasons: string[]
+        quote: { effective_multiplier: string | null }
+      }
+      return {
+        eligible: result.eligible,
+        reasons: result.reasons,
+        effective_multiplier: result.quote.effective_multiplier,
+      }
     } catch {
       throw new IntakeApiError('invalid_response', response.status)
     }

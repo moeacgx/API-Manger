@@ -34,9 +34,12 @@ jobs:
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       PACKAGE_PRIVATE_CI: '1'
-      PG_CONTAINER: ${{ job.services.postgres.id }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
+      - name: 登记本次独占 PostgreSQL 容器
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: echo "PG_CONTAINER=$PG_CONTAINER" >> "$GITHUB_ENV"
       - name: 检出确切候选头提交（不使用合成 merge SHA）
         uses: actions/checkout@v4
         with:

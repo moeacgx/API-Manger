@@ -205,6 +205,15 @@ async fn receipt_order_follows_serialized_writes_not_transaction_start_or_observ
         "晚取得导入锁并提交的操作必须排在前面"
     );
     assert_eq!(receipts["last_success"], second);
+    // ??????????????????????????
+    sqlx::query(
+        "UPDATE discovery_operations SET recorded_at='2100-01-01T00:00:00Z' WHERE source_id=$1",
+    )
+    .bind(&cfg.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(service.receipts(&cfg.id).await.unwrap()["latest"], second);
     let failure = ImportRequest {
         operation_id: "a_failed".into(),
         captured_at: "2024-01-01T00:00:00Z".parse().unwrap(),

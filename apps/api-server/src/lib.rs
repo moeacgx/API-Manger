@@ -133,7 +133,6 @@ fn router_with_discovery(
             put(set_authorization),
         )
         .route("/api/v1/catalog/sites/{id}/groups", post(create_group))
-        .route("/api/v1/catalog/snapshots", post(record_snapshot))
         .route("/api/v1/catalog/aliases", post(add_alias))
         .route(
             "/api/v1/catalog/ambiguities/{id}/resolve",
@@ -309,16 +308,6 @@ async fn create_group(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
-}
-
-async fn record_snapshot(
-    State(state): State<AppState>,
-    Json(input): Json<api_manger_catalog::Snapshot>,
-) -> Result<impl IntoResponse, HttpError> {
-    Ok((
-        StatusCode::CREATED,
-        Json(state.catalog.record_snapshot(input).await?),
-    ))
 }
 
 #[derive(Deserialize)]
@@ -623,6 +612,99 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{source_url}");
         }
+    }
+
+    #[cfg(feature = "postgres-integration")]
+    #[tokio::test]
+    async fn managed_source_writes_require_import_permission_and_receipt() {
+        let pool = DatabaseConfig::from_env()
+            .expect("CI ?????? PostgreSQL")
+            .pool();
+        let config: api_manger_discovery::SourceConfig = serde_json::from_value(json!({
+            "id":"http_boundary_fixture","kind":"administrator","enabled":true,
+            "permission":"administrator_owned","permission_reference":"fixture-owned-data",
+            "acquisition":"administrator_import"
+        }))
+        .unwrap();
+        let app = router_with_discovery(
+            pool.clone(),
+            Some(Arc::from("http-boundary-fixture")),
+            vec![config.clone()],
+        );
+        let request = |path: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", "Bearer http-boundary-fixture")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        for phase in 0..2_i64 {
+            let forged = json!({"source":"discovery:http_boundary_fixture","stable_id":"stable",
+                "revision_key":format!("forged_{phase}"),"name":"????????",
+                "entry_url":"https://forged-boundary.example.test","source_url":"https://forged-feed.example.test/item",
+                "captured_at":"2026-12-01T00:00:00Z","payload":{"unapproved":true}});
+            let response = app
+                .clone()
+                .oneshot(request("/api/v1/catalog/snapshots", forged))
+                .await
+                .unwrap();
+            let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM catalog_sites WHERE name='????????'), (SELECT count(*) FROM catalog_sources WHERE source='discovery:http_boundary_fixture'), (SELECT count(*) FROM catalog_snapshots s JOIN catalog_sources c ON c.id=s.source_id WHERE c.source='discovery:http_boundary_fixture')")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(counts, (0, phase, phase), "??????????????????");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            if phase == 0 {
+                let input = json!({"operation_id":"allowed","captured_at":"2026-12-01T00:00:00Z","status":"success","items":[{
+                    "stable_id":"stable","detail_url":"https://owned.example.test/evidence",
+                    "record":{"kind":"administrator","name":"????????","website_url":"https://owned-boundary.example.test"}
+                }]});
+                let mut disabled = config.clone();
+                disabled.enabled = false;
+                let disabled_app = router_with_discovery(
+                    pool.clone(),
+                    Some(Arc::from("http-boundary-fixture")),
+                    vec![disabled],
+                );
+                let mut denied_input = input.clone();
+                denied_input["operation_id"] = json!("disabled");
+                let denied = disabled_app
+                    .oneshot(request(
+                        "/api/v1/discovery/sources/http_boundary_fixture/imports",
+                        denied_input,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(denied.status(), StatusCode::OK);
+                let denied: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(denied.into_body(), 8192).await.unwrap())
+                        .unwrap();
+                assert_eq!(denied["status"], "disabled");
+                assert_eq!(denied["snapshots"], json!([]));
+                let imported = app
+                    .clone()
+                    .oneshot(request(
+                        "/api/v1/discovery/sources/http_boundary_fixture/imports",
+                        input,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(imported.status(), StatusCode::OK);
+                let receipt: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(imported.into_body(), 8192).await.unwrap())
+                        .unwrap();
+                assert_eq!(receipt["status"], "success");
+                assert_eq!(receipt["permission"], "administrator_owned");
+                assert_eq!(receipt["permission_reference"], "fixture-owned-data");
+                let stored: serde_json::Value = sqlx::query_scalar("SELECT receipt FROM discovery_operations WHERE source_id='http_boundary_fixture' AND operation_id='allowed'").fetch_one(&pool).await.unwrap();
+                assert_eq!(stored, receipt);
+                let site_id = receipt["snapshots"][0]["site_id"].as_str().unwrap();
+                let site = Catalog::new(pool.clone()).site(site_id).await.unwrap();
+                assert_eq!(site.entry_url, "https://owned-boundary.example.test");
+                assert_eq!(site.authorization_state, "unconfigured");
+            }
+        }
+        pool.close().await;
     }
 
     #[cfg(feature = "postgres-integration")]

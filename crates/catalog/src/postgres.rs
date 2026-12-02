@@ -1,0 +1,717 @@
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row, postgres::PgRow};
+
+use crate::{
+    Error,
+    domain::{Eligibility, Quote, QuoteInput, normalize_entry, valid_key, valid_name},
+};
+
+#[derive(Clone)]
+pub struct Catalog {
+    pool: PgPool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Site {
+    pub id: String,
+    pub name: String,
+    pub entry_url: String,
+    pub collection_state: &'static str,
+    pub authorization_state: String,
+    pub group_count: i64,
+    pub review_required: bool,
+    pub version: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSite {
+    pub name: String,
+    pub entry_url: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Search {
+    pub q: Option<String>,
+    pub page: Option<u32>,
+    pub limit: Option<u32>,
+    pub model_key: Option<String>,
+    pub category_key: Option<String>,
+    pub tag_key: Option<String>,
+    pub sort: Option<String>,
+}
+
+impl Search {
+    fn pagination(&self) -> Result<(i64, i64, i64), Error> {
+        let page = i64::from(self.page.unwrap_or(1));
+        let limit = i64::from(self.limit.unwrap_or(25));
+        if page < 1
+            || !(1..=100).contains(&limit)
+            || self.q.as_ref().is_some_and(|q| q.len() > 200)
+            || self
+                .sort
+                .as_deref()
+                .is_some_and(|s| !matches!(s, "multiplier" | "name"))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok((page, limit, (page - 1) * limit))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct Tag {
+    pub key: String,
+    pub name: String,
+    pub category_key: String,
+    pub active: bool,
+    pub description: String,
+    pub match_prompt: String,
+    pub exclude_prompt: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTag {
+    pub key: String,
+    pub name: String,
+    pub category_key: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub match_prompt: String,
+    #[serde(default)]
+    pub exclude_prompt: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Classification {
+    pub category_key: String,
+    pub tag_keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Line {
+    pub id: String,
+    pub model_key: String,
+    pub model_name: String,
+    pub listed: bool,
+    pub site_id: String,
+    pub site_name: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub group_listed: bool,
+    pub collection_state: &'static str,
+    pub authorization_state: String,
+    pub category_key: Option<String>,
+    pub confirmed_tag_keys: Vec<String>,
+    pub quote: Quote,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub source: String,
+    pub stable_id: String,
+    pub revision_key: String,
+    pub name: String,
+    pub entry_url: String,
+    pub source_url: String,
+    pub captured_at: DateTime<Utc>,
+    #[serde(default)]
+    pub ambiguous: bool,
+    pub payload: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SnapshotReceipt {
+    pub site_id: String,
+    pub snapshot_id: String,
+    pub review_required: bool,
+}
+
+const SITE_SELECT: &str = "SELECT s.*, (SELECT count(*) FROM catalog_groups g WHERE g.site_id=s.id) group_count FROM catalog_sites s";
+const LINE_SELECT: &str = "SELECT l.id,l.model_key,l.model_name,l.listed,g.id group_id,g.name group_name,g.listed group_listed,g.category_key,s.id site_id,s.name site_name,s.collected,s.authorization_state,s.review_required, ARRAY(SELECT tag_key FROM catalog_group_tags t WHERE t.group_id=g.id ORDER BY tag_key) confirmed_tag_keys,q.nominal_multiplier::text nominal,q.paid_cny::text paid,q.credited_usd::text credited,q.already_effective,q.currency,q.billing_unit,q.checked_at,q.valid_until FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id LEFT JOIN catalog_quotes q ON q.id=l.current_quote_id";
+
+fn site(row: &PgRow) -> Result<Site, Error> {
+    Ok(Site {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        entry_url: row.try_get("entry_url")?,
+        collection_state: if row.try_get("collected")? {
+            "collected"
+        } else {
+            "uncollected"
+        },
+        authorization_state: row.try_get("authorization_state")?,
+        group_count: row.try_get("group_count")?,
+        review_required: row.try_get("review_required")?,
+        version: row.try_get("version")?,
+    })
+}
+
+fn quote_input(row: &PgRow) -> Result<QuoteInput, Error> {
+    fn decimal(row: &PgRow, key: &str) -> Result<Option<Decimal>, Error> {
+        row.try_get::<Option<String>, _>(key)?
+            .map(|s| s.parse().map_err(|_| Error::Unavailable))
+            .transpose()
+    }
+    Ok(QuoteInput {
+        nominal_multiplier: decimal(row, "nominal")?,
+        paid_cny: decimal(row, "paid")?,
+        credited_usd: decimal(row, "credited")?,
+        already_effective: row
+            .try_get::<Option<bool>, _>("already_effective")?
+            .unwrap_or(false),
+        currency: row.try_get("currency")?,
+        billing_unit: row.try_get("billing_unit")?,
+        checked_at: row.try_get("checked_at")?,
+        valid_until: row.try_get("valid_until")?,
+    })
+}
+
+fn line(row: &PgRow, now: DateTime<Utc>) -> Result<Line, Error> {
+    Ok(Line {
+        id: row.try_get("id")?,
+        model_key: row.try_get("model_key")?,
+        model_name: row.try_get("model_name")?,
+        listed: row.try_get("listed")?,
+        site_id: row.try_get("site_id")?,
+        site_name: row.try_get("site_name")?,
+        group_id: row.try_get("group_id")?,
+        group_name: row.try_get("group_name")?,
+        group_listed: row.try_get("group_listed")?,
+        collection_state: if row.try_get("collected")? {
+            "collected"
+        } else {
+            "uncollected"
+        },
+        authorization_state: row.try_get("authorization_state")?,
+        category_key: row.try_get("category_key")?,
+        confirmed_tag_keys: row.try_get("confirmed_tag_keys")?,
+        quote: quote_input(row)?.evaluate(now),
+    })
+}
+
+impl Catalog {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn site(&self, id: &str) -> Result<Site, Error> {
+        site(
+            &sqlx::query(&format!("{SITE_SELECT} WHERE s.id=$1"))
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn sites(&self, search: &Search) -> Result<Page<Site>, Error> {
+        let (page, limit, offset) = search.pagination()?;
+        let filter = " WHERE $1::text IS NULL OR strpos(lower(s.name || ' ' || s.entry_url),lower($1))>0 OR EXISTS(SELECT 1 FROM catalog_groups g WHERE g.site_id=s.id AND strpos(lower(g.name),lower($1))>0)";
+        let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_sites s{filter}"))
+            .bind(&search.q)
+            .fetch_one(&self.pool)
+            .await?;
+        let rows = sqlx::query(&format!(
+            "{SITE_SELECT}{filter} ORDER BY s.name,s.id LIMIT $2 OFFSET $3"
+        ))
+        .bind(&search.q)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(Page {
+            items: rows.iter().map(site).collect::<Result<_, _>>()?,
+            total,
+            page,
+            limit,
+        })
+    }
+
+    pub async fn create_site(&self, input: CreateSite) -> Result<Site, Error> {
+        if !valid_name(&input.name) {
+            return Err(Error::Invalid);
+        }
+        let entry = normalize_entry(&input.entry_url)?;
+        let mut tx = self.pool.begin().await?;
+        // 所有身份写入共用事务锁，避免“查不到后分别插入”的并发窗口。
+        sqlx::query("SELECT pg_advisory_xact_lock(20002)")
+            .execute(&mut *tx)
+            .await?;
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT site_id FROM catalog_identities WHERE entry_url=$1")
+                .bind(&entry)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let id = if let Some(id) = existing {
+            id
+        } else {
+            let id: String = sqlx::query_scalar("INSERT INTO catalog_sites(name,entry_url,collected) VALUES($1,$2,true) RETURNING id")
+                .bind(input.name).bind(&entry).fetch_one(&mut *tx).await?;
+            sqlx::query("INSERT INTO catalog_identities(entry_url,site_id,confirmed_by) VALUES($1,$2,'entry')")
+                .bind(&entry).bind(&id).execute(&mut *tx).await?;
+            id
+        };
+        tx.commit().await?;
+        self.site(&id).await
+    }
+
+    pub async fn collect_site(&self, id: &str) -> Result<Site, Error> {
+        let updated =
+            sqlx::query("UPDATE catalog_sites SET collected=true,version=version+1 WHERE id=$1")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::NotFound);
+        }
+        self.site(id).await
+    }
+
+    pub async fn add_alias(&self, id: &str, entry_url: &str) -> Result<(), Error> {
+        let entry = normalize_entry(entry_url)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(20002)")
+            .execute(&mut *tx)
+            .await?;
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT site_id FROM catalog_identities WHERE entry_url=$1")
+                .bind(&entry)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if existing.as_deref().is_some_and(|other| other != id) {
+            return Err(Error::Conflict);
+        }
+        sqlx::query("INSERT INTO catalog_identities(entry_url,site_id,confirmed_by) VALUES($1,$2,'administrator') ON CONFLICT(entry_url) DO NOTHING")
+            .bind(entry).bind(id).execute(&mut *tx).await?;
+        if sqlx::query("SELECT 1 FROM catalog_sites WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_none()
+        {
+            return Err(Error::NotFound);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn record_snapshot(&self, input: Snapshot) -> Result<SnapshotReceipt, Error> {
+        if input.source.is_empty()
+            || input.source.len() > 100
+            || input.stable_id.is_empty()
+            || input.stable_id.len() > 500
+            || input.revision_key.is_empty()
+            || input.revision_key.len() > 200
+            || input.source_url.len() > 2048
+            || !valid_name(&input.name)
+        {
+            return Err(Error::Invalid);
+        }
+        let entry = normalize_entry(&input.entry_url)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(20002)")
+            .execute(&mut *tx)
+            .await?;
+        let existing: Option<String> = if input.ambiguous {
+            None
+        } else {
+            sqlx::query_scalar("SELECT site_id FROM catalog_identities WHERE entry_url=$1")
+                .bind(&entry)
+                .fetch_optional(&mut *tx)
+                .await?
+        };
+        let (site_id, review) = if let Some(id) = existing {
+            (id, false)
+        } else {
+            let candidates: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM catalog_sites WHERE lower(name)=lower($1)",
+            )
+            .bind(&input.name)
+            .fetch_one(&mut *tx)
+            .await?;
+            let review = input.ambiguous || candidates > 0;
+            let id: String=sqlx::query_scalar("INSERT INTO catalog_sites(name,entry_url,review_required) VALUES($1,$2,$3) RETURNING id")
+                .bind(&input.name).bind(&entry).bind(review).fetch_one(&mut *tx).await?;
+            // 歧义身份不进入规范唯一表，供管理员复核后显式合并。
+            if !review {
+                sqlx::query("INSERT INTO catalog_identities(entry_url,site_id,confirmed_by) VALUES($1,$2,'entry')").bind(&entry).bind(&id).execute(&mut *tx).await?;
+            }
+            (id, review)
+        };
+        let source_row=sqlx::query("INSERT INTO catalog_sources(source,stable_id,site_id) VALUES($1,$2,$3) ON CONFLICT(source,stable_id) DO UPDATE SET source=EXCLUDED.source RETURNING id,site_id")
+            .bind(&input.source).bind(&input.stable_id).bind(&site_id).fetch_one(&mut *tx).await?;
+        let source_id: String = source_row.try_get("id")?;
+        // 同一来源稳定 ID 永远属于首次匹配的站点；后续变更转入复核，不重挂来源。
+        let source_site: String = source_row.try_get("site_id")?;
+        let snapshot_id: String=sqlx::query_scalar("INSERT INTO catalog_snapshots(source_id,revision_key,url,captured_at,payload,review_required) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(source_id,revision_key) DO UPDATE SET revision_key=EXCLUDED.revision_key RETURNING id")
+            .bind(source_id).bind(input.revision_key).bind(input.source_url).bind(input.captured_at).bind(input.payload).bind(review || source_site != site_id)
+            .fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(SnapshotReceipt {
+            site_id: source_site.clone(),
+            snapshot_id,
+            review_required: review || source_site != site_id,
+        })
+    }
+
+    pub async fn resolve_ambiguity(&self, id: &str, canonical_entry: &str) -> Result<(), Error> {
+        let entry = normalize_entry(canonical_entry)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(20002)")
+            .execute(&mut *tx)
+            .await?;
+        let collision: Option<String> =
+            sqlx::query_scalar("SELECT site_id FROM catalog_identities WHERE entry_url=$1")
+                .bind(&entry)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if collision.as_deref().is_some_and(|other| other != id) {
+            return Err(Error::Conflict);
+        }
+        sqlx::query("UPDATE catalog_sites SET entry_url=$2,review_required=false,version=version+1 WHERE id=$1").bind(id).bind(&entry).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO catalog_identities(entry_url,site_id,confirmed_by) VALUES($1,$2,'administrator') ON CONFLICT(entry_url) DO NOTHING").bind(entry).bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_authorization(&self, id: &str, state: &str) -> Result<(), Error> {
+        if !matches!(state, "unconfigured" | "authorized" | "expired") {
+            return Err(Error::Invalid);
+        }
+        let result = sqlx::query(
+            "UPDATE catalog_sites SET authorization_state=$2,version=version+1 WHERE id=$1",
+        )
+        .bind(id)
+        .bind(state)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    pub async fn create_tag(&self, input: CreateTag) -> Result<Tag, Error> {
+        if !valid_key(&input.key)
+            || !valid_name(&input.name)
+            || input.description.len() > 4000
+            || input.match_prompt.len() > 4000
+            || input.exclude_prompt.len() > 4000
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(sqlx::query_as::<_,Tag>("INSERT INTO catalog_tags(key,name,category_key,description,match_prompt,exclude_prompt) VALUES($1,$2,$3,$4,$5,$6) RETURNING key,name,category_key,active,description,match_prompt,exclude_prompt")
+            .bind(input.key).bind(input.name).bind(input.category_key).bind(input.description).bind(input.match_prompt).bind(input.exclude_prompt).fetch_one(&self.pool).await?)
+    }
+
+    pub async fn tags(&self) -> Result<Vec<Tag>, Error> {
+        Ok(sqlx::query_as("SELECT key,name,category_key,active,description,match_prompt,exclude_prompt FROM catalog_tags ORDER BY key").fetch_all(&self.pool).await?)
+    }
+
+    pub async fn classify(
+        &self,
+        id: &str,
+        expected_version: i64,
+        input: Classification,
+    ) -> Result<(), Error> {
+        if input.tag_keys.iter().any(|key| !valid_key(key)) {
+            return Err(Error::Invalid);
+        }
+        let mut keys = input.tag_keys;
+        keys.sort();
+        keys.dedup();
+        let mut tx = self.pool.begin().await?;
+        let category: Option<bool> =
+            sqlx::query_scalar("SELECT active FROM catalog_categories WHERE key=$1")
+                .bind(&input.category_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if category != Some(true) {
+            return Err(Error::Invalid);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM catalog_tags WHERE key=ANY($1) AND active AND category_key=$2",
+        )
+        .bind(&keys)
+        .bind(&input.category_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count != keys.len() as i64 {
+            return Err(Error::Invalid);
+        }
+        let updated=sqlx::query("UPDATE catalog_groups SET category_key=$3,version=version+1 WHERE id=$1 AND version=$2").bind(id).bind(expected_version).bind(input.category_key).execute(&mut *tx).await?;
+        if updated.rows_affected() == 0 {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM catalog_groups WHERE id=$1)")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            return Err(if exists {
+                Error::Conflict
+            } else {
+                Error::NotFound
+            });
+        }
+        sqlx::query("DELETE FROM catalog_group_tags WHERE group_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        for key in keys {
+            sqlx::query("INSERT INTO catalog_group_tags(group_id,tag_key) VALUES($1,$2)")
+                .bind(id)
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn classify_current(&self, id: &str, input: Classification) -> Result<(), Error> {
+        let version: i64 = sqlx::query_scalar("SELECT version FROM catalog_groups WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::NotFound)?;
+        self.classify(id, version, input).await
+    }
+
+    pub async fn suggest(
+        &self,
+        id: &str,
+        tag_key: &str,
+        verdict: &str,
+        confidence: u8,
+        reason: &str,
+        evidence: &str,
+    ) -> Result<(), Error> {
+        if !matches!(verdict, "match" | "no_match" | "insufficient")
+            || confidence > 100
+            || reason.is_empty()
+            || evidence.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        sqlx::query("INSERT INTO catalog_suggestions(group_id,tag_key,verdict,confidence,reason,evidence) SELECT $1,key,$3,$4,$5,$6 FROM catalog_tags WHERE key=$2 AND active")
+            .bind(id).bind(tag_key).bind(verdict).bind(i16::from(confidence)).bind(reason).bind(evidence).execute(&self.pool).await.map_err(Into::into).and_then(|r|if r.rows_affected()==1{Ok(())}else{Err(Error::NotFound)})
+    }
+
+    pub async fn lines(&self, search: &Search) -> Result<Page<Line>, Error> {
+        let (page, limit, offset) = search.pagination()?;
+        let rows=sqlx::query(&format!("{LINE_SELECT} WHERE ($1::text IS NULL OR l.model_key=$1) AND ($2::text IS NULL OR g.category_key=$2) AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM catalog_group_tags t WHERE t.group_id=g.id AND t.tag_key=$3)) AND ($4::text IS NULL OR strpos(lower(l.model_name || ' ' || g.name || ' ' || s.name),lower($4))>0)"))
+            .bind(&search.model_key).bind(&search.category_key).bind(&search.tag_key).bind(&search.q).fetch_all(&self.pool).await?;
+        let now = Utc::now();
+        let mut items = rows
+            .iter()
+            .map(|r| line(r, now))
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = items.len() as i64;
+        if search.sort.as_deref() == Some("multiplier") {
+            items.sort_by(|left, right| {
+                match (
+                    &left.quote.effective_multiplier,
+                    &right.quote.effective_multiplier,
+                ) {
+                    (Some(a), Some(b)) => a
+                        .parse::<Decimal>()
+                        .unwrap_or_default()
+                        .cmp(&b.parse::<Decimal>().unwrap_or_default())
+                        .then(left.id.cmp(&right.id)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    _ => left.id.cmp(&right.id),
+                }
+            });
+        } else {
+            items.sort_by(|a, b| {
+                (&a.site_name, &a.group_name, &a.model_name, &a.id).cmp(&(
+                    &b.site_name,
+                    &b.group_name,
+                    &b.model_name,
+                    &b.id,
+                ))
+            });
+        }
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(items.len());
+        let end = start.saturating_add(limit as usize).min(items.len());
+        Ok(Page {
+            items: items.drain(start..end).collect(),
+            total,
+            page,
+            limit,
+        })
+    }
+
+    pub async fn eligibility(&self, id: &str, max: Option<Decimal>) -> Result<Eligibility, Error> {
+        if max.is_some_and(|n| n <= Decimal::ZERO || n.scale() > 12) {
+            return Err(Error::Invalid);
+        }
+        let row = sqlx::query(&format!("{LINE_SELECT} WHERE l.id=$1"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let item = line(&row, Utc::now())?;
+        let mut reasons = Vec::new();
+        if item.collection_state != "collected" {
+            reasons.push("site_uncollected")
+        }
+        if item.authorization_state != "authorized" {
+            reasons.push("site_unauthorized")
+        }
+        if !item.group_listed {
+            reasons.push("group_unlisted")
+        }
+        if !item.listed {
+            reasons.push("line_unlisted")
+        }
+        if item.quote.state != "comparable" {
+            reasons.push(item.quote.reason.unwrap_or("quote_unverified"))
+        } else if max.is_some_and(|limit| {
+            item.quote
+                .effective_multiplier
+                .as_ref()
+                .and_then(|v| v.parse::<Decimal>().ok())
+                .is_none_or(|v| v > limit)
+        }) {
+            reasons.push("multiplier_exceeded")
+        }
+        Ok(Eligibility {
+            eligible: reasons.is_empty(),
+            reasons,
+            quote: item.quote,
+        })
+    }
+
+    pub async fn insert_group(
+        &self,
+        site_id: &str,
+        key: &str,
+        name: &str,
+        description: &str,
+        listed: bool,
+    ) -> Result<String, Error> {
+        if key.is_empty() || name.trim().is_empty() {
+            return Err(Error::Invalid);
+        }
+        Ok(sqlx::query_scalar("INSERT INTO catalog_groups(site_id,upstream_key,name,description,listed) VALUES($1,$2,$3,$4,$5) ON CONFLICT(site_id,upstream_key) DO UPDATE SET upstream_key=EXCLUDED.upstream_key RETURNING id")
+            .bind(site_id).bind(key).bind(name).bind(description).bind(listed).fetch_one(&self.pool).await?)
+    }
+
+    pub async fn insert_line(
+        &self,
+        group_id: &str,
+        key: &str,
+        name: &str,
+        listed: bool,
+    ) -> Result<String, Error> {
+        if key.is_empty() || name.trim().is_empty() {
+            return Err(Error::Invalid);
+        }
+        Ok(sqlx::query_scalar("INSERT INTO catalog_lines(group_id,model_key,model_name,listed) VALUES($1,$2,$3,$4) ON CONFLICT(group_id,model_key) DO UPDATE SET model_key=EXCLUDED.model_key RETURNING id")
+            .bind(group_id).bind(key).bind(name).bind(listed).fetch_one(&self.pool).await?)
+    }
+
+    pub async fn add_quote(
+        &self,
+        id: &str,
+        expected_version: i64,
+        quote: QuoteInput,
+    ) -> Result<(), Error> {
+        quote.validate(Utc::now())?;
+        let mut tx = self.pool.begin().await?;
+        let exists = sqlx::query("SELECT version FROM catalog_lines WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        if exists.try_get::<i64, _>("version")? != expected_version {
+            return Err(Error::Conflict);
+        }
+        let quote_id:String=sqlx::query_scalar("INSERT INTO catalog_quotes(line_id,nominal_multiplier,paid_cny,credited_usd,already_effective,currency,billing_unit,checked_at,valid_until) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id")
+            .bind(id).bind(quote.nominal_multiplier).bind(quote.paid_cny).bind(quote.credited_usd).bind(quote.already_effective).bind(quote.currency).bind(quote.billing_unit).bind(quote.checked_at).bind(quote.valid_until).fetch_one(&mut *tx).await?;
+        sqlx::query("UPDATE catalog_lines SET current_quote_id=$2,version=version+1 WHERE id=$1")
+            .bind(id)
+            .bind(quote_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_line_state(
+        &self,
+        id: &str,
+        expected_version: i64,
+        group_listed: bool,
+        listed: bool,
+    ) -> Result<(), Error> {
+        let result=sqlx::query("UPDATE catalog_lines l SET listed=$3,version=l.version+1 FROM catalog_groups g WHERE l.id=$1 AND l.group_id=g.id AND g.version=$2")
+            .bind(id).bind(expected_version).bind(listed).execute(&self.pool).await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::Conflict);
+        }
+        sqlx::query("UPDATE catalog_groups SET listed=$2,version=version+1 WHERE id=(SELECT group_id FROM catalog_lines WHERE id=$1) AND listed<>$2")
+            .bind(id).bind(group_listed).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// 仅供集成测试建立隔离场景，不接收、保存或返回任何凭据。
+    #[cfg(feature = "postgres-integration")]
+    pub async fn fixture_authorize(&self, id: &str) -> Result<(), Error> {
+        self.set_authorization(id, "authorized").await
+    }
+
+    pub async fn site_detail(&self, id: &str) -> Result<Value, Error> {
+        let site = self.site(id).await?;
+        let groups=sqlx::query("SELECT id,name,description,listed,category_key,version FROM catalog_groups WHERE site_id=$1 ORDER BY name,id").bind(id).fetch_all(&self.pool).await?;
+        let mut data = Vec::new();
+        for group in groups {
+            let gid: String = group.try_get("id")?;
+            let tags: Vec<String> = sqlx::query_scalar(
+                "SELECT tag_key FROM catalog_group_tags WHERE group_id=$1 ORDER BY tag_key",
+            )
+            .bind(&gid)
+            .fetch_all(&self.pool)
+            .await?;
+            let lines = sqlx::query(&format!(
+                "{LINE_SELECT} WHERE g.id=$1 ORDER BY l.model_name,l.id"
+            ))
+            .bind(&gid)
+            .fetch_all(&self.pool)
+            .await?;
+            let suggestions=sqlx::query("SELECT tag_key,verdict,confidence,reason,evidence,created_at FROM catalog_suggestions WHERE group_id=$1 ORDER BY created_at DESC,id DESC").bind(&gid).fetch_all(&self.pool).await?;
+            data.push(json!({"id":gid,"name":group.try_get::<String,_>("name")?,"description":group.try_get::<String,_>("description")?,"listed":group.try_get::<bool,_>("listed")?,"category_key":group.try_get::<Option<String>,_>("category_key")?,"confirmed_tag_keys":tags,"suggested_tag_keys":suggestions.iter().map(|r|json!({"key":r.get::<String,_>("tag_key"),"verdict":r.get::<String,_>("verdict"),"confidence":r.get::<i16,_>("confidence"),"reason":r.get::<String,_>("reason"),"evidence":r.get::<String,_>("evidence"),"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>(),"lines":lines.iter().map(|r|line(r,Utc::now())).collect::<Result<Vec<_>,_>>()?}));
+        }
+        let sources=sqlx::query("SELECT c.source,c.stable_id,s.url,s.captured_at,s.payload,s.review_required FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1 ORDER BY s.captured_at DESC,s.id DESC").bind(id).fetch_all(&self.pool).await?;
+        let source_data=sources.iter().map(|r|json!({"name":r.get::<String,_>("source"),"url":r.get::<String,_>("url"),"captured_at":r.get::<DateTime<Utc>,_>("captured_at"),"stable_id":r.get::<String,_>("stable_id"),"review_required":r.get::<bool,_>("review_required"),"raw_snapshot":r.get::<Value,_>("payload")})).collect::<Vec<_>>();
+        Ok(json!({"site":site,"groups":data,"sources":source_data}))
+    }
+
+    pub async fn site_detail_for_group(&self, id: &str) -> Result<Value, Error> {
+        let row = sqlx::query("SELECT site_id FROM catalog_groups WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::NotFound)?;
+        self.site_detail(row.try_get("site_id")?).await
+    }
+}

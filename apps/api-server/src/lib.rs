@@ -1,25 +1,167 @@
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
-use serde::Serialize;
+use std::sync::Arc;
+
+use api_manger_catalog::{Catalog, CreateSite, CreateTag, Error, Search, domain::QuoteInput};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+    catalog: Catalog,
+    admin_token: Option<Arc<str>>,
+    allow_authorization_fixture: bool,
+}
 
 #[derive(Serialize)]
 struct Health {
     status: &'static str,
 }
 
+#[derive(Serialize)]
+struct ErrorBody {
+    error: ErrorDetail,
+}
+#[derive(Serialize)]
+struct ErrorDetail {
+    code: &'static str,
+    message: &'static str,
+}
+
+struct HttpError(Error);
+impl From<Error> for HttpError {
+    fn from(error: Error) -> Self {
+        Self(error)
+    }
+}
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response<Body> {
+        let (status, code, message) = match self.0 {
+            Error::Invalid => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_input",
+                "请求内容无效",
+            ),
+            Error::NotFound => (StatusCode::NOT_FOUND, "not_found", "目录记录不存在"),
+            Error::Conflict => (StatusCode::CONFLICT, "conflict", "目录记录存在冲突"),
+            Error::Unavailable => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+                "目录暂不可用",
+            ),
+        };
+        (
+            status,
+            Json(ErrorBody {
+                error: ErrorDetail { code, message },
+            }),
+        )
+            .into_response()
+    }
+}
+
 pub fn router(pool: PgPool) -> Router {
+    // 环境变量从不在请求路径反复读取，也不会在调试输出中格式化。
+    let admin_token = std::env::var("API_MANGER_ADMIN_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(Arc::from);
+    router_with_admin(pool, admin_token)
+}
+
+fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
+    let state = AppState {
+        catalog: Catalog::new(pool.clone()),
+        pool,
+        admin_token,
+        allow_authorization_fixture: std::env::var("API_MANGER_ENABLE_AUTH_FIXTURE").as_deref()
+            == Ok("true"),
+    };
+    let admin = Router::new()
+        .route("/api/v1/catalog/sites", get(sites).post(create_site))
+        .route("/api/v1/catalog/sites/{id}", get(site_detail))
+        .route("/api/v1/catalog/sites/{id}/collect", post(collect_site))
+        .route(
+            "/api/v1/catalog/sites/{id}/authorization",
+            put(set_authorization),
+        )
+        .route("/api/v1/catalog/sites/{id}/groups", post(create_group))
+        .route("/api/v1/catalog/snapshots", post(record_snapshot))
+        .route("/api/v1/catalog/aliases", post(add_alias))
+        .route(
+            "/api/v1/catalog/ambiguities/{id}/resolve",
+            post(resolve_ambiguity),
+        )
+        .route("/api/v1/catalog/tags", get(tags).post(create_tag))
+        .route("/api/v1/catalog/groups/{id}/classification", put(classify))
+        .route("/api/v1/catalog/groups/{id}/suggestions", post(suggest))
+        .route("/api/v1/catalog/lines", get(lines))
+        .route("/api/v1/catalog/lines/{id}/eligibility", get(eligibility))
+        .route("/api/v1/catalog/lines/{id}/quote", post(add_quote))
+        .route("/api/v1/catalog/groups/{group_id}/lines", post(insert_line))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
         .route("/api/v1/health/live", get(live))
         .route("/api/v1/health/ready", get(ready))
-        .with_state(pool)
+        .merge(admin)
+        .with_state(state)
+}
+
+async fn require_admin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = state.admin_token else {
+        return auth_error(StatusCode::UNAUTHORIZED, "unauthorized", "管理员访问未配置");
+    };
+    let supplied = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let valid = supplied
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|v| {
+            use std::hint::black_box;
+            let a = v.as_bytes();
+            let b = expected.as_bytes();
+            let mut diff = a.len() ^ b.len();
+            for i in 0..a.len().max(b.len()) {
+                diff |=
+                    usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+            }
+            black_box(diff) == 0
+        });
+    if valid {
+        next.run(request).await
+    } else {
+        auth_error(StatusCode::UNAUTHORIZED, "unauthorized", "管理员令牌无效")
+    }
+}
+
+fn auth_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+    (
+        status,
+        Json(ErrorBody {
+            error: ErrorDetail { code, message },
+        }),
+    )
+        .into_response()
 }
 
 async fn live() -> Json<Health> {
     Json(Health { status: "live" })
 }
-
-async fn ready(State(pool): State<PgPool>) -> (StatusCode, Json<Health>) {
-    if api_manger_runtime::database_ready(&pool).await {
+async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
+    if api_manger_runtime::database_ready(&state.pool).await {
         (StatusCode::OK, Json(Health { status: "ready" }))
     } else {
         (
@@ -28,5 +170,464 @@ async fn ready(State(pool): State<PgPool>) -> (StatusCode, Json<Health>) {
                 status: "not_ready",
             }),
         )
+    }
+}
+
+async fn sites(
+    State(state): State<AppState>,
+    Query(q): Query<Search>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.sites(&q).await?))
+}
+async fn site_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.site_detail(&id).await?))
+}
+async fn create_site(
+    State(state): State<AppState>,
+    Json(input): Json<CreateSite>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(state.catalog.create_site(input).await?),
+    ))
+}
+async fn collect_site(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.collect_site(&id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authorization {
+    state: String,
+}
+async fn set_authorization(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<Authorization>,
+) -> Result<impl IntoResponse, HttpError> {
+    if !state.allow_authorization_fixture {
+        return Err(HttpError(Error::NotFound));
+    }
+    state.catalog.set_authorization(&id, &input.state).await?;
+    Ok(Json(state.catalog.site(&id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewGroup {
+    upstream_key: String,
+    name: String,
+    description: String,
+    listed: bool,
+}
+async fn create_group(
+    State(state): State<AppState>,
+    Path(site_id): Path<String>,
+    Json(input): Json<NewGroup>,
+) -> Result<impl IntoResponse, HttpError> {
+    let id = state
+        .catalog
+        .insert_group(
+            &site_id,
+            &input.upstream_key,
+            &input.name,
+            &input.description,
+            input.listed,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
+}
+
+async fn record_snapshot(
+    State(state): State<AppState>,
+    Json(input): Json<api_manger_catalog::Snapshot>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(state.catalog.record_snapshot(input).await?),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Alias {
+    site_id: String,
+    entry_url: String,
+}
+async fn add_alias(
+    State(state): State<AppState>,
+    Json(input): Json<Alias>,
+) -> Result<impl IntoResponse, HttpError> {
+    state
+        .catalog
+        .add_alias(&input.site_id, &input.entry_url)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resolve {
+    entry_url: String,
+}
+async fn resolve_ambiguity(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<Resolve>,
+) -> Result<impl IntoResponse, HttpError> {
+    state
+        .catalog
+        .resolve_ambiguity(&id, &input.entry_url)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn tags(State(state): State<AppState>) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(
+        serde_json::json!({"items":state.catalog.tags().await?}),
+    ))
+}
+async fn create_tag(
+    State(state): State<AppState>,
+    Json(input): Json<CreateTag>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(state.catalog.create_tag(input).await?),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClassificationInput {
+    category_key: String,
+    tag_keys: Vec<String>,
+    expected_version: Option<i64>,
+}
+async fn classify(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<ClassificationInput>,
+) -> Result<impl IntoResponse, HttpError> {
+    let classification = api_manger_catalog::Classification {
+        category_key: input.category_key,
+        tag_keys: input.tag_keys,
+    };
+    if let Some(version) = input.expected_version {
+        state.catalog.classify(&id, version, classification).await?;
+    } else {
+        state.catalog.classify_current(&id, classification).await?;
+    }
+    Ok(Json(state.catalog.site_detail_for_group(&id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Suggestion {
+    tag_key: String,
+    verdict: String,
+    confidence: u8,
+    reason: String,
+    evidence: String,
+}
+async fn suggest(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<Suggestion>,
+) -> Result<impl IntoResponse, HttpError> {
+    state
+        .catalog
+        .suggest(
+            &id,
+            &input.tag_key,
+            &input.verdict,
+            input.confidence,
+            &input.reason,
+            &input.evidence,
+        )
+        .await?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn lines(
+    State(state): State<AppState>,
+    Query(q): Query<Search>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.lines(&q).await?))
+}
+async fn eligibility(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Result<impl IntoResponse, HttpError> {
+    let max = q
+        .get("max_multiplier")
+        .map(|v| v.parse().map_err(|_| Error::Invalid))
+        .transpose()?;
+    Ok(Json(state.catalog.eligibility(&id, max).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuoteRequest {
+    expected_version: i64,
+    quote: QuoteInput,
+}
+async fn add_quote(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<QuoteRequest>,
+) -> Result<impl IntoResponse, HttpError> {
+    state
+        .catalog
+        .add_quote(&id, input.expected_version, input.quote)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewLine {
+    model_key: String,
+    model_name: String,
+    listed: bool,
+}
+async fn insert_line(
+    State(state): State<AppState>,
+    Path(group_id): Path<String>,
+    Json(input): Json<NewLine>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            serde_json::json!({"id":state.catalog.insert_line(&group_id,&input.model_key,&input.model_name,input.listed).await?}),
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use api_manger_catalog::{Classification, Snapshot};
+    use api_manger_runtime::DatabaseConfig;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use chrono::Utc;
+    use rust_decimal::Decimal;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    async fn response(app: Router, path: &str, authorization: Option<&str>, status: StatusCode) {
+        let mut builder = Request::builder().uri(path);
+        if let Some(token) = authorization {
+            builder = builder.header("authorization", token)
+        }
+        let response = app
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::UNAUTHORIZED {
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn health_stays_public_and_catalog_requires_configured_admin() {
+        let pool = DatabaseConfig::parse("postgres://dev:secret_marker@127.0.0.1/dev")
+            .unwrap()
+            .pool();
+        pool.close().await;
+        let app = router_with_admin(pool, None);
+        response(app.clone(), "/api/v1/health/live", None, StatusCode::OK).await;
+        response(
+            app.clone(),
+            "/api/v1/catalog/sites",
+            None,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        let app = router_with_admin(
+            DatabaseConfig::parse("postgres://dev:secret_marker@127.0.0.1/dev")
+                .unwrap()
+                .pool(),
+            Some(Arc::from("test-secret")),
+        );
+        response(
+            app,
+            "/api/v1/catalog/sites",
+            Some("Bearer wrong-secret"),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "postgres-integration")]
+    #[tokio::test]
+    async fn catalog_requires_a_migrated_isolated_database() {
+        let pool = DatabaseConfig::from_env()
+            .expect("CI 必须提供隔离 PostgreSQL")
+            .pool();
+        let catalog = Catalog::new(pool.clone());
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let concurrent_url = format!("https://parallel-{stamp}.example.test");
+        let (left, right) = tokio::join!(
+            catalog.create_site(CreateSite {
+                name: "并发收录".into(),
+                entry_url: concurrent_url.clone()
+            }),
+            catalog.create_site(CreateSite {
+                name: "并发收录".into(),
+                entry_url: concurrent_url
+            }),
+        );
+        assert_eq!(left.unwrap().id, right.unwrap().id);
+        let site = catalog
+            .create_site(CreateSite {
+                name: "夹具站点".into(),
+                entry_url: "https://fixture.example.test/api".into(),
+            })
+            .await
+            .unwrap();
+        let duplicate = catalog
+            .create_site(CreateSite {
+                name: "名称不覆盖".into(),
+                entry_url: "https://FIXTURE.example.test:443/api/".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(site.id, duplicate.id);
+        assert_eq!(duplicate.name, "夹具站点");
+        let second = catalog
+            .create_site(CreateSite {
+                name: "夹具站点".into(),
+                entry_url: "https://other.example.test".into(),
+            })
+            .await
+            .unwrap();
+        assert_ne!(site.id, second.id);
+        let tag = catalog
+            .create_tag(CreateTag {
+                key: "codex_plus".into(),
+                name: "Codex Plus".into(),
+                category_key: "codex".into(),
+                description: String::new(),
+                match_prompt: String::new(),
+                exclude_prompt: String::new(),
+            })
+            .await
+            .unwrap();
+        let group = catalog
+            .insert_group(&site.id, "g1", "标准组", "管理员说明", true)
+            .await
+            .unwrap();
+        let line = catalog
+            .insert_line(&group, "gpt-5", "GPT-5", true)
+            .await
+            .unwrap();
+        catalog
+            .classify(
+                &group,
+                1,
+                Classification {
+                    category_key: "codex".into(),
+                    tag_keys: vec![tag.key.clone()],
+                },
+            )
+            .await
+            .unwrap();
+        catalog
+            .suggest(
+                &group,
+                &tag.key,
+                "insufficient",
+                55,
+                "公开描述不足",
+                "公开原文",
+            )
+            .await
+            .unwrap();
+        let detail = catalog.site_detail(&site.id).await.unwrap();
+        assert_eq!(detail["groups"][0]["confirmed_tag_keys"][0], "codex_plus");
+        assert_eq!(
+            detail["groups"][0]["suggested_tag_keys"][0]["key"],
+            "codex_plus"
+        );
+        assert_eq!(detail["groups"][0]["name"], "标准组");
+        let now = Utc::now();
+        let quote = QuoteInput {
+            nominal_multiplier: Some(Decimal::from(2)),
+            paid_cny: Some(Decimal::ONE),
+            credited_usd: Some(Decimal::TEN),
+            currency: Some("CNY".into()),
+            billing_unit: Some("token_reference".into()),
+            checked_at: Some(now),
+            valid_until: Some(now + chrono::Duration::days(1)),
+            ..Default::default()
+        };
+        catalog.add_quote(&line, 1, quote).await.unwrap();
+        let ineligible = catalog
+            .eligibility(&line, Some(Decimal::new(3, 1)))
+            .await
+            .unwrap();
+        assert!(!ineligible.eligible);
+        assert!(ineligible.reasons.contains(&"site_unauthorized"));
+        catalog.fixture_authorize(&site.id).await.unwrap();
+        let eligible = catalog
+            .eligibility(&line, Some(Decimal::new(2, 1)))
+            .await
+            .unwrap();
+        assert!(eligible.eligible);
+        assert_eq!(eligible.quote.effective_multiplier.as_deref(), Some("0.2"));
+        let first = catalog
+            .record_snapshot(Snapshot {
+                source: "fixture".into(),
+                stable_id: "same".into(),
+                revision_key: "r1".into(),
+                name: "夹具站点".into(),
+                entry_url: "https://fixture.example.test/api".into(),
+                source_url: "https://source.example.test/item".into(),
+                captured_at: now,
+                ambiguous: false,
+                payload: json!({"source":"fixture"}),
+            })
+            .await
+            .unwrap();
+        let again = catalog
+            .record_snapshot(Snapshot {
+                source: "fixture".into(),
+                stable_id: "same".into(),
+                revision_key: "r1".into(),
+                name: "新公开名称".into(),
+                entry_url: "https://fixture.example.test/api".into(),
+                source_url: "https://source.example.test/item".into(),
+                captured_at: now,
+                payload: json!({"source":"updated"}),
+                ambiguous: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.snapshot_id, again.snapshot_id);
+        assert_eq!(catalog.site(&site.id).await.unwrap().name, "夹具站点");
+        catalog
+            .add_alias(&site.id, "https://alias.example.test")
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog
+                .add_alias(&second.id, "https://alias.example.test")
+                .await,
+            Err(Error::Conflict)
+        ));
+        api_manger_runtime::close_pool(&pool).await.unwrap();
     }
 }

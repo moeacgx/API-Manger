@@ -188,6 +188,8 @@ pub struct IntakeCandidate {
     pub quote: QuoteInput,
     pub confirmed_tags: Vec<String>,
     pub suggested_tags: Vec<String>,
+    #[serde(default)]
+    pub suggestion_evidence_ids: Vec<String>,
 }
 
 fn require_review() -> bool {

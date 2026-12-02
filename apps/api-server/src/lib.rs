@@ -18,6 +18,7 @@ pub mod auth;
 pub mod credential_commands;
 mod intake_http;
 pub mod static_assets;
+mod taxonomy_http;
 
 #[cfg(test)]
 mod classification_tests;
@@ -201,7 +202,8 @@ fn router_configured(
         .route("/api/v1/catalog/lines", get(lines))
         .route("/api/v1/catalog/lines/{id}/eligibility", get(eligibility))
         .route("/api/v1/catalog/lines/{id}/quote", post(add_quote))
-        .merge(intake_http::routes());
+        .merge(intake_http::routes())
+        .merge(taxonomy_http::routes());
     #[cfg(test)]
     let admin = admin
         .route(
@@ -284,6 +286,8 @@ async fn require_admin(
     }
     // 此处只做提前拒绝；写入模块在其自身事务内重新锁定全部权威权限。
     let intake_request = request.uri().path().starts_with("/api/v1/intake/");
+    let favorite_request = request.uri().path().starts_with("/api/v1/catalog/sites/")
+        && request.uri().path().ends_with("/favorite");
     let result = async {
         let mut tx = state
             .pool
@@ -297,7 +301,9 @@ async fn require_admin(
         if intake_request {
             identity.lock(&mut tx).await?;
         } else {
-            identity.installation(&mut tx, write).await?;
+            identity
+                .installation(&mut tx, write && !favorite_request)
+                .await?;
         }
         tx.commit()
             .await

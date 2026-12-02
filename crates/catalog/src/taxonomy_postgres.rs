@@ -1,0 +1,728 @@
+use crate::{Catalog, taxonomy::*};
+use chrono::Utc;
+use serde_json::Value;
+use sqlx::{PgConnection, Row};
+
+fn invalid(message: &str) -> TaxonomyError {
+    TaxonomyError::Invalid(message.into())
+}
+async fn audit(connection: &mut PgConnection, audit: &Audit) -> Result<(), TaxonomyError> {
+    audit.validate()?;
+    sqlx::query("SELECT set_config('catalog.audit_actor',$1,true),set_config('catalog.audit_source',$2,true)")
+        .bind(&audit.actor).bind(&audit.source).execute(connection).await?;
+    Ok(())
+}
+async fn policy(connection: &mut PgConnection) -> Result<Policy, TaxonomyError> {
+    let row = sqlx::query("SELECT version,template FROM catalog_taxonomy_policy WHERE singleton")
+        .fetch_one(&mut *connection)
+        .await?;
+    let mut rules = Vec::new();
+    for kind in [RuleKind::Category, RuleKind::Tag] {
+        let parent = if kind == RuleKind::Tag {
+            "category_key"
+        } else {
+            "NULL::text AS category_key"
+        };
+        let rows=sqlx::query(&format!("SELECT key,{parent},version,name,description,match_prompt,exclude_prompt,active,positive_examples,negative_examples FROM {} ORDER BY key LIMIT 129",kind.table())).fetch_all(&mut *connection).await?;
+        for row in rows {
+            rules.push(Rule {
+                kind,
+                key: row.try_get("key")?,
+                category_key: row.try_get("category_key")?,
+                version: row.try_get("version")?,
+                configuration: RuleConfiguration {
+                    name: row.try_get("name")?,
+                    description: row.try_get("description")?,
+                    match_prompt: row.try_get("match_prompt")?,
+                    exclude_prompt: row.try_get("exclude_prompt")?,
+                    active: row.try_get("active")?,
+                    positive_examples: serde_json::from_value(row.try_get("positive_examples")?)
+                        .map_err(|_| invalid("存量正例格式无效"))?,
+                    negative_examples: serde_json::from_value(row.try_get("negative_examples")?)
+                        .map_err(|_| invalid("存量反例格式无效"))?,
+                },
+            });
+        }
+    }
+    if rules.len() > MAX_RULES {
+        return Err(invalid("规则总数超过 128，请先规划分批分析合同"));
+    }
+    Ok(Policy {
+        version: row.try_get("version")?,
+        template: row.try_get("template")?,
+        rules,
+    })
+}
+async fn context(connection: &mut PgConnection, group_id: &str) -> Result<Context, TaxonomyError> {
+    let row=sqlx::query("SELECT g.site_id,s.version site_version,g.version group_version,g.name,g.description,g.category_key,ARRAY(SELECT tag_key FROM catalog_group_tags WHERE group_id=g.id ORDER BY tag_key) confirmed_tag_keys FROM catalog_groups g JOIN catalog_sites s ON s.id=g.site_id WHERE g.id=$1")
+        .bind(group_id).fetch_one(&mut *connection).await?;
+    let site_id: String = row.try_get("site_id")?;
+    let group_name: String = row.try_get("name")?;
+    let group_description: String = row.try_get("description")?;
+    let models_value: Value = sqlx::query_scalar("SELECT catalog_taxonomy_models($1)")
+        .bind(group_id)
+        .fetch_one(&mut *connection)
+        .await?;
+    let models: Vec<Model> =
+        serde_json::from_value(models_value).map_err(|_| TaxonomyError::Unavailable)?;
+    let mut evidence = Vec::new();
+    if !group_name.trim().is_empty() {
+        evidence.push(Evidence {
+            key: format!("group:{group_id}:name"),
+            kind: EvidenceKind::GroupName,
+            text: group_name.clone(),
+            provenance: "upstream_group".into(),
+        });
+    }
+    if !group_description.trim().is_empty() {
+        evidence.push(Evidence {
+            key: format!("group:{group_id}:description"),
+            kind: EvidenceKind::GroupDescription,
+            text: group_description.clone(),
+            provenance: "upstream_group".into(),
+        });
+    }
+    for model in &models {
+        evidence.push(Evidence {
+            key: format!("model:{}", model.id),
+            kind: EvidenceKind::Model,
+            text: format!("{}: {}", model.key, model.name),
+            provenance: "catalog_model_list".into(),
+        });
+    }
+    let rows=sqlx::query("SELECT s.id,s.payload FROM catalog_snapshots s JOIN catalog_sources c ON c.id=s.source_id WHERE c.site_id=$1 ORDER BY s.id LIMIT 257")
+        .bind(&site_id).fetch_all(&mut *connection).await?;
+    let mut external_evidence_ids = Vec::new();
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let key = format!("snapshot:{id}");
+        let payload: Value = row.try_get("payload")?;
+        external_evidence_ids.push(key.clone());
+        evidence.push(Evidence {
+            key,
+            kind: EvidenceKind::SupplierClaim,
+            text: safe_source_projection(&payload).to_string(),
+            provenance: "catalog_snapshot_projection_v1".into(),
+        });
+    }
+    let rows=sqlx::query("SELECT id,text,actor,source FROM catalog_admin_evidence WHERE group_id=$1 ORDER BY id LIMIT 257").bind(group_id).fetch_all(&mut *connection).await?;
+    for row in rows {
+        let key = format!("administrator:{}", row.try_get::<String, _>("id")?);
+        external_evidence_ids.push(key.clone());
+        evidence.push(Evidence {
+            key,
+            kind: EvidenceKind::Administrator,
+            text: row.try_get("text")?,
+            provenance: format!(
+                "{} | {}",
+                row.try_get::<String, _>("actor")?,
+                row.try_get::<String, _>("source")?
+            ),
+        });
+    }
+    external_evidence_ids.sort();
+    let mut policy = policy(&mut *connection).await?;
+    let categories: Vec<_> = policy
+        .rules
+        .iter()
+        .filter(|r| r.kind == RuleKind::Category && r.configuration.active)
+        .map(|r| r.key.clone())
+        .collect();
+    policy.rules.retain(|r| {
+        r.configuration.active
+            && (r.kind == RuleKind::Category
+                || r.category_key
+                    .as_ref()
+                    .is_some_and(|k| categories.contains(k)))
+    });
+    Ok(Context {
+        schema: CONTEXT_VERSION.into(),
+        source_digest: sqlx::query_scalar("SELECT catalog_taxonomy_source_digest($1)")
+            .bind(&site_id)
+            .fetch_one(&mut *connection)
+            .await?,
+        site_id,
+        site_version: row.try_get("site_version")?,
+        group_id: group_id.into(),
+        group_version: row.try_get("group_version")?,
+        group_name,
+        group_description,
+        confirmed_category_key: row.try_get("category_key")?,
+        confirmed_tag_keys: row.try_get("confirmed_tag_keys")?,
+        models,
+        external_evidence_ids,
+        evidence,
+        policy,
+    })
+}
+
+impl Catalog {
+    /// 只读管理员策略详情；不装配 HTTP，认证与授权由组合候选提供。
+    pub async fn taxonomy_policy(&self) -> Result<Policy, TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
+        self.authorize_taxonomy(&mut tx, false, fixture_audit())
+            .await?;
+        let result = policy(&mut tx).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub async fn create_taxonomy_rule(
+        &self,
+        expected_policy_version: i64,
+        rule: Rule,
+        actor: Audit,
+    ) -> Result<(), TaxonomyError> {
+        if !valid_rule_key(&rule.key)
+            || rule.version != 1
+            || (rule.kind == RuleKind::Tag) != rule.category_key.is_some()
+        {
+            return Err(invalid("稳定键、初始版本或父分类无效"));
+        }
+        rule.configuration.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let actor = self.authorize_taxonomy(&mut tx, true, actor).await?;
+        audit(&mut tx, &actor).await?;
+        let current: i64 = sqlx::query_scalar(
+            "SELECT version FROM catalog_taxonomy_policy WHERE singleton FOR UPDATE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if expected_policy_version != current {
+            return Err(TaxonomyError::Conflict);
+        }
+        let p = policy(&mut tx).await?;
+        if p.rules.len() >= MAX_RULES {
+            return Err(invalid("规则总数已达 128"));
+        }
+        if rule.kind == RuleKind::Tag
+            && !p.rules.iter().any(|r| {
+                r.kind == RuleKind::Category
+                    && r.configuration.active
+                    && Some(&r.key) == rule.category_key.as_ref()
+            })
+        {
+            return Err(invalid("父分类不存在或已停用"));
+        }
+        validate_rule_template(&rule, &p.template)?;
+        let c = &rule.configuration;
+        let (columns, values) = if rule.kind == RuleKind::Tag {
+            (",category_key", ",$9")
+        } else {
+            ("", "")
+        };
+        let sql = format!(
+            "INSERT INTO {}(key,name,description,match_prompt,exclude_prompt,positive_examples,negative_examples,active{columns}) VALUES($1,$2,$3,$4,$5,$6,$7,$8{values})",
+            rule.kind.table()
+        );
+        let query = sqlx::query(&sql)
+            .bind(&rule.key)
+            .bind(&c.name)
+            .bind(&c.description)
+            .bind(&c.match_prompt)
+            .bind(&c.exclude_prompt)
+            .bind(serde_json::json!(c.positive_examples))
+            .bind(serde_json::json!(c.negative_examples))
+            .bind(c.active);
+        if rule.kind == RuleKind::Tag {
+            query.bind(&rule.category_key).execute(&mut *tx).await?;
+        } else {
+            query.execute(&mut *tx).await?;
+        }
+        self.audit_taxonomy(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn update_taxonomy_rule(
+        &self,
+        kind: RuleKind,
+        key: &str,
+        expected_version: i64,
+        configuration: RuleConfiguration,
+        actor: Audit,
+    ) -> Result<(), TaxonomyError> {
+        configuration.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let actor = self.authorize_taxonomy(&mut tx, true, actor).await?;
+        audit(&mut tx, &actor).await?;
+        sqlx::query("SELECT version FROM catalog_taxonomy_policy WHERE singleton FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+        let p = policy(&mut tx).await?;
+        let old = p
+            .rules
+            .iter()
+            .find(|r| r.kind == kind && r.key == key)
+            .ok_or(TaxonomyError::NotFound)?;
+        if old.version != expected_version {
+            return Err(TaxonomyError::Conflict);
+        }
+        let updated = Rule {
+            configuration: configuration.clone(),
+            ..old.clone()
+        };
+        validate_rule_template(&updated, &p.template)?;
+        let c = configuration;
+        sqlx::query(&format!("UPDATE {} SET name=$2,description=$3,match_prompt=$4,exclude_prompt=$5,positive_examples=$6,negative_examples=$7,active=$8 WHERE key=$1",kind.table()))
+            .bind(key).bind(c.name).bind(c.description).bind(c.match_prompt).bind(c.exclude_prompt).bind(serde_json::json!(c.positive_examples)).bind(serde_json::json!(c.negative_examples)).bind(c.active).execute(&mut *tx).await?;
+        self.audit_taxonomy(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn update_taxonomy_template(
+        &self,
+        expected_version: i64,
+        template: &str,
+        actor: Audit,
+    ) -> Result<(), TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        let actor = self.authorize_taxonomy(&mut tx, true, actor).await?;
+        audit(&mut tx, &actor).await?;
+        let current: i64 = sqlx::query_scalar(
+            "SELECT version FROM catalog_taxonomy_policy WHERE singleton FOR UPDATE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if current != expected_version {
+            return Err(TaxonomyError::Conflict);
+        }
+        for rule in policy(&mut tx).await?.rules {
+            validate_rule_template(&rule, template)?;
+        }
+        let version:i64=sqlx::query_scalar("UPDATE catalog_taxonomy_policy SET template=$1,version=version+1 WHERE singleton RETURNING version").bind(template).fetch_one(&mut *tx).await?;
+        sqlx::query("INSERT INTO catalog_taxonomy_history(revision,kind,rule_key,configuration,actor,source) VALUES($1,'template','taxonomy',$2,$3,$4)")
+            .bind(version).bind(serde_json::json!({"template":template})).bind(actor.actor).bind(actor.source).execute(&mut *tx).await?;
+        self.audit_taxonomy(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn taxonomy_history(
+        &self,
+        after_revision: i64,
+    ) -> Result<Vec<Revision>, TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        self.authorize_taxonomy(&mut tx, false, fixture_audit())
+            .await?;
+        let rows = sqlx::query(
+            "SELECT * FROM catalog_taxonomy_history WHERE revision>$1 ORDER BY revision LIMIT 100",
+        )
+        .bind(after_revision)
+        .fetch_all(&mut *tx)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(Revision {
+                    revision: r.try_get("revision")?,
+                    kind: r.try_get("kind")?,
+                    rule_key: r.try_get("rule_key")?,
+                    configuration: r.try_get("configuration")?,
+                    actor: r.try_get("actor")?,
+                    source: r.try_get("source")?,
+                    recorded_at: r.try_get("recorded_at")?,
+                })
+            })
+            .collect()
+    }
+    pub async fn add_taxonomy_evidence(
+        &self,
+        group_id: &str,
+        expected_version: i64,
+        text: &str,
+        actor: Audit,
+    ) -> Result<String, TaxonomyError> {
+        actor.validate()?;
+        if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
+            return Err(invalid("管理员证据须非空且不超过 4000 字节"));
+        }
+        let mut tx = self.pool.begin().await?;
+        let actor = self.authorize_taxonomy(&mut tx, true, actor).await?;
+        let updated =
+            sqlx::query("UPDATE catalog_groups SET version=version+1 WHERE id=$1 AND version=$2")
+                .bind(group_id)
+                .bind(expected_version)
+                .execute(&mut *tx)
+                .await?;
+        if updated.rows_affected() != 1 {
+            return Err(TaxonomyError::Conflict);
+        }
+        let id=sqlx::query_scalar("INSERT INTO catalog_admin_evidence(group_id,text,actor,source) VALUES($1,$2,$3,$4) RETURNING id")
+            .bind(group_id).bind(text).bind(actor.actor).bind(actor.source).fetch_one(&mut *tx).await?;
+        self.audit_taxonomy(&mut tx).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+    /// 不写入请求、建议或审计；在同一个只读快照里生成确切上下文。
+    pub async fn preview_taxonomy(&self, group_id: &str) -> Result<Preview, TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
+        self.authorize_taxonomy(&mut tx, false, fixture_audit())
+            .await?;
+        let result = context(&mut tx, group_id).await?.preview(Utc::now())?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub async fn record_taxonomy_analysis(
+        &self,
+        preview: &Preview,
+        response: &AnalysisOutput,
+    ) -> Result<RecordOutcome, TaxonomyError> {
+        response.validate(preview, Utc::now())?;
+        let mut tx = self.pool.begin().await?;
+        self.authorize_taxonomy(&mut tx, true, fixture_audit())
+            .await?;
+        // 所有资格读取也先锁政策。提示词修改不能从提交检查与落库之间穿过。
+        sqlx::query("SELECT version FROM catalog_taxonomy_policy WHERE singleton FOR SHARE")
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query("SELECT id FROM catalog_sites WHERE id=$1 FOR SHARE")
+            .bind(&preview.data.site_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query("SELECT id FROM catalog_groups WHERE id=$1 FOR UPDATE")
+            .bind(&preview.data.group_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let current = context(&mut tx, &preview.data.group_id).await?;
+        if current != preview.data || current.clone().preview(preview.issued_at)? != *preview {
+            return Err(TaxonomyError::Stale);
+        }
+        response.validate(preview, Utc::now())?;
+        let data = serde_json::to_value(&current).map_err(|_| TaxonomyError::Unavailable)?;
+        let output = serde_json::to_value(response).map_err(|_| TaxonomyError::Unavailable)?;
+        let prior=sqlx::query("SELECT context,response FROM catalog_analyses WHERE group_id=$1 AND context_key=md5($2::jsonb::text)")
+            .bind(&current.group_id).bind(&data).fetch_optional(&mut *tx).await?;
+        if let Some(prior) = prior {
+            if prior.try_get::<Value, _>("context")? != data
+                || prior.try_get::<Value, _>("response")? != output
+            {
+                return Err(TaxonomyError::Conflict);
+            }
+            return Ok(RecordOutcome::AlreadyRecorded);
+        }
+        let analysis_id:String=sqlx::query_scalar("INSERT INTO catalog_analyses(group_id,site_id,group_version,site_version,policy_version,context,response,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id")
+            .bind(&current.group_id).bind(&current.site_id).bind(current.group_version).bind(current.site_version).bind(current.policy.version).bind(data).bind(output).bind(preview.expires_at).fetch_one(&mut *tx).await?;
+        for decision in response
+            .decisions
+            .iter()
+            .filter(|d| d.kind == RuleKind::Tag)
+        {
+            let evidence: Vec<_> = current
+                .evidence
+                .iter()
+                .filter(|e| decision.evidence_keys.contains(&e.key))
+                .collect();
+            sqlx::query("INSERT INTO catalog_suggestions(group_id,tag_key,verdict,confidence,reason,evidence,analysis_id,rule_version,evidence_keys) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+                .bind(&current.group_id).bind(&decision.key).bind(decision.verdict.as_str()).bind(i16::from(decision.confidence)).bind(&decision.reason).bind(serde_json::to_string(&evidence).map_err(|_|TaxonomyError::Unavailable)?)
+                .bind(&analysis_id).bind(decision.rule_version).bind(serde_json::json!(decision.evidence_keys)).execute(&mut *tx).await?;
+        }
+        self.audit_taxonomy(&mut tx).await?;
+        tx.commit().await?;
+        Ok(RecordOutcome::Recorded)
+    }
+}
+
+impl Catalog {
+    /// 完整候选历史包含一级分类决策；它与人工确认、实测结果独立。
+    #[cfg(feature = "postgres-integration")]
+    pub async fn taxonomy_analyses(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<AnalysisRecord>, TaxonomyError> {
+        let rows=sqlx::query("SELECT id,context,response,created_at,expires_at FROM catalog_analyses WHERE group_id=$1 ORDER BY created_at DESC,id DESC LIMIT 100")
+            .bind(group_id).fetch_all(&self.pool).await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(AnalysisRecord {
+                    id: r.try_get("id")?,
+                    context: serde_json::from_value(r.try_get("context")?)
+                        .map_err(|_| TaxonomyError::Unavailable)?,
+                    response: serde_json::from_value(r.try_get("response")?)
+                        .map_err(|_| TaxonomyError::Unavailable)?,
+                    created_at: r.try_get("created_at")?,
+                    expires_at: r.try_get("expires_at")?,
+                })
+            })
+            .collect()
+    }
+}
+
+fn fixture_audit() -> Audit {
+    Audit {
+        actor: "internal_fixture".into(),
+        source: "fixture".into(),
+    }
+}
+
+/// 白名单只接受有来源状态的已解析分类、分组名与模型名；不复制任意嵌套字段。
+pub fn safe_source_projection(payload: &Value) -> Value {
+    fn short(v: &Value) -> Option<String> {
+        v.as_str().filter(|s| s.len() <= 200).map(str::to_owned)
+    }
+    fn published<'a>(p: &'a Value, k: &str) -> Option<&'a Value> {
+        let v = p.get(k)?;
+        (v.get("state")?.as_str()? == "reported")
+            .then(|| v.get("value"))
+            .flatten()
+    }
+    let category = published(payload, "category").and_then(short);
+    let models = published(payload, "declared_models")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .take(64)
+                .filter_map(|m| short(&m["name"]))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let groups = published(payload, "groups")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .take(64)
+                .filter_map(|g| {
+                    Some(serde_json::json!({"key":short(&g["key"])?,"name":short(&g["name"])}))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    serde_json::json!({"category":category,"declared_models":models,"groups":groups,"kind":"supplier_claim","projection":"catalog.source.v1"})
+}
+impl Catalog {
+    async fn authorize_taxonomy(
+        &self,
+        connection: &mut PgConnection,
+        write: bool,
+        fallback: Audit,
+    ) -> Result<Audit, TaxonomyError> {
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *connection)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout='5s'")
+            .execute(&mut *connection)
+            .await?;
+        if let Some(identity) = &self.identity {
+            let actor = identity.installation(connection, write).await?;
+            return Ok(Audit {
+                actor: format!("user:{}", actor.id),
+                source: "installation:cookie:taxonomy.v1".into(),
+            });
+        }
+        // 无身份调用仅留给本模块集成夹具，不开放正式 HTTP 或 Worker 后门。
+        if cfg!(any(test, feature = "postgres-integration")) {
+            return Ok(fallback);
+        }
+        Err(TaxonomyError::Unauthenticated)
+    }
+    async fn audit_taxonomy(&self, connection: &mut PgConnection) -> Result<(), TaxonomyError> {
+        if let Some(identity) = &self.identity {
+            let version: i64 =
+                sqlx::query_scalar("SELECT version FROM catalog_taxonomy_policy WHERE singleton")
+                    .fetch_one(&mut *connection)
+                    .await?;
+            identity
+                .audit_resource(
+                    connection,
+                    None,
+                    "taxonomy_write",
+                    "installation:taxonomy",
+                    version,
+                    "committed",
+                )
+                .await?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn create_legacy_taxonomy_tag(
+        &self,
+        input: crate::CreateTag,
+    ) -> Result<crate::Tag, crate::Error> {
+        let mut tx = self.pool.begin().await?;
+        let actor = self
+            .authorize_taxonomy(&mut tx, true, fixture_audit())
+            .await?;
+        audit(&mut tx, &actor).await?;
+        sqlx::query("SELECT version FROM catalog_taxonomy_policy WHERE singleton FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+        let p = policy(&mut tx).await?;
+        let rule = Rule {
+            kind: RuleKind::Tag,
+            key: input.key.clone(),
+            category_key: Some(input.category_key.clone()),
+            version: 1,
+            configuration: RuleConfiguration {
+                name: input.name,
+                description: input.description,
+                match_prompt: input.match_prompt,
+                exclude_prompt: input.exclude_prompt,
+                positive_examples: vec![],
+                negative_examples: vec![],
+                active: true,
+            },
+        };
+        if !valid_rule_key(&rule.key)
+            || p.rules.len() >= MAX_RULES
+            || !p.rules.iter().any(|r| {
+                r.kind == RuleKind::Category
+                    && r.configuration.active
+                    && r.key == input.category_key
+            })
+        {
+            return Err(crate::Error::Invalid);
+        }
+        validate_rule_template(&rule, &p.template)?;
+        let c = rule.configuration;
+        let tag=sqlx::query_as("INSERT INTO catalog_tags(key,name,category_key,description,match_prompt,exclude_prompt) VALUES($1,$2,$3,$4,$5,$6) RETURNING key,name,category_key,active,description,match_prompt,exclude_prompt")
+            .bind(rule.key).bind(c.name).bind(input.category_key).bind(c.description).bind(c.match_prompt).bind(c.exclude_prompt).fetch_one(&mut *tx).await?;
+        self.audit_taxonomy(&mut tx).await?;
+        tx.commit().await?;
+        Ok(tag)
+    }
+    /// 当前状态和历史元数据；永远不返回 Context/通用 snapshot payload。
+    pub async fn taxonomy_analysis_page(
+        &self,
+        group_id: &str,
+        after: Option<&str>,
+    ) -> Result<Value, TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        self.authorize_taxonomy(&mut tx, false, fixture_audit())
+            .await?;
+        sqlx::query("SELECT id FROM catalog_groups WHERE id=$1")
+            .bind(group_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let rows=sqlx::query("SELECT a.id,a.response,a.created_at,a.expires_at,a.policy_version,a.group_version,ARRAY(SELECT tag_key FROM catalog_current_suggestions s WHERE s.analysis_id=a.id ORDER BY tag_key) current_tags FROM catalog_analyses a WHERE group_id=$1 AND ($2::text IS NULL OR a.id COLLATE \"C\">$2 COLLATE \"C\") ORDER BY a.id COLLATE \"C\" LIMIT 51")
+            .bind(group_id).bind(after).fetch_all(&mut *tx).await?;
+        let has_more = rows.len() > 50;
+        let items=rows.iter().take(50).map(|r|Ok(serde_json::json!({"id":r.try_get::<String,_>("id")?,"record_kind":"candidate_suggestion","provider":"deterministic_fixture","response":r.try_get::<Value,_>("response")?,"created_at":r.try_get::<chrono::DateTime<Utc>,_>("created_at")?,"expires_at":r.try_get::<chrono::DateTime<Utc>,_>("expires_at")?,"policy_version":r.try_get::<i64,_>("policy_version")?,"group_version":r.try_get::<i64,_>("group_version")?,"current_tag_keys":r.try_get::<Vec<String>,_>("current_tags")?}))).collect::<Result<Vec<_>,TaxonomyError>>()?;
+        let next = if has_more {
+            items.last().and_then(|v| v.get("id")).cloned()
+        } else {
+            None
+        };
+        Ok(serde_json::json!({"items":items,"next_after":next,"limit":50}))
+    }
+}
+
+/// 目录显示保留来源的金额、单位和字段出处，扩展字段从不穿过 HTTP 边界。
+pub(crate) fn safe_catalog_source(payload: &Value) -> Value {
+    fn text(v: &Value) -> Value {
+        v.as_str()
+            .filter(|s| s.len() <= 2048)
+            .map(|s| Value::String(s.into()))
+            .unwrap_or(Value::Null)
+    }
+    fn fields(v: &Value, keys: &[&str]) -> Value {
+        let mut o = serde_json::Map::new();
+        for k in keys {
+            o.insert((*k).into(), text(&v[*k]));
+        }
+        Value::Object(o)
+    }
+    fn url(v: &Value) -> Value {
+        v.as_str()
+            .and_then(|s| url::Url::parse(s).ok())
+            .filter(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            })
+            .map(|mut u| {
+                u.set_query(None);
+                u.set_fragment(None);
+                Value::String(u.to_string())
+            })
+            .unwrap_or(Value::Null)
+    }
+    let mut out = serde_json::Map::new();
+    for key in [
+        "website_url",
+        "api_url",
+        "pricing_url",
+        "category",
+        "declared_models",
+        "detected_models",
+        "groups",
+        "recharge",
+    ] {
+        let node = &payload[key];
+        let raw = &node["value"];
+        let value = match key {
+            "website_url" | "api_url" | "pricing_url" => url(raw),
+            "category" => text(raw),
+            "declared_models" => raw
+                .as_array()
+                .map(|a| {
+                    Value::Array(
+                        a.iter()
+                            .take(256)
+                            .map(|v| {
+                                fields(
+                                    v,
+                                    &[
+                                        "name",
+                                        "price",
+                                        "model_ratio",
+                                        "completion_ratio",
+                                        "billing_unit",
+                                        "currency",
+                                    ],
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .unwrap_or(Value::Null),
+            "detected_models" => raw
+                .as_array()
+                .map(|a| Value::Array(a.iter().take(256).map(text).collect()))
+                .unwrap_or(Value::Null),
+            "groups" => raw
+                .as_array()
+                .map(|a| {
+                    Value::Array(
+                        a.iter()
+                            .take(256)
+                            .map(|v| fields(v, &["key", "name", "multiplier"]))
+                            .collect(),
+                    )
+                })
+                .unwrap_or(Value::Null),
+            "recharge" => fields(
+                raw,
+                &["paid", "paid_currency", "credited", "credited_currency"],
+            ),
+            _ => Value::Null,
+        };
+        out.insert(key.into(),serde_json::json!({"state":text(&node["state"]),"value":value,"source_url":url(&node["source_url"]),"captured_at":text(&node["captured_at"])}));
+    }
+    out.insert(
+        "claimed_entry_url".into(),
+        url(&payload["claimed_entry_url"]),
+    );
+    out.insert(
+        "projection".into(),
+        Value::String("catalog.source.v1".into()),
+    );
+    Value::Object(out)
+}
+
+impl Catalog {
+    pub async fn taxonomy_analysis_receipt(
+        &self,
+        group_id: &str,
+        context_digest: &str,
+    ) -> Result<Value, TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        self.authorize_taxonomy(&mut tx, false, fixture_audit())
+            .await?;
+        let row=sqlx::query("SELECT id,expires_at FROM catalog_analyses WHERE group_id=$1 AND response->>'context_digest'=$2 ORDER BY created_at DESC,id DESC LIMIT 1").bind(group_id).bind(context_digest).fetch_one(&mut *tx).await?;
+        Ok(
+            serde_json::json!({"id":row.try_get::<String,_>("id")?,"expires_at":row.try_get::<chrono::DateTime<Utc>,_>("expires_at")?}),
+        )
+    }
+}

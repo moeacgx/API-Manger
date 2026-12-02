@@ -38,3 +38,7 @@ impl From<api_manger_access::Error> for Error {
         }
     }
 }
+
+mod favorites;
+pub mod taxonomy;
+mod taxonomy_postgres;

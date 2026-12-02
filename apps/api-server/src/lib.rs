@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 mod intake_http;
 
+#[cfg(test)]
+mod classification_tests;
+
 #[derive(Clone)]
 struct AppState {
     pool: PgPool,
@@ -312,9 +315,10 @@ async fn create_tag(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClassificationInput {
-    category_key: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    category_key: Option<String>,
     tag_keys: Vec<String>,
-    expected_version: Option<i64>,
+    expected_version: i64,
 }
 async fn classify(
     State(state): State<AppState>,
@@ -325,11 +329,10 @@ async fn classify(
         category_key: input.category_key,
         tag_keys: input.tag_keys,
     };
-    if let Some(version) = input.expected_version {
-        state.catalog.classify(&id, version, classification).await?;
-    } else {
-        state.catalog.classify_current(&id, classification).await?;
-    }
+    state
+        .catalog
+        .classify(&id, input.expected_version, classification)
+        .await?;
     Ok(Json(state.catalog.site_detail_for_group(&id).await?))
 }
 
@@ -936,7 +939,7 @@ mod tests {
                 &group,
                 1,
                 Classification {
-                    category_key: "codex".into(),
+                    category_key: Some("codex".into()),
                     tag_keys: vec![tag.key.clone()],
                 },
             )

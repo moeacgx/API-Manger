@@ -129,7 +129,8 @@ pub struct CreateTag {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Classification {
-    pub category_key: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub category_key: Option<String>,
     pub tag_keys: Vec<String>,
 }
 
@@ -491,44 +492,55 @@ impl Catalog {
         expected_version: i64,
         input: Classification,
     ) -> Result<(), Error> {
-        if input.tag_keys.iter().any(|key| !valid_key(key)) {
+        if expected_version < 1
+            || input
+                .category_key
+                .as_deref()
+                .is_some_and(|key| !valid_key(key))
+            || (input.category_key.is_none() && !input.tag_keys.is_empty())
+            || input.tag_keys.iter().any(|key| !valid_key(key))
+        {
             return Err(Error::Invalid);
         }
         let mut keys = input.tag_keys;
         keys.sort();
         keys.dedup();
         let mut tx = self.pool.begin().await?;
-        let category: Option<bool> =
-            sqlx::query_scalar("SELECT active FROM catalog_categories WHERE key=$1")
-                .bind(&input.category_key)
+        let version: Option<i64> =
+            sqlx::query_scalar("SELECT version FROM catalog_groups WHERE id=$1 FOR UPDATE")
+                .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        if category != Some(true) {
-            return Err(Error::Invalid);
+        let version = version.ok_or(Error::NotFound)?;
+        if version != expected_version {
+            return Err(Error::Conflict);
         }
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM catalog_tags WHERE key=ANY($1) AND active AND category_key=$2",
-        )
-        .bind(&keys)
-        .bind(&input.category_key)
-        .fetch_one(&mut *tx)
-        .await?;
-        if count != keys.len() as i64 {
-            return Err(Error::Invalid);
-        }
-        let updated=sqlx::query("UPDATE catalog_groups SET category_key=$3,version=version+1 WHERE id=$1 AND version=$2").bind(id).bind(expected_version).bind(input.category_key).execute(&mut *tx).await?;
-        if updated.rows_affected() == 0 {
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM catalog_groups WHERE id=$1)")
-                    .bind(id)
-                    .fetch_one(&mut *tx)
+        if let Some(category_key) = &input.category_key {
+            let category: Option<bool> =
+                sqlx::query_scalar("SELECT active FROM catalog_categories WHERE key=$1 FOR SHARE")
+                    .bind(category_key)
+                    .fetch_optional(&mut *tx)
                     .await?;
-            return Err(if exists {
-                Error::Conflict
-            } else {
-                Error::NotFound
-            });
+            if category != Some(true) {
+                return Err(Error::Invalid);
+            }
+            let allowed: Vec<String> = sqlx::query_scalar(
+                "SELECT t.key FROM catalog_tags t WHERE t.key=ANY($1) AND t.category_key=$2 AND (t.active OR EXISTS(SELECT 1 FROM catalog_group_tags gt WHERE gt.group_id=$3 AND gt.tag_key=t.key)) ORDER BY t.key FOR SHARE OF t",
+            )
+            .bind(&keys)
+            .bind(category_key)
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+            if allowed.len() != keys.len() {
+                return Err(Error::Invalid);
+            }
         }
+        sqlx::query("UPDATE catalog_groups SET category_key=$2,version=version+1 WHERE id=$1")
+            .bind(id)
+            .bind(input.category_key)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM catalog_group_tags WHERE group_id=$1")
             .bind(id)
             .execute(&mut *tx)
@@ -542,15 +554,6 @@ impl Catalog {
         }
         tx.commit().await?;
         Ok(())
-    }
-
-    pub async fn classify_current(&self, id: &str, input: Classification) -> Result<(), Error> {
-        let version: i64 = sqlx::query_scalar("SELECT version FROM catalog_groups WHERE id=$1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(Error::NotFound)?;
-        self.classify(id, version, input).await
     }
 
     pub async fn suggest(
@@ -805,7 +808,7 @@ impl Catalog {
             .fetch_all(&self.pool)
             .await?;
             let suggestions=sqlx::query("SELECT tag_key,verdict,confidence,reason,evidence,created_at FROM catalog_suggestions WHERE group_id=$1 ORDER BY created_at DESC,id DESC").bind(&gid).fetch_all(&self.pool).await?;
-            data.push(json!({"id":gid,"name":group.try_get::<String,_>("name")?,"description":group.try_get::<String,_>("description")?,"listed":group.try_get::<bool,_>("listed")?,"category_key":group.try_get::<Option<String>,_>("category_key")?,"confirmed_tag_keys":tags,"suggested_tag_keys":suggestions.iter().map(|r|json!({"key":r.get::<String,_>("tag_key"),"verdict":r.get::<String,_>("verdict"),"confidence":r.get::<i16,_>("confidence"),"reason":r.get::<String,_>("reason"),"evidence":r.get::<String,_>("evidence"),"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>(),"lines":lines.iter().map(|r|line(r,Utc::now())).collect::<Result<Vec<_>,_>>()?}));
+            data.push(json!({"id":gid,"version":group.try_get::<i64,_>("version")?,"name":group.try_get::<String,_>("name")?,"description":group.try_get::<String,_>("description")?,"listed":group.try_get::<bool,_>("listed")?,"category_key":group.try_get::<Option<String>,_>("category_key")?,"confirmed_tag_keys":tags,"suggested_tag_keys":suggestions.iter().map(|r|json!({"key":r.get::<String,_>("tag_key"),"verdict":r.get::<String,_>("verdict"),"confidence":r.get::<i16,_>("confidence"),"reason":r.get::<String,_>("reason"),"evidence":r.get::<String,_>("evidence"),"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>(),"lines":lines.iter().map(|r|line(r,Utc::now())).collect::<Result<Vec<_>,_>>()?}));
         }
         let sources=sqlx::query("SELECT c.source,c.stable_id,s.url,s.captured_at,s.payload,s.review_required FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1 ORDER BY s.captured_at DESC,s.id DESC").bind(id).fetch_all(&self.pool).await?;
         let source_data=sources.iter().map(|r|json!({"name":r.get::<String,_>("source"),"url":r.get::<String,_>("url"),"captured_at":r.get::<DateTime<Utc>,_>("captured_at"),"stable_id":r.get::<String,_>("stable_id"),"review_required":r.get::<bool,_>("review_required"),"raw_snapshot":r.get::<Value,_>("payload")})).collect::<Vec<_>>();

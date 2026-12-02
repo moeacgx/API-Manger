@@ -85,6 +85,10 @@ pub enum Reason {
     DetectorNotModel,
     RankedCandidatesOnly,
     SyntheticEvidence,
+    ArtifactStoreUnavailable,
+    ManualReviewRequired,
+    InvalidRaster,
+    RasterLimit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +150,8 @@ pub struct SampleEvidence {
     pub cached_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub score: Option<u8>,
+    /// 只有受信存储端口确认保存后才出现；绝不包含 HTML 或图片正文。
+    pub artifact: Option<RestrictedArtifactEvidence>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -200,5 +206,15 @@ pub struct RestrictedArtifactEvidence {
     pub restricted_reference: String,
     pub media_type: String,
     pub rule_version: String,
+    pub check_version: String,
+    pub sample_bank_version: String,
+    pub plan_key: String,
+    pub plan_version: String,
+    pub round: u32,
     pub source: EvidenceSource,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub review: ArtifactReviewRequirement,
 }
+
+use crate::ArtifactReviewRequirement;

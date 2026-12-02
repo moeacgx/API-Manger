@@ -5,10 +5,13 @@ use std::{
 
 use tokio::sync::Semaphore;
 
-use crate::{upstream, *};
+use crate::{
+    artifacts::{DisabledArtifactStore, HTML_PROMPT, SCENE_PROMPT, is_artifact},
+    upstream, *,
+};
 
 pub const CANDY_BANK_VERSION: &str = "candy-integer-v1";
-pub const EXECUTOR_VERSION: &str = "quality-http-v1";
+pub const EXECUTOR_VERSION: &str = "quality-http-artifacts-v2";
 
 /// 每个调用是一条线路的一轮；排程方另行实施跨轮/跨线路的货币与令牌预算。
 #[derive(Clone, Copy, Debug)]
@@ -26,7 +29,7 @@ impl RoundLimits {
             && self.maximum_duration <= Duration::from_secs(55)
             && !self.request_timeout.is_zero()
             && self.request_timeout <= Duration::from_secs(10)
-            && (128..=65_536).contains(&self.maximum_response_bytes)
+            && (128..=8 * 1024 * 1024).contains(&self.maximum_response_bytes)
     }
 }
 
@@ -53,6 +56,20 @@ impl QualityExecutor {
         binding: ModelBinding,
         plan: QualityPlan,
         limits: RoundLimits,
+    ) -> Result<RoundEvidence, Reason> {
+        self.run_round_with_artifacts(port, binding, plan, limits, &DisabledArtifactStore)
+            .await
+    }
+
+    /// 与普通测项共享同一授权快照、轮次请求预算、截止时间和实例并发闸门。
+    /// 存储端口只允许服务端注入；本轮没有自动评分或实际渲染实现。
+    pub async fn run_round_with_artifacts(
+        &self,
+        port: &impl AuthorizedTargetPort,
+        binding: ModelBinding,
+        plan: QualityPlan,
+        limits: RoundLimits,
+        store: &impl RestrictedArtifactStore,
     ) -> Result<RoundEvidence, Reason> {
         if !binding.valid() {
             return Err(Reason::InvalidBinding);
@@ -95,9 +112,23 @@ impl QualityExecutor {
             } else if capability_absent(spec.kind, &target) {
                 evidence.outcome = Outcome::NotApplicable;
                 evidence.reason = Reason::CapabilityAbsent;
+            } else if is_artifact(spec.kind)
+                && (!store.enabled()
+                    || match spec.kind {
+                        CheckKind::HtmlDrawing => target.adapters.html.is_none(),
+                        CheckKind::ImageGeneration => target.adapters.image.is_none(),
+                        _ => false,
+                    })
+            {
+                evidence.outcome = Outcome::NotConfigured;
+                evidence.reason = Reason::CheckNotConfigured;
             } else if !matches!(
                 spec.kind,
-                CheckKind::Availability | CheckKind::Candy | CheckKind::CacheStability
+                CheckKind::Availability
+                    | CheckKind::Candy
+                    | CheckKind::CacheStability
+                    | CheckKind::HtmlDrawing
+                    | CheckKind::ImageGeneration
             ) {
                 // 独立离线验真接口见 LocalFingerprintDetector；其它能力没有虚假回执。
                 evidence.reason = Reason::AdapterPending;
@@ -128,14 +159,16 @@ impl QualityExecutor {
                                 cached_tokens: None,
                                 prompt_tokens: None,
                                 score: None,
+                                artifact: None,
                             });
                             break;
                         }
                         tokio::time::sleep_until(scheduled.into()).await;
                     }
-                    evidence
-                        .samples
-                        .push(self.measure(&target, spec, index, &mut budget).await);
+                    evidence.samples.push(
+                        self.measure(&target, spec, index, &mut budget, store, &plan)
+                            .await,
+                    );
                     if budget.stopped.is_some() {
                         break;
                     }
@@ -169,6 +202,8 @@ impl QualityExecutor {
         spec: &CheckSpec,
         index: u32,
         budget: &mut Budget,
+        store: &impl RestrictedArtifactStore,
+        plan: &QualityPlan,
     ) -> SampleEvidence {
         let started_at_ms = now_ms();
         let mut sample = SampleEvidence {
@@ -187,6 +222,7 @@ impl QualityExecutor {
             cached_tokens: None,
             prompt_tokens: None,
             score: None,
+            artifact: None,
         };
         let queue_started = Instant::now();
         let permit =
@@ -219,9 +255,16 @@ impl QualityExecutor {
             let result = upstream::request(
                 &self.client,
                 target,
+                spec.kind,
                 &prompt,
                 remaining.min(budget.limits.request_timeout),
-                budget.limits.maximum_response_bytes,
+                budget.limits.maximum_response_bytes.min(
+                    if spec.kind == CheckKind::ImageGeneration {
+                        8 * 1024 * 1024
+                    } else {
+                        65_536
+                    },
+                ),
                 || {
                     budget.used += 1;
                     sample.request_attempted = true;
@@ -245,6 +288,76 @@ impl QualityExecutor {
                     sample.response_sha256 = Some(reply.digest);
                     sample.cached_tokens = reply.cached_tokens;
                     sample.prompt_tokens = reply.prompt_tokens;
+                    if is_artifact(spec.kind) {
+                        let (bytes, media_type, width, height) = match reply.image {
+                            Some(image) => (
+                                image.bytes,
+                                "image/png",
+                                Some(image.width),
+                                Some(image.height),
+                            ),
+                            None => (
+                                zeroize::Zeroizing::new(reply.text.as_bytes().to_vec()),
+                                "text/html",
+                                None,
+                                None,
+                            ),
+                        };
+                        let sha256 = digest(&bytes);
+                        // 引用绑定精确路线、计划、轮次、题项、来源和内容，避免同组作品串线。
+                        let identity = serde_json::to_vec(&(
+                            &target.binding,
+                            &plan.key,
+                            &plan.version,
+                            plan.round,
+                            spec.kind,
+                            &spec.version,
+                            &spec.sample_bank_version,
+                            &sample.sample_id,
+                            target.source,
+                            &sha256,
+                        ))
+                        .expect("固定证据字段可序列化");
+                        let artifact = RestrictedArtifactEvidence {
+                            binding: target.binding.clone(),
+                            check: spec.kind,
+                            sample_id: sample.sample_id.clone(),
+                            sha256,
+                            restricted_reference: format!("qa-{}", digest(&identity)),
+                            media_type: media_type.into(),
+                            rule_version: ARTIFACT_RULE_VERSION.into(),
+                            check_version: spec.version.clone(),
+                            sample_bank_version: spec.sample_bank_version.clone(),
+                            plan_key: plan.key.clone(),
+                            plan_version: plan.version.clone(),
+                            round: plan.round,
+                            source: target.source,
+                            width,
+                            height,
+                            review: ArtifactReviewRequirement::default(),
+                        };
+                        let stored = tokio::time::timeout_at(
+                            budget.deadline.into(),
+                            store.persist(ArtifactSubmission {
+                                evidence: artifact.clone(),
+                                bytes,
+                            }),
+                        )
+                        .await;
+                        sample.outcome = Outcome::InsufficientEvidence;
+                        match stored {
+                            Ok(Ok(())) => {
+                                sample.reason = Reason::ManualReviewRequired;
+                                sample.artifact = Some(artifact);
+                            }
+                            Ok(Err(_)) => sample.reason = Reason::ArtifactStoreUnavailable,
+                            Err(_) => sample.reason = Reason::Timeout,
+                        }
+                        if reply.incomplete {
+                            sample.outcome = Outcome::Failed;
+                            sample.reason = Reason::IncompleteResponse;
+                        }
+                    }
                     if let Some(expected) = answer {
                         // 只接受唯一、规范十进制整数，长文、前后解释、多答案全部失败。
                         let correct = reply.text.trim() == expected.to_string();
@@ -274,7 +387,7 @@ impl QualityExecutor {
             drop(permit);
         }
         sample.ended_at_ms = now_ms();
-        // Request failure/timeout remains observable in its timestamps, never as a zero latency sample.
+        // 失败和未知保留时间戳，不伪造为零延迟样本。
         if sample.outcome != Outcome::Passed {
             sample.latency_ms = None;
         }
@@ -320,6 +433,13 @@ fn valid_plan(plan: &QualityPlan, limits: RoundLimits) -> bool {
                 && (spec.kind != CheckKind::Candy
                     || !spec.configured
                     || spec.sample_bank_version == CANDY_BANK_VERSION)
+                && (!is_artifact(spec.kind)
+                    || !spec.configured
+                    || spec.sample_bank_version
+                        == match spec.kind {
+                            CheckKind::HtmlDrawing => HTML_DRAWING_BANK_VERSION,
+                            _ => IMAGE_GENERATION_BANK_VERSION,
+                        })
         })
         && plan
             .cache_policy
@@ -329,7 +449,7 @@ fn valid_plan(plan: &QualityPlan, limits: RoundLimits) -> bool {
 
 fn capability_absent(kind: CheckKind, target: &AuthorizedTarget) -> bool {
     match kind {
-        CheckKind::HtmlDrawing => !target.html_capable,
+        CheckKind::HtmlDrawing => !target.html_capable || !target.text_capable,
         CheckKind::ImageGeneration => !target.image_capable,
         _ => !target.text_capable,
     }
@@ -349,6 +469,8 @@ fn prompt(kind: CheckKind, index: u32) -> (String, Option<u32>) {
             )
         }
         CheckKind::CacheStability => ("缓存采样固定提示 v1：请只输出 OK。".into(), None),
+        CheckKind::HtmlDrawing => (HTML_PROMPT.into(), None),
+        CheckKind::ImageGeneration => (SCENE_PROMPT.into(), None),
         _ => ("可用性检查 v1：请只输出 OK。".into(), None),
     }
 }
@@ -389,6 +511,12 @@ fn summarize(evidence: &mut CheckEvidence, spec: &CheckSpec, plan: &QualityPlan)
     {
         evidence.outcome = failed.outcome;
         evidence.reason = failed.reason;
+    } else if is_artifact(spec.kind) {
+        evidence.outcome = Outcome::InsufficientEvidence;
+        evidence.reason = samples
+            .iter()
+            .find(|sample| sample.artifact.is_none())
+            .map_or(Reason::ManualReviewRequired, |sample| sample.reason);
     } else if evidence.statistics.successful < spec.minimum_samples {
         evidence.reason = Reason::SamplesInsufficient;
     } else if spec.kind == CheckKind::CacheStability

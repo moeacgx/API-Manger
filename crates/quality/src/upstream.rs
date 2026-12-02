@@ -5,7 +5,11 @@ use serde_json::{Value, json};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::{EvidenceSource, ModelBinding, Reason, digest};
+use crate::{
+    ArtifactAdapters, CheckKind, EvidenceSource, ModelBinding, Reason,
+    artifacts::{StaticRaster, decode_raster},
+    digest,
+};
 
 /// 由已授权注册表与后续目的限定密钥端口实现；不能直接暴露为浏览器 DTO。
 /// 实现须先结束数据库事务，再返回这份短生命周期授权快照。
@@ -20,14 +24,26 @@ pub trait AuthorizedTargetPort: Sync {
 pub struct AuthorizedTarget {
     pub(crate) binding: ModelBinding,
     endpoint: Url,
+    image_endpoint: Url,
     key: Zeroizing<String>,
     pub(crate) text_capable: bool,
     pub(crate) html_capable: bool,
     pub(crate) image_capable: bool,
     pub(crate) source: EvidenceSource,
+    pub(crate) adapters: ArtifactAdapters,
 }
 
 impl AuthorizedTarget {
+    /// 只能由授权端口在精确映射快照上启用已登记的协议适配器。
+    pub fn with_artifact_adapters(mut self, adapters: ArtifactAdapters) -> Result<Self, Reason> {
+        if (adapters.html.is_some() && (!self.text_capable || !self.html_capable))
+            || (adapters.image.is_some() && !self.image_capable)
+        {
+            return Err(Reason::InvalidConfiguration);
+        }
+        self.adapters = adapters;
+        Ok(self)
+    }
     /// 仅供运营预登记的受信端口调用，参数不来自前端请求。
     pub fn registered_https(
         binding: ModelBinding,
@@ -82,11 +98,15 @@ impl AuthorizedTarget {
         {
             return Err(Reason::CredentialUnavailable);
         }
-        let path = format!("{}/chat/completions", endpoint.path().trim_end_matches('/'));
+        let base_path = endpoint.path().trim_end_matches('/');
+        let path = format!("{base_path}/chat/completions");
+        let mut image_endpoint = endpoint.clone();
+        image_endpoint.set_path(&format!("{base_path}/images/generations"));
         endpoint.set_path(&path);
         Ok(Self {
             binding,
             endpoint,
+            image_endpoint,
             key,
             text_capable: capabilities.text,
             html_capable: capabilities.html_drawing,
@@ -96,6 +116,7 @@ impl AuthorizedTarget {
             } else {
                 EvidenceSource::AuthorizedTrial
             },
+            adapters: ArtifactAdapters::default(),
         })
     }
 }
@@ -113,6 +134,8 @@ pub(crate) struct Reply {
     pub status: u16,
     pub cached_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
+    pub image: Option<StaticRaster>,
+    pub incomplete: bool,
 }
 
 pub(crate) struct RequestFailure {
@@ -133,28 +156,44 @@ pub(crate) fn client() -> Result<Client, Reason> {
 pub(crate) async fn request(
     client: &Client,
     target: &AuthorizedTarget,
+    kind: CheckKind,
     prompt: &str,
     timeout: Duration,
     max_bytes: usize,
     mut on_attempt: impl FnMut(),
 ) -> Result<Reply, RequestFailure> {
     // 禁止在此打印 reqwest 错误、URL、headers 或 body，错误只映射为封闭原因码。
+    let deadline = std::time::Instant::now() + timeout;
     let failure = |reason, status| RequestFailure { reason, status };
     let authorization_text = Zeroizing::new(format!("Bearer {}", *target.key));
     let mut authorization = header::HeaderValue::from_str(&authorization_text)
         .map_err(|_| failure(Reason::CredentialUnavailable, None))?;
     authorization.set_sensitive(true);
     let operation = async {
-        let body = serde_json::to_vec(&json!({
-            "model": target.binding.request_model,
-            "messages": [{"role":"user", "content":prompt}],
-            "temperature": 0,
-            "stream": false,
-            "max_tokens": 64
-        }))
-        .map_err(|_| failure(Reason::RequestError, None))?;
+        let payload = if kind == CheckKind::ImageGeneration {
+            json!({
+                "model": target.binding.request_model,
+                "prompt": prompt,
+                "n": 1,
+                "size": "1024x1024",
+                "output_format": "png"
+            })
+        } else {
+            json!({
+                "model": target.binding.request_model,
+                "messages": [{"role":"user", "content":prompt}],
+                "temperature": 0,
+                "stream": false,
+                "max_tokens": if kind == CheckKind::HtmlDrawing { 2048 } else { 64 }
+            })
+        };
+        let body = serde_json::to_vec(&payload).map_err(|_| failure(Reason::RequestError, None))?;
         let request = client
-            .post(target.endpoint.clone())
+            .post(if kind == CheckKind::ImageGeneration {
+                target.image_endpoint.clone()
+            } else {
+                target.endpoint.clone()
+            })
             .header(header::AUTHORIZATION, authorization)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body)
@@ -210,6 +249,30 @@ pub(crate) async fn request(
             };
             return Err(failure(reason, Some(status.as_u16())));
         }
+        if kind == CheckKind::ImageGeneration {
+            let images = data["data"]
+                .as_array()
+                .filter(|images| images.len() == 1)
+                .ok_or_else(|| failure(Reason::IncompleteResponse, Some(status.as_u16())))?;
+            // 绝不从 URL 取第二份资源；URL 与 b64 并存也拒绝。
+            if !images[0]["url"].is_null() {
+                return Err(failure(Reason::UnsupportedProtocol, Some(status.as_u16())));
+            }
+            let encoded = images[0]["b64_json"]
+                .as_str()
+                .ok_or_else(|| failure(Reason::IncompleteResponse, Some(status.as_u16())))?;
+            let image = decode_raster(encoded, deadline)
+                .map_err(|reason| failure(reason, Some(status.as_u16())))?;
+            return Ok(Reply {
+                text: Zeroizing::new(String::new()),
+                digest: digest(&bytes),
+                status: status.as_u16(),
+                cached_tokens: None,
+                prompt_tokens: None,
+                image: Some(image),
+                incomplete: false,
+            });
+        }
         let choices = data["choices"]
             .as_array()
             .filter(|choices| choices.len() == 1)
@@ -219,7 +282,9 @@ pub(crate) async fn request(
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| failure(Reason::IncompleteResponse, Some(status.as_u16())))?;
-        if choice["finish_reason"] != "stop" || !choice["message"]["refusal"].is_null() {
+        let incomplete =
+            choice["finish_reason"] != "stop" || !choice["message"]["refusal"].is_null();
+        if incomplete && kind != CheckKind::HtmlDrawing {
             return Err(failure(Reason::IncompleteResponse, Some(status.as_u16())));
         }
         let prompt_tokens = data["usage"]["prompt_tokens"].as_u64();
@@ -232,6 +297,8 @@ pub(crate) async fn request(
             status: status.as_u16(),
             cached_tokens,
             prompt_tokens,
+            image: None,
+            incomplete,
         })
     };
     tokio::time::timeout(timeout, operation)

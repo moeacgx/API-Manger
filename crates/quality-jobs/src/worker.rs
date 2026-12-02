@@ -1,0 +1,536 @@
+//! 短事务领取和发送栅栏；外部 HTTP 工作不占数据库事务。
+use crate::{Error, QualityJobs, domain::*, postgres::*};
+use api_manger_quality::{
+    AuthorizedTarget, AuthorizedTargetPort, EvidenceSource, ModelBinding, QualityExecutor, Reason,
+    RoundEvidence, RoundLimits,
+};
+use chrono::Utc;
+use sqlx::{PgConnection, Row};
+use std::{future::Future, sync::Arc, time::Duration};
+
+#[derive(Clone)]
+pub struct Claim {
+    pub id: String,
+    pub key: String,
+    pub version: i64,
+    pub round: u32,
+    pub fence: i64,
+    pub actor: i64,
+    pub periodic: bool,
+    pub spec: PlanSpec,
+    pub snapshot: TargetSnapshot,
+}
+
+/// 默认正式 Worker 不含生产验证器或密钥加载器，绝不将普通 URL 当成受信目标。
+pub struct Unconfigured;
+impl AuthorizedTargetPort for Unconfigured {
+    async fn authorize(&self, _: &ModelBinding) -> Result<AuthorizedTarget, Reason> {
+        Err(Reason::CheckNotConfigured)
+    }
+}
+
+impl QualityJobs {
+    /// 周期任务只使用已保存范围及其原始创建者，不借用浏览器会话。
+    pub async fn schedule(&self) -> Result<(), Error> {
+        let mut tx = transaction(&self.pool).await?;
+        let row=sqlx::query("SELECT p.key,p.current_version,p.owner_id,v.spec FROM quality_plans p JOIN quality_plan_versions v ON v.plan_key=p.key AND v.version=p.current_version WHERE p.next_due_at<=clock_timestamp() AND (v.spec->>'enabled')::boolean AND v.spec->>'periodic_seconds' IS NOT NULL ORDER BY p.next_due_at,p.key LIMIT 1 FOR UPDATE OF p SKIP LOCKED").fetch_optional(&mut *tx).await?;
+        if let Some(row) = row {
+            let spec: PlanSpec = decode(row.try_get("spec")?)?;
+            let key: String = row.try_get("key")?;
+            let version: i64 = row.try_get("current_version")?;
+            let actor: i64 = row.try_get("owner_id")?;
+            let seconds = spec.periodic_seconds.ok_or(Error::Unavailable)?;
+            let operation = format!(
+                "periodic:{version}:{}",
+                Utc::now().timestamp() / i64::from(seconds)
+            );
+            // 真正调用前仍会再次检查用户、实例授权和登记中的周期许可。
+            enqueue_on(&mut tx, &key, version, &spec, &operation, actor, true).await?;
+            sqlx::query("UPDATE quality_plans SET next_due_at=clock_timestamp()+make_interval(secs=>$2::bigint::double precision) WHERE key=$1").bind(&key).bind(i64::from(seconds)).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn claim(&self) -> Result<Option<Claim>, Error> {
+        // 总扫描也有时限；任何数据库失败均不升级为外部调用。
+        tokio::time::timeout(Duration::from_secs(2), self.claim_scan())
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
+    async fn claim_scan(&self) -> Result<Option<Claim>, Error> {
+        let mut visited = Vec::<String>::new();
+        let mut failure = None;
+        for _ in 0..16 {
+            let cursor = self
+                .claim_cursor
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .clone();
+            let mut tx = transaction(&self.pool).await?;
+            // 全局领取锁只用于短事务，跨进程限制最多八个运行轮次；不阻塞等待。
+            let global: bool = sqlx::query_scalar(
+                "SELECT pg_try_advisory_xact_lock(hashtext(current_schema()),17017)",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if !global {
+                return Ok(None);
+            }
+            // 满额计划和被其它计划同线路占用的任务不参与普通候选；过期领取仍能恢复。
+            let row=sqlx::query("SELECT p.key,p.current_version,v.spec FROM quality_plans p JOIN quality_plan_versions v ON v.plan_key=p.key AND v.version=p.current_version WHERE p.key<>ALL($2) AND (EXISTS(SELECT 1 FROM quality_jobs j WHERE j.plan_key=p.key AND j.status='running' AND j.lease_until<=clock_timestamp()) OR ((SELECT count(*) FROM quality_jobs active WHERE active.plan_key=p.key AND active.status='running') < (v.spec->>'maximum_concurrency')::bigint AND EXISTS(SELECT 1 FROM quality_jobs j WHERE j.plan_key=p.key AND j.status='queued' AND j.next_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM quality_jobs other WHERE other.line_id=j.line_id AND other.status='running')))) ORDER BY (p.key<=$1),p.key LIMIT 1 FOR UPDATE OF p SKIP LOCKED")
+                .bind(&cursor).bind(&visited).fetch_optional(&mut *tx).await?;
+            let Some(row) = row else {
+                tx.commit().await?;
+                break;
+            };
+            let key: String = row.try_get("key")?;
+            *self.claim_cursor.lock().map_err(|_| Error::Unavailable)? = key.clone();
+            visited.push(key.clone());
+            match claim_on(
+                &mut tx,
+                key,
+                row.try_get("current_version")?,
+                decode(row.try_get("spec")?)?,
+            )
+            .await
+            {
+                Ok(claim) => {
+                    tx.commit().await?;
+                    if claim.is_some() {
+                        return Ok(claim);
+                    }
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    tx.rollback().await?;
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
+    pub async fn execute(
+        &self,
+        claim: &Claim,
+        executor: &QualityExecutor,
+        port: &impl AuthorizedTargetPort,
+    ) -> Result<(), Error> {
+        let guard = Guard {
+            jobs: self,
+            claim,
+            port,
+        };
+        let plan = claim.spec.executor_plan(
+            &claim.key,
+            claim.version,
+            &claim.snapshot.binding.line_id,
+            claim.round,
+        )?;
+        let result = executor
+            .run_round(
+                &guard,
+                claim.snapshot.binding.clone(),
+                plan,
+                RoundLimits {
+                    maximum_requests: claim.spec.round_requests,
+                    maximum_duration: Duration::from_secs(u64::from(
+                        claim.spec.round_timeout_seconds,
+                    )),
+                    request_timeout: Duration::from_secs(u64::from(
+                        claim.spec.request_timeout_seconds,
+                    )),
+                    maximum_response_bytes: 16384,
+                },
+            )
+            .await;
+        self.finish(claim, result).await
+    }
+    async fn gate(&self, claim: &Claim, sample: Option<&str>) -> Result<bool, Error> {
+        let mut tx = transaction(&self.pool).await?;
+        // 顺序与 #29 会话写命令一致：用户 → 实例 → 授权 → 计划 → 任务。
+        let authority = worker_authority(&mut tx, claim.actor, claim.snapshot.instance_id).await?
+            && credential_authority(&mut tx, claim.actor, &claim.snapshot).await?;
+        let (version, spec) = lock_plan(&mut tx, &claim.key).await?;
+        let row=sqlx::query("SELECT *,lease_until>clock_timestamp() lease_valid FROM quality_jobs WHERE id=$1 FOR UPDATE").bind(&claim.id).fetch_one(&mut *tx).await?;
+        if row.try_get::<i64, _>("fence")? != claim.fence
+            || row.try_get::<&str, _>("status")? != "running"
+            || row.try_get::<Option<bool>, _>("lease_valid")? != Some(true)
+        {
+            return Ok(false);
+        }
+        let block = if unresolved_on(
+            &mut tx,
+            &claim.key,
+            &claim.snapshot.binding.line_id,
+            &claim.id,
+        )
+        .await?
+        {
+            Some("prior_unknown")
+        } else if !snapshot_in_scope(
+            &mut tx,
+            &claim.key,
+            claim.version,
+            &claim.snapshot.binding.line_id,
+            &claim.snapshot,
+        )
+        .await?
+        {
+            Some("scope_changed")
+        } else if !authority {
+            Some("scope_revoked")
+        } else if version != claim.version || !spec.enabled {
+            Some("plan_changed")
+        } else {
+            current_target(&mut tx, &claim.snapshot, claim.periodic).await?
+        };
+        if let Some(reason) = block {
+            stop(&mut tx, &claim.id, "blocked", reason).await?;
+            tx.commit().await?;
+            return Ok(false);
+        }
+        if let Some(sample) = sample {
+            let used: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM quality_requests WHERE job_id=$1 AND round=$2",
+            )
+            .bind(&claim.id)
+            .bind(claim.round as i32)
+            .fetch_one(&mut *tx)
+            .await?;
+            let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_requests WHERE job_id=$1 AND round=$2 AND sample_key=$3)").bind(&claim.id).bind(claim.round as i32).bind(sample).fetch_one(&mut *tx).await?;
+            if duplicate {
+                stop(&mut tx, &claim.id, "unknown", "duplicate_request").await?;
+                tx.commit().await?;
+                return Ok(false);
+            }
+            let plan_row = sqlx::query("SELECT * FROM quality_plans WHERE key=$1")
+                .bind(&claim.key)
+                .fetch_one(&mut *tx)
+                .await?;
+            let tokens = claim.snapshot.request_token_ceiling;
+            let cost = claim.snapshot.request_cost_micros_cny;
+            sqlx::query("INSERT INTO quality_line_budgets(plan_key,line_id) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(&claim.key).bind(&claim.snapshot.binding.line_id).execute(&mut *tx).await?;
+            let line_row = sqlx::query(
+                "SELECT * FROM quality_line_budgets WHERE plan_key=$1 AND line_id=$2 FOR UPDATE",
+            )
+            .bind(&claim.key)
+            .bind(&claim.snapshot.binding.line_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if used >= i64::from(spec.round_requests)
+                || !spec.plan_budget.fits(reserved(&plan_row)?, tokens, cost)
+                || !spec.line_budget.fits(reserved(&line_row)?, tokens, cost)
+            {
+                stop(&mut tx, &claim.id, "budget_exhausted", "budget_limit").await?;
+                tx.commit().await?;
+                return Ok(false);
+            }
+            sqlx::query("INSERT INTO quality_requests(job_id,round,sample_key,fence,reserved_tokens,reserved_cost) VALUES($1,$2,$3,$4,$5,$6)").bind(&claim.id).bind(claim.round as i32).bind(sample).bind(claim.fence).bind(tokens).bind(cost).execute(&mut *tx).await?;
+            sqlx::query("UPDATE quality_plans SET requests_reserved=requests_reserved+1,tokens_reserved=tokens_reserved+$2,cost_reserved=cost_reserved+$3 WHERE key=$1").bind(&claim.key).bind(tokens).bind(cost).execute(&mut *tx).await?;
+            sqlx::query("UPDATE quality_jobs SET requests_reserved=requests_reserved+1,tokens_reserved=tokens_reserved+$2,cost_reserved=cost_reserved+$3 WHERE id=$1").bind(&claim.id).bind(tokens).bind(cost).execute(&mut *tx).await?;
+            sqlx::query("UPDATE quality_line_budgets SET requests_reserved=requests_reserved+1,tokens_reserved=tokens_reserved+$3,cost_reserved=cost_reserved+$4 WHERE plan_key=$1 AND line_id=$2").bind(&claim.key).bind(&claim.snapshot.binding.line_id).bind(tokens).bind(cost).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+    pub async fn finish(
+        &self,
+        claim: &Claim,
+        result: Result<RoundEvidence, Reason>,
+    ) -> Result<(), Error> {
+        let mut tx = transaction(&self.pool).await?;
+        lock_plan(&mut tx, &claim.key).await?;
+        let row=sqlx::query("SELECT fence,status,lease_until>clock_timestamp() lease_valid FROM quality_jobs WHERE id=$1 FOR UPDATE").bind(&claim.id).fetch_one(&mut *tx).await?;
+        if row.try_get::<i64, _>("fence")? != claim.fence
+            || row.try_get::<&str, _>("status")? != "running"
+            || row.try_get::<Option<bool>, _>("lease_valid")? != Some(true)
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
+        match result {
+            Ok(evidence) => {
+                let source = match evidence.source {
+                    EvidenceSource::AuthorizedTrial => Source::AuthorizedTrial,
+                    EvidenceSource::ProtocolFixture => Source::ProtocolFixture,
+                    _ => return Err(Error::Invalid),
+                };
+                if source != claim.snapshot.source
+                    || evidence.binding != claim.snapshot.binding
+                    || evidence.round != claim.round
+                    || evidence.plan_key != claim.key
+                    || evidence.plan_version != claim.version.to_string()
+                    || evidence.qualifies_for_intake
+                {
+                    return Err(Error::Invalid);
+                }
+                let unknown = evidence.checks.iter().flat_map(|c| &c.samples).any(|s| {
+                    s.request_attempted
+                        && matches!(
+                            s.reason,
+                            Reason::Timeout
+                                | Reason::RequestError
+                                | Reason::UpstreamError
+                                | Reason::IncompleteResponse
+                                | Reason::ResponseTooLarge
+                        )
+                });
+                let passed = evidence.outcome == api_manger_quality::Outcome::Passed;
+                let outcome = encode(&evidence.outcome)?;
+                sqlx::query("INSERT INTO quality_rounds(job_id,round,fence,source,outcome,evidence,snapshot) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
+                    .bind(&claim.id).bind(claim.round as i32).bind(claim.fence).bind(source.as_str()).bind(outcome.as_str().ok_or(Error::Invalid)?).bind(encode(&evidence)?).bind(encode(&claim.snapshot)?).execute(&mut *tx).await?;
+                let (status, reason) = if unknown {
+                    ("unknown", "request_outcome_unknown")
+                } else if !passed {
+                    ("completed", "checks_not_passed")
+                } else if claim.round >= claim.spec.rounds {
+                    ("completed", "rounds_completed")
+                } else {
+                    ("queued", "next_round")
+                };
+                sqlx::query("UPDATE quality_jobs SET status=$2,reason=$3,round=round+1,lease_until=NULL,next_at=clock_timestamp()+make_interval(secs=>$4::bigint::double precision) WHERE id=$1")
+                    .bind(&claim.id).bind(status).bind(reason).bind(i64::from(claim.spec.interval_seconds)).execute(&mut *tx).await?;
+            }
+            Err(reason) => {
+                let sent: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM quality_requests WHERE job_id=$1 AND round=$2)",
+                )
+                .bind(&claim.id)
+                .bind(claim.round as i32)
+                .fetch_one(&mut *tx)
+                .await?;
+                stop(
+                    &mut tx,
+                    &claim.id,
+                    if sent { "unknown" } else { "blocked" },
+                    if sent {
+                        "request_outcome_unknown"
+                    } else if reason == Reason::CheckNotConfigured {
+                        "not_configured"
+                    } else {
+                        "authorization_denied"
+                    },
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+// 每次仅检查最多十六个任务；返回前释放事务，不持锁等待 HTTP。
+async fn claim_on(
+    conn: &mut PgConnection,
+    key: String,
+    version: i64,
+    spec: PlanSpec,
+) -> Result<Option<Claim>, Error> {
+    sqlx::query("UPDATE quality_jobs j SET status=CASE WHEN EXISTS(SELECT 1 FROM quality_requests r WHERE r.job_id=j.id AND r.round=j.round) THEN 'unknown' ELSE 'queued' END,reason=CASE WHEN EXISTS(SELECT 1 FROM quality_requests r WHERE r.job_id=j.id AND r.round=j.round) THEN 'restart_unknown' ELSE 'lease_recovered' END,fence=fence+1,lease_until=NULL WHERE plan_key=$1 AND status='running' AND lease_until<=clock_timestamp()")
+        .bind(&key).execute(&mut *conn).await?;
+    sqlx::query("UPDATE quality_jobs SET status='superseded',reason='plan_changed',fence=fence+1 WHERE plan_key=$1 AND status='queued' AND (plan_version<>$2 OR NOT $3)")
+        .bind(&key).bind(version).bind(spec.enabled).execute(&mut *conn).await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM quality_jobs WHERE plan_key=$1 AND status='running'",
+    )
+    .bind(&key)
+    .fetch_one(&mut *conn)
+    .await?;
+    let global: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM quality_jobs WHERE status='running'")
+            .fetch_one(&mut *conn)
+            .await?;
+    if active >= i64::from(spec.maximum_concurrency) || global >= 8 {
+        return Ok(None);
+    }
+    let rows=sqlx::query("SELECT j.*,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.plan_key=$1 AND j.status='queued' AND j.next_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM quality_jobs other WHERE other.line_id=j.line_id AND other.status='running') ORDER BY j.next_at,j.id LIMIT 16 FOR UPDATE OF j SKIP LOCKED")
+        .bind(&key).fetch_all(&mut *conn).await?;
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let line: String = row.try_get("line_id")?;
+        if unresolved_on(conn, &key, &line, &id).await? {
+            stop(conn, &id, "blocked", "prior_unknown").await?;
+            continue;
+        }
+        let snapshot: TargetSnapshot = decode(row.try_get("snapshot")?)?;
+        if !snapshot_in_scope(conn, &key, version, &line, &snapshot).await? {
+            stop(conn, &id, "blocked", "scope_changed").await?;
+            continue;
+        }
+        let got: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,17017))")
+                .bind(&line)
+                .fetch_one(&mut *conn)
+                .await?;
+        if !got {
+            continue;
+        }
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM quality_jobs WHERE line_id=$1 AND status='running')",
+        )
+        .bind(&line)
+        .fetch_one(&mut *conn)
+        .await?;
+        if active {
+            continue;
+        }
+        let fence:i64=sqlx::query_scalar("UPDATE quality_jobs SET status='running',reason='claimed',fence=fence+1,lease_until=clock_timestamp()+interval '65 seconds' WHERE id=$1 RETURNING fence").bind(&id).fetch_one(&mut *conn).await?;
+        return Ok(Some(Claim {
+            id,
+            key,
+            version,
+            round: row.try_get::<i32, _>("round")? as u32,
+            fence,
+            actor: row.try_get("actor_id")?,
+            periodic: row.try_get("periodic")?,
+            spec,
+            snapshot,
+        }));
+    }
+    Ok(None)
+}
+
+struct Guard<'a, P> {
+    jobs: &'a QualityJobs,
+    claim: &'a Claim,
+    port: &'a P,
+}
+impl<P: AuthorizedTargetPort> AuthorizedTargetPort for Guard<'_, P> {
+    async fn authorize(&self, binding: &ModelBinding) -> Result<AuthorizedTarget, Reason> {
+        if binding != &self.claim.snapshot.binding
+            || !self
+                .jobs
+                .gate(self.claim, None)
+                .await
+                .map_err(|_| Reason::AuthorizationDenied)?
+        {
+            return Err(Reason::AuthorizationDenied);
+        }
+        let target = self.port.authorize(binding).await?;
+        let expected = match self.claim.snapshot.source {
+            Source::AuthorizedTrial => EvidenceSource::AuthorizedTrial,
+            Source::ProtocolFixture => EvidenceSource::ProtocolFixture,
+            Source::Simulation => return Err(Reason::AuthorizationDenied),
+        };
+        if target.source() != expected {
+            return Err(Reason::AuthorizationDenied);
+        }
+        Ok(target)
+    }
+    async fn before_request(&self, binding: &ModelBinding, sample: &str) -> Result<(), Reason> {
+        if binding != &self.claim.snapshot.binding
+            || !self
+                .jobs
+                .gate(self.claim, Some(sample))
+                .await
+                .map_err(|_| Reason::AuthorizationDenied)?
+        {
+            return Err(Reason::AuthorizationDenied);
+        }
+        Ok(())
+    }
+}
+pub(crate) async fn worker_authority(
+    conn: &mut PgConnection,
+    actor: i64,
+    instance: Option<i64>,
+) -> Result<bool, Error> {
+    let role: Option<String> =
+        sqlx::query_scalar("SELECT role FROM access_users WHERE id=$1 AND enabled FOR SHARE")
+            .bind(actor)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if role.as_deref() != Some("administrator") {
+        return Ok(false);
+    }
+    if let Some(instance) = instance {
+        let enabled: Option<bool> =
+            sqlx::query_scalar("SELECT enabled FROM access_instances WHERE id=$1 FOR SHARE")
+                .bind(instance)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if enabled != Some(true) {
+            return Ok(false);
+        }
+        let grant:Option<i64>=sqlx::query_scalar("SELECT actor_id FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='configure' FOR SHARE").bind(actor).bind(instance).fetch_optional(conn).await?;
+        if grant.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// 密钥正文仍只在凭据端口内部读取；发送栅栏及候选复验只锁权威元数据。
+pub(crate) async fn credential_authority(
+    conn: &mut PgConnection,
+    actor: i64,
+    snapshot: &TargetSnapshot,
+) -> Result<bool, Error> {
+    if snapshot.source == Source::ProtocolFixture {
+        return Ok(true);
+    }
+    let (Some(instance), Some(target), Some(id), Some(version)) = (
+        snapshot.instance_id,
+        snapshot.upstream_target_id,
+        snapshot.credential_id,
+        snapshot.credential_version,
+    ) else {
+        return Ok(false);
+    };
+    let enabled: Option<bool> = sqlx::query_scalar(
+        "SELECT enabled FROM access_credential_targets WHERE id=$1 AND instance_id=$2 FOR SHARE",
+    )
+    .bind(target)
+    .bind(instance)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if enabled != Some(true) {
+        return Ok(false);
+    }
+    let grant:Option<i64>=sqlx::query_scalar("SELECT actor_id FROM access_credential_grants WHERE actor_id=$1 AND instance_id=$2 AND target_id=$3 AND purpose='model_test' FOR SHARE").bind(actor).bind(instance).bind(target).fetch_optional(&mut *conn).await?;
+    if grant.is_none() {
+        return Ok(false);
+    }
+    let current:Option<i64>=sqlx::query_scalar("SELECT version FROM access_credentials WHERE id=$1 AND instance_id=$2 AND target_id=$3 AND purpose='model_test' FOR SHARE").bind(id).bind(instance).bind(target).fetch_optional(conn).await?;
+    Ok(current == Some(version))
+}
+async fn stop(conn: &mut PgConnection, id: &str, status: &str, reason: &str) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE quality_jobs SET status=$2,reason=$3,fence=fence+1,lease_until=NULL WHERE id=$1",
+    )
+    .bind(id)
+    .bind(status)
+    .bind(reason)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn run(jobs: QualityJobs, shutdown: impl Future<Output = ()>) {
+    let Ok(executor) = QualityExecutor::new(8) else {
+        return;
+    };
+    let executor = Arc::new(executor);
+    let mut tasks = tokio::task::JoinSet::new();
+    tokio::pin!(shutdown);
+    let mut interval = tokio::time::interval(Duration::from_millis(250));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _=&mut shutdown=>break,
+            _=tasks.join_next(),if !tasks.is_empty()=>{},
+            _=interval.tick()=>{
+                // 周期调度失败不吞掉本轮手动任务领取。
+                let _=jobs.schedule().await;
+                if tasks.len()<8 && let Ok(Some(claim))=jobs.claim().await {
+                    let jobs=jobs.clone();let executor=executor.clone();
+                    tasks.spawn(async move {let _=jobs.execute(&claim,&executor,&Unconfigured).await;});
+                }
+            }
+        }
+    }
+    // 中止未完成 HTTP；已提交意图仍保留，重启只恢复无发送意图的领取。
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}

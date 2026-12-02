@@ -1,0 +1,19 @@
+[package]
+name = "api-manger-quality"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "io-util"] }
+url.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
+zeroize = "1"
+lmfpd = { git = "https://github.com/Ikaleio/lm-detector", rev = "59ce13d1d206f29d980a9c2f8e494d7dee36402a" }
+
+[lints]
+workspace = true

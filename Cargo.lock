@@ -31,6 +31,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "api-manger-finance"
+version = "0.1.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+]
+
+[[package]]
 name = "api-manger-intake"
 version = "0.1.0"
 dependencies = [

@@ -38,6 +38,22 @@ pg_restore --dbname=service=approved_empty_restore --exit-on-error --single-tran
 
 ## 私有 CI 证据
 
+### 两种检查与唯一完整演练入口
+
+普通 PR 仅运行 Ubuntu 24.04 的 `离线安装防护` 作业：归档/配置/schema 决策单测、受控假 psql 子进程、容器桥参数回归及诊断注入负例；该作业无 PostgreSQL、容器、浏览器或应用服务。安装脚本专用分支 `feat/issue-21-install-package` 的既有 Backend CI 自动数据库作业也跳过，之前基础提交的成功结果保留，不冒称它们属于新 head；其他开发分支的后端门禁不变。
+
+完整安装/备份恢复作业仅有 `workflow_dispatch` 一种入口。负责人另行批准最终候选后，将该分支固定到完整 SHA，并只执行一次下述模板（本轮没有执行）：
+
+```sh
+gh workflow run install-package-ci.yml --repo moeacgx/API-Manger \
+  --ref feat/issue-21-install-package \
+  -f candidate_sha=<批准的40位候选SHA> -f confirm_rehearsal=true
+```
+
+先完成无服务 guards：必须为私有仓库、确认值为 true、输入为 40 位小写十六进制 SHA，且与 GitHub 本次 ref 的实际 SHA 完全相同；不相同则失败，尚不创建数据库容器。若分支前移，不能借输入旧 SHA 掩盖差异。后续检出并构建这个确切 SHA（不用合成 merge SHA）；旧应用包仍固定 `d5d988acdbe61204d88a4709f2a8a85f7a5de63c`，两包共用此候选的配方 SHA，应用身份分别记录。工作流不自动重试；负责人需核对是否已有该 SHA 的演练记录后才触发一次。
+
+历史失败 run `46964579322`（head `46f866c30bf0755d94956867029ecff5a0bc7bd6`）保留不变：旧包首个 migrate 失败，未到初始化、真实登录、备份或恢复。后续离线回归从这个确切提交复现 URI 被传入 PGDATABASE 以及错误码被丢弃的行为；修复和离线绿灯不改变这次失败，也不构成 #21 已验收。本轮不手动触发新演练、不重跑旧 run、不替换旧证据。
+
 `packaging/ci_rehearsal.py` 不随包交付。工作流从精确基线与精确候选各构建一次归档，校验、分别解压，从包内入口执行：
 
 - 空库迁移、重复迁移、真实 PTY 首管理员初始化和再次初始化拒绝；密码不回显、进程参数无秘密。

@@ -15,6 +15,9 @@ concurrency:
 
 jobs:
   backend:
+    # 安装脚本专用分支本轮仅做离线防护；不随 push/PR 启动数据库。
+    # 后端源码基础检查保留既有结果，最终安装候选另由显式私有工作流验证。
+    if: github.event_name == 'workflow_dispatch' || (github.head_ref != 'feat/issue-21-install-package' && github.ref != 'refs/heads/feat/issue-21-install-package')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:

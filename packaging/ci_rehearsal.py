@@ -17,6 +17,8 @@ import time
 import urllib.error
 import urllib.request
 
+from install import ERROR_CODES
+
 BASE = "d5d988acdbe61204d88a4709f2a8a85f7a5de63c"
 WORK = Path(__file__).resolve().parent.parent / ".tmp/install-package"
 PRIVATE = WORK / "private"
@@ -34,6 +36,33 @@ def run(args, *, env=None, data=None, timeout=45, success=True):
     result = subprocess.run(args, env=env, input=data, capture_output=True, timeout=timeout)
     demand((result.returncode == 0) == success, "子命令结果与预期不符；输出已抑制：" + Path(args[0]).name)
     return result.stdout
+
+
+def run_install(args, *, data=None, timeout=45, expected_error=None):
+    command = args[2] if len(args) > 2 else "unknown"
+    if command not in {"verify", "version", "check", "migrate", "init-admin", "api", "worker"}:
+        raise RuntimeError("INSTALL_SUBCOMMAND_FAILED:unknown:INSTALL_UNKNOWN_ERROR")
+    if expected_error is not None and expected_error not in ERROR_CODES:
+        raise RuntimeError(f"INSTALL_SUBCOMMAND_FAILED:{command}:INSTALL_UNKNOWN_ERROR")
+    try:
+        result = subprocess.run(args, input=data, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"INSTALL_SUBCOMMAND_FAILED:{command}:INSTALL_TIMEOUT") from None
+    except OSError:
+        raise RuntimeError(f"INSTALL_SUBCOMMAND_FAILED:{command}:INSTALL_UNKNOWN_ERROR") from None
+    if result.returncode == 0:
+        if expected_error is None:
+            return result.stdout
+        code = "INSTALL_UNEXPECTED_SUCCESS"
+    elif result.returncode < 0:
+        code = "INSTALL_EXIT_SIGNAL"
+    else:
+        # 整条 stderr 必须仅为白名单码及一个 LF；不 strip，不匹配子串或多行。
+        codes = {(value + "\n").encode("ascii"): value for value in ERROR_CODES}
+        code = codes.get(result.stderr, "INSTALL_UNKNOWN_ERROR") if not result.stdout else "INSTALL_UNKNOWN_ERROR"
+        if code == expected_error:
+            return b""
+    raise RuntimeError(f"INSTALL_SUBCOMMAND_FAILED:{command}:{code}")
 
 
 def db(command, database="postgres", data=None):
@@ -74,7 +103,7 @@ def extract(sha, location):
         tar.extractall(location, filter="data")
     roots = list(location.iterdir())
     demand(len(roots) == 1, "归档根目录不唯一")
-    run([sys.executable, str(roots[0] / "install.py"), "verify"])
+    run_install([sys.executable, str(roots[0] / "install.py"), "verify"])
     return str(roots[0])
 
 
@@ -253,9 +282,10 @@ def setup():
     tools = PRIVATE / "tools"
     tools.mkdir()
     wrapper = tools / "psql"
-    wrapper.write_text("#!/usr/bin/env python3\nimport os,sys\nos.execvp('docker', ['docker','exec','-i'," +
-                       "'-e','PGDATABASE','-e','PGOPTIONS','-e','PGCONNECT_TIMEOUT'," +
-                       repr(os.environ["PG_CONTAINER"]) + ",'psql',*sys.argv[1:]])\n")
+    container = os.environ["PG_CONTAINER"]
+    import re
+    demand(re.fullmatch(r"[0-9a-f]{64}", container), "BRIDGE_REJECTED")
+    wrapper.write_text(Path(__file__).with_name("ci_bridge.py").read_text().replace("__CI_CONTAINER__", container))
     wrapper.chmod(0o755)
     with open(os.environ["GITHUB_PATH"], "a") as file:
         file.write(str(tools) + "\n")
@@ -271,8 +301,8 @@ def setup():
 
 def baseline(state):
     root, cfg = state["old_root"], state["package_old"]
-    run(installed(root, "migrate", cfg))
-    run(installed(root, "migrate", cfg))
+    run_install(installed(root, "migrate", cfg))
+    run_install(installed(root, "migrate", cfg))
     initialize(root, cfg, state["admin_secret"], True)
     initialize(root, cfg, state["admin_secret"], False)
     with Server(root, cfg, 18081) as server:
@@ -311,8 +341,8 @@ def upgrade(state):
     db("pg_restore", "package_upgrade", (PRIVATE / "old.dump").read_bytes())
     demand(snapshot("package_upgrade") == state["backup_snapshot"], "升级前恢复摘要不一致")
     root, cfg = state["new_root"], state["package_upgrade"]
-    run(installed(root, "migrate", cfg))
-    run(installed(root, "migrate", cfg))
+    run_install(installed(root, "migrate", cfg))
+    run_install(installed(root, "migrate", cfg))
     demand(snapshot("package_upgrade") == state["backup_snapshot"], "升级改变业务/权限/审计事实")
     with Server(root, cfg, 18082) as server:
         verify_business(server, state)
@@ -331,7 +361,7 @@ def recovery(state):
     db("pg_restore", "package_restore", (PRIVATE / "old.dump").read_bytes())
     demand(snapshot("package_restore") == state["backup_snapshot"], "旧包回退恢复摘要不一致")
     root, cfg = state["restore_root"], state["package_restore"]
-    run(installed(root, "check", cfg))
+    run_install(installed(root, "check", cfg))
     with Server(root, cfg, 18083) as server:
         verify_business(server, state)
     demand(snapshot("package_old") == state["backup_snapshot"], "旧库被新版本流程修改")
@@ -342,33 +372,33 @@ def recovery(state):
 
 def negative(state):
     root, cfg = state["new_root"], state["package_empty"]
-    run(installed(root, "check", cfg), success=False)
-    run(installed(root, "api", cfg), success=False)
+    run_install(installed(root, "check", cfg), expected_error="SCHEMA_PENDING")
+    run_install(installed(root, "api", cfg), expected_error="SCHEMA_PENDING")
     demand(sql("SELECT count(*) FROM pg_tables WHERE schemaname='public'", "package_empty") == "0", "服务角色自动迁移")
-    run(installed(root, "migrate", cfg))
-    run(installed(root, "migrate", cfg))
-    run(installed(root, "init-admin", cfg), data=b"must-not-be-used\n", success=False)
+    run_install(installed(root, "migrate", cfg))
+    run_install(installed(root, "migrate", cfg))
+    run_install(installed(root, "init-admin", cfg), data=b"must-not-be-used\n", expected_error="INIT_LOCAL_TERMINAL")
     bad = PRIVATE / "bad.json"
     value = json.loads(Path(cfg).read_text())
     value["AUTH_ORIGIN"] = "http://public.invalid"
     value["isolated_loopback"] = False
     bad.write_text(json.dumps(value))
     bad.chmod(0o600)
-    run(installed(root, "api", str(bad)), success=False)
+    run_install(installed(root, "api", str(bad)), expected_error="CONFIG_HTTPS")
     sql("UPDATE _sqlx_migrations SET checksum=decode('00','hex') WHERE version=(SELECT max(version) FROM _sqlx_migrations)", "package_empty")
-    run(installed(root, "check", cfg), success=False)
+    run_install(installed(root, "check", cfg), expected_error="SCHEMA_DIVERGED")
     web = Path(root) / "web/index.html"
     original = web.read_bytes()
     try:
         web.write_bytes(original + b"corrupt")
-        run(installed(root, "verify", cfg), success=False)
-        run(installed(root, "api", cfg), success=False)
+        run_install(installed(root, "verify", cfg), expected_error="PKG_HASH")
+        run_install(installed(root, "api", cfg), expected_error="PKG_HASH")
     finally:
         web.write_bytes(original)
     unexpected = Path(root) / "m2-seed"
     try:
         unexpected.write_text("not shipped")
-        run(installed(root, "verify", cfg), success=False)
+        run_install(installed(root, "verify", cfg), expected_error="PKG_ALLOWLIST")
     finally:
         unexpected.unlink()
     emit("negative", {"pending_schema_rejected": True, "no_automatic_migration": True,

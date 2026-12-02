@@ -19,7 +19,7 @@ PR 工作流明确 checkout `pull_request.head.sha`，不用 GitHub 合成 merge
 1. 专用运行账号拥有独立持久目录（例如 `/var/lib/api-manger`，权限 `0700`）。数据库数据目录由 PostgreSQL 专用账号管理，不能放在应用包目录；每个版本的包放在独立目录，保留旧包。包文件宜由部署账号管理、运行账号只读。
 2. PostgreSQL 18 仅监听本机回环，禁止公网数据库端口。通过受控 DBA 流程创建空专用数据库及独立登录角色；角色不能为 superuser、CREATEDB 或 CREATEROLE。数据库和表归专用角色所有；如分离迁移/服务角色，需由 DBA 赋予服务角色必要读写权限，且两个配置均须通过检查。不要借用已有业务数据库。准备 SCRAM 认证和受控密码，禁止 `trust`；CI 的 trust 只用于独占容器初始化，端口仅映射 runner 回环。
 3. 从可信私有 CI 下载包与对应散列，在全新空目录解压前，执行 `sha256sum -c <归档名>.sha256`。检查 `tar -tzf <归档名>` 仅有单一根目录与允许文件，不含链接；以非 root 用户解压 `tar --no-same-owner -xzf <归档名> -C <新空目录>`。不要覆盖旧安装目录。
-4. 在包外手工复制 `config.example.json` 为绝对路径配置文件，设置所属用户和 `0600`。通过受控编辑器填入 `DATABASE_URL`，不用命令行、shell 历史或日志传输秘密。数据库 URL 必须为回环地址、明确用户名/密码/专用库、不带查询参数；`dedicated_database` 必须匹配。运行目录必须存在且为该用户的 `0700` 独立目录，配置与运行目录均不在包内。示例配置故意不能直接运行。
+4. 在包外手工复制 `config.example.json` 为绝对路径配置文件，设置所属用户和 `0600`。通过受控编辑器填入 `DATABASE_URL`，不用命令行、shell 历史或日志传输秘密。安装器采用下述无歧义 URI 子集，`dedicated_database` 必须匹配。运行目录必须存在且为该用户的 `0700` 独立目录，配置与运行目录均不在包内。示例配置故意不能直接运行。
 5. `HTTP_ADDR` 是回环监听，例如 `127.0.0.1:8080`。正式 `AUTH_ORIGIN` 必须是浏览器实际访问的精确 HTTPS origin，包括非默认端口，不带尾斜杠/路径；`isolated_loopback` 必须为 `false`。只有 CI 合成夹具才允许显式回环 HTTP，且 origin 端口与监听端口一致。不能为远程初始化或 CI 放宽正式程序终端限制。
 6. 以运行账号从包目录执行下列命令。`verify` / `version` 不访问数据库；其他入口先验证所有交付文件、配置和 PostgreSQL 身份。`migrate` 是唯一显式 schema 变更入口，检查已有 SQLx 版本和校验、拒绝未知表/其他用户 schema/更高版本及校验分歧，然后执行二进制内嵌迁移与复核。服务入口要求所有迁移已经完成。
 
@@ -43,6 +43,21 @@ python3 -B install.py worker --config /etc/api-manger/installation.json
 ```
 
 两者为前台进程；用 SIGTERM 正常关闭并等待退出。入口不会后台化或安装 systemd。服务管理器需单独审批，以同一专用运行账号、包的绝对路径启动；不要直接启动包内二进制跳过检查。`ADMIN_WEB_ROOT` 由入口固定到当前包的 `web`，同一 API 进程发布 `/`、`/assets/` 和 `/api/v1/`，不另开 Vite/开发代理。
+
+## PostgreSQL 连接子集与固定诊断
+
+安装器明确只支持 `postgres://` 或 `postgresql://` 的以下子集，原有 Rust 二进制接收同一未经改写的 URI。这是 Rust 支持范围的收紧，不是扩大初始化边界：
+
+- TCP 主机仅接受字面 `127.0.0.1` 或 `[::1]`；不接受 `localhost`、其他名称、缩写/整数 IPv4、映射 IPv6、zone ID、多主机或 Unix socket，避免 DNS、解析器和容器边界产生不同目标。
+- 端口省略时固定为 `5432`；显式端口只能是 `1–65535` 的十进制、无前导零，不接受空端口。
+- 用户名为 `[A-Za-z_][A-Za-z0-9_.-]{0,62}`；密码为 1–1024 个 ASCII 字母、数字或 `._~-`，例如受控生成的随机十六进制值。专用库名为 `[a-z][a-z0-9_]{0,62}` 且与配置一致，不接受 `postgres/template0/template1`。
+- 拒绝任何百分号编码（包括合法编码）、Unicode、空字段、空格/控制字符、query/fragment（即使为空）和额外路径。无转义子集中解码字段等于原始字段，libpq 与 SQLx 不会在百分号解码时产生差异。已有不符合这个安装合同的连接需先按受控流程准备兼容账号，不能静默截断、换库或自动修改口令。
+
+预检将字段分别传为仅该 `psql` 子进程消费的 `PGHOST/PGHOSTADDR/PGPORT/PGUSER/PGPASSWORD/PGDATABASE`；`PGDATABASE` 只含库名。完整 URI 和认证值都不进入 argv；版本检查子进程不接收认证资料。不会修改父进程环境或保存临时凭据文件；应用角色仍按原合同在自身受限子进程环境接收 `DATABASE_URL`，不写全局/服务管理器环境。预检固定连接超时 3 秒、SQL 超时 5 秒、锁超时 2 秒，禁用用户启动文件（`-X`）及密码交互（`-w`），屏蔽继承的 libpq 覆盖配置与 passfile。口令不因认证失败而打印或提示输入。
+
+安装器失败只写一个白名单固定码；CI 安装子命令包装层只接受整条 stderr 恰好为该码及单个换行、且 stdout 为空的非零退出。阶段/命令均从固定集合取得；任意前后缀、额外行、未知文本或输出混入统一变成 `INSTALL_UNKNOWN_ERROR`，超时为 `INSTALL_TIMEOUT`，信号退出为 `INSTALL_EXIT_SIGNAL`。负例必须失败且码与预期相同，不能“任何非零都算通过”。诊断不转发原始驱动输出、用户/路径或连接参数。
+
+CI 的 psql 桥仅转交这些已认可环境字段及超时设置；固定夹具为容器内 `127.0.0.1:5432`、`package_owner` 和四个专用演练库。runner 发布端口与容器内目标对应同一 PostgreSQL 服务；桥拒绝不同主机/端口/角色/库名，不以容器默认管理员或 socket 代替应用角色。容器管理员仅供演练脚本建立/删除专用库与备份，安装器身份及最小权限检查仍原样执行。离线桥接测试证明实际传递字段和 argv 边界；它不声称已完成真实认证或整包恢复验收。
 
 由可信反代终止 TLS，完整代理该同一 origin 的所有路径至回环 API；限制主机防火墙，阻止直连应用端口。反代覆盖而非信任客户端转发头，保留正确 Host；不改写 Origin，不移除 Secure/HttpOnly/SameSite=Strict Cookie，不缓存认证响应。正式 Cookie 为 `__Host-api_manger_session`，必须走 HTTPS；TLS 私钥与证书使用主机专用权限和轮换流程，不能复制进包或 CI。
 

@@ -8,6 +8,16 @@ on:
       - 'docs/upgrade-recovery.md'
       - '.github/workflows/install-package-ci.yml'
   workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: '已批准最终候选的完整40位SHA；必须与本次运行ref相同'
+        required: true
+        type: string
+      confirm_rehearsal:
+        description: '明确授权这一个候选的一次真实安装和恢复演练'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,9 +27,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  package:
-    # 仅同仓私有分支；不把归档传给 fork 或公开发布入口。
+  guards:
+    name: 离线安装防护
     if: github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      REQUESTED_SHA: ${{ inputs.candidate_sha }}
+      EVENT_NAME: ${{ github.event_name }}
+      CONFIRMED: ${{ inputs.confirm_rehearsal }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 精确候选和显式授权检查（无服务）
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+            test "$REQUESTED_SHA" = "$CANDIDATE_SHA"
+            test "$CONFIRMED" = true
+          fi
+      - name: 连接桥和诊断离线回归（不启动 PostgreSQL 或容器）
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B -m unittest discover -s packaging -p 'test_*.py' -v
+  package:
+    # PR 只执行上方无服务检查；显式触发且 SHA/授权已验证后才创建容器。
+    needs: guards
+    if: github.event.repository.private && github.event_name == 'workflow_dispatch' && inputs.confirm_rehearsal && inputs.candidate_sha == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     services:
@@ -44,6 +81,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: 检出确切旧包基线
         uses: actions/checkout@v4

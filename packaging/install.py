@@ -11,7 +11,18 @@ import re
 import stat
 import subprocess
 import sys
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+
+
+# 诊断协议只允许完整固定码；原始驱动错误不得进入此集合。
+ERROR_CODES = frozenset("""PKG_ROOT PKG_LINK PKG_DIR PKG_SPECIAL PKG_ALLOWLIST PKG_FORMAT
+PKG_SHA PKG_RECIPE PKG_FILES PKG_REQUIRED PKG_HASH PKG_SUMS PKG_DUPLICATE
+CONFIG_PATH CONFIG_PERMISSIONS CONFIG_OUTSIDE_PACKAGE CONFIG_KEYS CONFIG_TYPES
+CONFIG_DATABASE CONFIG_DEDICATED_DATABASE CONFIG_BIND CONFIG_ORIGIN CONFIG_LOOPBACK
+CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED PLATFORM PLATFORM_RELEASE
+RUN_AS_DEDICATED_USER INIT_LOCAL_TERMINAL DATABASE_CLIENT_VERSION DATABASE_CHECK
+DATABASE_IDENTITY DATABASE_FOREIGN_TABLES SCHEMA_UNTRACKED SCHEMA_NEWER SCHEMA_DIVERGED
+SCHEMA_PENDING MIGRATION_FAILED PACKAGE_INPUT_OR_RUNTIME_ERROR""".split())
 
 
 class Refused(Exception):
@@ -26,6 +37,38 @@ def require(condition, code):
 def digest(path, algorithm="sha256"):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, algorithm).hexdigest()
+
+
+def connection_fields(config):
+    # 安装合同限定无编码的 ASCII 子集；拒绝 URL 解析器可能静默规范化的输入。
+    raw = config["DATABASE_URL"]
+    require(isinstance(raw, str), "CONFIG_DATABASE")
+    match = re.fullmatch(
+        r"postgres(?:ql)?://([A-Za-z_][A-Za-z0-9_.-]{0,62}):"
+        r"([A-Za-z0-9._~-]{1,1024})@(127\.0\.0\.1|\[::1\])"
+        r"(?::([1-9][0-9]{0,4}))?/([a-z][a-z0-9_]{0,62})", raw, flags=re.ASCII)
+    require(match is not None, "CONFIG_DATABASE")
+    user, secret, host, port, database = match.groups()
+    port = port or "5432"
+    require(int(port) <= 65535, "CONFIG_DATABASE")
+    require(database == config["dedicated_database"] and database not in {"postgres", "template0", "template1"},
+            "CONFIG_DEDICATED_DATABASE")
+    # 此子集中没有百分号转义，解码后的用户名/密码与原始字段相同。
+    return {"PGHOST": host.strip("[]"), "PGHOSTADDR": host.strip("[]"), "PGPORT": port,
+            "PGUSER": user, "PGPASSWORD": secret, "PGDATABASE": database}
+
+
+def client_environment():
+    # 不继承 libpq 配置、用户 HOME 或 PSQLRC；不允许服务名与 passfile 覆盖连接。
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+    env.update(LANG="C", LC_ALL="C")
+    return env
+
+
+def connection_environment(config):
+    return {**client_environment(), **connection_fields(config), "PGCONNECT_TIMEOUT": "3",
+            "PGOPTIONS": "-c statement_timeout=5000 -c lock_timeout=2000",
+            "PGPASSFILE": os.devnull, "PGSERVICEFILE": os.devnull, "PGSSLMODE": "prefer"}
 
 
 def allowed(name):
@@ -79,12 +122,7 @@ def configuration(path, root):
     require(set(config) == keys, "CONFIG_KEYS")
     require(all(isinstance(config[k], str) for k in keys - {"isolated_loopback"})
             and type(config["isolated_loopback"]) is bool, "CONFIG_TYPES")
-    db = urlsplit(config["DATABASE_URL"])
-    require(db.scheme in {"postgres", "postgresql"} and db.hostname in {"127.0.0.1", "::1", "localhost"}
-            and db.username and db.password and not db.query and not db.fragment, "CONFIG_DATABASE")
-    name = config["dedicated_database"]
-    require(re.fullmatch(r"[a-z][a-z0-9_]{0,62}", name) and name not in {"postgres", "template0", "template1"}
-            and unquote(db.path) == "/" + name, "CONFIG_DEDICATED_DATABASE")
+    connection_fields(config)
     host, port = config["HTTP_ADDR"].rsplit(":", 1)
     host = host.strip("[]")
     require(ipaddress.ip_address(host).is_loopback and 0 < int(port) < 65536, "CONFIG_BIND")
@@ -114,13 +152,17 @@ def environment(config, root):
 
 
 def sql(config, statement):
-    env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
-    env.update(PGDATABASE=config["DATABASE_URL"], PGCONNECT_TIMEOUT="3",
-               PGOPTIONS="-c statement_timeout=5000 -c lock_timeout=2000")
-    client = subprocess.run(["psql", "--version"], text=True, capture_output=True, env=env, timeout=5)
+    env = connection_environment(config)
+    try:
+        client = subprocess.run(["psql", "--version"], text=True, capture_output=True, env=client_environment(), timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("DATABASE_CLIENT_VERSION") from None
     require(client.returncode == 0 and re.match(r"psql \(PostgreSQL\) 18(?:\.|\s)", client.stdout), "DATABASE_CLIENT_VERSION")
-    result = subprocess.run(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1"],
-                            input=statement, text=True, capture_output=True, env=env, timeout=10)
+    try:
+        result = subprocess.run(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"],
+                                input=statement, text=True, capture_output=True, env=env, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("DATABASE_CHECK") from None
     require(result.returncode == 0, "DATABASE_CHECK")
     return result.stdout.strip()
 
@@ -184,7 +226,10 @@ def main():
     if args.command in {"migrate", "init-admin"}:
         command.append("--" + args.command)
     if args.command == "migrate":
-        result = subprocess.run(command, env=env, timeout=40, capture_output=True)
+        try:
+            result = subprocess.run(command, env=env, timeout=40, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            raise Refused("MIGRATION_FAILED") from None
         require(result.returncode == 0, "MIGRATION_FAILED")
         schema(config, root, complete=True)
         print("MIGRATION_OK")
@@ -197,7 +242,7 @@ if __name__ == "__main__":
     try:
         main()
     except Refused as error:
-        print(str(error), file=sys.stderr)
+        print(str(error) if str(error) in ERROR_CODES else "PACKAGE_INPUT_OR_RUNTIME_ERROR", file=sys.stderr)
         sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         print("PACKAGE_INPUT_OR_RUNTIME_ERROR", file=sys.stderr)

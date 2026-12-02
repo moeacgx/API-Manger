@@ -58,6 +58,13 @@ async fn run() -> Result<(), &'static str> {
         .await
         .map_err(|_| "HTTP 监听失败，请检查地址和端口")?;
     let pool = config.pool();
+    if api_server::activate_discovery_fetch_config(&pool)
+        .await
+        .is_err()
+    {
+        close_pool(&pool).await?;
+        return Err("公开来源授权配置无法安全激活");
+    }
     println!("管理 API 已监听 {addr}");
     let mut app = api_server::router_with_auth(pool.clone(), auth);
     if let Some(root) = std::env::var_os("ADMIN_WEB_ROOT") {

@@ -28,6 +28,7 @@ struct AppState {
     catalog: Catalog,
     intake: api_manger_intake::Intake,
     discovery: api_manger_discovery::Discovery,
+    discovery_fetcher: Arc<api_manger_discovery::fetch::Fetcher>,
     discovery_sources: Arc<Vec<api_manger_discovery::SourceConfig>>,
     auth: auth::AuthConfig,
     #[cfg(test)]
@@ -97,7 +98,8 @@ pub fn router(pool: PgPool) -> Router {
     )
 }
 pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
-    let sources = std::env::var("API_MANGER_DISCOVERY_SOURCES_JSON")
+    let (fetcher, fetch_sources) = parse_fetch_sources();
+    let mut sources = std::env::var("API_MANGER_DISCOVERY_SOURCES_JSON")
         .ok()
         .filter(|text| text.len() <= 32768)
         .and_then(|text| {
@@ -111,10 +113,20 @@ pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
                     .all(|s| s.validate().is_ok() && ids.insert(&s.id))
         })
         .unwrap_or_default();
+    sources.extend(fetch_sources);
+    let mut configured_ids = std::collections::BTreeSet::new();
+    if sources.len() > 32
+        || !sources
+            .iter()
+            .all(|source| configured_ids.insert(source.id.as_str()))
+    {
+        sources.clear();
+    }
     router_configured(
         pool,
         config,
         sources,
+        fetcher,
         #[cfg(test)]
         None,
     )
@@ -130,6 +142,7 @@ pub fn router_with_sources(
         pool,
         config,
         sources,
+        Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).expect("空采集配置")),
         #[cfg(test)]
         None,
     )
@@ -154,19 +167,127 @@ fn router_with_discovery(
         )
         .unwrap(),
         sources,
+        Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).unwrap()),
         admin_token,
     )
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchGrantInput {
+    source: api_manger_discovery::SourceConfig,
+    stable_id: String,
+    name: String,
+    origin: String,
+    documentation_reference: String,
+    #[serde(default)]
+    icon_path: Option<String>,
+    #[serde(default)]
+    icon_permission_reference: Option<String>,
+}
+
+fn parse_fetch_sources() -> (
+    Arc<api_manger_discovery::fetch::Fetcher>,
+    Vec<api_manger_discovery::SourceConfig>,
+) {
+    let parsed = std::env::var("API_MANGER_DISCOVERY_FETCH_GRANTS_JSON")
+        .ok()
+        .filter(|text| text.len() <= 32768)
+        .and_then(|text| serde_json::from_str::<Vec<FetchGrantInput>>(&text).ok());
+    let Some(inputs) = parsed.filter(|inputs| inputs.len() <= 32) else {
+        return (
+            Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).unwrap()),
+            Vec::new(),
+        );
+    };
+    let mut grants = Vec::new();
+    let mut sources = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for mut input in inputs {
+        if input.source.acquisition != api_manger_discovery::Acquisition::ServerFetch
+            || !ids.insert(input.source.id.clone())
+        {
+            return (
+                Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).unwrap()),
+                Vec::new(),
+            );
+        }
+        let grant = api_manger_discovery::fetch::OriginalSiteGrant::new(
+            input.source.clone(),
+            input.stable_id,
+            input.name,
+            &input.origin,
+            input.documentation_reference,
+        );
+        let Ok(mut grant) = grant else {
+            return (
+                Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).unwrap()),
+                Vec::new(),
+            );
+        };
+        match (
+            input.icon_path.take(),
+            input.icon_permission_reference.take(),
+        ) {
+            (Some(path), Some(reference)) => match grant.with_icon(&path, reference) {
+                Ok(next) => grant = next,
+                Err(_) => {
+                    return (
+                        Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).unwrap()),
+                        Vec::new(),
+                    );
+                }
+            },
+            (None, None) => {}
+            _ => {
+                return (
+                    Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).unwrap()),
+                    Vec::new(),
+                );
+            }
+        }
+        sources.push(input.source);
+        grants.push(grant);
+    }
+    let fetcher = match api_manger_discovery::fetch::Fetcher::new(grants) {
+        Ok(fetcher) => fetcher,
+        Err(_) => {
+            return (
+                Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).unwrap()),
+                Vec::new(),
+            );
+        }
+    };
+    (Arc::new(fetcher), sources)
+}
+
+pub async fn activate_discovery_fetch_config(pool: &PgPool) -> Result<(), Error> {
+    let (fetcher, sources) = parse_fetch_sources();
+    let versions = sources
+        .into_iter()
+        .map(|source| {
+            let version = fetcher.config_version(&source.id).ok_or(Error::Invalid)?;
+            let icon_valid = fetcher.icon_permissioned(&source.id, &version);
+            Ok((source, version, icon_valid))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    api_manger_discovery::Discovery::new(pool.clone())
+        .activate_fetch_sources(&versions)
+        .await
+}
+
 fn router_configured(
     pool: PgPool,
     config: auth::AuthConfig,
     sources: Vec<api_manger_discovery::SourceConfig>,
+    fetcher: Arc<api_manger_discovery::fetch::Fetcher>,
     #[cfg(test)] admin_token: Option<Arc<str>>,
 ) -> Router {
     let state = AppState {
         catalog: Catalog::new(pool.clone()),
         intake: api_manger_intake::Intake::new(pool.clone()),
         discovery: api_manger_discovery::Discovery::new(pool.clone()),
+        discovery_fetcher: fetcher,
         discovery_sources: Arc::new(sources),
         pool: pool.clone(),
         auth: config.clone(),
@@ -177,6 +298,7 @@ fn router_configured(
             && std::env::var("API_MANGER_ENABLE_AUTH_FIXTURE").as_deref() == Ok("true"),
     };
     let discovery = Router::new()
+        .route("/api/v1/discovery/sources", get(discovery_capabilities))
         .route(
             "/api/v1/discovery/sources/{id}/imports",
             post(import_discovery),
@@ -185,11 +307,24 @@ fn router_configured(
             "/api/v1/discovery/sources/{id}/receipts",
             get(discovery_receipts),
         )
+        .route(
+            "/api/v1/discovery/sources/{id}/refresh",
+            post(refresh_discovery).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/v1/discovery/sources/{id}/operations/{operation_id}",
+            get(discovery_fetch_operation),
+        )
         .layer(DefaultBodyLimit::max(1_048_576));
     let admin = Router::new()
         .merge(discovery)
         .route("/api/v1/catalog/sites", get(sites).post(create_site))
         .route("/api/v1/catalog/sites/{id}", get(site_detail))
+        .route(
+            "/api/v1/catalog/sites/{id}/sources",
+            get(site_source_history),
+        )
+        .route("/api/v1/catalog/sites/{id}/icon", get(site_icon))
         .route("/api/v1/catalog/sites/{id}/collect", post(collect_site))
         .route("/api/v1/catalog/aliases", post(add_alias))
         .route(
@@ -237,6 +372,204 @@ async fn import_discovery(
     .await
     .map_err(|_| Error::Unavailable)??;
     Ok(Json(receipt))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshDiscoveryInput {
+    operation_id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SiteSourcesQuery {
+    source_id: Option<String>,
+    cursor: Option<String>,
+    limit: Option<u32>,
+}
+
+async fn discovery_capabilities(
+    Extension(state): Extension<AppState>,
+) -> Result<impl IntoResponse, HttpError> {
+    let sources = state
+        .discovery_sources
+        .iter()
+        .map(|source| {
+            let config_version = state.discovery_fetcher.config_version(&source.id);
+            let icon_available = config_version.as_deref().is_some_and(|version| {
+                state
+                    .discovery_fetcher
+                    .icon_permissioned(&source.id, version)
+            });
+            serde_json::json!({
+                "id":source.id,
+                "kind":source.kind,
+                "enabled":source.enabled,
+                "permission_configured":source.permission!=api_manger_discovery::Permission::Missing
+                    && !source.permission_reference.trim().is_empty()
+                    && source.permission_expires_at.is_none_or(|expires|expires>chrono::Utc::now()),
+                "acquisition":source.acquisition,
+                "refresh_available":config_version.is_some(),
+                "icon_available":icon_available,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(
+        serde_json::json!({"providers":api_manger_discovery::fetch::provider_capabilities(),"sources":sources}),
+    ))
+}
+
+async fn refresh_discovery(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<RefreshDiscoveryInput>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, HttpError> {
+    let Json(input) = body.map_err(|_| HttpError(Error::Invalid))?;
+    let config = state
+        .discovery_sources
+        .iter()
+        .find(|source| source.id == id)
+        .ok_or(Error::NotFound)?;
+    let config_version = state
+        .discovery_fetcher
+        .config_version(&id)
+        .ok_or(Error::NotFound)?;
+    let reservation = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state
+            .discovery
+            .reserve_fetch(config, &input.operation_id, &config_version),
+    )
+    .await
+    .map_err(|_| HttpError(Error::Unavailable))??;
+    if reservation.should_execute() {
+        let start = state
+            .discovery
+            .start_fetch(config, &input.operation_id, &config_version)
+            .await?;
+        if start {
+            let fetched = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                state.discovery_fetcher.collect(&id, &input.operation_id),
+            )
+            .await;
+            match fetched {
+                Ok(Ok(collected)) => {
+                    let icon = collected.icon.cached.as_ref().map(|meta| {
+                        (
+                            meta.cache_reference.clone(),
+                            meta.sha256.clone(),
+                            meta.width,
+                            meta.height,
+                        )
+                    });
+                    let stable_id = collected.stable_id().map(str::to_owned);
+                    let receipt = collected.import(&state.discovery).await?;
+                    if let (
+                        Some((reference, sha256, width, height)),
+                        Some(stable_id),
+                        Some(snapshot),
+                    ) = (icon, stable_id, receipt.snapshots.first())
+                        && let Some(bytes) = state.discovery_fetcher.icon_cache().read(&reference)
+                        && api_manger_discovery::fetch::icon_digest(&bytes) == sha256
+                    {
+                        let _ = state
+                            .catalog
+                            .store_site_icon(api_manger_catalog::StoreSiteIcon {
+                                site_id: &snapshot.site_id,
+                                source_id: &id,
+                                stable_id: &stable_id,
+                                config_version: &config_version,
+                                bytes: &bytes,
+                                width,
+                                height,
+                            })
+                            .await;
+                    }
+                }
+                Ok(Err(failure)) => {
+                    state
+                        .discovery
+                        .fail_fetch(config, &input.operation_id, &config_version, failure)
+                        .await?;
+                }
+                Err(_) => { /* 已记 unknown；不重发可能已发送的请求。 */ }
+            }
+        }
+    }
+    Ok(Json(
+        state
+            .discovery
+            .fetch_operation(&id, &input.operation_id)
+            .await?,
+    ))
+}
+
+async fn discovery_fetch_operation(
+    Extension(state): Extension<AppState>,
+    Path((id, operation_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, HttpError> {
+    if !state.discovery_sources.iter().any(|source| source.id == id) {
+        return Err(Error::NotFound.into());
+    }
+    Ok(Json(
+        state.discovery.fetch_operation(&id, &operation_id).await?,
+    ))
+}
+
+async fn site_source_history(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SiteSourcesQuery>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(
+        state
+            .catalog
+            .source_history(
+                &id,
+                query.source_id.as_deref(),
+                query.cursor.as_deref(),
+                query.limit.unwrap_or(10),
+            )
+            .await?,
+    ))
+}
+
+async fn site_icon(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, HttpError> {
+    let site = state.catalog.site(&id).await?;
+    let fallback = site.name.chars().next().unwrap_or('?').to_string();
+    let Some(icon) = state.catalog.site_icon(&id).await? else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"fallback_initial":fallback,"state":"unavailable"})),
+        )
+            .into_response());
+    };
+    if !state
+        .discovery_fetcher
+        .icon_permissioned(&icon.source_id, &icon.config_version)
+        || api_manger_discovery::fetch::icon_digest(&icon.bytes) != icon.sha256
+    {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"fallback_initial":fallback,"state":"unavailable"})),
+        )
+            .into_response());
+    }
+    let mut response = Response::new(Body::from(icon.bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("image/png"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
 }
 async fn discovery_receipts(
     Extension(state): Extension<AppState>,
@@ -645,6 +978,42 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+        let custom_target = Request::builder()
+            .method("POST")
+            .uri("/api/v1/discovery/sources/missing/refresh")
+            .header("authorization", "Bearer discovery-fixture")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"operation_id":"one","url":"https://127.0.0.1/"}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(custom_target).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let no_target = Request::builder()
+            .method("POST")
+            .uri("/api/v1/discovery/sources/missing/refresh")
+            .header("authorization", "Bearer discovery-fixture")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"operation_id":"one"}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(no_target).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let capabilities = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/discovery/sources")
+                    .header("authorization", "Bearer discovery-fixture")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(capabilities.status(), StatusCode::OK);
         assert_eq!(
             app.oneshot(req("Bearer discovery-fixture", "x".repeat(1_048_577)))
                 .await

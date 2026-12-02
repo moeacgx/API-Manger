@@ -2,6 +2,7 @@ use chrono::{DateTime, Timelike, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row, postgres::PgRow};
 
 use crate::{
@@ -27,6 +28,25 @@ pub struct Site {
     pub group_count: i64,
     pub review_required: bool,
     pub version: i64,
+}
+#[derive(Debug)]
+pub struct CachedSiteIcon {
+    pub source_id: String,
+    pub stable_id: String,
+    pub config_version: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+}
+pub struct StoreSiteIcon<'a> {
+    pub site_id: &'a str,
+    pub source_id: &'a str,
+    pub stable_id: &'a str,
+    pub config_version: &'a str,
+    pub bytes: &'a [u8],
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -463,6 +483,10 @@ impl Catalog {
         }
         let source_url = validate_source_url(&input.source_url)?;
         let entry = normalize_entry(&input.entry_url)?;
+        // 所有 snapshot 写入先获取 discovery operation 锁，使分页水位对应已提交前缀。
+        sqlx::query("SELECT pg_advisory_xact_lock(20003)")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SELECT pg_advisory_xact_lock(20002)")
             .execute(&mut *tx)
             .await?;
@@ -926,9 +950,148 @@ impl Catalog {
             let suggestions=sqlx::query("SELECT tag_key,verdict,confidence,reason,evidence,created_at FROM catalog_suggestions WHERE group_id=$1 ORDER BY created_at DESC,id DESC").bind(&gid).fetch_all(&self.pool).await?;
             data.push(json!({"id":gid,"version":group.try_get::<i64,_>("version")?,"name":group.try_get::<String,_>("name")?,"description":group.try_get::<String,_>("description")?,"listed":group.try_get::<bool,_>("listed")?,"category_key":group.try_get::<Option<String>,_>("category_key")?,"confirmed_tag_keys":tags,"suggested_tag_keys":suggestions.iter().map(|r|json!({"key":r.get::<String,_>("tag_key"),"verdict":r.get::<String,_>("verdict"),"confidence":r.get::<i16,_>("confidence"),"reason":r.get::<String,_>("reason"),"evidence":r.get::<String,_>("evidence"),"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>(),"lines":lines.iter().map(|r|line(r,Utc::now())).collect::<Result<Vec<_>,_>>()?}));
         }
-        let sources=sqlx::query("SELECT c.source,c.stable_id,s.url,s.captured_at,s.payload,s.review_required FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1 ORDER BY s.captured_at DESC,s.id DESC").bind(id).fetch_all(&self.pool).await?;
-        let source_data=sources.iter().map(|r|json!({"name":r.get::<String,_>("source"),"url":r.get::<String,_>("url"),"captured_at":r.get::<DateTime<Utc>,_>("captured_at"),"stable_id":r.get::<String,_>("stable_id"),"review_required":r.get::<bool,_>("review_required"),"raw_snapshot":r.get::<Value,_>("payload")})).collect::<Vec<_>>();
-        Ok(json!({"site":site,"groups":data,"sources":source_data}))
+        let sources=sqlx::query("WITH ranked AS (SELECT c.source,c.stable_id,s.url,s.captured_at,s.payload,s.review_required,count(*) OVER(PARTITION BY c.id) AS history_count,row_number() OVER(PARTITION BY c.id ORDER BY s.snapshot_order DESC) AS position FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1) SELECT * FROM ranked WHERE position=1 ORDER BY source,stable_id LIMIT 32").bind(id).fetch_all(&self.pool).await?;
+        let source_data=sources.iter().map(|r|json!({"name":r.get::<String,_>("source"),"url":r.get::<String,_>("url"),"captured_at":r.get::<DateTime<Utc>,_>("captured_at"),"stable_id":r.get::<String,_>("stable_id"),"review_required":r.get::<bool,_>("review_required"),"history_count":r.get::<i64,_>("history_count"),"raw_snapshot":r.get::<Value,_>("payload")})).collect::<Vec<_>>();
+        let history_count: i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1").bind(id).fetch_one(&self.pool).await?;
+        Ok(
+            json!({"site":site,"groups":data,"sources":source_data,"source_history_count":history_count}),
+        )
+    }
+
+    /// 稳定 keyset 分页；第一页的最大写入序号固定整个分页视图。
+    pub async fn source_history(
+        &self,
+        site_id: &str,
+        source_name: Option<&str>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<Value, Error> {
+        if !(1..=10).contains(&limit)
+            || source_name.is_some_and(|source| source.is_empty() || source.len() > 100)
+            || cursor.is_some_and(|value| value.len() > 48)
+        {
+            return Err(Error::Invalid);
+        }
+        self.site(site_id).await?;
+        let (watermark, before) = if let Some(cursor) = cursor {
+            let (watermark, before) = cursor.split_once('-').ok_or(Error::Invalid)?;
+            let watermark = watermark.parse::<i64>().map_err(|_| Error::Invalid)?;
+            let before = before.parse::<i64>().map_err(|_| Error::Invalid)?;
+            if watermark < before || before < 1 {
+                return Err(Error::Invalid);
+            }
+            (watermark, before)
+        } else {
+            let watermark: i64 = sqlx::query_scalar("SELECT coalesce(max(s.snapshot_order),0) FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1 AND ($2::text IS NULL OR c.source=$2)")
+                .bind(site_id).bind(source_name).fetch_one(&self.pool).await?;
+            (watermark, i64::MAX)
+        };
+        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1 AND s.snapshot_order<=$2 AND ($3::text IS NULL OR c.source=$3)")
+            .bind(site_id).bind(watermark).bind(source_name).fetch_one(&self.pool).await?;
+        let mut rows = sqlx::query("SELECT c.source,c.stable_id,s.id,s.url,s.captured_at,s.payload,s.review_required,s.snapshot_order FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1 AND s.snapshot_order<=$2 AND s.snapshot_order<$3 AND ($4::text IS NULL OR c.source=$4) ORDER BY s.snapshot_order DESC LIMIT $5")
+            .bind(site_id).bind(watermark).bind(before).bind(source_name).bind(i64::from(limit)+1).fetch_all(&self.pool).await?;
+        let has_more = rows.len() > limit as usize;
+        if has_more {
+            rows.pop();
+        }
+        let next_before = rows.last().map(|row| row.get::<i64, _>("snapshot_order"));
+        let items = rows.iter().map(|r|json!({
+            "source_id":r.get::<String,_>("source"), "stable_id":r.get::<String,_>("stable_id"),
+            "snapshot_id":r.get::<String,_>("id"), "url":r.get::<String,_>("url"),
+            "captured_at":r.get::<DateTime<Utc>,_>("captured_at"),
+            "review_required":r.get::<bool,_>("review_required"),
+            "raw_snapshot":r.get::<Value,_>("payload")
+        })).collect::<Vec<_>>();
+        let next_cursor = if has_more {
+            next_before.map(|before| format!("{watermark}-{before}"))
+        } else {
+            None
+        };
+        Ok(
+            json!({"items":items,"total":total,"limit":limit,"cursor":next_cursor,"watermark":watermark}),
+        )
+    }
+
+    pub async fn store_site_icon(&self, icon: StoreSiteIcon<'_>) -> Result<String, Error> {
+        let StoreSiteIcon {
+            site_id,
+            source_id,
+            stable_id,
+            config_version,
+            bytes,
+            width,
+            height,
+        } = icon;
+        if source_id.is_empty()
+            || source_id.len() > 64
+            || stable_id.is_empty()
+            || stable_id.len() > 500
+            || config_version.len() != 64
+            || !config_version.bytes().all(|b| b.is_ascii_hexdigit())
+            || bytes.len() < 8
+            || bytes.len() > 262_144
+            || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            || width == 0
+            || width > 512
+            || height == 0
+            || height > 512
+        {
+            return Err(Error::Invalid);
+        }
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        let mut tx = self.write_transaction().await?;
+        let permission_valid: bool = sqlx::query_scalar("SELECT enabled AND permission_valid AND icon_valid AND config_version=$2 FROM discovery_source_authorizations WHERE source_id=$1 FOR SHARE")
+            .bind(source_id).bind(config_version).fetch_optional(&mut *tx).await?.ok_or(Error::Forbidden)?;
+        if !permission_valid {
+            return Err(Error::Forbidden);
+        }
+        let version: i64 =
+            sqlx::query_scalar("SELECT version FROM catalog_sites WHERE id=$1 FOR UPDATE")
+                .bind(site_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+        let cache_count: i64 = sqlx::query_scalar("SELECT count(*) FROM discovery_icon_cache")
+            .fetch_one(&mut *tx)
+            .await?;
+        if cache_count >= 128 {
+            sqlx::query("DELETE FROM discovery_icon_cache WHERE sha256 IN (SELECT c.sha256 FROM discovery_icon_cache c LEFT JOIN catalog_site_icons i USING(sha256) WHERE i.sha256 IS NULL ORDER BY c.created_at LIMIT 16)")
+                .execute(&mut *tx).await?;
+        }
+        let still_full: bool =
+            sqlx::query_scalar("SELECT count(*)>=128 FROM discovery_icon_cache WHERE sha256<>$1")
+                .bind(&sha256)
+                .fetch_one(&mut *tx)
+                .await?;
+        if still_full {
+            return Err(Error::Unavailable);
+        }
+        sqlx::query("INSERT INTO discovery_icon_cache(sha256,bytes,width,height) VALUES($1,$2,$3,$4) ON CONFLICT(sha256) DO NOTHING")
+            .bind(&sha256).bind(bytes).bind(width as i32).bind(height as i32).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO catalog_site_icons(site_id,source_id,stable_id,config_version,sha256) VALUES($1,$2,$3,$4,$5) ON CONFLICT(site_id) DO UPDATE SET source_id=EXCLUDED.source_id,stable_id=EXCLUDED.stable_id,config_version=EXCLUDED.config_version,sha256=EXCLUDED.sha256,updated_at=clock_timestamp()")
+            .bind(site_id).bind(source_id).bind(stable_id).bind(config_version).bind(&sha256).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM discovery_icon_cache c WHERE c.sha256 NOT IN (SELECT sha256 FROM catalog_site_icons)")
+            .execute(&mut *tx).await?;
+        self.audit_write(&mut tx, site_id, Some(version)).await?;
+        tx.commit().await?;
+        Ok(sha256)
+    }
+
+    pub async fn site_icon(&self, site_id: &str) -> Result<Option<CachedSiteIcon>, Error> {
+        let row=sqlx::query("SELECT i.source_id,i.stable_id,i.config_version,c.sha256,c.bytes,c.width,c.height FROM catalog_site_icons i JOIN discovery_icon_cache c USING(sha256) WHERE i.site_id=$1")
+            .bind(site_id).fetch_optional(&self.pool).await?;
+        row.map(|r| {
+            Ok(CachedSiteIcon {
+                source_id: r.try_get("source_id")?,
+                stable_id: r.try_get("stable_id")?,
+                config_version: r.try_get("config_version")?,
+                sha256: r.try_get("sha256")?,
+                bytes: r.try_get("bytes")?,
+                width: r.try_get("width")?,
+                height: r.try_get("height")?,
+            })
+        })
+        .transpose()
     }
 
     pub async fn site_detail_for_group(&self, id: &str) -> Result<Value, Error> {

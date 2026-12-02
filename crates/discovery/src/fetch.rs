@@ -52,9 +52,9 @@ pub fn provider_capabilities() -> [ProviderCapability; 2] {
         },
         ProviderCapability {
             kind: SourceKind::Veridrop,
-            official_origin: "https://veridrop.app",
+            official_origin: "https://veridrop.org",
             evidence_url: "https://github.com/canarybyte/veridrop/blob/ef4c075d7174814a1c957bc2e1db33e1f8283a00/README.md",
-            capability: "公开检测与榜单；未确认获准采集 feed，检测端点和模型不是在售声明或访问授权",
+            capability: "README 文档列出的公开榜单 /leaderboard；未确认获准采集 feed，检测端点和模型不是在售声明或访问授权",
             network_collectable: false,
         },
     ]
@@ -110,6 +110,22 @@ impl OriginalSiteGrant {
         self.icon_path = Some(path.to_owned());
         self.icon_permission_reference = Some(permission_reference);
         Ok(self)
+    }
+
+    pub fn config_version(&self) -> String {
+        let identity = serde_json::json!([
+            self.config,
+            self.stable_id,
+            self.name,
+            self.origin.as_str(),
+            self.documentation_reference,
+            self.icon_path,
+            self.icon_permission_reference
+        ]);
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).unwrap_or_default())
+        )
     }
 }
 
@@ -267,6 +283,8 @@ impl Network for Https {
                 .https_only(true)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
+                // reqwest 0.12 默认会对协议 NACK 最多重放两次；此端口预算严格一次 GET。
+                .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(REQUEST_TIME)
                 .pool_max_idle_per_host(0)
@@ -406,6 +424,10 @@ fn safe_icon(bytes: &[u8], content_type: &str, cache: &IconCache) -> Result<Cach
     cache.put(bytes, width, height)
 }
 
+pub fn icon_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// 一实例最多 32 来源、两并发会话、单会话两请求与一条发现；没有自动重试或排队。
 pub struct Fetcher {
     grants: BTreeMap<String, OriginalSiteGrant>,
@@ -434,6 +456,26 @@ impl Fetcher {
     pub fn icon_cache(&self) -> IconCache {
         self.cache.clone()
     }
+    pub fn source_configs(&self) -> Vec<SourceConfig> {
+        self.grants
+            .values()
+            .map(|grant| grant.config.clone())
+            .collect()
+    }
+    pub fn config_version(&self, source_id: &str) -> Option<String> {
+        self.grants
+            .get(source_id)
+            .map(OriginalSiteGrant::config_version)
+    }
+    pub fn icon_permissioned(&self, source_id: &str, version: &str) -> bool {
+        self.grants.get(source_id).is_some_and(|grant| {
+            grant.config.enabled
+                && grant.config.permitted()
+                && grant.icon_path.is_some()
+                && grant.icon_permission_reference.is_some()
+                && grant.config_version() == version
+        })
+    }
 
     /// 只有预登记来源 ID 与操作号，绝不接受调用方 URL 或数据 payload。
     pub async fn collect(&self, source_id: &str, operation_id: &str) -> Result<Collected, Failure> {
@@ -450,6 +492,7 @@ impl Fetcher {
 pub struct Collected {
     config: SourceConfig,
     request: ImportRequest,
+    config_version: String,
     pub icon: IconOutcome,
     pub failure: Option<Failure>,
 }
@@ -466,7 +509,7 @@ impl Collected {
     pub async fn import(self, discovery: &Discovery) -> Result<ImportReceipt, Error> {
         tokio::time::timeout(
             Duration::from_secs(20),
-            discovery.import_inner(&self.config, self.request),
+            discovery.import_fetched(&self.config, self.request, &self.config_version),
         )
         .await
         .map_err(|_| Error::Unavailable)?
@@ -515,6 +558,7 @@ async fn collect<N: Network>(
             status: Status::Failed,
             items: Vec::new(),
         },
+        config_version: grant.config_version(),
         icon: IconOutcome {
             fallback_initial: grant.name.chars().next().unwrap_or('?').to_string(),
             cached: None,
@@ -543,6 +587,7 @@ async fn collect<N: Network>(
         }
         let pricing: NewApiPricing =
             serde_json::from_slice(&response.body).map_err(|_| Failure::InvalidData)?;
+        result.request.captured_at = Utc::now();
         result.request.status = Status::Success;
         result.request.items.push(Item {
             stable_id: grant.stable_id.clone(),
@@ -656,6 +701,7 @@ mod tests {
                     crate::Permission::ApprovedExport
                 },
                 permission_reference: permission.into(),
+                permission_expires_at: None,
                 acquisition: Acquisition::AdministratorImport,
             },
             "stable_fixture".into(),
@@ -682,6 +728,15 @@ mod tests {
             let output = collect(&grant, "operation_one", &network, &IconCache::default()).await;
             assert!(output.request.items.is_empty());
         }
+        assert_eq!(network.hits.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn expired_permission_stays_closed_without_network_access() {
+        let network = wire(r#"{"success":true}"#);
+        let mut grant = grant(true, "valid-grant");
+        grant.config.permission_expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        let output = collect(&grant, "operation_one", &network, &IconCache::default()).await;
+        assert_eq!(output.request.status, Status::MissingPermission);
         assert_eq!(network.hits.load(Ordering::SeqCst), 0);
     }
     #[tokio::test]

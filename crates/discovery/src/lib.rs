@@ -20,7 +20,7 @@ pub enum Permission {
     AdministratorOwned,
     Missing,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Acquisition {
     AdministratorImport,
@@ -36,6 +36,8 @@ pub struct SourceConfig {
     pub enabled: bool,
     pub permission: Permission,
     pub permission_reference: String,
+    #[serde(default)]
+    pub permission_expires_at: Option<DateTime<Utc>>,
     pub acquisition: Acquisition,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -166,6 +168,7 @@ pub struct NewApiModel {
 use api_manger_catalog::domain::{normalize_entry, valid_key, valid_name, validate_source_url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 
 fn digest(value: &impl Serialize) -> Result<String, Error> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::Invalid)?;
@@ -188,6 +191,9 @@ impl SourceConfig {
         self.enabled
             && self.permission != Permission::Missing
             && !self.permission_reference.trim().is_empty()
+            && self
+                .permission_expires_at
+                .is_none_or(|expires| expires > Utc::now())
     }
 }
 
@@ -538,6 +544,35 @@ pub struct ImportReceipt {
     pub snapshots: Vec<api_manger_catalog::SnapshotReceipt>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchState {
+    Reserved,
+    Unknown,
+    Succeeded,
+    Failed,
+    Disabled,
+    MissingPermission,
+    RateLimited,
+    BlockedUnknown,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FetchOperation {
+    pub source_id: String,
+    pub operation_id: String,
+    pub state: FetchState,
+    pub failure_code: Option<String>,
+    pub receipt: Option<ImportReceipt>,
+    pub version: i64,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+impl FetchOperation {
+    pub fn should_execute(&self) -> bool {
+        self.state == FetchState::Reserved
+    }
+}
+
 #[derive(Clone)]
 pub struct Discovery {
     pool: sqlx::PgPool,
@@ -560,6 +595,51 @@ impl Discovery {
             identity: Some(identity),
         }
     }
+
+    /// 启动时以可信安装配置刷新版本表；旧版本请求的最终事务会因此失败关闭。
+    pub async fn activate_fetch_sources(
+        &self,
+        sources: &[(SourceConfig, String, bool)],
+    ) -> Result<(), Error> {
+        if sources.len() > 32 {
+            return Err(Error::Invalid);
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for (config, version, _) in sources {
+            config.validate()?;
+            if config.kind != SourceKind::OriginalNewApi
+                || config.acquisition != Acquisition::ServerFetch
+                || version.len() != 64
+                || !version.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !ids.insert(&config.id)
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(20003)")
+            .execute(&mut *tx)
+            .await?;
+        let ids = sources
+            .iter()
+            .map(|(config, _, _)| config.id.clone())
+            .collect::<Vec<_>>();
+        sqlx::query("UPDATE discovery_source_authorizations SET enabled=false,permission_valid=false WHERE NOT(source_id=ANY($1))")
+            .bind(&ids).execute(&mut *tx).await?;
+        for (config, version, icon_valid) in sources {
+            sqlx::query("INSERT INTO discovery_source_authorizations(source_id,config_version,enabled,permission_valid,icon_valid) VALUES($1,$2,$3,$4,$5) ON CONFLICT(source_id) DO UPDATE SET config_version=EXCLUDED.config_version,enabled=EXCLUDED.enabled,permission_valid=EXCLUDED.permission_valid,icon_valid=EXCLUDED.icon_valid,activated_at=clock_timestamp()")
+                .bind(&config.id).bind(version).bind(config.enabled).bind(config.permitted()).bind(icon_valid).execute(&mut *tx).await?;
+        }
+        sqlx::query("DELETE FROM catalog_site_icons i WHERE NOT EXISTS(SELECT 1 FROM discovery_source_authorizations a WHERE a.source_id=i.source_id AND a.config_version=i.config_version AND a.enabled AND a.permission_valid AND a.icon_valid)")
+            .execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM discovery_icon_cache c WHERE NOT EXISTS(SELECT 1 FROM catalog_site_icons i WHERE i.sha256=c.sha256)")
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
     pub async fn import(
         &self,
         config: &SourceConfig,
@@ -568,13 +648,54 @@ impl Discovery {
         if matches!(config.acquisition, Acquisition::ServerFetch) {
             return Err(Error::Invalid);
         }
-        self.import_inner(config, request).await
+        self.import_inner(config, request, None).await
+    }
+
+    pub(crate) async fn import_fetched(
+        &self,
+        config: &SourceConfig,
+        request: ImportRequest,
+        config_version: &str,
+    ) -> Result<ImportReceipt, Error> {
+        self.import_inner(config, request, Some(config_version))
+            .await
+    }
+
+    pub async fn fail_fetch(
+        &self,
+        config: &SourceConfig,
+        operation_id: &str,
+        config_version: &str,
+        failure: fetch::Failure,
+    ) -> Result<ImportReceipt, Error> {
+        let status = match failure {
+            fetch::Failure::Disabled => Status::Disabled,
+            fetch::Failure::MissingPermission => Status::MissingPermission,
+            fetch::Failure::Forbidden => Status::Forbidden,
+            fetch::Failure::RateLimited => Status::RateLimited,
+            fetch::Failure::InvalidData
+            | fetch::Failure::ContentType
+            | fetch::Failure::TooLarge => Status::InvalidData,
+            _ => Status::Failed,
+        };
+        self.import_fetched(
+            config,
+            ImportRequest {
+                operation_id: operation_id.into(),
+                captured_at: Utc::now(),
+                status,
+                items: Vec::new(),
+            },
+            config_version,
+        )
+        .await
     }
 
     async fn import_inner(
         &self,
         config: &SourceConfig,
         request: ImportRequest,
+        fetch_version: Option<&str>,
     ) -> Result<ImportReceipt, Error> {
         config.validate()?;
         if !valid_key(&request.operation_id)
@@ -600,20 +721,31 @@ impl Discovery {
         sqlx::query("SET LOCAL statement_timeout='5s'")
             .execute(&mut *tx)
             .await?;
-        if let Some(identity) = &self.identity {
-            identity.installation(&mut tx, true).await?;
-        }
+        let actor_id = if let Some(identity) = &self.identity {
+            Some(identity.installation(&mut tx, true).await?.id)
+        } else {
+            None
+        };
         // 先串行化操作重放，再取得目录身份锁，固定加锁顺序。
         sqlx::query("SELECT pg_advisory_xact_lock(20003)")
             .execute(&mut *tx)
             .await?;
+        if let Some(version) = fetch_version {
+            let actor_id = actor_id.ok_or(Error::Forbidden)?;
+            let authorized: bool = sqlx::query_scalar("SELECT o.config_version=$3 AND o.actor_id=$4 AND o.state='unknown' AND a.config_version=$3 AND a.enabled AND a.permission_valid FROM discovery_fetch_operations o JOIN discovery_source_authorizations a USING(source_id) WHERE o.source_id=$1 AND o.operation_id=$2 FOR UPDATE OF o,a")
+                .bind(&config.id).bind(&request.operation_id).bind(version).bind(actor_id).fetch_optional(&mut *tx).await?.ok_or(Error::Forbidden)?;
+            if !authorized || !config.enabled || !config.permitted() {
+                return Err(Error::Forbidden);
+            }
+        }
         let prior: Option<(String, Value)> = sqlx::query_as("SELECT request_hash,receipt FROM discovery_operations WHERE source_id=$1 AND operation_id=$2")
             .bind(&config.id).bind(&request.operation_id).fetch_optional(&mut *tx).await?;
         if let Some((hash, receipt)) = prior {
             if hash != request_hash {
                 return Err(Error::Conflict);
             }
-            let receipt = serde_json::from_value(receipt).map_err(|_| Error::Unavailable)?;
+            let receipt: ImportReceipt =
+                serde_json::from_value(receipt).map_err(|_| Error::Unavailable)?;
             if let Some(identity) = &self.identity {
                 let version:i64=sqlx::query_scalar("SELECT import_order FROM discovery_operations WHERE source_id=$1 AND operation_id=$2").bind(&config.id).bind(&request.operation_id).fetch_one(&mut *tx).await?;
                 identity
@@ -626,6 +758,24 @@ impl Discovery {
                         "replayed",
                     )
                     .await?;
+            }
+            if let Some(fetch_version) = fetch_version {
+                let (state, failure) = fetch_result(&receipt.status);
+                sqlx::query("UPDATE discovery_fetch_operations SET state=$4,failure_code=$5,finished_at=clock_timestamp(),version=version+1 WHERE source_id=$1 AND operation_id=$2 AND config_version=$3 AND state='unknown'")
+                    .bind(&config.id).bind(&request.operation_id).bind(fetch_version).bind(state).bind(failure).execute(&mut *tx).await?;
+                if let Some(identity) = &self.identity {
+                    let version:i64=sqlx::query_scalar("SELECT version FROM discovery_fetch_operations WHERE source_id=$1 AND operation_id=$2").bind(&config.id).bind(&request.operation_id).fetch_one(&mut *tx).await?;
+                    identity
+                        .audit_resource(
+                            &mut tx,
+                            None,
+                            "discovery_fetch",
+                            &format!("{}:{}", config.id, request.operation_id),
+                            version,
+                            "replayed",
+                        )
+                        .await?;
+                }
             }
             tx.commit().await?;
             return Ok(receipt);
@@ -682,8 +832,222 @@ impl Discovery {
                 )
                 .await?;
         }
+        if let Some(version) = fetch_version {
+            let (state, failure) = fetch_result(&receipt.status);
+            let updated=sqlx::query("UPDATE discovery_fetch_operations SET state=$3,failure_code=$4,finished_at=clock_timestamp(),version=version+1 WHERE source_id=$1 AND operation_id=$2 AND config_version=$5 AND state='unknown'")
+                .bind(&config.id).bind(&request.operation_id).bind(state).bind(failure).bind(version).execute(&mut *tx).await?;
+            if updated.rows_affected() != 1 {
+                return Err(Error::Conflict);
+            }
+            if let Some(identity) = &self.identity {
+                let version:i64=sqlx::query_scalar("SELECT version FROM discovery_fetch_operations WHERE source_id=$1 AND operation_id=$2").bind(&config.id).bind(&request.operation_id).fetch_one(&mut *tx).await?;
+                identity
+                    .audit_resource(
+                        &mut tx,
+                        None,
+                        "discovery_fetch",
+                        &format!("{}:{}", config.id, request.operation_id),
+                        version,
+                        "committed",
+                    )
+                    .await?;
+            }
+        }
         tx.commit().await?;
         Ok(receipt)
+    }
+
+    pub async fn reserve_fetch(
+        &self,
+        config: &SourceConfig,
+        operation_id: &str,
+        config_version: &str,
+    ) -> Result<FetchOperation, Error> {
+        if self.identity.is_none()
+            || config.validate().is_err()
+            || config.kind != SourceKind::OriginalNewApi
+            || config.acquisition != Acquisition::ServerFetch
+            || !valid_key(operation_id)
+            || config_version.len() != 64
+            || !config_version.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(Error::Invalid);
+        }
+        let identity = self.identity.as_ref().ok_or(Error::Forbidden)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout='5s'")
+            .execute(&mut *tx)
+            .await?;
+        let actor = identity.installation(&mut tx, true).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,15015))")
+            .bind(&config.id)
+            .execute(&mut *tx)
+            .await?;
+        let current_version: Option<String> = sqlx::query_scalar(
+            "SELECT config_version FROM discovery_source_authorizations WHERE source_id=$1 FOR SHARE",
+        )
+        .bind(&config.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current_version.as_deref() != Some(config_version) {
+            return Err(Error::Forbidden);
+        }
+        let existing=sqlx::query("SELECT state,failure_code,version,config_version,actor_id,started_at,finished_at FROM discovery_fetch_operations WHERE source_id=$1 AND operation_id=$2 FOR UPDATE")
+            .bind(&config.id).bind(operation_id).fetch_optional(&mut *tx).await?;
+        if let Some(row) = existing {
+            if row.try_get::<String, _>("config_version")? != config_version
+                || row.try_get::<i64, _>("actor_id")? != actor.id
+            {
+                return Err(Error::Conflict);
+            }
+            let state = parse_fetch_state(row.try_get::<&str, _>("state")?)?;
+            let receipt = self
+                .fetch_receipt_in(&mut tx, &config.id, operation_id)
+                .await?;
+            let result = FetchOperation {
+                source_id: config.id.clone(),
+                operation_id: operation_id.into(),
+                state,
+                failure_code: row.try_get("failure_code")?,
+                receipt,
+                version: row.try_get("version")?,
+                started_at: row.try_get("started_at")?,
+                finished_at: row.try_get("finished_at")?,
+            };
+            tx.commit().await?;
+            return Ok(result);
+        }
+        let blocked_unknown:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM discovery_fetch_operations WHERE source_id=$1 AND config_version=$2 AND state IN ('reserved','unknown'))").bind(&config.id).bind(config_version).fetch_one(&mut *tx).await?;
+        let recent:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM discovery_fetch_operations WHERE source_id=$1 AND started_at>clock_timestamp()-interval '60 seconds')").bind(&config.id).fetch_one(&mut *tx).await?;
+        let (state, failure) = if !config.enabled {
+            ("disabled", Some("disabled"))
+        } else if !config.permitted() {
+            ("missing_permission", Some("missing_permission"))
+        } else if blocked_unknown {
+            ("blocked_unknown", Some("unknown"))
+        } else if recent {
+            ("rate_limited", Some("rate_limited"))
+        } else {
+            ("reserved", None)
+        };
+        sqlx::query("INSERT INTO discovery_fetch_operations(source_id,operation_id,config_version,actor_id,state,failure_code,finished_at) VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $5 IN ('reserved','unknown') THEN NULL ELSE clock_timestamp() END)")
+            .bind(&config.id).bind(operation_id).bind(config_version).bind(actor.id).bind(state).bind(failure).execute(&mut *tx).await?;
+        identity
+            .audit_resource(
+                &mut tx,
+                None,
+                "discovery_fetch",
+                &format!("{}:{}", config.id, operation_id),
+                1,
+                "committed",
+            )
+            .await?;
+        let row=sqlx::query("SELECT started_at,finished_at FROM discovery_fetch_operations WHERE source_id=$1 AND operation_id=$2")
+            .bind(&config.id).bind(operation_id).fetch_one(&mut *tx).await?;
+        let started_at = row.try_get("started_at")?;
+        let finished_at = row.try_get("finished_at")?;
+        tx.commit().await?;
+        Ok(FetchOperation {
+            source_id: config.id.clone(),
+            operation_id: operation_id.into(),
+            state: parse_fetch_state(state)?,
+            failure_code: failure.map(str::to_owned),
+            receipt: None,
+            version: 1,
+            started_at,
+            finished_at,
+        })
+    }
+
+    pub async fn start_fetch(
+        &self,
+        config: &SourceConfig,
+        operation_id: &str,
+        config_version: &str,
+    ) -> Result<bool, Error> {
+        let identity = self.identity.as_ref().ok_or(Error::Forbidden)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        let actor = identity.installation(&mut tx, true).await?;
+        let row=sqlx::query("SELECT state,config_version,actor_id FROM discovery_fetch_operations WHERE source_id=$1 AND operation_id=$2 FOR UPDATE").bind(&config.id).bind(operation_id).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
+        if row.try_get::<String, _>("config_version")? != config_version
+            || row.try_get::<i64, _>("actor_id")? != actor.id
+            || !config.enabled
+            || !config.permitted()
+        {
+            return Err(Error::Forbidden);
+        }
+        if row.try_get::<&str, _>("state")? != "reserved" {
+            return Ok(false);
+        }
+        let enabled:bool=sqlx::query_scalar("SELECT enabled AND permission_valid AND config_version=$2 FROM discovery_source_authorizations WHERE source_id=$1 FOR SHARE").bind(&config.id).bind(config_version).fetch_optional(&mut *tx).await?.ok_or(Error::Forbidden)?;
+        if !enabled {
+            return Err(Error::Forbidden);
+        }
+        sqlx::query("UPDATE discovery_fetch_operations SET state='unknown',version=version+1 WHERE source_id=$1 AND operation_id=$2").bind(&config.id).bind(operation_id).execute(&mut *tx).await?;
+        let version: i64 = sqlx::query_scalar(
+            "SELECT version FROM discovery_fetch_operations WHERE source_id=$1 AND operation_id=$2",
+        )
+        .bind(&config.id)
+        .bind(operation_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        identity
+            .audit_resource(
+                &mut tx,
+                None,
+                "discovery_fetch",
+                &format!("{}:{}", config.id, operation_id),
+                version,
+                "observed",
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn fetch_operation(
+        &self,
+        source_id: &str,
+        operation_id: &str,
+    ) -> Result<FetchOperation, Error> {
+        let row=sqlx::query("SELECT state,failure_code,version,started_at,finished_at FROM discovery_fetch_operations WHERE source_id=$1 AND operation_id=$2").bind(source_id).bind(operation_id).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)?;
+        let mut conn = self.pool.acquire().await?;
+        Ok(FetchOperation {
+            source_id: source_id.into(),
+            operation_id: operation_id.into(),
+            state: parse_fetch_state(row.try_get::<&str, _>("state")?)?,
+            failure_code: row.try_get("failure_code")?,
+            receipt: self
+                .fetch_receipt_in(&mut conn, source_id, operation_id)
+                .await?,
+            version: row.try_get("version")?,
+            started_at: row.try_get("started_at")?,
+            finished_at: row.try_get("finished_at")?,
+        })
+    }
+
+    async fn fetch_receipt_in(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        source_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<ImportReceipt>, Error> {
+        let receipt: Option<Value> = sqlx::query_scalar(
+            "SELECT receipt FROM discovery_operations WHERE source_id=$1 AND operation_id=$2",
+        )
+        .bind(source_id)
+        .bind(operation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        receipt
+            .map(|value| serde_json::from_value(value).map_err(|_| Error::Unavailable))
+            .transpose()
     }
 
     pub async fn receipts(&self, source_id: &str) -> Result<Value, Error> {
@@ -695,5 +1059,31 @@ impl Discovery {
             )",
         ).bind(source_id).fetch_one(&self.pool).await?;
         Ok(receipts)
+    }
+}
+
+fn parse_fetch_state(state: &str) -> Result<FetchState, Error> {
+    match state {
+        "reserved" => Ok(FetchState::Reserved),
+        "unknown" => Ok(FetchState::Unknown),
+        "succeeded" => Ok(FetchState::Succeeded),
+        "failed" => Ok(FetchState::Failed),
+        "disabled" => Ok(FetchState::Disabled),
+        "missing_permission" => Ok(FetchState::MissingPermission),
+        "rate_limited" => Ok(FetchState::RateLimited),
+        "blocked_unknown" => Ok(FetchState::BlockedUnknown),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+fn fetch_result(status: &Status) -> (&'static str, Option<&'static str>) {
+    match status {
+        Status::Success => ("succeeded", None),
+        Status::Forbidden => ("failed", Some("forbidden")),
+        Status::RateLimited => ("failed", Some("rate_limited")),
+        Status::MissingPermission => ("failed", Some("missing_permission")),
+        Status::Disabled => ("failed", Some("disabled")),
+        Status::InvalidData => ("failed", Some("invalid_data")),
+        Status::Failed => ("failed", Some("network")),
     }
 }

@@ -137,6 +137,25 @@ pub struct Request {
     pub meter: Meter,
 }
 
+/// 已授权下游计量源对一个请求的终态覆盖证明，尝试键应由源端稳定生成。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageState {
+    Complete { attempt_ids: Vec<Evidence> },
+    NoBillableAttempts,
+    Incomplete { known_attempt_ids: Vec<Evidence> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptCoverage {
+    pub evidence: Evidence,
+    pub request: Evidence,
+    pub scope: Scope,
+    pub authorized: bool,
+    pub state: CoverageState,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -205,6 +224,7 @@ pub struct Input {
     pub rules: Vec<BillingRule>,
     pub exchange_rates: Vec<ExchangeRate>,
     pub requests: Vec<Request>,
+    pub attempt_coverage: Vec<AttemptCoverage>,
     pub attempts: Vec<Attempt>,
     pub bills: Vec<Bill>,
 }
@@ -244,6 +264,11 @@ pub struct RequestResult {
     pub scope: Scope,
     pub rule: Version,
     pub attempts: usize,
+    pub expected_attempts: Option<usize>,
+    pub coverage: CoverageStatus,
+    pub coverage_ratio: Option<Decimal>,
+    pub actual_known_cost: Decimal,
+    pub reconciled_known_cost: Decimal,
     pub revenue: Option<Decimal>,
     pub actual_cost: Option<Decimal>,
     pub estimated_cost: Option<Decimal>,
@@ -254,6 +279,37 @@ pub struct RequestResult {
     pub bill_evidence: Vec<Evidence>,
     pub gross_profit: Option<Decimal>,
     pub gross_margin: Option<Decimal>,
+    pub(crate) basis: ResultBasis,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageStatus {
+    Complete,
+    NoBillableAttempts,
+    Incomplete,
+    Unknown,
+    Conflict,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum MultiplierState {
+    Complete,
+    PartialCoverage,
+    InsufficientSamples,
+    NoComparableSamples,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ResultBasis {
+    pub report_currency: String,
+    pub benchmark_version: Version,
+    pub group_id: String,
+    pub model: String,
+    pub purpose: String,
+    pub unit: Unit,
+    pub provenance: Provenance,
+    pub eligible_group_requests: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -264,6 +320,15 @@ pub struct Multiplier {
     pub eligible_requests: usize,
     pub minimum_samples: usize,
     pub value: Option<Decimal>,
+    pub state: MultiplierState,
+    pub coverage: Option<Decimal>,
+    pub currency: String,
+    pub benchmark_version: Version,
+    pub group_id: String,
+    pub model: String,
+    pub purpose: String,
+    pub unit: Unit,
+    pub provenance: Provenance,
     pub window: Window,
     /// 合成数据永远没有真实线上覆盖。
     pub real_coverage: Option<Decimal>,

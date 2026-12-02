@@ -137,3 +137,117 @@ async fn confirmed_homepage_merges_sources_but_names_and_api_gateways_do_not() {
     );
     pool.close().await;
 }
+
+#[tokio::test]
+async fn source_history_pagination_is_bounded_and_ignores_later_snapshots() {
+    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let catalog = Catalog::new(pool.clone());
+    let name = format!("history-{}", Utc::now().timestamp_nanos_opt().unwrap());
+    let mut tx = pool.begin().await.unwrap();
+    let mut site_id = None;
+    for index in 0..300 {
+        let receipt = Catalog::record_snapshot_in(
+            &mut tx,
+            Snapshot {
+                source: "discovery:synthetic_source".into(),
+                stable_id: "stable_history_site".into(),
+                revision_key: format!("revision_{index}"),
+                name: name.clone(),
+                entry_url: "https://history.example.test".into(),
+                source_url: "https://feed.example.test/history".into(),
+                captured_at: Utc::now() + Duration::seconds(index),
+                ambiguous: false,
+                payload: json!({"index":index}),
+            },
+        )
+        .await
+        .unwrap();
+        site_id = Some(receipt.site_id);
+    }
+    tx.commit().await.unwrap();
+    let site_id = site_id.unwrap();
+    let png = b"\x89PNG\r\n\x1a\nfixture";
+    sqlx::query("INSERT INTO discovery_source_authorizations(source_id,config_version,enabled,permission_valid,icon_valid) VALUES('history_source',$1,true,true,true)")
+        .bind("a".repeat(64)).execute(&pool).await.unwrap();
+    let icon_hash = catalog
+        .store_site_icon(api_manger_catalog::StoreSiteIcon {
+            site_id: &site_id,
+            source_id: "history_source",
+            stable_id: "stable_history_site",
+            config_version: &"a".repeat(64),
+            bytes: png,
+            width: 1,
+            height: 1,
+        })
+        .await
+        .unwrap();
+    let icon = catalog.site_icon(&site_id).await.unwrap().unwrap();
+    assert_eq!(icon.sha256, icon_hash);
+    assert_eq!(icon.bytes, png);
+    let reopened = Catalog::new(pool.clone())
+        .site_icon(&site_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reopened.bytes, png,
+        "缓存必须从数据库重新读取，不依赖采集器进程内存"
+    );
+    let first = catalog
+        .source_history(&site_id, None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(first["total"], 300);
+    assert_eq!(first["items"].as_array().unwrap().len(), 10);
+    let cursor = first["cursor"].as_str().unwrap().to_owned();
+    catalog
+        .record_snapshot(Snapshot {
+            source: "discovery:synthetic_source".into(),
+            stable_id: "stable_history_site".into(),
+            revision_key: "after_first_page".into(),
+            name: name.clone(),
+            entry_url: "https://history.example.test".into(),
+            source_url: "https://feed.example.test/history".into(),
+            captured_at: Utc::now() + Duration::days(1),
+            ambiguous: false,
+            payload: json!({"index":"concurrent"}),
+        })
+        .await
+        .unwrap();
+    let mut collected = first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["snapshot_id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let mut next = Some(cursor);
+    while let Some(cursor) = next {
+        let page = catalog
+            .source_history(&site_id, None, Some(&cursor), 10)
+            .await
+            .unwrap();
+        assert_eq!(page["total"], 300);
+        collected.extend(
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["snapshot_id"].as_str().unwrap().to_owned()),
+        );
+        next = page["cursor"].as_str().map(str::to_owned);
+    }
+    let unique = collected.iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(collected.len(), 300);
+    assert_eq!(unique.len(), 300);
+    let detail = catalog.site_detail(&site_id).await.unwrap();
+    assert_eq!(detail["source_history_count"], 301);
+    assert_eq!(detail["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["sources"][0]["history_count"], 301);
+    assert_eq!(
+        detail["sources"][0]["raw_snapshot"]["fields"]["index"],
+        "concurrent"
+    );
+    pool.close().await;
+}

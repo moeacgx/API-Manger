@@ -17,6 +17,7 @@ rust_decimal.workspace = true
 chrono.workspace = true
 url.workspace = true
 tokio.workspace = true
+sha2 = "0.10"
 
 [lints]
 workspace = true

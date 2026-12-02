@@ -17,6 +17,7 @@ use sqlx::PgPool;
 pub mod auth;
 pub mod credential_commands;
 mod intake_http;
+mod quality_http;
 pub mod static_assets;
 
 #[cfg(test)]
@@ -27,6 +28,7 @@ struct AppState {
     pool: PgPool,
     catalog: Catalog,
     intake: api_manger_intake::Intake,
+    quality: api_manger_quality_jobs::QualityJobs,
     discovery: api_manger_discovery::Discovery,
     discovery_sources: Arc<Vec<api_manger_discovery::SourceConfig>>,
     auth: auth::AuthConfig,
@@ -166,6 +168,7 @@ fn router_configured(
     let state = AppState {
         catalog: Catalog::new(pool.clone()),
         intake: api_manger_intake::Intake::new(pool.clone()),
+        quality: api_manger_quality_jobs::QualityJobs::worker(pool.clone()),
         discovery: api_manger_discovery::Discovery::new(pool.clone()),
         discovery_sources: Arc::new(sources),
         pool: pool.clone(),
@@ -201,7 +204,8 @@ fn router_configured(
         .route("/api/v1/catalog/lines", get(lines))
         .route("/api/v1/catalog/lines/{id}/eligibility", get(eligibility))
         .route("/api/v1/catalog/lines/{id}/quote", post(add_quote))
-        .merge(intake_http::routes());
+        .merge(intake_http::routes())
+        .merge(quality_http::routes());
     #[cfg(test)]
     let admin = admin
         .route(
@@ -310,6 +314,8 @@ async fn require_admin(
     state.catalog = Catalog::authorized(state.pool.clone(), identity.clone());
     state.discovery =
         api_manger_discovery::Discovery::authorized(state.pool.clone(), identity.clone());
+    state.quality =
+        api_manger_quality_jobs::QualityJobs::authorized(state.pool.clone(), identity.clone());
     state.intake = api_manger_intake::Intake::authorized(state.pool.clone(), identity);
     request.extensions_mut().insert(state);
     let mut response = next.run(request).await;

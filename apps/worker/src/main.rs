@@ -21,8 +21,26 @@ async fn run() -> Result<(), &'static str> {
     let config = DatabaseConfig::from_env()?;
     let shutdown = Shutdown::install()?.wait();
     let pool = config.pool();
-    println!("Worker 已启动：仅执行确定性模拟试测；绝不调用真实模型或下游");
-    run_worker(&Intake::new(pool.clone()), shutdown).await;
+    println!(
+        "Worker 已启动：模拟入库与正式质量队列独立；生产质量验证器未配置，不调用真实上游或下游"
+    );
+    let (stop, signal) = tokio::sync::watch::channel(false);
+    let simulation = Intake::new(pool.clone());
+    let quality = api_manger_quality_jobs::QualityJobs::worker(pool.clone());
+    let mut simulation_stop = signal.clone();
+    let mut quality_stop = signal;
+    tokio::join!(
+        async {
+            shutdown.await;
+            let _ = stop.send(true);
+        },
+        run_worker(&simulation, async move {
+            let _ = simulation_stop.changed().await;
+        }),
+        api_manger_quality_jobs::worker::run(quality, async move {
+            let _ = quality_stop.changed().await;
+        }),
+    );
     close_pool(&pool).await?;
     println!("Worker 已停止");
     Ok(())

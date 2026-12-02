@@ -1,0 +1,751 @@
+#![cfg(feature = "postgres-integration")]
+use api_manger_access::authorization::RequestIdentity;
+use api_manger_quality::{
+    AuthorizedTarget, AuthorizedTargetPort, CachePolicy, Capabilities, CheckKind, ModelBinding,
+    QualityExecutor, Reason,
+};
+use api_manger_quality_jobs::{Error, QualityJobs, domain::*};
+use axum::{Json, Router, extract::State, routing::post};
+use chrono::{TimeZone, Utc};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+struct Fixture {
+    root: PgPool,
+    pool: PgPool,
+    schema: String,
+    admin: QualityJobs,
+    worker: QualityJobs,
+    actor: i64,
+    instance: i64,
+}
+impl Fixture {
+    async fn new() -> Self {
+        let root = api_manger_runtime::DatabaseConfig::from_env()
+            .expect("仅 CI 提供隔离 PostgreSQL")
+            .pool();
+        let schema = format!("quality_{}", Utc::now().timestamp_nanos_opt().unwrap());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&root)
+            .await
+            .unwrap();
+        let search = format!("SET search_path TO {schema}");
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .after_connect(move |conn, _| {
+                let search = search.clone();
+                Box::pin(async move {
+                    sqlx::query(&search).execute(conn).await?;
+                    Ok(())
+                })
+            })
+            .connect_with((*root.connect_options()).clone())
+            .await
+            .unwrap();
+        // 同一次隔离用例覆盖旧组合候选升级；空库在另一个测试中覆盖。
+        let mut old = sqlx::migrate!("../../migrations");
+        old.migrations = Cow::Owned(
+            old.iter()
+                .filter(|m| m.version <= 202612060004)
+                .cloned()
+                .collect(),
+        );
+        old.run(&pool).await.unwrap();
+        let all = sqlx::migrate!("../../migrations");
+        all.run(&pool).await.unwrap();
+        all.run(&pool).await.unwrap();
+        let actor:i64=sqlx::query_scalar("INSERT INTO access_users(login,password_hash,role) VALUES('quality-admin','synthetic-hash','administrator') RETURNING id").fetch_one(&pool).await.unwrap();
+        let instance: i64 = sqlx::query_scalar(
+            "INSERT INTO access_instances(display_name) VALUES('合成质量实例') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        for permission in ["read", "configure"] {
+            sqlx::query(
+                "INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,$3)",
+            )
+            .bind(actor)
+            .bind(instance)
+            .bind(permission)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let token = "a".repeat(64);
+        sqlx::query(
+            "INSERT INTO access_sessions(token_digest,actor_id,session_version) VALUES($1,$2,1)",
+        )
+        .bind(format!("{:x}", Sha256::digest(token.as_bytes())))
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql("INSERT INTO catalog_sites(id,name,entry_url,collected,authorization_state) VALUES('site','合成站点','https://fixture.invalid',true,'authorized'); INSERT INTO catalog_groups(id,site_id,upstream_key,name,listed,category_key) VALUES('group','site','stable-group','合成分组',true,'codex');").execute(&pool).await.unwrap();
+        let admin =
+            QualityJobs::authorized(pool.clone(), RequestIdentity::from_cookie(&token).unwrap());
+        let worker = QualityJobs::worker(pool.clone());
+        Self {
+            root,
+            pool,
+            schema,
+            admin,
+            worker,
+            actor,
+            instance,
+        }
+    }
+    async fn line(&self, id: &str) -> TargetSnapshot {
+        sqlx::query("INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) VALUES($1,'group',$1,$1,true)").bind(id).execute(&self.pool).await.unwrap();
+        let quote = format!("quote-{id}");
+        sqlx::query("INSERT INTO catalog_quotes(id,line_id,nominal_multiplier,already_effective,currency,billing_unit,checked_at,valid_until,rank_multiplier,rank_ready) VALUES($1,$2,1,true,'CNY','token_reference',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 hour',1,true)").bind(&quote).bind(id).execute(&self.pool).await.unwrap();
+        sqlx::query("UPDATE catalog_lines SET current_quote_id=$2 WHERE id=$1")
+            .bind(id)
+            .bind(&quote)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        let s = TargetSnapshot {
+            binding: ModelBinding {
+                line_id: id.into(),
+                group_id: "group".into(),
+                request_model: id.into(),
+                expected_model: format!("canonical-{id}"),
+                mapping_version: "mapping-v1".into(),
+            },
+            site_id: "site".into(),
+            site_version: 1,
+            line_version: 1,
+            classification_version: 1,
+            authorization_version: 1,
+            quote_id: quote,
+            registration_version: 1,
+            instance_id: Some(self.instance),
+            upstream_target_id: None,
+            credential_id: None,
+            credential_version: None,
+            source: Source::ProtocolFixture,
+            authorized: true,
+            periodic_allowed: true,
+            validator_configured: true,
+            credential_ready: true,
+            request_token_ceiling: 4096,
+            request_cost_micros_cny: 1,
+            billing_version: "synthetic-ceiling-v1".into(),
+            expires_at: Utc.timestamp_opt(Utc::now().timestamp() + 3600, 0).unwrap(),
+        };
+        self.register(&s).await;
+        s
+    }
+    async fn register(&self, s: &TargetSnapshot) {
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO quality_targets(line_id,current_version) VALUES($1,$2) ON CONFLICT(line_id) DO UPDATE SET current_version=excluded.current_version").bind(&s.binding.line_id).bind(s.registration_version).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO quality_target_versions(line_id,version,instance_id,snapshot,expires_at) VALUES($1,$2,$3,$4,$5)").bind(&s.binding.line_id).bind(s.registration_version).bind(s.instance_id).bind(serde_json::to_value(s).unwrap()).bind(s.expires_at).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    async fn enqueue(&self, key: &str, plan: PlanSpec) -> Value {
+        self.admin
+            .save(
+                key,
+                SavePlan {
+                    expected_version: 0,
+                    spec: plan,
+                },
+            )
+            .await
+            .unwrap();
+        self.admin
+            .enqueue(
+                key,
+                Enqueue {
+                    expected_version: 1,
+                    operation_key: "manual-1".into(),
+                },
+            )
+            .await
+            .unwrap()
+    }
+    async fn cleanup(self) {
+        self.pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(&self.root)
+            .await
+            .unwrap();
+        self.root.close().await;
+    }
+}
+fn plan(lines: &[&str]) -> PlanSpec {
+    PlanSpec {
+        name: "合成协议计划".into(),
+        enabled: true,
+        selections: lines
+            .iter()
+            .map(|line| Selection {
+                line_id: (*line).into(),
+                group_id: "group".into(),
+                checks: vec![
+                    CheckSelection {
+                        kind: CheckKind::Availability,
+                        required: true,
+                        samples: 1,
+                        minimum_samples: 1,
+                    },
+                    CheckSelection {
+                        kind: CheckKind::Candy,
+                        required: true,
+                        samples: 1,
+                        minimum_samples: 1,
+                    },
+                    CheckSelection {
+                        kind: CheckKind::CacheStability,
+                        required: true,
+                        samples: 2,
+                        minimum_samples: 2,
+                    },
+                ],
+            })
+            .collect(),
+        rounds: 2,
+        interval_seconds: 1,
+        minimum_observation_seconds: 1,
+        sample_observation_ms: 0,
+        periodic_seconds: None,
+        maximum_concurrency: 2,
+        round_requests: 8,
+        round_timeout_seconds: 5,
+        request_timeout_seconds: 1,
+        line_budget: Budget {
+            requests: 100,
+            tokens: 409600,
+            cost_micros_cny: 100,
+        },
+        plan_budget: Budget {
+            requests: 100,
+            tokens: 409600,
+            cost_micros_cny: 100,
+        },
+        cache_policy: Some(CachePolicy {
+            minimum_hits: 1,
+            maximum_latency_ms: 1000,
+        }),
+    }
+}
+fn one(lines: &[&str]) -> PlanSpec {
+    let mut spec = plan(lines);
+    spec.rounds = 1;
+    spec.minimum_observation_seconds = 0;
+    for s in &mut spec.selections {
+        s.checks.truncate(1)
+    }
+    spec
+}
+#[derive(Clone)]
+struct Port {
+    base: String,
+}
+impl AuthorizedTargetPort for Port {
+    async fn authorize(&self, binding: &ModelBinding) -> Result<AuthorizedTarget, Reason> {
+        AuthorizedTarget::protocol_fixture(
+            binding.clone(),
+            &self.base,
+            "synthetic-only".into(),
+            Capabilities {
+                text: true,
+                html_drawing: false,
+                image_generation: false,
+            },
+        )
+    }
+}
+async fn upstream(State(count): State<Arc<AtomicUsize>>, Json(body): Json<Value>) -> Json<Value> {
+    count.fetch_add(1, Ordering::SeqCst);
+    if body["model"] == "unknown" || body["model"] == "restart" {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    let prompt = body["messages"][0]["content"].as_str().unwrap();
+    let content = if prompt.starts_with('有') {
+        if body["model"] == "bad" { "0" } else { "27" }
+    } else {
+        "OK"
+    };
+    Json(
+        json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"prompt_tokens_details":{"cached_tokens":2}}}),
+    )
+}
+async fn server() -> (Port, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(upstream))
+        .with_state(count.clone());
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (
+        Port {
+            base: format!("http://{addr}/v1"),
+        },
+        count,
+        handle,
+    )
+}
+fn job_id(result: &Value, index: usize) -> String {
+    result["items"][index]["id"].as_str().unwrap().into()
+}
+async fn until_count(count: &AtomicUsize, wanted: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while count.load(Ordering::SeqCst) < wanted {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn durable_protocol_jobs_budgets_fences_and_authorization() {
+    // CI 外层 55 秒；此用例自身 45 秒。没有生产账号、数据或下游。
+    tokio::time::timeout(Duration::from_secs(45), exercise())
+        .await
+        .unwrap();
+}
+async fn exercise() {
+    let f = Fixture::new().await;
+    let (port, count, server) = server().await;
+    let executor = QualityExecutor::new(4).unwrap();
+    for line in [
+        "good",
+        "bad",
+        "cancel",
+        "revoke",
+        "budget_a",
+        "budget_b",
+        "unknown",
+        "restart",
+        "scope",
+        "periodic",
+        "unpriced",
+        "unconfigured",
+    ] {
+        f.line(line).await;
+    }
+    let initial = f.enqueue("quality", plan(&["good", "bad"])).await;
+    let replay = f
+        .admin
+        .enqueue(
+            "quality",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "manual-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial, replay);
+    assert_eq!(
+        f.admin
+            .save(
+                "quality",
+                SavePlan {
+                    expected_version: 0,
+                    spec: plan(&["good"])
+                }
+            )
+            .await,
+        Err(Error::Conflict)
+    );
+    let a = f.worker.claim().await.unwrap().unwrap();
+    let b = f.worker.claim().await.unwrap().unwrap();
+    let (ra, rb) = tokio::join!(
+        f.worker.execute(&a, &executor, &port),
+        f.worker.execute(&b, &executor, &port)
+    );
+    ra.unwrap();
+    rb.unwrap();
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let c = f.worker.claim().await.unwrap().unwrap();
+    assert_eq!(c.snapshot.binding.line_id, "good");
+    assert_eq!(c.round, 2);
+    f.worker.execute(&c, &executor, &port).await.unwrap();
+    let history = f
+        .admin
+        .history(
+            "quality",
+            History {
+                source: Some(Source::ProtocolFixture),
+                ..History::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(history["items"].as_array().unwrap().len(), 3);
+    for item in history["items"].as_array().unwrap() {
+        assert_eq!(item["source"], "protocol_fixture");
+        assert!(
+            item["evidence"]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["samples"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s["request_attempted"] == true))
+        );
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 12);
+    let op = f
+        .admin
+        .operation(initial["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    let good = op["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["line_id"] == "good")
+        .unwrap();
+    let bad = op["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["line_id"] == "bad")
+        .unwrap();
+    assert_eq!(good["reason"], "rounds_completed");
+    assert_eq!(bad["reason"], "checks_not_passed");
+    assert_eq!(
+        f.admin
+            .candidate(good["id"].as_str().unwrap())
+            .await
+            .unwrap()["status"],
+        "synthetic_evidence"
+    );
+    assert!(
+        f.admin
+            .history(
+                "quality",
+                History {
+                    source: Some(Source::AuthorizedTrial),
+                    ..History::default()
+                }
+            )
+            .await
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let page = f
+        .admin
+        .history(
+            "quality",
+            History {
+                limit: Some(1),
+                ..History::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        f.admin
+            .history(
+                "quality",
+                History {
+                    after: page["next_after"].as_i64(),
+                    ..History::default()
+                }
+            )
+            .await
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // 不可变证据与计划版本由数据库约束保护。
+    assert!(
+        sqlx::query("UPDATE quality_rounds SET outcome='passed'")
+            .execute(&f.pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE quality_plan_versions SET spec='{}'")
+            .execute(&f.pool)
+            .await
+            .is_err()
+    );
+
+    let before = count.load(Ordering::SeqCst);
+    let result = f.enqueue("cancel", one(&["cancel"])).await;
+    let claim = f.worker.claim().await.unwrap().unwrap();
+    f.admin
+        .cancel(
+            &job_id(&result, 0),
+            Cancel {
+                expected_fence: claim.fence,
+            },
+        )
+        .await
+        .unwrap();
+    f.worker.execute(&claim, &executor, &port).await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), before);
+    // 撤销实例管理授权后，已领取任务也不能调用。
+    let result = f.enqueue("scope", one(&["scope"])).await;
+    let claim = f.worker.claim().await.unwrap().unwrap();
+    sqlx::query(
+        "DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='configure'",
+    )
+    .bind(f.actor)
+    .bind(f.instance)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        f.admin
+            .save(
+                "forbidden",
+                SavePlan {
+                    expected_version: 0,
+                    spec: one(&["scope"])
+                }
+            )
+            .await,
+        Err(Error::Forbidden)
+    );
+    f.worker.execute(&claim, &executor, &port).await.unwrap();
+    assert_eq!(
+        f.admin.job(&job_id(&result, 0)).await.unwrap()["reason"],
+        "scope_revoked"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), before);
+    let absent: bool =
+        sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM quality_plans WHERE key='forbidden')")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(absent);
+    sqlx::query(
+        "INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'configure')",
+    )
+    .bind(f.actor)
+    .bind(f.instance)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    // 登记撤权同样在发送前阻断。
+    let result = f.enqueue("revoke", one(&["revoke"])).await;
+    let claim = f.worker.claim().await.unwrap().unwrap();
+    let mut revoked = claim.snapshot.clone();
+    revoked.registration_version = 2;
+    revoked.authorized = false;
+    f.register(&revoked).await;
+    f.worker.execute(&claim, &executor, &port).await.unwrap();
+    assert_eq!(
+        f.admin.job(&job_id(&result, 0)).await.unwrap()["status"],
+        "blocked"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), before);
+
+    let mut budget = one(&["budget_a", "budget_b"]);
+    budget.plan_budget.requests = 1;
+    let result = f.enqueue("budget", budget).await;
+    let a = f.worker.claim().await.unwrap().unwrap();
+    let b = f.worker.claim().await.unwrap().unwrap();
+    let (ra, rb) = tokio::join!(
+        f.worker.execute(&a, &executor, &port),
+        f.worker.execute(&b, &executor, &port)
+    );
+    ra.unwrap();
+    rb.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), before + 1);
+    assert_eq!(
+        f.admin.plan("budget").await.unwrap()["reserved"]["requests"],
+        1
+    );
+    let statuses = f
+        .admin
+        .operation(result["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        statuses["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["status"] == "budget_exhausted")
+    );
+
+    let mut unknown = one(&["unknown"]);
+    unknown.selections[0].checks[0].samples = 2;
+    let result = f.enqueue("unknown", unknown).await;
+    let claim = f.worker.claim().await.unwrap().unwrap();
+    let before = count.load(Ordering::SeqCst);
+    f.worker.execute(&claim, &executor, &port).await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), before + 1);
+    assert_eq!(
+        f.admin.job(&job_id(&result, 0)).await.unwrap()["status"],
+        "unknown"
+    );
+    assert!(f.worker.claim().await.unwrap().is_none());
+    assert_eq!(
+        f.admin.plan("unknown").await.unwrap()["reserved"]["tokens"],
+        4096
+    );
+    f.admin
+        .enqueue(
+            "unknown",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "manual-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(f.worker.claim().await.unwrap().is_none());
+
+    // 发送后丢失租约，旧领取的迟到结果不能写回；不会因重启重复计费。
+    let result = f.enqueue("restart", one(&["restart"])).await;
+    let claim = f.worker.claim().await.unwrap().unwrap();
+    let before = count.load(Ordering::SeqCst);
+    let work = f.worker.clone();
+    let p = port.clone();
+    let old = claim.clone();
+    let handle = tokio::spawn(async move {
+        work.execute(&old, &QualityExecutor::new(1).unwrap(), &p)
+            .await
+    });
+    until_count(&count, before + 1).await;
+    sqlx::query(
+        "UPDATE quality_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(&claim.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert!(f.worker.claim().await.unwrap().is_none());
+    handle.await.unwrap().unwrap();
+    assert_eq!(
+        f.admin.job(&job_id(&result, 0)).await.unwrap()["reason"],
+        "restart_unknown"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), before + 1);
+    assert!(
+        f.admin
+            .history("restart", History::default())
+            .await
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 周期幂等；更新方案使已领任务失效。
+    let mut periodic = one(&["periodic"]);
+    periodic.periodic_seconds = Some(60);
+    f.admin
+        .save(
+            "periodic",
+            SavePlan {
+                expected_version: 0,
+                spec: periodic.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    f.worker.schedule().await.unwrap();
+    f.worker.schedule().await.unwrap();
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM quality_operations WHERE plan_key='periodic'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 1);
+    let claim = f.worker.claim().await.unwrap().unwrap();
+    periodic.enabled = false;
+    f.admin
+        .save(
+            "periodic",
+            SavePlan {
+                expected_version: 1,
+                spec: periodic,
+            },
+        )
+        .await
+        .unwrap();
+    let before = count.load(Ordering::SeqCst);
+    f.worker.execute(&claim, &executor, &port).await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), before);
+    // 无计费上界或未接验证器不能按零成本放行。
+    for (line, reason) in [
+        ("unpriced", "billing_not_configured"),
+        ("unconfigured", "not_configured"),
+    ] {
+        let current: Value = sqlx::query_scalar(
+            "SELECT snapshot FROM quality_target_versions WHERE line_id=$1 AND version=1",
+        )
+        .bind(line)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        let mut s: TargetSnapshot = serde_json::from_value(current).unwrap();
+        s.registration_version = 2;
+        if line == "unpriced" {
+            s.request_cost_micros_cny = 0
+        } else {
+            s.validator_configured = false
+        }
+        f.register(&s).await;
+        let result = f.enqueue(line, one(&[line])).await;
+        assert_eq!(result["items"][0]["reason"], reason);
+    }
+    assert!(f.worker.claim().await.unwrap().is_none());
+    assert_eq!(count.load(Ordering::SeqCst), before);
+    server.abort();
+    let _ = server.await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn empty_database_migration_is_repeatable_and_unique() {
+    let root = api_manger_runtime::DatabaseConfig::from_env()
+        .unwrap()
+        .pool();
+    let mut conn = root.acquire().await.unwrap();
+    let schema = format!(
+        "quality_empty_{}",
+        Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("SET search_path TO {schema}"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let all = sqlx::migrate!("../../migrations");
+    let versions: std::collections::BTreeSet<_> = all.iter().map(|m| m.version).collect();
+    assert_eq!(versions.len(), all.iter().count());
+    all.run(&mut *conn).await.unwrap();
+    all.run(&mut *conn).await.unwrap();
+    sqlx::query("SET search_path TO public")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    root.close().await;
+}

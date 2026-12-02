@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 api-manger-runtime.workspace = true
 api-manger-intake.workspace = true
+api-manger-quality-jobs.workspace = true
 tokio.workspace = true
 
 [lints]

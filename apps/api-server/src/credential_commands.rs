@@ -3,15 +3,75 @@ use api_manger_access::{
     Secret,
     credentials::{
         CredentialStore, Credentials, Failure, KeyRing, Purpose, Reason, Receipt, Reference, Scope,
-        Validator,
+        Validator, Verdict,
     },
 };
 use std::time::Duration;
+use std::{future::Future, pin::Pin, sync::Arc};
+
+type Validation<'a> = Pin<Box<dyn Future<Output = Verdict> + Send + 'a>>;
+trait RegisteredValidator: Send + Sync {
+    fn validate<'a>(
+        &'a self,
+        scope: Scope,
+        purpose: Purpose,
+        candidate: &'a Secret,
+    ) -> Validation<'a>;
+}
+impl<V: Validator> RegisteredValidator for V {
+    fn validate<'a>(
+        &'a self,
+        scope: Scope,
+        purpose: Purpose,
+        candidate: &'a Secret,
+    ) -> Validation<'a> {
+        Box::pin(Validator::validate(self, scope, purpose, candidate))
+    }
+}
+/// 只由服务端受信组装持有；浏览器不能登记验证器、URL 或声明用途已启用。
+#[derive(Default)]
+pub struct TrustedValidators(Vec<(Purpose, Arc<dyn RegisteredValidator>)>);
+impl TrustedValidators {
+    pub fn register<V: Validator + 'static>(
+        &mut self,
+        purpose: Purpose,
+        validator: V,
+    ) -> Result<(), Reason> {
+        if self.0.iter().any(|(p, _)| *p == purpose) {
+            return Err(Reason::InvalidInput);
+        }
+        self.0.push((purpose, Arc::new(validator)));
+        Ok(())
+    }
+}
+impl Validator for TrustedValidators {
+    async fn validate(&self, scope: Scope, purpose: Purpose, candidate: &Secret) -> Verdict {
+        match self.0.iter().find(|(p, _)| *p == purpose) {
+            Some((_, validator)) => validator.validate(scope, purpose, candidate).await,
+            None => Verdict::Unproven,
+        }
+    }
+}
 pub struct CredentialCommands<S: CredentialStore, V: Validator> {
     service: Credentials<S, V>,
     enabled: Vec<Purpose>,
 }
 impl<S: CredentialStore, V: Validator> CredentialCommands<S, V> {
+    pub fn enabled(&self, purpose: Purpose) -> bool {
+        self.enabled.contains(&purpose)
+    }
+    pub async fn create(
+        &self,
+        token: &str,
+        scope: Scope,
+        purpose: Purpose,
+        candidate: Secret,
+    ) -> Result<Receipt, Failure> {
+        if !self.enabled(purpose) {
+            return Err(Reason::Unproven.into());
+        }
+        self.service.create(token, scope, purpose, candidate).await
+    }
     pub fn closed(store: S, keys: KeyRing, validator: V) -> Result<Self, Reason> {
         Ok(Self {
             service: Credentials::new(store, keys, validator, Duration::from_secs(10))?,
@@ -44,5 +104,19 @@ impl<S: CredentialStore, V: Validator> CredentialCommands<S, V> {
             return Err(Reason::Forbidden.into());
         }
         self.service.rotate(token, reference, candidate).await
+    }
+}
+
+impl<S: CredentialStore> CredentialCommands<S, TrustedValidators> {
+    pub fn registered(
+        store: S,
+        keys: KeyRing,
+        validators: TrustedValidators,
+    ) -> Result<Self, Reason> {
+        let enabled = validators.0.iter().map(|(p, _)| *p).collect();
+        Ok(Self {
+            service: Credentials::new(store, keys, validators, Duration::from_secs(10))?,
+            enabled,
+        })
     }
 }

@@ -160,6 +160,8 @@ impl IntoResponse for HttpError {
             Error::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             Error::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             Error::AlreadyInitialized => (StatusCode::CONFLICT, "already_initialized"),
+            Error::StaleVersion => (StatusCode::CONFLICT, "stale_version"),
+            Error::LastAdministrator => (StatusCode::CONFLICT, "last_administrator"),
             Error::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "try_later"),
             Error::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         };

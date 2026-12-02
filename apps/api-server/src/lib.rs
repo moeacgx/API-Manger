@@ -17,6 +17,7 @@ use sqlx::PgPool;
 pub mod auth;
 pub mod credential_commands;
 mod intake_http;
+mod setup_http;
 pub mod static_assets;
 mod taxonomy_http;
 
@@ -128,6 +129,7 @@ pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
         config,
         sources,
         fetcher,
+        None,
         #[cfg(test)]
         None,
     )
@@ -144,6 +146,7 @@ pub fn router_with_sources(
         config,
         sources,
         Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).expect("空采集配置")),
+        None,
         #[cfg(test)]
         None,
     )
@@ -161,6 +164,7 @@ pub fn router_with_fixture_fetcher(
         config,
         sources,
         Arc::new(fetcher),
+        None,
         #[cfg(test)]
         None,
     )
@@ -186,6 +190,7 @@ fn router_with_discovery(
         .unwrap(),
         sources,
         Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).unwrap()),
+        None,
         admin_token,
     )
 }
@@ -299,6 +304,7 @@ fn router_configured(
     config: auth::AuthConfig,
     sources: Vec<api_manger_discovery::SourceConfig>,
     fetcher: Arc<api_manger_discovery::fetch::Fetcher>,
+    credential_writes: Option<setup_http::Writes>,
     #[cfg(test)] admin_token: Option<Arc<str>>,
 ) -> Router {
     let state = AppState {
@@ -371,7 +377,30 @@ fn router_configured(
         .route("/api/v1/health/ready", get(ready))
         .merge(admin)
         .with_state(state)
-        .merge(auth::router(pool, config))
+        .merge(auth::router(pool.clone(), config.clone()))
+        .merge(setup_http::router(pool, config, credential_writes))
+}
+
+/// 受信进程组装入口；默认 router 不启用任何凭据验证器。
+pub fn router_with_trusted_credentials(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    keys: api_manger_access::credentials::KeyRing,
+    validators: credential_commands::TrustedValidators,
+) -> Result<Router, api_manger_access::credentials::Reason> {
+    let writes = credential_commands::CredentialCommands::registered(
+        api_manger_access::postgres::PostgresStore::new(pool.clone()),
+        keys,
+        validators,
+    )?;
+    Ok(router_configured(
+        pool,
+        config,
+        Vec::new(),
+        Some(Arc::new(writes)),
+        #[cfg(test)]
+        None,
+    ))
 }
 
 async fn import_discovery(

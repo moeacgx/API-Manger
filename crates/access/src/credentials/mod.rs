@@ -6,7 +6,8 @@ use crate::{Secret, token_digest};
 pub use crypto::KeyRing;
 use std::{future::Future, time::Duration};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Purpose {
     UpstreamAdmin,
     ModelTest,
@@ -23,20 +24,22 @@ impl Purpose {
 }
 
 /// 实例和上游内部 ID；URL 与显示名称不属于身份。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scope {
     pub instance_id: i64,
     pub upstream_target_id: Option<i64>,
 }
 impl Scope {
-    fn valid(self, purpose: Purpose) -> bool {
+    pub(crate) fn valid(self, purpose: Purpose) -> bool {
         self.instance_id > 0
             && self.upstream_target_id.is_none_or(|id| id > 0)
             && (purpose == Purpose::DownstreamAdmin) == self.upstream_target_id.is_none()
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reference {
     pub id: i64,
     pub purpose: Purpose,
@@ -97,10 +100,16 @@ impl From<Reason> for Failure {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Receipt {
     pub operation_id: i64,
     pub reference: Reference,
+}
+
+#[derive(serde::Serialize)]
+pub struct Metadata {
+    pub status: &'static str,
+    pub reference: Option<Reference>,
 }
 
 /// 验证器由受信服务端装配，只返回固定结论；禁止返回原始响应或错误文本。
@@ -132,6 +141,7 @@ pub struct Pending {
     reference: Reference,
     // 经预期版本检查后只计算一次；加密、存储和回执共用同一提交引用。
     committed_reference: Reference,
+    authorization_stamp: (i64, i64, i64),
 }
 
 /// 仅供受信适配器实现；必须使用真实 access 会话及授权行，不能信任 Actor 快照。
@@ -349,6 +359,7 @@ mod tests {
                 actor_id: 1,
                 reference,
                 committed_reference: reference.next()?,
+                authorization_stamp: (0, 0, 0),
             })
         }
         async fn finish(

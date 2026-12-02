@@ -1,4 +1,5 @@
 pub mod authorization;
+pub mod credentials;
 mod domain;
 pub mod postgres;
 

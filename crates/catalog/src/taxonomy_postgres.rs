@@ -468,6 +468,7 @@ pub fn safe_source_projection(payload: &Value) -> Value {
             .then(|| v.get("value"))
             .flatten()
     }
+    let payload = payload.get("fields").unwrap_or(payload);
     let category = published(payload, "category").and_then(short);
     let models = published(payload, "declared_models")
         .and_then(Value::as_array)
@@ -649,7 +650,7 @@ pub(crate) fn safe_catalog_source(payload: &Value) -> Value {
         "groups",
         "recharge",
     ] {
-        let node = &payload[key];
+        let node = &payload.get("fields").unwrap_or(payload)[key];
         let raw = &node["value"];
         let value = match key {
             "website_url" | "api_url" | "pricing_url" => url(raw),
@@ -700,15 +701,7 @@ pub(crate) fn safe_catalog_source(payload: &Value) -> Value {
         };
         out.insert(key.into(),serde_json::json!({"state":text(&node["state"]),"value":value,"source_url":url(&node["source_url"]),"captured_at":text(&node["captured_at"])}));
     }
-    out.insert(
-        "claimed_entry_url".into(),
-        url(&payload["claimed_entry_url"]),
-    );
-    out.insert(
-        "projection".into(),
-        Value::String("catalog.source.v1".into()),
-    );
-    Value::Object(out)
+    serde_json::json!({"claimed_entry_url":url(&payload["claimed_entry_url"]),"fields":out,"projection":"catalog.source.v1"})
 }
 
 impl Catalog {
@@ -724,5 +717,42 @@ impl Catalog {
         Ok(
             serde_json::json!({"id":row.try_get::<String,_>("id")?,"expires_at":row.try_get::<chrono::DateTime<Utc>,_>("expires_at")?}),
         )
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    #[test]
+    fn preserves_source_envelope_and_units_without_generic_snapshot_fields() {
+        let raw = serde_json::json!({"claimed_entry_url":"https://source.invalid?token=hidden","fields":{
+            "token":"private","tools":["write"],
+            "declared_models":{"state":"not_published","value":null},
+            "detected_models":{"state":"reported","value":["detected-only"]},
+            "groups":{"state":"reported","value":[{"key":"codex","name":"Codex","multiplier":"0.25","secret":"private"}]},
+            "recharge":{"state":"reported","value":{"paid":"1","paid_currency":"CNY","credited":"10","credited_currency":"USD"}}
+        }});
+        let public = safe_catalog_source(&raw);
+        assert_eq!(public["claimed_entry_url"], "https://source.invalid");
+        assert_eq!(
+            public["fields"]["detected_models"]["value"][0],
+            "detected-only"
+        );
+        assert_eq!(
+            public["fields"]["declared_models"]["state"],
+            "not_published"
+        );
+        assert_eq!(public["fields"]["groups"]["value"][0]["multiplier"], "0.25");
+        assert_eq!(
+            public["fields"]["recharge"]["value"]["paid_currency"],
+            "CNY"
+        );
+        assert!(!public.to_string().contains("private"));
+        assert!(!public.to_string().contains("hidden"));
+        assert!(!public.to_string().contains("tools"));
+        let provider = safe_source_projection(&raw);
+        assert_eq!(provider["groups"][0]["key"], "codex");
+        assert!(!provider.to_string().contains("private"));
+        assert!(!provider.to_string().contains("tools"));
     }
 }

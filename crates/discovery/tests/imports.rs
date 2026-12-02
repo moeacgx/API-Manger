@@ -205,7 +205,7 @@ async fn receipt_order_follows_serialized_writes_not_transaction_start_or_observ
         "晚取得导入锁并提交的操作必须排在前面"
     );
     assert_eq!(receipts["last_success"], second);
-    // ??????????????????????????
+    // 墙上时钟倒退或相同审计时间不能覆盖已确定的导入顺序。
     sqlx::query(
         "UPDATE discovery_operations SET recorded_at='2100-01-01T00:00:00Z' WHERE source_id=$1",
     )

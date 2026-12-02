@@ -618,7 +618,7 @@ mod tests {
     #[tokio::test]
     async fn managed_source_writes_require_import_permission_and_receipt() {
         let pool = DatabaseConfig::from_env()
-            .expect("CI ?????? PostgreSQL")
+            .expect("CI 必须提供隔离 PostgreSQL")
             .pool();
         let config: api_manger_discovery::SourceConfig = serde_json::from_value(json!({
             "id":"http_boundary_fixture","kind":"administrator","enabled":true,
@@ -642,7 +642,7 @@ mod tests {
         };
         for phase in 0..2_i64 {
             let forged = json!({"source":"discovery:http_boundary_fixture","stable_id":"stable",
-                "revision_key":format!("forged_{phase}"),"name":"????????",
+                "revision_key":format!("forged_{phase}"),"name":"伪造受管来源站点",
                 "entry_url":"https://forged-boundary.example.test","source_url":"https://forged-feed.example.test/item",
                 "captured_at":"2026-12-01T00:00:00Z","payload":{"unapproved":true}});
             let response = app
@@ -650,14 +650,18 @@ mod tests {
                 .oneshot(request("/api/v1/catalog/snapshots", forged))
                 .await
                 .unwrap();
-            let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM catalog_sites WHERE name='????????'), (SELECT count(*) FROM catalog_sources WHERE source='discovery:http_boundary_fixture'), (SELECT count(*) FROM catalog_snapshots s JOIN catalog_sources c ON c.id=s.source_id WHERE c.source='discovery:http_boundary_fixture')")
+            let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM catalog_sites WHERE entry_url='https://forged-boundary.example.test'), (SELECT count(*) FROM catalog_sources WHERE source='discovery:http_boundary_fixture'), (SELECT count(*) FROM catalog_snapshots s JOIN catalog_sources c ON c.id=s.source_id WHERE c.source='discovery:http_boundary_fixture')")
                 .fetch_one(&pool).await.unwrap();
-            assert_eq!(counts, (0, phase, phase), "??????????????????");
+            assert_eq!(
+                counts,
+                (0, phase, phase),
+                "通用入口不能预占身份或追加无回执证据"
+            );
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
             if phase == 0 {
                 let input = json!({"operation_id":"allowed","captured_at":"2026-12-01T00:00:00Z","status":"success","items":[{
                     "stable_id":"stable","detail_url":"https://owned.example.test/evidence",
-                    "record":{"kind":"administrator","name":"????????","website_url":"https://owned-boundary.example.test"}
+                    "record":{"kind":"administrator","name":"获准受管来源站点","website_url":"https://owned-boundary.example.test"}
                 }]});
                 let mut disabled = config.clone();
                 disabled.enabled = false;

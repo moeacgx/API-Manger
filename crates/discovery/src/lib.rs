@@ -603,7 +603,7 @@ impl Discovery {
         };
         let value = serde_json::to_value(&receipt).map_err(|_| Error::Invalid)?;
         let status = serde_json::to_value(status).map_err(|_| Error::Invalid)?;
-        // import_order ?????????????????????????????
+        // import_order 的数据库默认序列只在已持有导入锁后分配，锁一直保留到提交。
         sqlx::query("INSERT INTO discovery_operations(source_id,operation_id,request_hash,status,receipt) VALUES($1,$2,$3,$4,$5)")
             .bind(&config.id).bind(&request.operation_id).bind(request_hash).bind(status.as_str()).bind(value).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -611,7 +611,7 @@ impl Discovery {
     }
 
     pub async fn receipts(&self, source_id: &str) -> Result<Value, Error> {
-        // ???????? MVCC ???????????????????
+        // 一个语句使用一个 MVCC 快照，避免并发提交插入到两次读取之间。
         let receipts = sqlx::query_scalar(
             "SELECT jsonb_build_object(
                 'latest', (SELECT receipt FROM discovery_operations WHERE source_id=$1 ORDER BY import_order DESC LIMIT 1),

@@ -54,6 +54,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "api-manger-traffic"
+version = "0.1.0"
+
+[[package]]
 name = "api-server"
 version = "0.1.0"
 dependencies = [

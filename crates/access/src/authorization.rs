@@ -57,7 +57,7 @@ impl RequestIdentity {
         if !self.instances(conn, permission).await?.contains(&instance) {
             return Err(Error::Forbidden);
         }
-        if permission == Permission::Configure {
+        if matches!(permission, Permission::Configure | Permission::ApproveBind) {
             self.activity(conn).await?;
         }
         Ok(())

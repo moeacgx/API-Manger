@@ -54,6 +54,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/intake/jobs/manual", post(manual))
         .route("/api/v1/intake/jobs", get(jobs))
         .route("/api/v1/intake/jobs/{id}", get(job))
+        .route(
+            "/api/v1/intake/jobs/{id}/approval",
+            get(approval).post(decide),
+        )
 }
 async fn rules(Extension(s): Extension<AppState>) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(serde_json::json!({"items":s.intake.rules().await?})))
@@ -119,6 +123,21 @@ async fn job(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(s.intake.job(&id).await?))
+}
+
+async fn approval(
+    Extension(s): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, IntakeHttpError> {
+    Ok(Json(s.intake.approval(&id).await?))
+}
+
+async fn decide(
+    Extension(s): Extension<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<api_manger_intake::approvals::ApprovalCommand>,
+) -> Result<impl IntoResponse, IntakeHttpError> {
+    Ok(Json(s.intake.decide(&id, input).await?))
 }
 
 async fn execution(
@@ -190,6 +209,8 @@ mod tests {
             ("POST", "/api/v1/intake/jobs/manual"),
             ("GET", "/api/v1/intake/jobs"),
             ("GET", "/api/v1/intake/jobs/x"),
+            ("GET", "/api/v1/intake/jobs/x/approval"),
+            ("POST", "/api/v1/intake/jobs/x/approval"),
         ] {
             assert_eq!(
                 request(app.clone(), method, path, json!({}), false).await.0,

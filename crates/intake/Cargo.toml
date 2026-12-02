@@ -6,10 +6,11 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-postgres-integration = ["api-manger-catalog/postgres-integration"]
+postgres-integration = ["api-manger-catalog/postgres-integration", "api-manger-downstream/postgres-integration"]
 
 [dependencies]
 api-manger-access.workspace = true
+api-manger-downstream.workspace = true
 api-manger-catalog.workspace = true
 sqlx.workspace = true
 serde.workspace = true

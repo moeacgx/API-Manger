@@ -74,7 +74,7 @@ else:
         for value in ("synthetic_only", "package_owner", CONFIG["DATABASE_URL"]):
             self.assertNotIn(value, " ".join(args))
         self.assertNotIn("PGPASSWORD", calls[0][1]["env"])
-        self.assertEqual(dict(os.environ), before)
+        self.assertTrue(dict(os.environ) == before, "父进程环境不得改变；不输出环境内容")
 
     def test_rejects_ambiguous_uri_before_starting_subprocess(self):
         invalid = [

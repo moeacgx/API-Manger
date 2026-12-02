@@ -218,6 +218,7 @@ pub enum BindingError {
     Unavailable,
     SecretOrRawData,
     StaleClaim,
+    StorageStage(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

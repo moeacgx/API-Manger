@@ -44,7 +44,7 @@ impl BindingStore for PostgresBindingStore {
         .bind(&binding_key).bind(key.clone()).bind(&request.approval_ref).bind(&request.request_id)
         .bind(request.approval_version).bind(request.rule_version).bind(request.plan_version)
         .bind(&request.quote_id).bind(write_snapshot.clone()).bind(safe_request)
-        .bind(CLAIM_LEASE_SECONDS).fetch_optional(&mut *tx).await.map_err(|_| BindingError::Unavailable)?;
+        .bind(CLAIM_LEASE_SECONDS).fetch_optional(&mut *tx).await.map_err(|_| BindingError::StorageStage("intent_insert"))?;
 
         if let Some(row) = inserted {
             let id: String = row.try_get("id").map_err(|_| BindingError::Unavailable)?;
@@ -81,7 +81,7 @@ impl BindingStore for PostgresBindingStore {
                     result,remote_channel_id,claim_mode,claim_token,current_operation_id,claim_until > now() AS active\
              FROM downstream_binding_intents WHERE binding_key=$1 FOR UPDATE",
         )
-        .bind(&binding_key).fetch_optional(&mut *tx).await.map_err(|_| BindingError::Unavailable)?.ok_or(BindingError::Unavailable)?;
+        .bind(&binding_key).fetch_optional(&mut *tx).await.map_err(|_| BindingError::StorageStage("intent_select"))?.ok_or(BindingError::StorageStage("intent_missing_after_conflict"))?;
         let stored_key: Value = row
             .try_get("key_snapshot")
             .map_err(|_| BindingError::Unavailable)?;

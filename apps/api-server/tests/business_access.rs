@@ -483,7 +483,31 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         .insert_line(&group, "simulation/fail", "同组失败模型", true)
         .await
         .unwrap();
-    catalog.add_quote(&failed_line, 1, quote).await.unwrap();
+    catalog
+        .add_quote(&failed_line, 1, quote.clone())
+        .await
+        .unwrap();
+    // 提交前复核使用独立、尚无绑定意图的真实规则任务。
+    let recheck_group = catalog
+        .insert_group(&seeded.id, "recheck", "提交前复核分组", "", true)
+        .await
+        .unwrap();
+    catalog
+        .classify(
+            &recheck_group,
+            1,
+            Classification {
+                category_key: Some("codex".into()),
+                tag_keys: vec!["codex_plus".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let recheck_line = catalog
+        .insert_line(&recheck_group, "simulation/pass", "复核模型", true)
+        .await
+        .unwrap();
+    catalog.add_quote(&recheck_line, 1, quote).await.unwrap();
     let classification_path = format!("/api/v1/catalog/groups/{group}/classification");
     let classification =
         json!({"category_key":"codex","tag_keys":["codex_plus"],"expected_version":2});
@@ -721,6 +745,15 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     .await
     .unwrap();
     assert_eq!(failed_status, "failed");
+    let (recheck_job_id, recheck_status): (String, String) = sqlx::query_as(
+        "SELECT id,status FROM intake_jobs WHERE source='rule' AND rule_id=$1 AND line_id=$2",
+    )
+    .bind(&a)
+    .bind(&recheck_line)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recheck_status, "passed_pending_confirmation");
     let manual_after_worker: String =
         sqlx::query_scalar("SELECT status FROM intake_jobs WHERE id=$1")
             .bind(manual_sentinel)
@@ -849,9 +882,49 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         .0,
         StatusCode::OK
     );
+    // 已确认意图属于第一次审批；新审批不能改写或绕过其不可变请求。
+    let immutable_claim = queue.claim().await.unwrap().expect("既有绑定的新审批任务");
+    assert_eq!(immutable_claim.job_id, passed_job_id);
+    queue
+        .process(
+            &immutable_claim,
+            &api_manger_downstream::simulation::DeterministicAdapter::new(
+                api_manger_downstream::simulation::Scenario::SuccessWithId,
+            ),
+        )
+        .await
+        .unwrap();
+    let (_, immutable) = call(
+        &app,
+        "GET",
+        &approval_path,
+        Some(&approver),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(immutable["task"]["status"], "review");
+    assert_eq!(immutable["task"]["reason"], "immutable_binding_conflict");
+    assert_eq!(immutable["binding_audit"][0]["state"], "confirmed");
+
+    let recheck_path = format!("/api/v1/intake/jobs/{recheck_job_id}/approval");
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &recheck_path,
+            Some(&approver),
+            origin,
+            json!({"expected_version":0,"decision":"approve"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     sqlx::query("UPDATE downstream_simulation_targets SET allow_bind=false WHERE instance_id=$1 AND group_id='simulated-target-only'")
         .bind(instance_a).execute(&pool).await.unwrap();
     let revoked_claim = queue.claim().await.unwrap().expect("撤权后复核任务");
+    assert_eq!(revoked_claim.job_id, recheck_job_id);
     queue
         .process(
             &revoked_claim,
@@ -864,7 +937,7 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     let (_, revoked) = call(
         &app,
         "GET",
-        &approval_path,
+        &recheck_path,
         Some(&approver),
         None,
         Value::Null,
@@ -878,10 +951,10 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         call(
             &app,
             "POST",
-            &approval_path,
+            &recheck_path,
             Some(&approver),
             origin,
-            json!({"expected_version":3,"decision":"approve"})
+            json!({"expected_version":1,"decision":"approve"})
         )
         .await
         .0,
@@ -889,7 +962,7 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     );
     catalog
         .add_quote(
-            &line,
+            &recheck_line,
             2,
             QuoteInput {
                 nominal_multiplier: Some("0.2".parse().unwrap()),
@@ -904,6 +977,7 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         .await
         .unwrap();
     let changed_claim = queue.claim().await.unwrap().expect("报价变更后复核任务");
+    assert_eq!(changed_claim.job_id, recheck_job_id);
     queue
         .process(
             &changed_claim,
@@ -916,13 +990,15 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     let (_, changed) = call(
         &app,
         "GET",
-        &approval_path,
+        &recheck_path,
         Some(&approver),
         None,
         Value::Null,
     )
     .await;
     assert_eq!(changed["task"]["status"], "review");
+    assert_eq!(changed["task"]["reason"], "approval_or_authority_changed");
+    assert_eq!(changed["binding_audit"], json!([]));
     let untouched: bool = sqlx::query_scalar("SELECT (SELECT status='failed' FROM intake_jobs WHERE id=$1) AND (SELECT status='queued' FROM intake_jobs WHERE id=$2) AND NOT EXISTS(SELECT 1 FROM intake_approval_versions WHERE job_id IN ($1,$2))")
         .bind(&failed_job_id).bind(manual_sentinel).fetch_one(&pool).await.unwrap();
     assert!(

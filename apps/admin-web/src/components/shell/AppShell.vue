@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { Activity, Network } from '@lucide/vue'
+import { computed } from 'vue'
+import { Network } from '@lucide/vue'
+import { APP_PAGES, type AppPage } from '@/lib/app-pages'
+
+const props = defineProps<{ page: AppPage }>()
+const emit = defineEmits<{ navigate: [page: AppPage] }>()
+
+const current = computed(() => APP_PAGES.find((item) => item.id === props.page) ?? APP_PAGES[0]!)
+const mainWidth = computed(() => (props.page === 'catalog' ? 'max-w-7xl' : 'max-w-4xl'))
 </script>
 
 <template>
@@ -21,25 +29,40 @@ import { Activity, Network } from '@lucide/vue'
           <p class="text-xs text-muted-foreground">管理端</p>
         </div>
       </div>
-      <!-- 目前只有一个页面：用当前位置标记，不放点击后没有反应的入口。功能上线时再逐项加入链接。 -->
       <nav aria-label="主导航" class="px-2 pb-2 md:px-3 md:pb-4">
-        <ul>
-          <li>
+        <ul class="space-y-1">
+          <li v-for="item in APP_PAGES" :key="item.id">
+            <!-- 当前页用 aria-current 标记；其它页面是可用的切换按钮，不放没有反应的入口。 -->
             <span
+              v-if="item.id === page"
               aria-current="page"
               class="flex min-h-11 items-center gap-2 rounded-md bg-accent px-3 text-sm font-medium text-accent-foreground"
             >
-              <Activity class="size-4" aria-hidden="true" />
-              运行状态
+              <component :is="item.icon" class="size-4" aria-hidden="true" />
+              {{ item.label }}
             </span>
+            <button
+              v-else
+              type="button"
+              class="flex min-h-11 w-full items-center gap-2 rounded-md px-3 text-left text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+              @click="emit('navigate', item.id)"
+            >
+              <component :is="item.icon" class="size-4" aria-hidden="true" />
+              {{ item.label }}
+            </button>
           </li>
         </ul>
       </nav>
     </aside>
 
     <div class="min-w-0">
-      <main id="main" tabindex="-1" class="mx-auto w-full max-w-4xl px-4 py-6 md:px-8 md:py-10">
-        <h1 class="mb-6 text-2xl font-semibold tracking-tight">运行状态</h1>
+      <main
+        id="main"
+        tabindex="-1"
+        class="mx-auto w-full px-4 py-6 md:px-8 md:py-10"
+        :class="mainWidth"
+      >
+        <h1 class="mb-6 text-2xl font-semibold tracking-tight">{{ current.label }}</h1>
         <slot />
       </main>
     </div>

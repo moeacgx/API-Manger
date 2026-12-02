@@ -1,0 +1,189 @@
+import type {
+  AuthorizationState,
+  CollectionState,
+  LineItem,
+  Quote,
+  QuoteState,
+} from '@/api/catalog'
+
+// 目录展示规则：倍率优先，其次单价与口径；缺项显示“待核对”，
+// 绝不把未知、过期或不可比的值补成 0，也不让它们参与最低价排序。
+
+export type StatusTone = 'neutral' | 'success' | 'warning' | 'danger'
+
+export interface StatusCopy {
+  text: string
+  tone: StatusTone
+}
+
+export function collectionStatus(state: CollectionState): StatusCopy {
+  return state === 'collected'
+    ? { text: '已收录', tone: 'success' }
+    : { text: '未收录', tone: 'neutral' }
+}
+
+export function authorizationStatus(state: AuthorizationState): StatusCopy {
+  switch (state) {
+    case 'authorized':
+      return { text: '已授权', tone: 'success' }
+    case 'expired':
+      return { text: '授权过期', tone: 'warning' }
+    case 'unconfigured':
+      return { text: '未配置接入', tone: 'neutral' }
+  }
+}
+
+export function listingStatus(listed: boolean): StatusCopy {
+  return listed ? { text: '已上架', tone: 'success' } : { text: '未上架', tone: 'neutral' }
+}
+
+export function quoteStatus(state: QuoteState): StatusCopy {
+  switch (state) {
+    case 'comparable':
+      return { text: '可比报价', tone: 'success' }
+    case 'unverified':
+      return { text: '待核对', tone: 'warning' }
+    case 'stale':
+      return { text: '资料过期', tone: 'warning' }
+    case 'incomparable':
+      return { text: '无可比口径', tone: 'neutral' }
+  }
+}
+
+const MULTIPLIER_PATTERN = /^-?\d+(?:\.\d+)?$/
+
+/** 只接受服务端给出的十进制字符串；空、非数字一律视为缺项。 */
+export function formatMultiplier(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (!text || !MULTIPLIER_PATTERN.test(text)) return null
+  return `${text}×`
+}
+
+export interface QuotePrimary {
+  /** 可比时给出折算倍率文本，否则为 null。 */
+  value: string | null
+  /** 不可比时给出的原因文本。 */
+  gap: string | null
+}
+
+/**
+ * 折算倍率是主值：仅当 state 为 comparable 且带有效数值时展示。
+ * 其他情况给出原因，而不是用 0 或默认充值比例顶替。
+ */
+export function quotePrimary(quote: Quote): QuotePrimary {
+  if (quote.state === 'comparable') {
+    const value = formatMultiplier(quote.effective_multiplier)
+    if (value) return { value, gap: null }
+    return { value: null, gap: '折算倍率待核对' }
+  }
+  switch (quote.state) {
+    case 'unverified':
+      return { value: null, gap: '报价待核对' }
+    case 'stale':
+      return { value: null, gap: '报价已过期' }
+    case 'incomparable':
+      return { value: null, gap: '无可比计费口径' }
+  }
+}
+
+/** 标称倍率只作参考，且同样不为缺项补零。 */
+export function formatNominal(quote: Quote): string | null {
+  const value = formatMultiplier(quote.nominal_multiplier)
+  return value ? `标称 ${value}` : null
+}
+
+/** 金额展示必须带币种和单位；缺任一项都显示为待核对。 */
+export function formatPriceBasis(quote: Quote): string | null {
+  const currency = quote.currency?.trim()
+  const unit = quote.billing_unit?.trim()
+  if (!currency || !unit) return null
+  return `${currency} · ${unit}`
+}
+
+const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
+  dateStyle: 'medium',
+  timeStyle: 'short',
+})
+
+export function formatTimestamp(value: string | null | undefined): string {
+  if (!value) return '未记录'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '未记录'
+  return dateFormatter.format(date)
+}
+
+/**
+ * 展示排序：只有可比且有有效折算倍率的线路参与数值比较，
+ * 其余保持服务端返回的相对顺序排在后面。任何缺项都不会被当成 0 排到最低。
+ */
+export function rankLines<T extends { quote: Quote }>(items: readonly T[]): T[] {
+  const comparable: { item: T; value: number }[] = []
+  const rest: T[] = []
+
+  for (const item of items) {
+    const text = item.quote.state === 'comparable' ? item.quote.effective_multiplier : null
+    const value = text && MULTIPLIER_PATTERN.test(text) ? Number(text) : Number.NaN
+    if (Number.isFinite(value)) comparable.push({ item, value })
+    else rest.push(item)
+  }
+
+  comparable.sort((a, b) => a.value - b.value)
+  return [...comparable.map((entry) => entry.item), ...rest]
+}
+
+export interface ClassificationDiff {
+  /** 建议里有、确认里没有的标签。 */
+  suggestedOnly: string[]
+  /** 已确认但没有出现在建议里的标签。 */
+  confirmedOnly: string[]
+  differs: boolean
+}
+
+/** 建议与确认分开保存：这里只做可读的差异，不合并、不改写确认值。 */
+export function classificationDiff(
+  confirmed: readonly string[],
+  suggested: readonly string[],
+): ClassificationDiff {
+  const confirmedSet = new Set(confirmed)
+  const suggestedSet = new Set(suggested)
+  const suggestedOnly = suggested.filter((key) => !confirmedSet.has(key))
+  const confirmedOnly = confirmed.filter((key) => !suggestedSet.has(key))
+  return {
+    suggestedOnly,
+    confirmedOnly,
+    differs: suggestedOnly.length > 0 || confirmedOnly.length > 0,
+  }
+}
+
+/** 站点原始字段：把任意值转成可读文本，空值说明为“未提供”，不当作 0。 */
+export function formatRawValue(value: unknown): string {
+  if (value === null || value === undefined) return '未提供'
+  if (typeof value === 'string') return value.trim() ? value : '未提供'
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (Array.isArray(value)) {
+    if (value.length === 0) return '未提供'
+    return value.map((entry) => formatRawValue(entry)).join('、')
+  }
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value)
+    } catch {
+      return '未提供'
+    }
+  }
+  return String(value)
+}
+
+/** 已上架线路数量 / 总线路数量，用于把“已上架”和收录、授权分开呈现。 */
+export function listingCounts(lines: readonly { listed: boolean }[]): {
+  listed: number
+  total: number
+} {
+  return { listed: lines.filter((line) => line.listed).length, total: lines.length }
+}
+
+/** 模型线路表中的主行标识：同名模型来自不同站点或分组时保持独立。 */
+export function lineRowKey(line: LineItem): string {
+  return `${line.site_id}:${line.group_id}:${line.id}`
+}

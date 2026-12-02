@@ -1,0 +1,360 @@
+import { flushPromises } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  CatalogApiError,
+  type CatalogApi,
+  type CatalogRequestOptions,
+  type ClassificationInput,
+  type CreateSiteInput,
+  type CreateTagInput,
+  type GroupInfo,
+  type LineItem,
+  type LineQuery,
+  type PageResult,
+  type SiteDetail,
+  type SiteQuery,
+  type SiteSummary,
+  type TagItem,
+} from '@/api/catalog'
+import { useCatalog } from './useCatalog'
+
+const TOKEN = 'page-memory-token'
+
+function site(overrides: Partial<SiteSummary> = {}): SiteSummary {
+  return {
+    id: 's1',
+    name: 'DragonAPI',
+    entry_url: 'https://dragon.example',
+    collection_state: 'collected',
+    authorization_state: 'unconfigured',
+    group_count: 2,
+    ...overrides,
+  }
+}
+
+function line(id: string, value: string | null, listed = true): LineItem {
+  return {
+    id,
+    model_key: 'gpt-5',
+    model_name: 'GPT-5',
+    listed,
+    quote: {
+      state: value === null ? 'unverified' : 'comparable',
+      nominal_multiplier: '2.00',
+      effective_multiplier: value,
+      currency: 'CNY',
+      billing_unit: '1M tokens',
+      checked_at: '2026-12-01T08:00:00Z',
+    },
+    site_id: 's1',
+    site_name: 'DragonAPI',
+    group_id: 'g1',
+    group_name: 'Plus',
+    category_key: 'codex',
+    confirmed_tag_keys: ['codex_plus'],
+  }
+}
+
+function group(overrides: Partial<GroupInfo> = {}): GroupInfo {
+  return {
+    id: 'g1',
+    name: 'Plus',
+    description: 'Codex Plus 分组',
+    category_key: 'codex',
+    confirmed_tag_keys: ['codex_plus'],
+    suggested_tag_keys: ['codex_plus'],
+    lines: [line('l1', '0.20')],
+    ...overrides,
+  }
+}
+
+function detail(overrides: Partial<SiteDetail> = {}): SiteDetail {
+  return {
+    site: site(),
+    groups: [group()],
+    sources: [{ name: 'PriceAI', url: 'https://priceai.cc/x', captured_at: '2026-12-01T00:00:00Z' }],
+    ...overrides,
+  }
+}
+
+function tag(key: string, active = true, category = 'codex'): TagItem {
+  return { key, name: key.toUpperCase(), category_key: category, active }
+}
+
+function makeApi() {
+  return {
+    fetchLines: vi.fn<(q: LineQuery, t: string, o?: CatalogRequestOptions) => Promise<PageResult<LineItem>>>(),
+    fetchSites: vi.fn<(q: SiteQuery, t: string, o?: CatalogRequestOptions) => Promise<PageResult<SiteSummary>>>(),
+    fetchSite: vi.fn<(id: string, t: string, o?: CatalogRequestOptions) => Promise<SiteDetail>>(),
+    fetchTags: vi.fn<(t: string, o?: CatalogRequestOptions) => Promise<{ items: TagItem[] }>>(),
+    createSite: vi.fn<(i: CreateSiteInput, t: string, o?: CatalogRequestOptions) => Promise<SiteSummary>>(),
+    collectSite: vi.fn<(id: string, t: string, o?: CatalogRequestOptions) => Promise<SiteSummary>>(),
+    createTag: vi.fn<(i: CreateTagInput, t: string, o?: CatalogRequestOptions) => Promise<TagItem>>(),
+    saveClassification: vi.fn<
+      (id: string, i: ClassificationInput, t: string, o?: CatalogRequestOptions) => Promise<GroupInfo>
+    >(),
+  }
+}
+
+function apiWithDefaults() {
+  const api = makeApi()
+  api.fetchLines.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+  api.fetchSites.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+  api.fetchSite.mockResolvedValue(detail())
+  api.fetchTags.mockResolvedValue({ items: [tag('codex_plus'), tag('codex_pro', false)] })
+  api.collectSite.mockResolvedValue(site())
+  api.createSite.mockResolvedValue(site({ id: 's9', name: 'New' }))
+  api.createTag.mockResolvedValue(tag('codex_max'))
+  api.saveClassification.mockResolvedValue(group())
+  return api
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((r) => {
+    resolve = r
+  })
+  return { promise, resolve }
+}
+
+describe('useCatalog', () => {
+  it('没有令牌时只显示需要令牌，不发任何请求', () => {
+    const api = apiWithDefaults()
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
+
+    expect(catalog.hasToken.value).toBe(false)
+    expect(catalog.lines.value.phase).toBe('needs_token')
+    expect(api.fetchLines).not.toHaveBeenCalled()
+    expect(api.fetchTags).not.toHaveBeenCalled()
+  })
+
+  it('载入令牌后同时取标签与模型线路，令牌去掉首尾空白', async () => {
+    const api = apiWithDefaults()
+    api.fetchLines.mockResolvedValue({ items: [line('l1', '0.20')], total: 1, page: 1, limit: 25 })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
+
+    catalog.setToken(`  ${TOKEN}  `)
+    await flushPromises()
+
+    expect(catalog.token.value).toBe(TOKEN)
+    expect(api.fetchTags).toHaveBeenCalledWith(TOKEN, expect.anything())
+    expect(api.fetchLines).toHaveBeenCalledTimes(1)
+    const [query, token] = api.fetchLines.mock.calls[0]!
+    expect(query).toMatchObject({ sort: 'multiplier', page: 1, limit: 25 })
+    expect(query.model_key).toBeUndefined()
+    expect(token).toBe(TOKEN)
+    expect(catalog.lines.value.phase).toBe('ready')
+    expect(catalog.lines.value.items).toHaveLength(1)
+  })
+
+  it('搜索、分类、标签与分页都会重置页码并带进请求', async () => {
+    const api = apiWithDefaults()
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    catalog.setCategory('codex')
+    await flushPromises()
+    expect(api.fetchLines.mock.calls.at(-1)![0]).toMatchObject({ category_key: 'codex', page: 1 })
+
+    catalog.toggleTag('codex_plus')
+    await flushPromises()
+    expect(api.fetchLines.mock.calls.at(-1)![0]).toMatchObject({ tag_key: 'codex_plus', page: 1 })
+
+    catalog.submitSearch('  plus  ')
+    await flushPromises()
+    expect(api.fetchLines.mock.calls.at(-1)![0]).toMatchObject({ q: 'plus', page: 1 })
+
+    catalog.setPage(3)
+    await flushPromises()
+    expect(api.fetchLines.mock.calls.at(-1)![0]).toMatchObject({ page: 3 })
+
+    catalog.setPage(0)
+    await flushPromises()
+    expect(catalog.view.value.page).toBe(3)
+
+    catalog.clearFilters()
+    await flushPromises()
+    expect(api.fetchLines.mock.calls.at(-1)![0]).toMatchObject({
+      q: undefined,
+      category_key: undefined,
+      tag_key: undefined,
+      page: 1,
+    })
+  })
+
+  it('切到未收录：请求带收录状态，并本地过滤掉服务端未筛选的结果', async () => {
+    const api = apiWithDefaults()
+    api.fetchSites.mockResolvedValue({
+      items: [site({ id: 's1' }), site({ id: 's2', collection_state: 'uncollected' })],
+      total: 2,
+      page: 1,
+      limit: 25,
+    })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    catalog.setTab('uncollected')
+    await flushPromises()
+
+    expect(api.fetchSites.mock.calls.at(-1)![0]).toMatchObject({
+      collection_state: 'uncollected',
+      page: 1,
+    })
+    expect(catalog.sites.value.items.map((item) => item.id)).toEqual(['s2'])
+  })
+
+  it('打开站点详情与关闭详情都不改变当前筛选条件', async () => {
+    const api = apiWithDefaults()
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    catalog.submitSearch('plus')
+    await flushPromises()
+    const before = { ...catalog.view.value }
+
+    catalog.openSite('s1')
+    expect(catalog.detail.value.phase).toBe('loading')
+    await flushPromises()
+    expect(catalog.detail.value.phase).toBe('ready')
+    expect(api.fetchSite).toHaveBeenCalledWith('s1', TOKEN, expect.anything())
+
+    catalog.closeDetail()
+    expect(catalog.detail.value.phase).toBe('closed')
+    expect(catalog.view.value).toEqual(before)
+  })
+
+  it('从分组跳到模型线路再返回站点：恢复原来的标签页与详情', async () => {
+    const api = apiWithDefaults()
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    catalog.setTab('collected')
+    await flushPromises()
+    catalog.openSite('s1')
+    await flushPromises()
+
+    catalog.showModel('gpt-5')
+    await flushPromises()
+    expect(catalog.view.value.tab).toBe('models')
+    expect(catalog.view.value.modelKey).toBe('gpt-5')
+    expect(catalog.detail.value.phase).toBe('closed')
+    expect(catalog.canReturnToSite.value).toBe(true)
+    expect(api.fetchLines.mock.calls.at(-1)![0]).toMatchObject({ model_key: 'gpt-5' })
+
+    catalog.backToSite()
+    await flushPromises()
+    expect(catalog.view.value.tab).toBe('collected')
+    expect(catalog.view.value.modelKey).toBeNull()
+    expect(api.fetchSite).toHaveBeenLastCalledWith('s1', TOKEN, expect.anything())
+    expect(catalog.detail.value.phase).toBe('ready')
+  })
+
+  it('收录候选：POST 后刷新列表并给出成功提示', async () => {
+    const api = apiWithDefaults()
+    api.fetchSites.mockResolvedValue({
+      items: [site({ id: 's2', collection_state: 'uncollected' })],
+      total: 1,
+      page: 1,
+      limit: 25,
+    })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+    catalog.setTab('uncollected')
+    await flushPromises()
+    const before = api.fetchSites.mock.calls.length
+
+    const result = await catalog.collectSite('s2')
+
+    expect(result.ok).toBe(true)
+    expect(api.collectSite).toHaveBeenCalledWith('s2', TOKEN)
+    expect(api.fetchSites.mock.calls.length).toBe(before + 1)
+    expect(catalog.notice.value).toMatchObject({ tone: 'success' })
+  })
+
+  it('新增站点后切到已收录并打开新站点详情', async () => {
+    const api = apiWithDefaults()
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    const result = await catalog.addSite({ name: 'New', entry_url: 'https://new.example' })
+    await flushPromises()
+
+    expect(result.ok).toBe(true)
+    expect(api.createSite).toHaveBeenCalledWith(
+      { name: 'New', entry_url: 'https://new.example' },
+      TOKEN,
+    )
+    expect(catalog.view.value.tab).toBe('collected')
+    expect(catalog.detail.value).toMatchObject({ id: 's9' })
+  })
+
+  it('保存分类：按契约发 PUT，成功后刷新详情并标记已保存分组', async () => {
+    const api = apiWithDefaults()
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+    catalog.openSite('s1')
+    await flushPromises()
+    const detailCalls = api.fetchSite.mock.calls.length
+
+    const result = await catalog.saveClassification('g1', {
+      category_key: 'codex',
+      tag_keys: ['codex_plus'],
+    })
+    await flushPromises()
+
+    expect(result.ok).toBe(true)
+    expect(api.saveClassification).toHaveBeenCalledWith(
+      'g1',
+      { category_key: 'codex', tag_keys: ['codex_plus'] },
+      TOKEN,
+    )
+    expect(catalog.lastSavedGroupId.value).toBe('g1')
+    expect(api.fetchSite.mock.calls.length).toBe(detailCalls + 1)
+  })
+
+  it('401 与提交冲突都留在对应状态，不替换成成功或空目录', async () => {
+    const api = apiWithDefaults()
+    api.fetchLines.mockRejectedValue(new CatalogApiError('unauthorized', 401))
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    expect(catalog.lines.value.phase).toBe('error')
+    expect((catalog.lines.value.error as CatalogApiError).kind).toBe('unauthorized')
+
+    api.createTag.mockRejectedValue(new CatalogApiError('conflict', 409, '稳定键已存在'))
+    const result = await catalog.createTag({ key: 'dupe', name: 'Dupe', category_key: 'codex' })
+    expect(result.ok).toBe(false)
+    expect(catalog.notice.value).toMatchObject({ tone: 'error' })
+  })
+
+  it('过期响应不覆盖最新结果', async () => {
+    const api = apiWithDefaults()
+    const first = deferred<PageResult<LineItem>>()
+    const second = deferred<PageResult<LineItem>>()
+    api.fetchLines.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, autoLoad: false })
+
+    catalog.setToken(TOKEN)
+    await flushPromises()
+    void catalog.reload()
+
+    second.resolve({ items: [line('new', '0.30')], total: 1, page: 1, limit: 25 })
+    await flushPromises()
+    first.resolve({ items: [line('old', '0.10')], total: 1, page: 1, limit: 25 })
+    await flushPromises()
+
+    expect(catalog.lines.value.items.map((item) => item.id)).toEqual(['new'])
+  })
+
+  it('标签分类去重，停用标签不进入筛选', async () => {
+    const api = apiWithDefaults()
+    api.fetchTags.mockResolvedValue({
+      items: [tag('codex_plus'), tag('codex_pro', false), tag('claude_max', true, 'claude')],
+    })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    expect(catalog.categories.value).toEqual(['codex', 'claude'])
+    expect(catalog.activeTags.value.map((item) => item.key)).toEqual(['codex_plus', 'claude_max'])
+  })
+})

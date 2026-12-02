@@ -1,0 +1,623 @@
+//! 仅接收明确获准的结构化导入，不执行网络访问。
+use api_manger_catalog::{Error, Snapshot};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    PriceAi,
+    Veridrop,
+    OriginalNewApi,
+    Administrator,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    ApprovedExport,
+    AdministratorOwned,
+    Missing,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Acquisition {
+    AdministratorImport,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceConfig {
+    pub id: String,
+    pub kind: SourceKind,
+    #[serde(default)]
+    pub enabled: bool,
+    pub permission: Permission,
+    pub permission_reference: String,
+    pub acquisition: Acquisition,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Success,
+    Forbidden,
+    RateLimited,
+    MissingPermission,
+    Disabled,
+    InvalidData,
+    Failed,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportRequest {
+    pub operation_id: String,
+    pub captured_at: DateTime<Utc>,
+    pub status: Status,
+    #[serde(default)]
+    pub items: Vec<Item>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Item {
+    pub stable_id: String,
+    pub detail_url: String,
+    pub record: Record,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Record {
+    PriceAi {
+        name: String,
+        website_url: Option<String>,
+        api_url: Option<String>,
+        pricing_url: Option<String>,
+        #[serde(default)]
+        ambiguous: bool,
+        #[serde(default)]
+        facts: Facts,
+    },
+    Veridrop {
+        label: String,
+        homepage: Option<String>,
+        endpoint: Option<String>,
+        #[serde(default)]
+        ambiguous: bool,
+        detected_models: Option<Vec<String>>,
+        #[serde(default)]
+        facts: Facts,
+    },
+    OriginalNewApi {
+        name: String,
+        website_url: Option<String>,
+        api_url: Option<String>,
+        pricing_url: Option<String>,
+        #[serde(default)]
+        ambiguous: bool,
+        pricing: NewApiPricing,
+    },
+    Administrator {
+        name: String,
+        website_url: Option<String>,
+        api_url: Option<String>,
+        pricing_url: Option<String>,
+        #[serde(default)]
+        ambiguous: bool,
+        #[serde(default)]
+        facts: Facts,
+    },
+}
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Facts {
+    pub category: Option<String>,
+    pub declared_models: Option<Vec<Model>>,
+    pub groups: Option<Vec<Group>>,
+    pub recharge: Option<Recharge>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    pub name: String,
+    pub price: Option<String>,
+    pub model_ratio: Option<String>,
+    pub completion_ratio: Option<String>,
+    pub billing_unit: Option<String>,
+    pub currency: Option<String>,
+    pub groups: Option<Vec<String>>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub key: String,
+    pub name: Option<String>,
+    pub multiplier: Option<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recharge {
+    pub paid: Option<String>,
+    pub paid_currency: Option<String>,
+    pub credited: Option<String>,
+    pub credited_currency: Option<String>,
+}
+// 原站响应可含其他字段；反序列化时丢弃，不保存原文或扩展字段。
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NewApiPricing {
+    pub success: bool,
+    pub data: Option<Vec<NewApiModel>>,
+    pub group_ratio: Option<BTreeMap<String, serde_json::Number>>,
+    pub group_names: Option<BTreeMap<String, String>>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NewApiModel {
+    pub model_name: String,
+    pub quota_type: Option<u8>,
+    pub model_price: Option<serde_json::Number>,
+    pub model_ratio: Option<serde_json::Number>,
+    pub completion_ratio: Option<serde_json::Number>,
+    pub model_price_unit: Option<String>,
+    pub enable_groups: Option<Vec<String>>,
+}
+
+use api_manger_catalog::domain::{normalize_entry, valid_key, valid_name, validate_source_url};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+fn digest(value: &impl Serialize) -> Result<String, Error> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Error::Invalid)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+impl SourceConfig {
+    pub fn validate(&self) -> Result<(), Error> {
+        if !valid_key(&self.id) || self.permission_reference.len() > 200 {
+            return Err(Error::Invalid);
+        }
+        if self.permission == Permission::AdministratorOwned
+            && self.kind != SourceKind::Administrator
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    fn permitted(&self) -> bool {
+        self.enabled
+            && self.permission != Permission::Missing
+            && !self.permission_reference.trim().is_empty()
+    }
+}
+
+fn evidence(value: Value, item: &Item, request: &ImportRequest) -> Value {
+    json!({"state": if value.is_null() {"not_published"} else {"reported"}, "value": value,
+        "source_url": item.detail_url, "captured_at": request.captured_at})
+}
+fn decimal(value: &str) -> Result<(), Error> {
+    let parsed = value
+        .parse::<rust_decimal::Decimal>()
+        .map_err(|_| Error::Invalid)?;
+    if parsed.is_sign_negative() || parsed.scale() > 12 || value.len() > 40 {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+fn validate_facts(facts: &Facts) -> Result<(), Error> {
+    if facts.category.as_ref().is_some_and(|v| !valid_name(v)) {
+        return Err(Error::Invalid);
+    }
+    if let Some(models) = &facts.declared_models {
+        if models.len() > 500 {
+            return Err(Error::Invalid);
+        }
+        for model in models {
+            if !valid_name(&model.name) {
+                return Err(Error::Invalid);
+            }
+            for number in [&model.price, &model.model_ratio, &model.completion_ratio]
+                .into_iter()
+                .flatten()
+            {
+                decimal(number)?;
+            }
+            for text in [&model.billing_unit, &model.currency].into_iter().flatten() {
+                if !valid_name(text) {
+                    return Err(Error::Invalid);
+                }
+            }
+            if let Some(groups) = &model.groups
+                && (groups.len() > 100 || groups.iter().any(|g| !valid_name(g)))
+            {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    if let Some(groups) = &facts.groups {
+        if groups.len() > 100 {
+            return Err(Error::Invalid);
+        }
+        for group in groups {
+            if !valid_name(&group.key) || group.name.as_ref().is_some_and(|n| !valid_name(n)) {
+                return Err(Error::Invalid);
+            }
+            if let Some(ratio) = &group.multiplier {
+                decimal(ratio)?;
+            }
+        }
+    }
+    if let Some(recharge) = &facts.recharge {
+        for n in [&recharge.paid, &recharge.credited].into_iter().flatten() {
+            decimal(n)?;
+        }
+        for unit in [&recharge.paid_currency, &recharge.credited_currency]
+            .into_iter()
+            .flatten()
+        {
+            if !valid_name(unit) {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn newapi_facts(pricing: &NewApiPricing) -> Result<Facts, Error> {
+    if !pricing.success {
+        return Err(Error::Invalid);
+    }
+    let declared_models = pricing
+        .data
+        .as_ref()
+        .map(|models| {
+            models
+                .iter()
+                .map(|m| {
+                    if m.quota_type.is_some_and(|q| q > 1) {
+                        return Err(Error::Invalid);
+                    }
+                    Ok(Model {
+                        name: m.model_name.clone(),
+                        price: if m.quota_type == Some(1) {
+                            m.model_price.as_ref().map(ToString::to_string)
+                        } else {
+                            None
+                        },
+                        model_ratio: m.model_ratio.as_ref().map(ToString::to_string),
+                        completion_ratio: m.completion_ratio.as_ref().map(ToString::to_string),
+                        billing_unit: m
+                            .model_price_unit
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| match m.quota_type {
+                                Some(0) => Some("token_ratio".into()),
+                                Some(1) => Some("request".into()),
+                                _ => None,
+                            }),
+                        currency: None,
+                        groups: m.enable_groups.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        })
+        .transpose()?;
+    let groups = if pricing.group_ratio.is_none() && pricing.group_names.is_none() {
+        None
+    } else {
+        let mut all = BTreeMap::<String, Group>::new();
+        for (key, value) in pricing.group_ratio.iter().flatten() {
+            all.insert(
+                key.clone(),
+                Group {
+                    key: key.clone(),
+                    name: None,
+                    multiplier: Some(value.to_string()),
+                },
+            );
+        }
+        for (key, name) in pricing.group_names.iter().flatten() {
+            all.entry(key.clone())
+                .or_insert_with(|| Group {
+                    key: key.clone(),
+                    name: None,
+                    multiplier: None,
+                })
+                .name = Some(name.clone());
+        }
+        Some(all.into_values().collect())
+    };
+    Ok(Facts {
+        declared_models,
+        groups,
+        ..Facts::default()
+    })
+}
+
+pub fn prepare(config: &SourceConfig, request: &ImportRequest) -> Result<Vec<Snapshot>, Error> {
+    config.validate()?;
+    if !config.permitted()
+        || request.status != Status::Success
+        || request.items.is_empty()
+        || request.items.len() > 100
+    {
+        return Err(Error::Invalid);
+    }
+    if serde_json::to_vec(request)
+        .map_err(|_| Error::Invalid)?
+        .len()
+        > 1_048_576
+    {
+        return Err(Error::Invalid);
+    }
+    let mut result = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for item in &request.items {
+        if item.stable_id.trim().is_empty()
+            || item.stable_id.len() > 500
+            || !ids.insert(&item.stable_id)
+        {
+            return Err(Error::Invalid);
+        }
+        validate_source_url(&item.detail_url)?;
+        let newapi;
+        let (kind, name, website, api, pricing, ambiguous, facts, detected) = match &item.record {
+            Record::PriceAi {
+                name,
+                website_url,
+                api_url,
+                pricing_url,
+                ambiguous,
+                facts,
+            } => (
+                SourceKind::PriceAi,
+                name,
+                website_url,
+                api_url,
+                pricing_url,
+                *ambiguous,
+                facts,
+                None,
+            ),
+            Record::Administrator {
+                name,
+                website_url,
+                api_url,
+                pricing_url,
+                ambiguous,
+                facts,
+            } => (
+                SourceKind::Administrator,
+                name,
+                website_url,
+                api_url,
+                pricing_url,
+                *ambiguous,
+                facts,
+                None,
+            ),
+            Record::Veridrop {
+                label,
+                homepage,
+                endpoint,
+                ambiguous,
+                detected_models,
+                facts,
+            } => (
+                SourceKind::Veridrop,
+                label,
+                homepage,
+                endpoint,
+                &None,
+                *ambiguous,
+                facts,
+                detected_models.as_ref(),
+            ),
+            Record::OriginalNewApi {
+                name,
+                website_url,
+                api_url,
+                pricing_url,
+                ambiguous,
+                pricing,
+            } => {
+                newapi = newapi_facts(pricing)?;
+                (
+                    SourceKind::OriginalNewApi,
+                    name,
+                    website_url,
+                    api_url,
+                    pricing_url,
+                    *ambiguous,
+                    &newapi,
+                    None,
+                )
+            }
+        };
+        if kind != config.kind || !valid_name(name) {
+            return Err(Error::Invalid);
+        }
+        validate_facts(facts)?;
+        if let Some(models) = detected
+            && (models.len() > 500 || models.iter().any(|m| !valid_name(m)))
+        {
+            return Err(Error::Invalid);
+        }
+        for url in [website, api, pricing].into_iter().flatten() {
+            validate_source_url(url)?;
+        }
+        let website = website.as_deref().map(normalize_entry).transpose()?;
+        let entry = website.clone().unwrap_or(format!(
+            "https://unconfirmed.invalid/{}/{}",
+            config.id,
+            digest(&item.stable_id)?
+        ));
+        let cross_origin = website
+            .as_ref()
+            .zip(api.as_ref())
+            .is_some_and(
+                |(home, api)| match (url::Url::parse(home), url::Url::parse(api)) {
+                    (Ok(home), Ok(api)) => home.origin() != api.origin(),
+                    _ => true,
+                },
+            );
+        let ambiguous = ambiguous || website.is_none() || cross_origin;
+        let mut payload = json!({"kind":kind, "acquisition":config.acquisition, "permission":config.permission, "permission_reference":config.permission_reference});
+        for (key, value) in [
+            ("website_url", json!(website)),
+            ("api_url", json!(api)),
+            ("pricing_url", json!(pricing)),
+            ("category", json!(facts.category)),
+            ("declared_models", json!(facts.declared_models)),
+            ("detected_models", json!(detected)),
+            ("groups", json!(facts.groups)),
+            ("recharge", json!(facts.recharge)),
+        ] {
+            payload[key] = evidence(value, item, request);
+        }
+        // 内容指纹不含观察时间和操作号；列表顺序统一后再比较版本。
+        let mut version = payload.clone();
+        for field in version.as_object_mut().ok_or(Error::Invalid)?.values_mut() {
+            if let Some(object) = field.as_object_mut() {
+                object.remove("captured_at");
+            }
+        }
+        canonical_lists(&mut version);
+        let revision_key = digest(&json!([name, entry, item.detail_url, ambiguous, version]))?;
+        result.push(Snapshot {
+            source: format!("discovery:{}", config.id),
+            stable_id: item.stable_id.clone(),
+            revision_key,
+            name: name.clone(),
+            entry_url: entry,
+            source_url: item.detail_url.clone(),
+            captured_at: request.captured_at,
+            ambiguous,
+            payload,
+        });
+    }
+    Ok(result)
+}
+fn canonical_lists(value: &mut Value) {
+    match value {
+        Value::Array(values) => {
+            for item in values.iter_mut() {
+                canonical_lists(item);
+            }
+            values.sort_by_key(Value::to_string);
+        }
+        Value::Object(map) => {
+            for value in map.values_mut() {
+                canonical_lists(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ImportReceipt {
+    pub source_id: String,
+    pub operation_id: String,
+    pub status: Status,
+    pub captured_at: DateTime<Utc>,
+    pub source_kind: SourceKind,
+    pub permission: Permission,
+    pub permission_reference: String,
+    pub acquisition: Acquisition,
+    pub snapshots: Vec<api_manger_catalog::SnapshotReceipt>,
+}
+
+#[derive(Clone)]
+pub struct Discovery {
+    pool: sqlx::PgPool,
+}
+impl Discovery {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn import(
+        &self,
+        config: &SourceConfig,
+        request: ImportRequest,
+    ) -> Result<ImportReceipt, Error> {
+        config.validate()?;
+        if !valid_key(&request.operation_id)
+            || request.items.len() > 100
+            || (request.status != Status::Success && !request.items.is_empty())
+        {
+            return Err(Error::Invalid);
+        }
+        if serde_json::to_vec(&request)
+            .map_err(|_| Error::Invalid)?
+            .len()
+            > 1_048_576
+        {
+            return Err(Error::Invalid);
+        }
+        let mut content = json!([request.status, request.items]);
+        canonical_lists(&mut content);
+        let request_hash = digest(&content)?;
+        let mut tx = self.pool.begin().await?;
+        // 先串行化操作重放，再取得目录身份锁，固定加锁顺序。
+        sqlx::query("SELECT pg_advisory_xact_lock(20003)")
+            .execute(&mut *tx)
+            .await?;
+        let prior: Option<(String, Value)> = sqlx::query_as("SELECT request_hash,receipt FROM discovery_operations WHERE source_id=$1 AND operation_id=$2")
+            .bind(&config.id).bind(&request.operation_id).fetch_optional(&mut *tx).await?;
+        if let Some((hash, receipt)) = prior {
+            if hash != request_hash {
+                return Err(Error::Conflict);
+            }
+            return serde_json::from_value(receipt).map_err(|_| Error::Unavailable);
+        }
+        let mut status = if !config.enabled {
+            Status::Disabled
+        } else if !config.permitted() {
+            Status::MissingPermission
+        } else {
+            request.status.clone()
+        };
+        let prepared = if status == Status::Success {
+            match prepare(config, &request) {
+                Ok(batch) => batch,
+                Err(_) => {
+                    status = Status::InvalidData;
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let mut snapshots = Vec::new();
+        for snapshot in prepared {
+            snapshots
+                .push(api_manger_catalog::Catalog::record_snapshot_in(&mut tx, snapshot).await?);
+        }
+        let receipt = ImportReceipt {
+            source_id: config.id.clone(),
+            operation_id: request.operation_id.clone(),
+            status: status.clone(),
+            captured_at: request.captured_at,
+            source_kind: config.kind.clone(),
+            permission: config.permission.clone(),
+            permission_reference: config.permission_reference.clone(),
+            acquisition: config.acquisition.clone(),
+            snapshots,
+        };
+        let value = serde_json::to_value(&receipt).map_err(|_| Error::Invalid)?;
+        let status = serde_json::to_value(status).map_err(|_| Error::Invalid)?;
+        // import_order 的数据库默认序列只在已持有导入锁后分配，锁一直保留到提交。
+        sqlx::query("INSERT INTO discovery_operations(source_id,operation_id,request_hash,status,receipt) VALUES($1,$2,$3,$4,$5)")
+            .bind(&config.id).bind(&request.operation_id).bind(request_hash).bind(status.as_str()).bind(value).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    pub async fn receipts(&self, source_id: &str) -> Result<Value, Error> {
+        // 一个语句使用一个 MVCC 快照，避免并发提交插入到两次读取之间。
+        let receipts = sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+                'latest', (SELECT receipt FROM discovery_operations WHERE source_id=$1 ORDER BY import_order DESC LIMIT 1),
+                'last_success', (SELECT receipt FROM discovery_operations WHERE source_id=$1 AND status='success' ORDER BY import_order DESC LIMIT 1)
+            )",
+        ).bind(source_id).fetch_one(&self.pool).await?;
+        Ok(receipts)
+    }
+}

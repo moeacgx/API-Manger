@@ -166,7 +166,7 @@ pub struct Snapshot {
     pub payload: Value,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SnapshotReceipt {
     pub site_id: String,
     pub snapshot_id: String,
@@ -383,51 +383,94 @@ impl Catalog {
         {
             return Err(Error::Invalid);
         }
+        validate_source_url(&input.source_url)?;
+        normalize_entry(&input.entry_url)?;
+        let mut tx = self.pool.begin().await?;
+        let result = Self::record_snapshot_in(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// ???????????????????????????????
+    pub async fn record_snapshot_in(
+        tx: &mut sqlx::PgConnection,
+        input: Snapshot,
+    ) -> Result<SnapshotReceipt, Error> {
+        if input.source.is_empty()
+            || input.source.len() > 100
+            || input.stable_id.is_empty()
+            || input.stable_id.len() > 500
+            || input.revision_key.is_empty()
+            || input.revision_key.len() > 200
+            || !valid_name(&input.name)
+        {
+            return Err(Error::Invalid);
+        }
         let source_url = validate_source_url(&input.source_url)?;
         let entry = normalize_entry(&input.entry_url)?;
-        let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(20002)")
             .execute(&mut *tx)
             .await?;
-        let existing: Option<String> = if input.ambiguous {
-            None
-        } else {
+        // ????????????????????????????????
+        let known = sqlx::query("SELECT c.id,c.site_id,s.entry_url,s.review_required FROM catalog_sources c JOIN catalog_sites s ON s.id=c.site_id WHERE c.source=$1 AND c.stable_id=$2")
+            .bind(&input.source).bind(&input.stable_id).fetch_optional(&mut *tx).await?;
+        let existing: Option<String> =
             sqlx::query_scalar("SELECT site_id FROM catalog_identities WHERE entry_url=$1")
                 .bind(&entry)
                 .fetch_optional(&mut *tx)
-                .await?
-        };
-        let (site_id, review) = if let Some(id) = existing {
-            (id, false)
+                .await?;
+        let (source_id, site_id, review, changed) = if let Some(row) = known {
+            let id: String = row.try_get("site_id")?;
+            let original: String = row.try_get("entry_url")?;
+            let changed = original != entry && existing.as_deref() != Some(&id);
+            let review = input.ambiguous || changed || row.try_get::<bool, _>("review_required")?;
+            (row.try_get::<String, _>("id")?, id, review, changed)
         } else {
-            let candidates: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM catalog_sites WHERE lower(name)=lower($1)",
-            )
-            .bind(&input.name)
-            .fetch_one(&mut *tx)
-            .await?;
-            let review = input.ambiguous || candidates > 0;
-            let id: String=sqlx::query_scalar("INSERT INTO catalog_sites(name,entry_url,review_required) VALUES($1,$2,$3) RETURNING id")
-                .bind(&input.name).bind(&entry).bind(review).fetch_one(&mut *tx).await?;
-            // 歧义身份不进入规范唯一表，供管理员复核后显式合并。
-            if !review {
-                sqlx::query("INSERT INTO catalog_identities(entry_url,site_id,confirmed_by) VALUES($1,$2,'entry')").bind(&entry).bind(&id).execute(&mut *tx).await?;
-            }
-            (id, review)
+            let (id, review) = if let Some(id) = existing.filter(|_| !input.ambiguous) {
+                let review: bool =
+                    sqlx::query_scalar("SELECT review_required FROM catalog_sites WHERE id=$1")
+                        .bind(&id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                (id, review)
+            } else {
+                let same_name: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM catalog_sites WHERE lower(name)=lower($1))",
+                )
+                .bind(&input.name)
+                .fetch_one(&mut *tx)
+                .await?;
+                let review = input.ambiguous || same_name;
+                let id: String = sqlx::query_scalar("INSERT INTO catalog_sites(name,entry_url,review_required) VALUES($1,$2,$3) RETURNING id")
+                    .bind(&input.name).bind(&entry).bind(review).fetch_one(&mut *tx).await?;
+                // ???????????????????????????????
+                if !input.ambiguous {
+                    sqlx::query("INSERT INTO catalog_identities(entry_url,site_id,confirmed_by) VALUES($1,$2,'entry')")
+                        .bind(&entry).bind(&id).execute(&mut *tx).await?;
+                }
+                (id, review)
+            };
+            let source_id: String = sqlx::query_scalar("INSERT INTO catalog_sources(source,stable_id,site_id) VALUES($1,$2,$3) RETURNING id")
+                .bind(&input.source).bind(&input.stable_id).bind(&id).fetch_one(&mut *tx).await?;
+            (source_id, id, review, false)
         };
-        let source_row=sqlx::query("INSERT INTO catalog_sources(source,stable_id,site_id) VALUES($1,$2,$3) ON CONFLICT(source,stable_id) DO UPDATE SET source=EXCLUDED.source RETURNING id,site_id")
-            .bind(&input.source).bind(&input.stable_id).bind(&site_id).fetch_one(&mut *tx).await?;
-        let source_id: String = source_row.try_get("id")?;
-        // 同一来源稳定 ID 永远属于首次匹配的站点；后续变更转入复核，不重挂来源。
-        let source_site: String = source_row.try_get("site_id")?;
-        let snapshot_id: String=sqlx::query_scalar("INSERT INTO catalog_snapshots(source_id,revision_key,url,captured_at,payload,review_required) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(source_id,revision_key) DO UPDATE SET revision_key=EXCLUDED.revision_key RETURNING id")
-            .bind(source_id).bind(input.revision_key).bind(source_url).bind(input.captured_at).bind(input.payload).bind(review || source_site != site_id)
-            .fetch_one(&mut *tx).await?;
-        tx.commit().await?;
+        // ???????????????????????????????
+        let payload =
+            json!({"claimed_name": input.name, "claimed_entry_url":entry, "fields":input.payload});
+        let duplicate: Option<String> = sqlx::query_scalar("SELECT id FROM catalog_snapshots WHERE source_id=$1 AND url=$2 AND payload=$3 AND review_required=$4 ORDER BY captured_at,id LIMIT 1")
+            .bind(&source_id).bind(&source_url).bind(&payload).bind(review).fetch_optional(&mut *tx).await?;
+        let snapshot_id = if let Some(id) = duplicate {
+            id
+        } else {
+            // ????????????????/????????????
+            sqlx::query_scalar("INSERT INTO catalog_snapshots(source_id,revision_key,url,captured_at,payload,review_required) VALUES($1, CASE WHEN $7 THEN $2 || ':identity:' || md5($8) ELSE $2 END,$3,$4,$5,$6) ON CONFLICT(source_id,revision_key) DO UPDATE SET revision_key=EXCLUDED.revision_key RETURNING id")
+                .bind(&source_id).bind(input.revision_key).bind(source_url).bind(input.captured_at).bind(payload).bind(review).bind(changed || input.ambiguous).bind(format!("{entry}:{}",input.ambiguous))
+                .fetch_one(&mut *tx).await?
+        };
         Ok(SnapshotReceipt {
-            site_id: source_site.clone(),
+            site_id,
             snapshot_id,
-            review_required: review || source_site != site_id,
+            review_required: review,
         })
     }
 
@@ -456,7 +499,7 @@ impl Catalog {
             return Err(Error::Invalid);
         }
         let result = sqlx::query(
-            "UPDATE catalog_sites SET authorization_state=$2,version=version+1 WHERE id=$1",
+            "UPDATE catalog_sites SET authorization_state=$2,version=version+1 WHERE id=$1 AND ($2<>'authorized' OR NOT review_required)",
         )
         .bind(id)
         .bind(state)
@@ -635,6 +678,9 @@ impl Catalog {
         }
         if item.authorization_state != "authorized" {
             reasons.push("site_unauthorized")
+        }
+        if row.try_get::<bool, _>("review_required")? {
+            reasons.push("site_review_required")
         }
         if !item.group_listed {
             reasons.push("group_unlisted")

@@ -11,6 +11,7 @@ postgres-integration = ["api-manger-catalog/postgres-integration"]
 [dependencies]
 api-manger-runtime.workspace = true
 api-manger-catalog.workspace = true
+api-manger-discovery.workspace = true
 axum.workspace = true
 tokio.workspace = true
 sqlx.workspace = true

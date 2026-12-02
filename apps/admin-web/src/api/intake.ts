@@ -105,10 +105,16 @@ export interface PreviewItem {
   suggested_only: boolean
 }
 
-/** 预览无副作用：不写库、不创建任务。 */
+/**
+ * 预览无副作用：不写库、不创建任务。
+ * total/page/limit 是当前页事实；匹配与阻止计数覆盖完整目录，不是当前页。
+ */
 export interface RulePreview {
   rule_id: string
   rule_version: number
+  total: number
+  page: number
+  limit: number
   /** 标签命中的去重分组数。 */
   matched_groups: number
   eligible_models: number
@@ -124,8 +130,48 @@ export interface ExcludedLine {
   conflicts: string[]
 }
 
-/** 入队结果：重复提交返回原任务，created=false。 */
+export type ExecutionStatus = 'queued' | 'running' | 'completed' | 'blocked'
+
+/**
+ * 规则执行：入队只创建执行，逐线路结论异步写入。
+ * completed 只表示已遍历创建时的目录范围，不代表模型通过。
+ */
+export interface Execution {
+  id: string
+  rule_id: string
+  rule_version: number
+  status: ExecutionStatus
+  total: number
+  processed: number
+  created: number
+  reused: number
+  excluded: number
+  reasons: string[]
+  attempts: number
+  created_at: string | null
+  updated_at: string | null
+}
+
+export type ExecutionOutcome = 'created' | 'reused' | 'excluded'
+
+/** 逐线路结论：excluded 的 job_id 为 null；reused 仍要查 Job 才知道试测状态。 */
+export interface ExecutionItem {
+  line_id: string
+  outcome: ExecutionOutcome
+  job_id: string | null
+  created: boolean
+  reasons: string[]
+  conflicts: string[]
+}
+
+/** 入队返回 202：execution 是本次执行，replayed 表示复用同键的历史执行。 */
 export interface EnqueueResult {
+  execution: Execution
+  replayed: boolean
+}
+
+/** 手动入队保持同步响应：每条线路独立事务，重试会幂等重用已提交任务。 */
+export interface ManualEnqueueResult {
   items: { job: IntakeJob; created: boolean }[]
   excluded: ExcludedLine[]
 }
@@ -385,40 +431,79 @@ export function deleteRule(
   })
 }
 
-/** 只读预览；后端保证不产生任何写入。 */
+/**
+ * 只读预览；后端保证不产生任何写入。
+ * page 默认 1，limit 默认 25、最大 100（超出 422）；未知 query 是 400。
+ */
 export function previewRule(
   id: string,
   token: string,
+  query: { page?: number; limit?: number } = {},
   options: IntakeRequestOptions = {},
 ): Promise<RulePreview> {
-  return request<RulePreview>(`/rules/${encodeURIComponent(id)}/preview`, {
+  const suffix = buildQuery({
+    page: query.page ?? 1,
+    limit: Math.min(query.limit ?? 25, 100),
+  })
+  return request<RulePreview>(`/rules/${encodeURIComponent(id)}/preview${suffix}`, {
     method: 'POST',
     token,
     ...options,
   })
 }
 
-/** 按当前规则版本入队；后端重新计算资格，不接受客户端预览结论。 */
+/**
+ * 按当前规则版本入队；后端重新计算资格，不接受客户端预览结论。
+ * request_key 让网络重试复用同一次执行：同键同规则/版本返回原执行并 replayed=true，
+ * 同键不同规则或版本返回 409。管理员明确要求重新复核时必须换新键。
+ */
 export function enqueueRule(
   id: string,
   expectedVersion: number,
+  requestKey: string | null,
   token: string,
   options: IntakeRequestOptions = {},
 ): Promise<EnqueueResult> {
+  const body: Record<string, unknown> = { expected_version: expectedVersion }
+  if (requestKey) body.request_key = requestKey
   return request<EnqueueResult>(`/rules/${encodeURIComponent(id)}/enqueue`, {
     method: 'POST',
-    body: { expected_version: expectedVersion },
+    body,
     token,
     ...options,
   })
+}
+
+export function fetchExecution(
+  id: string,
+  token: string,
+  options: IntakeRequestOptions = {},
+): Promise<Execution> {
+  return request<Execution>(`/executions/${encodeURIComponent(id)}`, { token, ...options })
+}
+
+export function fetchExecutionItems(
+  id: string,
+  query: { page?: number; limit?: number },
+  token: string,
+  options: IntakeRequestOptions = {},
+): Promise<PageResult<ExecutionItem>> {
+  const suffix = buildQuery({
+    page: query.page ?? 1,
+    limit: Math.min(query.limit ?? 25, 100),
+  })
+  return request<PageResult<ExecutionItem>>(
+    `/executions/${encodeURIComponent(id)}/items${suffix}`,
+    { token, ...options },
+  )
 }
 
 export function createManualJobs(
   input: CreateManualJobsInput,
   token: string,
   options: IntakeRequestOptions = {},
-): Promise<EnqueueResult> {
-  return request<EnqueueResult>('/jobs/manual', {
+): Promise<ManualEnqueueResult> {
+  return request<ManualEnqueueResult>('/jobs/manual', {
     method: 'POST',
     body: input,
     token,
@@ -520,6 +605,8 @@ export interface IntakeApi {
   deleteRule: typeof deleteRule
   previewRule: typeof previewRule
   enqueueRule: typeof enqueueRule
+  fetchExecution: typeof fetchExecution
+  fetchExecutionItems: typeof fetchExecutionItems
   createManualJobs: typeof createManualJobs
   fetchJobs: typeof fetchJobs
   fetchJob: typeof fetchJob
@@ -534,6 +621,8 @@ export const intakeApi: IntakeApi = {
   deleteRule,
   previewRule,
   enqueueRule,
+  fetchExecution,
+  fetchExecutionItems,
   createManualJobs,
   fetchJobs,
   fetchJob,

@@ -3,7 +3,8 @@ import {
   IntakeApiError,
   intakeApi,
   type CreateRuleInput,
-  type EnqueueResult,
+  type Execution,
+  type ExecutionItem,
   type IntakeApi,
   type IntakeJob,
   type IntakeRule,
@@ -11,6 +12,7 @@ import {
   type JobSource,
   type JobStatus,
   type LineEligibility,
+  type ManualEnqueueResult,
   type RulePreview,
   type UpdateRuleInput,
 } from '@/api/intake'
@@ -48,6 +50,17 @@ export type PreviewState =
   | { phase: 'ready'; ruleId: string; preview: RulePreview }
   | { phase: 'error'; ruleId: string; error: unknown }
 
+/** 执行状态：入队只创建执行，逐线路结论异步产生。 */
+export interface ExecutionView {
+  execution: Execution
+  replayed: boolean
+  items: { phase: LoadPhase; items: ExecutionItem[]; total: number; page: number; limit: number; error: unknown }
+  /** 轮询是否仍在进行；completed/blocked、停止或取消后为 false。 */
+  polling: boolean
+  /** 连续轮询失败的次数；界面用它提示“已暂停刷新”。 */
+  failures: number
+}
+
 export type EligibilityState =
   | { phase: 'idle' }
   | { phase: 'loading'; lineId: string }
@@ -68,6 +81,10 @@ export interface UseIntakeOptions {
   autoLoad?: boolean
   /** 标签 → 用途分类；用途只用于展示分组。 */
   categoryOf?: (tagKey: string) => string | null
+  /** 执行轮询间隔，默认 3 秒；测试可缩短。 */
+  pollIntervalMs?: number
+  /** 执行轮询的最大连续失败次数，默认 3。 */
+  maxPollFailures?: number
 }
 
 const DEFAULT_VIEW: IntakeView = {
@@ -88,6 +105,8 @@ export function useIntake(options: UseIntakeOptions = {}) {
   const api = options.api ?? intakeApi
   const limit = options.limit ?? 25
   const categoryOf = options.categoryOf ?? (() => null)
+  const pollIntervalMs = options.pollIntervalMs ?? 3000
+  const maxPollFailures = options.maxPollFailures ?? 3
 
   const view = shallowRef<IntakeView>({ ...DEFAULT_VIEW })
   const token = shallowRef('')
@@ -98,6 +117,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
   const detailLoadingId = shallowRef<string | null>(null)
   const detailError = shallowRef<unknown>(null)
   const eligibility = shallowRef<EligibilityState>({ phase: 'idle' })
+  const execution = shallowRef<ExecutionView | null>(null)
   const notice = shallowRef<Notice | null>(null)
   const mutating = shallowRef(false)
 
@@ -111,6 +131,11 @@ export function useIntake(options: UseIntakeOptions = {}) {
   let previewSequence = 0
   let detailSequence = 0
   let eligibilitySequence = 0
+
+  let pollTimer: ReturnType<typeof setTimeout> | null = null
+  let pollController: AbortController | null = null
+  let pollSequence = 0
+  let previewPage = 1
 
   const hasToken = computed(() => token.value.trim() !== '')
 
@@ -271,22 +296,40 @@ export function useIntake(options: UseIntakeOptions = {}) {
   }
 
   /** 打开规则详情预览：只调用只读的 preview，不改变规则状态。 */
-  async function openPreview(ruleId: string) {
+  async function loadPreview(ruleId: string, page: number) {
     const controller = new AbortController()
     previewController?.abort()
     previewController = controller
     const id = ++previewSequence
+    previewPage = page
     preview.value = { phase: 'loading', ruleId }
 
     try {
-      const result = await api.previewRule(ruleId, token.value, { signal: controller.signal })
+      const result = await api.previewRule(
+        ruleId,
+        token.value,
+        { page, limit },
+        { signal: controller.signal },
+      )
       if (id !== previewSequence) return
+      previewPage = result.page
       preview.value = { phase: 'ready', ruleId, preview: result }
     } catch (error) {
       if (id !== previewSequence) return
       if (error instanceof IntakeApiError && error.kind === 'cancelled') return
       preview.value = { phase: 'error', ruleId, error }
     }
+  }
+
+  function openPreview(ruleId: string) {
+    // 目录可能在两次预览之间变化，打开时总是回到第一页。
+    return loadPreview(ruleId, 1)
+  }
+
+  /** 预览翻页是新的只读快照；统计数字以本次响应为准。 */
+  function setPreviewPage(ruleId: string, page: number) {
+    if (page < 1 || page === previewPage) return
+    return loadPreview(ruleId, page)
   }
 
   function closePreview() {
@@ -369,7 +412,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
     })
   }
 
-  function describeEnqueue(result: EnqueueResult): Notice {
+  function describeEnqueue(result: ManualEnqueueResult): Notice {
     const created = result.items.filter((item) => item.created).length
     const existing = result.items.length - created
     const excluded = result.excluded.length
@@ -391,11 +434,148 @@ export function useIntake(options: UseIntakeOptions = {}) {
     }
   }
 
-  async function enqueueRule(rule: IntakeRule) {
+  function stopExecutionPolling() {
+    pollSequence++
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    pollController?.abort()
+    pollController = null
+    if (execution.value) execution.value = { ...execution.value, polling: false }
+  }
+
+  function schedulePoll(executionId: string) {
+    if (pollTimer !== null) clearTimeout(pollTimer)
+    pollTimer = setTimeout(() => {
+      pollTimer = null
+      void pollExecution(executionId)
+    }, pollIntervalMs)
+  }
+
+  /** 轮询执行状态；completed/blocked、连续失败达上限或组件销毁后停止。 */
+  async function pollExecution(executionId: string) {
+    const current = execution.value
+    if (!current || current.execution.id !== executionId) return
+    const seq = ++pollSequence
+    const controller = new AbortController()
+    pollController?.abort()
+    pollController = controller
+
+    try {
+      const next = await api.fetchExecution(executionId, token.value, { signal: controller.signal })
+      if (seq !== pollSequence) return
+      const done = next.status === 'completed' || next.status === 'blocked'
+      execution.value = {
+        ...current,
+        execution: next,
+        polling: !done,
+        failures: 0,
+      }
+      void loadExecutionItems(executionId, 1)
+      if (done) {
+        await loadJobs()
+        return
+      }
+      schedulePoll(executionId)
+    } catch (error) {
+      if (seq !== pollSequence) return
+      if (error instanceof IntakeApiError && error.kind === 'cancelled') return
+      const failures = (current.failures ?? 0) + 1
+      const giveUp = failures >= maxPollFailures
+      execution.value = {
+        ...current,
+        polling: !giveUp,
+        failures,
+      }
+      if (!giveUp) schedulePoll(executionId)
+    }
+  }
+
+  async function loadExecutionItems(executionId: string, page: number) {
+    const current = execution.value
+    if (!current || current.execution.id !== executionId) return
+    const limitForItems = current.items.limit || limit
+    execution.value = {
+      ...current,
+      items: { ...current.items, phase: 'loading', error: null, page },
+    }
+    try {
+      const result = await api.fetchExecutionItems(
+        executionId,
+        { page, limit: limitForItems },
+        token.value,
+      )
+      const latest = execution.value
+      if (!latest || latest.execution.id !== executionId) return
+      execution.value = {
+        ...latest,
+        items: {
+          phase: 'ready',
+          items: result.items,
+          total: result.total,
+          page: result.page,
+          limit: result.limit || limitForItems,
+          error: null,
+        },
+      }
+    } catch (error) {
+      if (error instanceof IntakeApiError && error.kind === 'cancelled') return
+      const latest = execution.value
+      if (!latest || latest.execution.id !== executionId) return
+      execution.value = {
+        ...latest,
+        items: { ...latest.items, phase: 'error', error },
+      }
+    }
+  }
+
+  function setExecutionPage(executionId: string, page: number) {
+    const current = execution.value
+    if (!current || page < 1 || page === current.items.page) return
+    void loadExecutionItems(executionId, page)
+  }
+
+  /** 手动恢复轮询（例如断网后重试），不改变当前执行。 */
+  function resumeExecutionPolling() {
+    const current = execution.value
+    if (!current) return
+    execution.value = { ...current, polling: true, failures: 0 }
+    void pollExecution(current.execution.id)
+  }
+
+  function closeExecution() {
+    stopExecutionPolling()
+    execution.value = null
+  }
+
+  /**
+   * 入队：每次管理员确认入队生成新的 request_key。
+   * 网络重试由调用方复用同一个键；同键同版本只会得到原执行并标记 replayed。
+   */
+  async function enqueueRule(rule: IntakeRule, requestKey: string | null) {
     mutating.value = true
     try {
-      const value = await api.enqueueRule(rule.id, rule.version, token.value)
-      notice.value = describeEnqueue(value)
+      const value = await api.enqueueRule(rule.id, rule.version, requestKey, token.value)
+      const exec = value.execution
+      execution.value = {
+        execution: exec,
+        replayed: value.replayed,
+        items: { phase: 'needs_token', items: [], total: 0, page: 1, limit, error: null },
+        polling: exec.status === 'queued' || exec.status === 'running',
+        failures: 0,
+      }
+      notice.value = value.replayed
+        ? {
+            tone: 'warning',
+            text: '复用了同一个请求键：这是历史执行的回执，不代表重新复核过当前目录。需要重新复核请发起新执行。',
+          }
+        : {
+            tone: 'success',
+            text: `已创建执行，正在处理 ${exec.total} 条候选线路；执行完成只表示遍历完范围，不代表模型通过。`,
+          }
+      void loadExecutionItems(exec.id, 1)
+      if (exec.status === 'queued' || exec.status === 'running') schedulePoll(exec.id)
       await loadJobs()
       return { ok: true as const, value }
     } catch (error) {
@@ -455,6 +635,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
   }
 
   function stop() {
+    stopExecutionPolling()
     rulesController?.abort()
     jobsController?.abort()
     previewController?.abort()
@@ -513,6 +694,11 @@ export function useIntake(options: UseIntakeOptions = {}) {
     checkEligibility,
     closeEligibility,
     createManualJobs,
+    execution,
+    setPreviewPage,
+    setExecutionPage,
+    resumeExecutionPolling,
+    closeExecution,
     dismissNotice,
     stop,
   }

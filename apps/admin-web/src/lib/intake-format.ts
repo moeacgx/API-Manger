@@ -1,5 +1,15 @@
-import type { IntakeJob, IntakeRule, JobStatus, MatchMode, TestCheck } from '@/api/intake'
+import type {
+  ExecutionOutcome,
+  ExecutionStatus,
+  IntakeJob,
+  IntakeRule,
+  JobStatus,
+  MatchMode,
+  TestCheck,
+} from '@/api/intake'
 import { formatMultiplier, formatTimestamp, type StatusCopy } from './catalog-format'
+
+export { formatTimestamp }
 
 // 入库展示规则：
 // - 达标只能说“模拟测试达标 · 待管理员确认”，不能写成已入库或已同步。
@@ -22,6 +32,34 @@ export function jobStatusCopy(status: JobStatus): StatusCopy {
       return { text: '已阻止', tone: 'warning' }
     case 'not_applicable':
       return { text: '不适用', tone: 'neutral' }
+  }
+}
+
+/**
+ * 执行状态：completed 只表示已遍历创建时的范围，不代表模型通过，
+ * 因此这里刻意不用绿色成功语义。
+ */
+export function executionStatusCopy(status: ExecutionStatus): StatusCopy {
+  switch (status) {
+    case 'queued':
+      return { text: '执行排队中', tone: 'neutral' }
+    case 'running':
+      return { text: '执行处理中', tone: 'warning' }
+    case 'completed':
+      return { text: '范围已遍历', tone: 'neutral' }
+    case 'blocked':
+      return { text: '执行已阻止', tone: 'danger' }
+  }
+}
+
+export function executionOutcomeCopy(outcome: ExecutionOutcome): StatusCopy {
+  switch (outcome) {
+    case 'created':
+      return { text: '新建任务', tone: 'success' }
+    case 'reused':
+      return { text: '沿用任务', tone: 'neutral' }
+    case 'excluded':
+      return { text: '排除', tone: 'warning' }
   }
 }
 

@@ -1,10 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import type { IntakeApi, IntakeJob, IntakeRule, PageResult, RulePreview } from '@/api/intake'
+import type { Execution, IntakeApi, IntakeJob, IntakeRule, PageResult, RulePreview } from '@/api/intake'
 import { IntakeApiError } from '@/api/intake'
+import IntakeExecutionPanel from '@/components/intake/IntakeExecutionPanel.vue'
 import IntakePage from '@/components/intake/IntakePage.vue'
 import IntakeQueueTable from '@/components/intake/IntakeQueueTable.vue'
 import JobRounds from '@/components/intake/JobRounds.vue'
+import type { ExecutionView } from '@/composables/useIntake'
 
 // 组件级测试桩：数据只用于断言界面如何呈现后端结果。
 // 页面本身没有任何内置示例数据，所有内容都来自注入的 API。
@@ -78,6 +80,8 @@ function makeApi(overrides: Partial<Record<keyof IntakeApi, ReturnType<typeof vi
     deleteRule: vi.fn(),
     previewRule: vi.fn(),
     enqueueRule: vi.fn(),
+    fetchExecution: vi.fn(),
+    fetchExecutionItems: vi.fn(),
     createManualJobs: vi.fn(),
     fetchJobs: vi.fn().mockResolvedValue(page([job()])),
     fetchJob: vi.fn().mockResolvedValue(job()),
@@ -245,6 +249,9 @@ describe('IntakePage：预览拦截说明', () => {
       previewRule: vi.fn().mockResolvedValue({
         rule_id: 'r1',
         rule_version: 4,
+        total: 3,
+        page: 1,
+        limit: 25,
         matched_groups: 1,
         eligible_models: 1,
         blocked_models: 2,
@@ -281,6 +288,9 @@ describe('IntakePage：预览拦截说明', () => {
       previewRule: vi.fn().mockResolvedValue({
         rule_id: 'r1',
         rule_version: 4,
+        total: 0,
+        page: 1,
+        limit: 25,
         matched_groups: 0,
         eligible_models: 0,
         blocked_models: 0,
@@ -499,6 +509,110 @@ describe('小屏布局（390px）', () => {
     expect(scroller).not.toBeNull()
     expect(scroller!.classList.contains('overflow-x-auto')).toBe(true)
     expect(queueTable.classes()).toContain('min-w-[52rem]')
+    wrapper.unmount()
+  })
+})
+
+describe('IntakeExecutionPanel：执行进度不外推为通过', () => {
+  function executionView(overrides: Partial<Execution> = {}, itemsOverrides: Partial<ExecutionView['items']> = {}): ExecutionView {
+    return {
+      execution: {
+        id: 'e1',
+        rule_id: 'r1',
+        rule_version: 4,
+        status: 'running',
+        total: 200,
+        processed: 25,
+        created: 20,
+        reused: 3,
+        excluded: 2,
+        reasons: [],
+        attempts: 1,
+        created_at: '2026-12-03T00:00:00Z',
+        updated_at: '2026-12-03T00:01:00Z',
+        ...overrides,
+      },
+      replayed: false,
+      items: {
+        phase: 'ready',
+        items: [
+          { line_id: 'l1', outcome: 'created', job_id: 'j1', created: true, reasons: [], conflicts: [] },
+          { line_id: 'l2', outcome: 'reused', job_id: 'j2', created: false, reasons: [], conflicts: [] },
+          {
+            line_id: 'l3',
+            outcome: 'excluded',
+            job_id: null,
+            created: false,
+            reasons: ['multiplier_exceeded'],
+            conflicts: [],
+          },
+        ],
+        total: 3,
+        page: 1,
+        limit: 25,
+        error: null,
+        ...itemsOverrides,
+      },
+      polling: true,
+      failures: 0,
+    }
+  }
+
+  it('展示计数、状态与逐线路结论，excluded 不显示任务 ID', () => {
+    const wrapper = mount(IntakeExecutionPanel, { props: { view: executionView() } })
+
+    const text = wrapper.text()
+    expect(text).toContain('执行处理中')
+    expect(text).toContain('25 / 200')
+    expect(text).toContain('新建任务')
+    expect(text).toContain('沿用任务')
+    expect(text).toContain('排除')
+    expect(text).toContain('超出倍率上限')
+    expect(text).toContain('—')
+    expect(text).not.toContain('全部通过')
+    wrapper.unmount()
+  })
+
+  it('completed 只说范围已遍历，不写成质量通过', () => {
+    const wrapper = mount(IntakeExecutionPanel, {
+      props: {
+        view: executionView(
+          { status: 'completed', processed: 200 },
+          { items: [], total: 0 },
+        ),
+      },
+    })
+
+    const text = wrapper.text()
+    expect(text).toContain('范围已遍历')
+    expect(text).toContain('已遍历创建时的目录范围')
+    expect(text).toContain('达标也只是待管理员确认')
+    expect(text).not.toContain('全部通过')
+    wrapper.unmount()
+  })
+
+  it('blocked 保留进度并说明需要新键重新执行', () => {
+    const wrapper = mount(IntakeExecutionPanel, {
+      props: {
+        view: executionView({ status: 'blocked', reasons: ['rule_version_changed'] }),
+      },
+    })
+
+    const text = wrapper.text()
+    expect(text).toContain('执行已阻止')
+    expect(text).toContain('规则版本已变化')
+    expect(text).toContain('新的请求键')
+    wrapper.unmount()
+  })
+
+  it('轮询暂停时显示恢复入口与失败次数', () => {
+    const wrapper = mount(IntakeExecutionPanel, {
+      props: { view: { ...executionView(), polling: false, failures: 2 } },
+    })
+
+    expect(wrapper.text()).toContain('已暂停刷新')
+    expect(wrapper.text()).toContain('第 2 次刷新失败')
+    expect(wrapper.findAll('button').map((button) => button.text())).toContain('恢复刷新')
     wrapper.unmount()
   })
 })

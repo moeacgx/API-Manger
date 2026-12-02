@@ -20,6 +20,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useCatalog } from '@/composables/useCatalog'
 import { useIntake, type IntakeTab } from '@/composables/useIntake'
 import { describeIntakeError } from '@/lib/intake-error'
+import IntakeExecutionPanel from './IntakeExecutionPanel.vue'
 import IntakeQueueFilters from './IntakeQueueFilters.vue'
 import IntakeQueueTable from './IntakeQueueTable.vue'
 import IntakeRulesPanel from './IntakeRulesPanel.vue'
@@ -69,11 +70,16 @@ const {
   reload,
   openPreview,
   closePreview,
+  setPreviewPage,
   loadJob,
   createRule,
   saveRule,
   toggleRule,
   enqueueRule,
+  execution,
+  setExecutionPage,
+  resumeExecutionPolling,
+  closeExecution,
   dismissNotice,
 } = intake
 
@@ -83,6 +89,9 @@ const editorOpen = ref(false)
 const editingRule = ref<IntakeRule | null>(null)
 const editorError = ref<string | null>(null)
 const confirmRule = ref<IntakeRule | null>(null)
+/** 本次确认入队的请求键：网络失败重试复用同一个键，明确重新复核才换新键。 */
+const requestKey = ref<string | null>(null)
+const enqueueFailed = ref(false)
 /** 展开的任务；收起时保留已载入的证据，不重复请求。 */
 const expandedId = ref<string | null>(null)
 
@@ -137,11 +146,36 @@ async function submitToggle(rule: IntakeRule) {
   await toggleRule(rule)
 }
 
+function newRequestKey(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+function openConfirm(rule: IntakeRule) {
+  confirmRule.value = rule
+  requestKey.value = newRequestKey()
+  enqueueFailed.value = false
+}
+
 async function confirmEnqueue() {
   const rule = confirmRule.value
   if (!rule) return
-  await enqueueRule(rule)
+  const result = await enqueueRule(rule, requestKey.value)
+  if (!result.ok) {
+    // 保留同一个请求键，网络重试不会创建第二个执行。
+    enqueueFailed.value = true
+    return
+  }
   confirmRule.value = null
+  requestKey.value = null
+  enqueueFailed.value = false
+}
+
+/** 管理员明确要求重新复核：换新键，让后端重新执行而不是重放。 */
+function refreshWithNewKey() {
+  const rule = confirmRule.value
+  requestKey.value = newRequestKey()
+  enqueueFailed.value = false
+  if (rule) void enqueueRule(rule, requestKey.value)
 }
 
 function onToggleRow(id: string) {
@@ -261,12 +295,20 @@ function onRetryDetail(id: string) {
           @preview="openPreview"
           @edit="openEdit"
           @toggle="submitToggle"
-          @enqueue="confirmRule = $event"
+          @enqueue="openConfirm" 
           @retry="reload()"
         />
       </TabsContent>
 
       <TabsContent value="queue" class="mt-4 space-y-3">
+        <IntakeExecutionPanel
+          v-if="execution"
+          :view="execution"
+          @retry="execution && setExecutionPage(execution.execution.id, execution.items.page)"
+          @resume="resumeExecutionPolling"
+          @close="closeExecution"
+          @page="execution && setExecutionPage(execution.execution.id, $event)"
+        />
         <IntakeQueueFilters
           :rules="rules.items"
           :sites="queueSites"
@@ -321,6 +363,7 @@ function onRetryDetail(id: string) {
       :state="preview"
       @update:open="!$event && closePreview()"
       @retry="openPreview"
+      @page="preview.phase === 'closed' ? undefined : setPreviewPage(preview.ruleId, $event)"
     />
 
     <RuleEditorDialog
@@ -351,8 +394,14 @@ function onRetryDetail(id: string) {
               · 方案 {{ confirmRule.plan.key }} v{{ confirmRule.plan.version }}
             </p>
           </div>
+          <p v-if="enqueueFailed" class="text-xs text-danger">
+            提交失败，未创建执行。重试会复用同一个请求键，不会重复入队。
+          </p>
           <footer class="flex flex-wrap justify-end gap-2">
             <Button variant="ghost" type="button" @click="confirmRule = null">取消</Button>
+            <Button v-if="enqueueFailed" variant="outline" type="button" :disabled="mutating" @click="refreshWithNewKey">
+              换新键重新复核
+            </Button>
             <Button type="button" :disabled="mutating" @click="confirmEnqueue">
               <LoaderCircle v-if="mutating" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
               确认入队

@@ -25,6 +25,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:open': [open: boolean]
   retry: [ruleId: string]
+  page: [page: number]
 }>()
 
 const ready = computed(() => (props.state.phase === 'ready' ? props.state.preview : null))
@@ -110,6 +111,7 @@ function errorCopy() {
           </p>
           <p class="text-xs text-muted-foreground">
             规则的用途分类、筛选与折叠只影响浏览，不改变这里的匹配范围。
+            浏览列表时只看当前页，但上方计数覆盖完整目录。
           </p>
 
           <div
@@ -179,6 +181,34 @@ function errorCopy() {
               </tbody>
             </table>
           </div>
+
+          <nav
+            v-if="ready.total > ready.limit"
+            class="flex flex-wrap items-center justify-between gap-2 text-xs"
+            aria-label="预览分页"
+          >
+            <p class="text-muted-foreground">
+              共 {{ ready.total }} 条候选，第 {{ ready.page }} / {{ Math.ceil(ready.total / ready.limit) }} 页
+            </p>
+            <div class="flex gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="ready.page <= 1""
+                @click="emit('page', ready.page - 1)"
+              >
+                上一页
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="ready.page * ready.limit >= ready.total""
+                @click="emit('page', ready.page + 1)"
+              >
+                下一页
+              </Button>
+            </div>
+          </nav>
         </template>
 
         <footer class="flex justify-end">

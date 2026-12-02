@@ -89,6 +89,9 @@ function preview(overrides: Partial<RulePreview> = {}): RulePreview {
   return {
     rule_id: 'r1',
     rule_version: 4,
+    total: 1,
+    page: 1,
+    limit: 25,
     matched_groups: 1,
     eligible_models: 1,
     blocked_models: 0,
@@ -125,6 +128,8 @@ function makeApi() {
     deleteRule: vi.fn(),
     previewRule: vi.fn(),
     enqueueRule: vi.fn(),
+    fetchExecution: vi.fn(),
+    fetchExecutionItems: vi.fn(),
     createManualJobs: vi.fn(),
     fetchJobs: vi.fn(),
     fetchJob: vi.fn(),
@@ -281,7 +286,7 @@ describe('useIntake：预览只读与队列筛选', () => {
     await intake.openPreview('r1')
     await flushPromises()
 
-    expect(api.previewRule).toHaveBeenCalledWith('r1', TOKEN, expect.anything())
+    expect(api.previewRule).toHaveBeenCalledWith('r1', TOKEN, { page: 1, limit: 25 }, expect.anything())
     expect(api.updateRule).not.toHaveBeenCalled()
     expect(api.enqueueRule).not.toHaveBeenCalled()
     expect(intake.preview.value.phase).toBe('ready')
@@ -446,38 +451,225 @@ describe('useIntake：写操作与版本冲突', () => {
     expect(payload.expected_version).toBe(4)
   })
 
-  it('入队带规则当前版本；重复提交只说明已跳过，不新建', async () => {
+  it('入队带规则版本与请求键，返回 202 执行进度并开始轮询', async () => {
     const api = apiWithDefaults()
     api.enqueueRule.mockResolvedValue({
-      items: [{ job: job(), created: false }],
-      excluded: [],
+      execution: {
+        id: 'e1',
+        rule_id: 'r1',
+        rule_version: 4,
+        status: 'queued',
+        total: 200,
+        processed: 0,
+        created: 0,
+        reused: 0,
+        excluded: 0,
+        reasons: [],
+        attempts: 0,
+        created_at: '2026-12-03T00:00:00Z',
+        updated_at: '2026-12-03T00:00:00Z',
+      },
+      replayed: false,
     })
-    const intake = useIntake({ api: asApi(api) })
+    api.fetchExecution.mockResolvedValue({
+      id: 'e1',
+      rule_id: 'r1',
+      rule_version: 4,
+      status: 'completed',
+      total: 200,
+      processed: 200,
+      created: 198,
+      reused: 0,
+      excluded: 2,
+      reasons: [],
+      attempts: 1,
+      created_at: '2026-12-03T00:00:00Z',
+      updated_at: '2026-12-03T00:01:00Z',
+    })
+    api.fetchExecutionItems.mockResolvedValue({
+      items: [
+        {
+          line_id: 'l1',
+          outcome: 'created',
+          job_id: 'j1',
+          created: true,
+          reasons: [],
+          conflicts: [],
+        },
+      ],
+      total: 1,
+      page: 1,
+      limit: 25,
+    })
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
     intake.setToken(TOKEN)
     await flushPromises()
 
-    const result = await intake.enqueueRule(rule())
+    const result = await intake.enqueueRule(rule(), 'key-1')
+    await flushPromises()
 
-    expect(api.enqueueRule).toHaveBeenCalledWith('r1', 4, TOKEN)
+    expect(api.enqueueRule).toHaveBeenCalledWith('r1', 4, 'key-1', TOKEN)
     expect(result.ok).toBe(true)
-    expect(intake.notice.value?.tone).toBe('warning')
-    expect(intake.notice.value?.text).toContain('已跳过重复提交')
+    expect(intake.execution.value?.execution.id).toBe('e1')
+    expect(intake.notice.value?.text).toContain('不代表模型通过')
+    expect(api.fetchExecutionItems).toHaveBeenCalled()
+    intake.stop()
   })
 
-  it('入队被排除的线路只提示未入队，不改写为成功', async () => {
+  it('同键重放只说明是历史回执，不说成重新复核通过', async () => {
     const api = apiWithDefaults()
     api.enqueueRule.mockResolvedValue({
-      items: [{ job: job(), created: true }],
-      excluded: [{ line_id: 'l2', reasons: ['multiplier_exceeded'], conflicts: [] }],
+      execution: {
+        id: 'e1',
+        rule_id: 'r1',
+        rule_version: 4,
+        status: 'completed',
+        total: 10,
+        processed: 10,
+        created: 0,
+        reused: 10,
+        excluded: 0,
+        reasons: [],
+        attempts: 3,
+        created_at: '2026-12-03T00:00:00Z',
+        updated_at: '2026-12-03T00:01:00Z',
+      },
+      replayed: true,
     })
-    const intake = useIntake({ api: asApi(api) })
+    api.fetchExecutionItems.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
     intake.setToken(TOKEN)
     await flushPromises()
 
-    await intake.enqueueRule(rule())
+    await intake.enqueueRule(rule(), 'same-key')
 
     expect(intake.notice.value?.tone).toBe('warning')
-    expect(intake.notice.value?.text).toContain('1 条未通过执行前复核')
+    expect(intake.notice.value?.text).toContain('历史执行的回执')
+    expect(intake.notice.value?.text).toContain('不代表重新复核')
+    expect(intake.execution.value?.replayed).toBe(true)
+    expect(intake.execution.value?.polling).toBe(false)
+    intake.stop()
+  })
+
+  it('轮询遇到终止状态后停止，并刷新一次队列', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({
+      execution: {
+        id: 'e2',
+        rule_id: 'r1',
+        rule_version: 4,
+        status: 'running',
+        total: 5,
+        processed: 2,
+        created: 2,
+        reused: 0,
+        excluded: 0,
+        reasons: [],
+        attempts: 1,
+        created_at: null,
+        updated_at: null,
+      },
+      replayed: false,
+    })
+    api.fetchExecution.mockResolvedValue({
+      id: 'e2',
+      rule_id: 'r1',
+      rule_version: 4,
+      status: 'blocked',
+      total: 5,
+      processed: 2,
+      created: 2,
+      reused: 0,
+      excluded: 0,
+      reasons: ['rule_version_changed'],
+      attempts: 2,
+      created_at: null,
+      updated_at: null,
+    })
+    api.fetchExecutionItems.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+    const listCalls = api.fetchJobs.mock.calls.length
+
+    await intake.enqueueRule(rule(), null)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await flushPromises()
+
+    expect(intake.execution.value?.execution.status).toBe('blocked')
+    expect(intake.execution.value?.polling).toBe(false)
+    expect(api.fetchJobs.mock.calls.length).toBeGreaterThan(listCalls)
+    intake.stop()
+  })
+
+  it('轮询连续失败达到上限后停止，标记已暂停而不是假装仍在运行', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({
+      execution: {
+        id: 'e3',
+        rule_id: 'r1',
+        rule_version: 4,
+        status: 'running',
+        total: 5,
+        processed: 0,
+        created: 0,
+        reused: 0,
+        excluded: 0,
+        reasons: [],
+        attempts: 1,
+        created_at: null,
+        updated_at: null,
+      },
+      replayed: false,
+    })
+    api.fetchExecution.mockRejectedValue(new IntakeApiError('network'))
+    api.fetchExecutionItems.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1, maxPollFailures: 2 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+
+    await intake.enqueueRule(rule(), null)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    await flushPromises()
+
+    expect(intake.execution.value?.polling).toBe(false)
+    expect(intake.execution.value?.failures).toBeGreaterThanOrEqual(2)
+    intake.stop()
+  })
+
+  it('关闭执行进度会停止轮询并清空视图', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({
+      execution: {
+        id: 'e4',
+        rule_id: 'r1',
+        rule_version: 4,
+        status: 'running',
+        total: 5,
+        processed: 0,
+        created: 0,
+        reused: 0,
+        excluded: 0,
+        reasons: [],
+        attempts: 1,
+        created_at: null,
+        updated_at: null,
+      },
+      replayed: false,
+    })
+    api.fetchExecutionItems.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 5 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+
+    await intake.enqueueRule(rule(), null)
+    intake.closeExecution()
+    const calls = api.fetchExecution.mock.calls.length
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(intake.execution.value).toBeNull()
+    expect(api.fetchExecution.mock.calls.length).toBe(calls)
+    intake.stop()
   })
 })
 

@@ -46,7 +46,7 @@ cargo run --locked -p api-server
 
 ```powershell
 $env:DATABASE_URL = 'postgres://api_manger_dev:local_dev_only@127.0.0.1:55432/api_manger_dev'
-# 终端二：独立角色，仅定期检查数据库，尚无业务任务。
+# 终端二：独立角色，仅执行确定性模拟试测，达标待人工确认。
 cargo run --locked -p worker
 ```
 
@@ -100,3 +100,5 @@ if ($test.ExitCode -ne 0) { throw '测试失败' }
 `backend-ci.yml` 在 PR 和相关分支推送时使用一次性 PostgreSQL 18，执行格式、clippy、锁定构建、迁移重复运行、全部测试及两个角色退出检查。CI 只读仓库权限，无部署。Linux 测试执行使用 55 秒超时加 5 秒强制退出宽限。
 
 阅读 [业务规则索引](docs/README.md) 和 [架构与开发约定](docs/architecture/README.md) 后再增加业务模块。
+
+M1 规则 CRUD、只读预览、规则和手动入队、模拟证据查询详见 [入库 API 契约](docs/intake-api.md)。本阶段不真实调用模型或 NewAPI-Mao。

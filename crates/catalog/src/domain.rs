@@ -166,6 +166,70 @@ pub struct Eligibility {
     pub quote: Quote,
 }
 
+/// 目录拥有的入库只读投影；规则模块不得自行查询或写入目录表。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IntakeCandidate {
+    pub line_id: String,
+    pub site_id: String,
+    pub site_name: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub model_key: String,
+    pub collected: bool,
+    pub authorization_state: String,
+    pub group_listed: bool,
+    pub listed: bool,
+    pub site_version: i64,
+    pub group_version: i64,
+    pub line_version: i64,
+    pub quote_id: Option<String>,
+    pub quote: QuoteInput,
+    pub confirmed_tags: Vec<String>,
+    pub suggested_tags: Vec<String>,
+}
+
+impl IntakeCandidate {
+    pub fn eligibility(
+        &self,
+        max: Option<Decimal>,
+        now: DateTime<Utc>,
+    ) -> Result<Eligibility, Error> {
+        if max.is_some_and(|n| n <= Decimal::ZERO || n.scale() > 12) {
+            return Err(Error::Invalid);
+        }
+        let quote = self.quote.evaluate(now);
+        let mut reasons = Vec::new();
+        if !self.collected {
+            reasons.push("site_uncollected");
+        }
+        if self.authorization_state != "authorized" {
+            reasons.push("site_unauthorized");
+        }
+        if !self.group_listed {
+            reasons.push("group_unlisted");
+        }
+        if !self.listed {
+            reasons.push("line_unlisted");
+        }
+        if quote.state != "comparable" {
+            reasons.push(quote.reason.unwrap_or("quote_unverified"));
+        } else if max.is_some_and(|limit| {
+            quote
+                .effective_multiplier
+                .as_ref()
+                .and_then(|v| v.parse::<Decimal>().ok())
+                .is_none_or(|v| v > limit)
+        }) {
+            reasons.push("multiplier_exceeded");
+        }
+        Ok(Eligibility {
+            eligible: reasons.is_empty(),
+            reasons,
+            quote,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,7 @@
-use std::{process::ExitCode, time::Duration};
+use std::process::ExitCode;
 
-use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool, database_ready};
+use api_manger_intake::{Intake, application::run_worker};
+use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -20,29 +21,8 @@ async fn run() -> Result<(), &'static str> {
     let config = DatabaseConfig::from_env()?;
     let shutdown = Shutdown::install()?.wait();
     let pool = config.pool();
-    tokio::pin!(shutdown);
-    let mut interval = tokio::time::interval(Duration::from_secs(30));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    println!("Worker 已启动：仅检查数据库，尚无业务任务");
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => break,
-            _ = interval.tick() => {
-                tokio::select! {
-                    biased;
-                    _ = &mut shutdown => break,
-                    ready = database_ready(&pool) => {
-                        if ready {
-                            println!("Worker 数据库可用；尚无业务任务");
-                        } else {
-                            eprintln!("Worker 数据库不可用；等待下一次检查");
-                        }
-                    }
-                }
-            }
-        }
-    }
+    println!("Worker 已启动：仅执行确定性模拟试测；绝不调用真实模型或下游");
+    run_worker(&Intake::new(pool.clone()), shutdown).await;
     close_pool(&pool).await?;
     println!("Worker 已停止");
     Ok(())

@@ -620,44 +620,55 @@ impl Catalog {
     }
 
     pub async fn eligibility(&self, id: &str, max: Option<Decimal>) -> Result<Eligibility, Error> {
-        if max.is_some_and(|n| n <= Decimal::ZERO || n.scale() > 12) {
-            return Err(Error::Invalid);
-        }
-        let row = sqlx::query(&format!("{LINE_SELECT} WHERE l.id=$1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
+        let mut connection = self.pool.acquire().await?;
+        let candidate = Self::intake_candidates_on(&mut connection, Some(id))
             .await?
+            .into_iter()
+            .next()
             .ok_or(Error::NotFound)?;
-        let item = line(&row, Utc::now())?;
-        let mut reasons = Vec::new();
-        if item.collection_state != "collected" {
-            reasons.push("site_uncollected")
-        }
-        if item.authorization_state != "authorized" {
-            reasons.push("site_unauthorized")
-        }
-        if !item.group_listed {
-            reasons.push("group_unlisted")
-        }
-        if !item.listed {
-            reasons.push("line_unlisted")
-        }
-        if item.quote.state != "comparable" {
-            reasons.push(item.quote.reason.unwrap_or("quote_unverified"))
-        } else if max.is_some_and(|limit| {
-            item.quote
-                .effective_multiplier
-                .as_ref()
-                .and_then(|v| v.parse::<Decimal>().ok())
-                .is_none_or(|v| v > limit)
-        }) {
-            reasons.push("multiplier_exceeded")
-        }
-        Ok(Eligibility {
-            eligible: reasons.is_empty(),
-            reasons,
-            quote: item.quote,
-        })
+        candidate.eligibility(max, Utc::now())
+    }
+
+    /// 入库在短事务内冻结目录输入，避免复核与保存之间的写入竞态。
+    pub async fn lock_intake_inputs(connection: &mut sqlx::PgConnection) -> Result<(), Error> {
+        sqlx::query("LOCK TABLE catalog_sites,catalog_groups,catalog_lines,catalog_tags,catalog_group_tags,catalog_suggestions,catalog_quotes IN SHARE MODE")
+            .execute(connection).await?;
+        Ok(())
+    }
+
+    /// 允许应用共享事务；查询由目录维护，资格计算与目录 HTTP 共用。
+    pub async fn intake_candidates_on(
+        connection: &mut sqlx::PgConnection,
+        id: Option<&str>,
+    ) -> Result<Vec<crate::domain::IntakeCandidate>, Error> {
+        let query = format!("{} WHERE ($1::text IS NULL OR l.id=$1) ORDER BY s.id,g.id,l.id", LINE_SELECT.replace("SELECT l.id,", "SELECT l.current_quote_id,s.version site_version,g.version group_version,l.version line_version, ARRAY(SELECT t.key FROM catalog_group_tags gt JOIN catalog_tags t ON t.key=gt.tag_key WHERE gt.group_id=g.id AND t.active ORDER BY t.key) active_confirmed_tags, ARRAY(SELECT latest.tag_key FROM (SELECT DISTINCT ON (tag_key) tag_key,verdict,evidence FROM catalog_suggestions WHERE group_id=g.id ORDER BY tag_key,created_at DESC,id DESC) latest JOIN catalog_tags t ON t.key=latest.tag_key WHERE t.active AND latest.verdict='match' AND length(trim(latest.evidence))>0 ORDER BY latest.tag_key) evidence_suggested_tags, l.id,"));
+        sqlx::query(&query)
+            .bind(id)
+            .fetch_all(connection)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(crate::domain::IntakeCandidate {
+                    line_id: row.try_get("id")?,
+                    site_id: row.try_get("site_id")?,
+                    site_name: row.try_get("site_name")?,
+                    group_id: row.try_get("group_id")?,
+                    group_name: row.try_get("group_name")?,
+                    model_key: row.try_get("model_key")?,
+                    collected: row.try_get("collected")?,
+                    authorization_state: row.try_get("authorization_state")?,
+                    group_listed: row.try_get("group_listed")?,
+                    listed: row.try_get("listed")?,
+                    site_version: row.try_get("site_version")?,
+                    group_version: row.try_get("group_version")?,
+                    line_version: row.try_get("line_version")?,
+                    quote_id: row.try_get("current_quote_id")?,
+                    quote: quote_input(row)?,
+                    confirmed_tags: row.try_get("active_confirmed_tags")?,
+                    suggested_tags: row.try_get("evidence_suggested_tags")?,
+                })
+            })
+            .collect()
     }
 
     pub async fn insert_group(

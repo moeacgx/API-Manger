@@ -445,7 +445,8 @@ fn operation_kind(operation: Operation) -> OperationKind {
     }
 }
 fn domain_permissions(operation: Operation) -> Vec<Permission> {
-    match operation {
+    let mut permissions = vec![Permission::ExplainOperations];
+    permissions.extend(match operation {
         Operation::Rollback { .. } => {
             vec![Permission::RollbackKnowledge, Permission::EditKnowledge]
         }
@@ -456,7 +457,8 @@ fn domain_permissions(operation: Operation) -> Vec<Permission> {
             Status::Invalidated => Permission::InvalidateKnowledge,
             Status::NeedsCheck => Permission::ConfirmKnowledge,
         }],
-    }
+    });
+    permissions
 }
 fn operation_names(operation: Operation) -> (&'static str, &'static str) {
     match operation {

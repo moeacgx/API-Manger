@@ -182,11 +182,38 @@ describe('useCatalog', () => {
     })
   })
 
-  it('切到未收录：请求带收录状态，并本地过滤掉服务端未筛选的结果', async () => {
+  it('已收录页签：直接采用服务端过滤后的 items 与 total', async () => {
     const api = apiWithDefaults()
     api.fetchSites.mockResolvedValue({
-      items: [site({ id: 's1' }), site({ id: 's2', collection_state: 'uncollected' })],
+      items: [site({ id: 's1' }), site({ id: 's3' })],
       total: 2,
+      page: 1,
+      limit: 25,
+    })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    catalog.setTab('collected')
+    await flushPromises()
+
+    expect(api.fetchSites.mock.calls.at(-1)![0]).toMatchObject({
+      collection_state: 'collected',
+      page: 1,
+    })
+    expect(catalog.sites.value).toMatchObject({
+      phase: 'ready',
+      total: 2,
+      page: 1,
+      limit: 25,
+    })
+    expect(catalog.sites.value.items.map((item) => item.id)).toEqual(['s1', 's3'])
+  })
+
+  it('未收录页签与分页：total 使用服务端过滤后的总数，翻页不改写它', async () => {
+    const api = apiWithDefaults()
+    api.fetchSites.mockResolvedValue({
+      items: [site({ id: 'u1', collection_state: 'uncollected' })],
+      total: 40,
       page: 1,
       limit: 25,
     })
@@ -200,7 +227,38 @@ describe('useCatalog', () => {
       collection_state: 'uncollected',
       page: 1,
     })
-    expect(catalog.sites.value.items.map((item) => item.id)).toEqual(['s2'])
+    expect(catalog.sites.value).toMatchObject({ phase: 'ready', total: 40, page: 1 })
+    expect(catalog.sites.value.items.map((item) => item.id)).toEqual(['u1'])
+
+    api.fetchSites.mockResolvedValue({
+      items: [site({ id: 'u26', collection_state: 'uncollected' })],
+      total: 40,
+      page: 2,
+      limit: 25,
+    })
+    catalog.setPage(2)
+    await flushPromises()
+
+    expect(api.fetchSites.mock.calls.at(-1)![0]).toMatchObject({
+      collection_state: 'uncollected',
+      page: 2,
+    })
+    expect(catalog.sites.value).toMatchObject({ phase: 'ready', total: 40, page: 2 })
+    expect(catalog.sites.value.items.map((item) => item.id)).toEqual(['u26'])
+  })
+
+  it('未分类分组：category_key 为 null 时详情照常载入', async () => {
+    const api = apiWithDefaults()
+    api.fetchSite.mockResolvedValue(detail({ groups: [group({ category_key: null })] }))
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    catalog.openSite('s1')
+    await flushPromises()
+
+    expect(catalog.detail.value.phase).toBe('ready')
+    if (catalog.detail.value.phase !== 'ready') throw new Error('详情应当已载入')
+    expect(catalog.detail.value.detail.groups[0]!.category_key).toBeNull()
   })
 
   it('打开站点详情与关闭详情都不改变当前筛选条件', async () => {

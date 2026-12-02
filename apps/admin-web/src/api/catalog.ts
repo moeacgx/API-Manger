@@ -49,7 +49,8 @@ export interface GroupInfo {
   id: string
   name: string
   description: string
-  category_key: string
+  /** 与 Rust 的 Option<String> 对齐：未分类的分组为 null。 */
+  category_key: string | null
   confirmed_tag_keys: string[]
   suggested_tag_keys: string[]
   lines: ModelLine[]
@@ -105,8 +106,8 @@ export interface SiteQuery {
   page?: number
   limit?: number
   /**
-   * 契约增量：按收录状态筛选。服务端未实现时该参数会被忽略，
-   * 调用方仍可对返回结果做同样的本地筛选，不依赖此参数正确性。
+   * 按收录状态筛选。服务端按该状态过滤并分页，
+   * 返回的 items/total 就是当前页签的事实，调用方不再二次筛选。
    */
   collection_state?: CollectionState
 }

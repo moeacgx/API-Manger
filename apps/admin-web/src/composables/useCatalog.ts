@@ -211,12 +211,11 @@ export function useCatalog(options: UseCatalogOptions = {}) {
         { signal: controller.signal },
       )
       if (id !== listSequence) return
-      // 服务端可能暂不支持 collection_state 参数：本地再筛一次，
-      // 不把收录状态不一致的记录混进当前标签页。
-      const items = result.items.filter((site) => site.collection_state === expected)
+      // 收录状态由服务端按 collection_state 过滤并分页：
+      // items 与 total 都是当前页签的事实，这里原样采用，不再本地筛选。
       sites.value = {
         phase: 'ready',
-        items,
+        items: result.items,
         total: result.total,
         page: result.page,
         limit: result.limit || limit,

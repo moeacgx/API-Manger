@@ -19,7 +19,9 @@ concurrency:
 
 jobs:
   application-path:
-    runs-on: ubuntu-latest
+    # 候选 push 已覆盖同一 SHA；PR 门禁保留给其他分支，避免重复浏览器验收。
+    if: github.event_name == 'push' || github.head_ref != 'feat/integration-m1-candidate'
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       postgres:
@@ -34,10 +36,15 @@ jobs:
           --health-interval 5s --health-timeout 3s --health-retries 10
     env:
       DATABASE_URL: postgres://m1_fixture:m1-synthetic-ci-only@127.0.0.1:5432/m1_fixture
-      API_MANGER_ADMIN_TOKEN: m1-synthetic-admin-only
       API_MANGER_ENABLE_AUTH_FIXTURE: 'true'
       ADMIN_API_PROXY_TARGET: http://127.0.0.1:8080
     steps:
+      - name: 生成并屏蔽本次隔离令牌
+        shell: bash
+        run: |
+          fixture_token=$(openssl rand -hex 24)
+          echo "::add-mask::$fixture_token"
+          echo "API_MANGER_ADMIN_TOKEN=$fixture_token" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

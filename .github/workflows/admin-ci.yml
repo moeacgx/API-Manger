@@ -11,6 +11,7 @@ on:
       - "apps/admin-web/**"
       - "crates/intake/**"
       - "Cargo.toml"
+      - ".github/workflows/m1-path-ci.yml"
       - ".github/workflows/admin-ci.yml"
 
 permissions:

@@ -1,4 +1,5 @@
-//! 仅接收明确获准的结构化导入，不执行网络访问。
+//! 获准结构化导入和可选的服务端固定路径采集；没有公共联网 HTTP 入口。
+pub mod fetch;
 use api_manger_catalog::{Error, Snapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ pub enum Permission {
 #[serde(rename_all = "snake_case")]
 pub enum Acquisition {
     AdministratorImport,
+    // 仅由服务端采集合同生成，HTTP JSON 不能指定此变体。
+    ServerFetch,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +93,8 @@ pub enum Record {
         website_url: Option<String>,
         api_url: Option<String>,
         pricing_url: Option<String>,
+        #[serde(default)]
+        permission_evidence_reference: Option<String>,
         #[serde(default)]
         ambiguous: bool,
         pricing: NewApiPricing,
@@ -356,6 +361,7 @@ pub fn prepare(config: &SourceConfig, request: &ImportRequest) -> Result<Vec<Sna
         }
         validate_source_url(&item.detail_url)?;
         let newapi;
+        let mut permission_evidence_reference = None;
         let (kind, name, website, api, pricing, ambiguous, facts, detected) = match &item.record {
             Record::PriceAi {
                 name,
@@ -413,9 +419,18 @@ pub fn prepare(config: &SourceConfig, request: &ImportRequest) -> Result<Vec<Sna
                 website_url,
                 api_url,
                 pricing_url,
+                permission_evidence_reference: reference,
                 ambiguous,
                 pricing,
             } => {
+                if reference.as_ref().is_some_and(|reference| {
+                    reference.trim().is_empty()
+                        || reference.len() > 200
+                        || reference.chars().any(char::is_control)
+                }) {
+                    return Err(Error::Invalid);
+                }
+                permission_evidence_reference.clone_from(reference);
                 newapi = newapi_facts(pricing)?;
                 (
                     SourceKind::OriginalNewApi,
@@ -457,7 +472,7 @@ pub fn prepare(config: &SourceConfig, request: &ImportRequest) -> Result<Vec<Sna
                 },
             );
         let ambiguous = ambiguous || website.is_none() || cross_origin;
-        let mut payload = json!({"kind":kind, "acquisition":config.acquisition, "permission":config.permission, "permission_reference":config.permission_reference});
+        let mut payload = json!({"kind":kind, "acquisition":config.acquisition, "permission":config.permission, "permission_reference":config.permission_reference, "permission_evidence_reference":permission_evidence_reference});
         for (key, value) in [
             ("website_url", json!(website)),
             ("api_url", json!(api)),
@@ -533,6 +548,17 @@ impl Discovery {
     }
 
     pub async fn import(
+        &self,
+        config: &SourceConfig,
+        request: ImportRequest,
+    ) -> Result<ImportReceipt, Error> {
+        if matches!(config.acquisition, Acquisition::ServerFetch) {
+            return Err(Error::Invalid);
+        }
+        self.import_inner(config, request).await
+    }
+
+    async fn import_inner(
         &self,
         config: &SourceConfig,
         request: ImportRequest,

@@ -246,7 +246,7 @@ async fn source_history_pagination_is_bounded_and_ignores_later_snapshots() {
     assert_eq!(detail["sources"].as_array().unwrap().len(), 1);
     assert_eq!(detail["sources"][0]["history_count"], 301);
     assert_eq!(
-        detail["sources"][0]["raw_snapshot"]["fields"]["index"]["value"],
+        detail["sources"][0]["raw_snapshot"]["fields"]["index"],
         "concurrent"
     );
     pool.close().await;

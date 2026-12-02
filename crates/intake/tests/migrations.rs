@@ -9,7 +9,14 @@ async fn empty_and_catalog_only_upgrade_repeat_without_version_collision() {
         .expect("仅 CI 隔离 PostgreSQL")
         .pool();
     let mut conn = pool.acquire().await.unwrap();
-    for base in [0, 202612020002, 202612030003, 202612060002, 202612060003] {
+    for base in [
+        0,
+        202612020002,
+        202612030003,
+        202612060002,
+        202612060003,
+        202612060004,
+    ] {
         let old_catalog = base != 0;
         let schema = format!(
             "intake_migration_{}_{}",

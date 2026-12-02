@@ -72,7 +72,7 @@ fn spec(instance: &str) -> Value {
         "target":{"instance_id":instance,"group_id":"simulated-target-only"}})
 }
 async fn fingerprint(pool: &PgPool) -> Value {
-    sqlx::query_scalar("SELECT jsonb_build_array((SELECT count(*) FROM intake_rule_versions),(SELECT count(*) FROM intake_executions),(SELECT count(*) FROM intake_jobs),(SELECT count(*) FROM intake_plans),(SELECT count(*) FROM catalog_sites),(SELECT coalesce(sum(version),0) FROM catalog_groups),(SELECT count(*) FROM catalog_quotes),(SELECT count(*) FROM discovery_operations),(SELECT count(*) FROM access_business_audit))")
+    sqlx::query_scalar("SELECT jsonb_build_array((SELECT count(*) FROM intake_rule_versions),(SELECT count(*) FROM intake_executions),(SELECT count(*) FROM intake_jobs),(SELECT count(*) FROM intake_plans),(SELECT count(*) FROM catalog_sites),(SELECT coalesce(sum(version),0) FROM catalog_groups),(SELECT count(*) FROM catalog_quotes),(SELECT count(*) FROM discovery_operations),(SELECT count(*) FROM access_business_audit),(SELECT count(*) FROM intake_approval_versions),(SELECT count(*) FROM intake_binding_tasks),(SELECT count(*) FROM intake_approval_audit),(SELECT count(*) FROM downstream_binding_intents))")
         .fetch_one(pool).await.unwrap()
 }
 async fn grant(pool: &PgPool, actor: i64, instance: i64, permission: &str) {
@@ -159,6 +159,7 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         grant(&pool, actor, instance, "read").await;
         grant(&pool, actor, instance, "configure").await;
     }
+    grant(&pool, actors[3], instance_a, "approve_bind").await;
     let source=serde_json::from_value(json!({"id":"secure_source","kind":"administrator","enabled":true,"permission":"administrator_owned","permission_reference":"synthetic-fixture","acquisition":"administrator_import"})).unwrap();
     let app = api_server::router_with_sources(
         pool.clone(),
@@ -322,6 +323,8 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let a = a["id"].as_str().unwrap().to_owned();
+    sqlx::query("INSERT INTO downstream_simulation_targets(instance_id,stable_key,group_id,enabled,allow_bind) VALUES($1,'upstream-a','simulated-target-only',true,true)")
+        .bind(instance_a).execute(&pool).await.unwrap();
     let (status, b) = call(
         &app,
         "POST",
@@ -637,6 +640,187 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let manual_id = manual_receipt["items"][0]["job"]["id"].as_str().unwrap();
+    // 固定一条完整模拟证据的规则任务，验证审批、持久队列、绑定模拟器和审计。
+    sqlx::query("UPDATE intake_jobs SET source='rule',rule_id=$2,rule_version=2,status='passed_pending_confirmation',payload=payload || jsonb_build_object('source','rule','rule_id',$2::text,'rule_version',2,'rule_snapshot',jsonb_build_object('id',$2::text,'version',2,'deleted',false,'spec',(SELECT spec FROM intake_rule_versions WHERE rule_id=$2 AND version=2)),'status','passed_pending_confirmation','completed_rounds',1,'evidence',jsonb_build_array(jsonb_build_object('round',1,'check','availability','status','passed_pending_confirmation','reason','simulation_check_passed','simulated',true,'executor','deterministic_simulation','plan_version',1,'recorded_at',clock_timestamp())),'reasons',jsonb_build_array(),'conflicts',jsonb_build_array()) WHERE id=$1")
+        .bind(manual_id).bind(&a).execute(&pool).await.unwrap();
+    let approval_path = format!("/api/v1/intake/jobs/{manual_id}/approval");
+    let before_approval = fingerprint(&pool).await;
+    let (reader_approval_status, reader_approval_body) = call(
+        &app,
+        "POST",
+        &approval_path,
+        Some(&reader),
+        origin,
+        json!({"expected_version":0,"decision":"approve"}),
+    )
+    .await;
+    assert_eq!(
+        reader_approval_status,
+        StatusCode::FORBIDDEN,
+        "{reader_approval_body}"
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &approval_path,
+            Some(&config_b),
+            origin,
+            json!({"expected_version":0,"decision":"approve"})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(call(&app,"POST",&approval_path,Some(&approver),origin,json!({"expected_version":0,"decision":"approve","passed":true,"authorized":true,"instance_id":"upstream-a"})).await.0,StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(before_approval, fingerprint(&pool).await);
+    let (approval_status, approved) = call(
+        &app,
+        "POST",
+        &approval_path,
+        Some(&approver),
+        origin,
+        json!({"expected_version":0,"decision":"approve"}),
+    )
+    .await;
+    assert_eq!(approval_status, StatusCode::OK);
+    assert_eq!(approved["task"]["status"], "queued");
+    let queue = api_manger_intake::binding_worker::BindingQueue::new(pool.clone());
+    let claim = queue.claim().await.unwrap().expect("审批绑定任务");
+    assert_eq!(claim.job_id, manual_id);
+    queue
+        .process(
+            &claim,
+            &api_manger_downstream::simulation::DeterministicAdapter::new(
+                api_manger_downstream::simulation::Scenario::SuccessWithId,
+            ),
+        )
+        .await
+        .unwrap();
+    let (_, bound) = call(
+        &app,
+        "GET",
+        &approval_path,
+        Some(&approver),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(bound["task"]["status"], "succeeded");
+    assert_eq!(bound["task"]["result"]["simulated"], true);
+    assert_eq!(bound["binding_audit"][0]["state"], "confirmed");
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &approval_path,
+            Some(&approver),
+            origin,
+            json!({"expected_version":0,"decision":"approve"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (reject_status, rejected) = call(
+        &app,
+        "POST",
+        &approval_path,
+        Some(&approver),
+        origin,
+        json!({"expected_version":1,"decision":"reject"}),
+    )
+    .await;
+    assert_eq!(reject_status, StatusCode::OK);
+    assert_eq!(rejected["decision"], "reject");
+    assert_eq!(rejected["binding_audit"][0]["simulated"], true);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &approval_path,
+            Some(&approver),
+            origin,
+            json!({"expected_version":2,"decision":"approve"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    sqlx::query("UPDATE downstream_simulation_targets SET allow_bind=false WHERE instance_id=$1 AND group_id='simulated-target-only'")
+        .bind(instance_a).execute(&pool).await.unwrap();
+    let revoked_claim = queue.claim().await.unwrap().expect("撤权后复核任务");
+    queue
+        .process(
+            &revoked_claim,
+            &api_manger_downstream::simulation::DeterministicAdapter::new(
+                api_manger_downstream::simulation::Scenario::SuccessWithId,
+            ),
+        )
+        .await
+        .unwrap();
+    let (_, revoked) = call(
+        &app,
+        "GET",
+        &approval_path,
+        Some(&approver),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(revoked["task"]["status"], "review");
+    assert_eq!(revoked["task"]["reason"], "approval_or_authority_changed");
+    sqlx::query("UPDATE downstream_simulation_targets SET allow_bind=true WHERE instance_id=$1 AND group_id='simulated-target-only'")
+        .bind(instance_a).execute(&pool).await.unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &approval_path,
+            Some(&approver),
+            origin,
+            json!({"expected_version":3,"decision":"approve"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    catalog
+        .add_quote(
+            &line,
+            1,
+            QuoteInput {
+                nominal_multiplier: Some("0.2".parse().unwrap()),
+                already_effective: true,
+                currency: Some("CNY".into()),
+                billing_unit: Some("token_reference".into()),
+                checked_at: Some(chrono::Utc::now()),
+                valid_until: Some(chrono::Utc::now() + chrono::Duration::days(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let changed_claim = queue.claim().await.unwrap().expect("报价变更后复核任务");
+    queue
+        .process(
+            &changed_claim,
+            &api_manger_downstream::simulation::DeterministicAdapter::new(
+                api_manger_downstream::simulation::Scenario::SuccessWithId,
+            ),
+        )
+        .await
+        .unwrap();
+    let (_, changed) = call(
+        &app,
+        "GET",
+        &approval_path,
+        Some(&approver),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(changed["task"]["status"], "review");
     for (id, rule) in [("scoped-a", &a), ("scoped-b", &b)] {
         sqlx::query("INSERT INTO intake_jobs(id,dedupe_key,source,rule_id,rule_version,site_id,line_id,status,payload) SELECT $1,$1,'rule',$2,2,site_id,line_id,'queued',payload || jsonb_build_object('id',$1::text,'source','rule','rule_id',$2::text,'rule_version',2) FROM intake_jobs WHERE id=$3")
             .bind(id).bind(rule).bind(manual_id).execute(&pool).await.unwrap();

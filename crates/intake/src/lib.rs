@@ -1,5 +1,7 @@
 //! 标签入库、逐模型模拟试测的应用与领域边界。
 pub mod application;
+pub mod approvals;
+pub mod binding_worker;
 pub mod domain;
 pub mod postgres;
 pub mod simulation;

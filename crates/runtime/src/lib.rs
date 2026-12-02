@@ -88,6 +88,27 @@ pub struct Shutdown {
 }
 
 impl Shutdown {
+    /// 将唯一信号接收器扇出到所有有界后台工作循环。
+    pub fn fanout(self, count: usize) -> Vec<impl Future<Output = ()>> {
+        let (sender, signal) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            self.wait().await;
+            let _ = sender.send(true);
+        });
+        (0..count)
+            .map(|_| {
+                let mut receiver = signal.clone();
+                async move {
+                    if !*receiver.borrow() {
+                        let _ = receiver.changed().await;
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+impl Shutdown {
     pub fn install() -> Result<Self, &'static str> {
         #[cfg(unix)]
         {

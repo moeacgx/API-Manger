@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/api-server", "apps/worker", "crates/runtime", "crates/catalog", "crates/intake", "crates/access", "crates/discovery"]
+members = ["apps/api-server", "apps/worker", "crates/runtime", "crates/catalog", "crates/intake", "crates/access", "crates/discovery", "crates/downstream"]
 resolver = "3"
 
 [workspace.package]
@@ -17,6 +17,7 @@ url = "2"
 api-manger-runtime = { path = "crates/runtime" }
 api-manger-catalog = { path = "crates/catalog" }
 api-manger-intake = { path = "crates/intake" }
+api-manger-downstream = { path = "crates/downstream" }
 api-manger-discovery = { path = "crates/discovery" }
 serde_json = "1"
 rust_decimal = { version = "1", default-features = false, features = ["std", "serde-str"] }

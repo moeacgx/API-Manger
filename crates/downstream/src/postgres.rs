@@ -2,6 +2,8 @@ use crate::{application::BindingStore, domain::*};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 
+const CLAIM_LEASE_SECONDS: i64 = 30;
+
 #[derive(Clone)]
 pub struct PostgresBindingStore {
     pool: PgPool,
@@ -14,15 +16,14 @@ impl PostgresBindingStore {
 }
 
 impl BindingStore for PostgresBindingStore {
-    async fn reserve(
-        &self,
-        request: &BindingRequest,
-    ) -> Result<(String, Option<BindingResult>), BindingError> {
+    async fn reserve(&self, request: &BindingRequest) -> Result<Reservation, BindingError> {
         let key = serde_json::to_value(&request.key).map_err(|_| BindingError::InvalidRequest)?;
+        let binding_key = key.to_string();
+        let write_snapshot = request.write_snapshot()?;
         let safe_request = json!({
             "request_id":request.request_id,
-            "channel_name":request.channel_name,"model":request.model,"group":request.group,
-            "multiplier":request.multiplier,"confirmed_tags":request.confirmed_tags,
+            "quote_id":request.quote_id,
+            "confirmed_tags":request.confirmed_tags,
             "authorized":request.authorized,"passed":request.passed,"listed":request.listed,
             "target_permission":request.target_permission,"single_model_single_group":request.single_model_single_group,
             "existing_owner":format!("{:?}",request.existing_owner)
@@ -32,128 +33,242 @@ impl BindingStore for PostgresBindingStore {
             .begin()
             .await
             .map_err(|_| BindingError::Unavailable)?;
-        let row=sqlx::query("INSERT INTO downstream_binding_intents(key_hash,key_snapshot,approval_ref,request_id,approval_version,rule_version,plan_version,safe_request,state) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'submitting') ON CONFLICT (key_hash) DO NOTHING RETURNING id,state,result")
-            .bind(key.to_string()).bind(key.clone()).bind(&request.approval_ref).bind(&request.request_id).bind(request.approval_version)
-            .bind(request.rule_version).bind(request.plan_version).bind(safe_request)
-            .fetch_optional(&mut *tx).await.map_err(|_|BindingError::Unavailable)?;
-        let is_new = row.is_some();
-        let mut should_submit = is_new;
-        let (id, state, result) = if let Some(row) = row {
+        let inserted = sqlx::query(
+            "INSERT INTO downstream_binding_intents(\
+                binding_key,key_snapshot,approval_ref,request_id,approval_version,rule_version,plan_version,\
+                quote_id,write_snapshot,safe_request,state,claim_mode,claim_token,current_operation_id,claim_until\
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'submitting','submit',\
+                gen_random_uuid()::text,gen_random_uuid()::text,now()+($11 * interval '1 second'))\
+             ON CONFLICT (binding_key) DO NOTHING RETURNING id,claim_token,current_operation_id,remote_channel_id",
+        )
+        .bind(&binding_key).bind(key.clone()).bind(&request.approval_ref).bind(&request.request_id)
+        .bind(request.approval_version).bind(request.rule_version).bind(request.plan_version)
+        .bind(&request.quote_id).bind(write_snapshot.clone()).bind(safe_request)
+        .bind(CLAIM_LEASE_SECONDS).fetch_optional(&mut *tx).await.map_err(|_| BindingError::Unavailable)?;
+
+        if let Some(row) = inserted {
             let id: String = row.try_get("id").map_err(|_| BindingError::Unavailable)?;
-            let state: String = row
-                .try_get("state")
+            let token: String = row
+                .try_get("claim_token")
                 .map_err(|_| BindingError::Unavailable)?;
-            let result: Option<Value> = row
-                .try_get("result")
+            let operation_id: String = row
+                .try_get("current_operation_id")
                 .map_err(|_| BindingError::Unavailable)?;
-            (id, state, result)
-        } else {
-            let row=sqlx::query("SELECT id,state,result,key_snapshot,approval_ref,approval_version,rule_version,plan_version FROM downstream_binding_intents WHERE key_hash=$1 FOR UPDATE")
-                .bind(key.to_string()).fetch_one(&mut *tx).await.map_err(|_|BindingError::Unavailable)?;
-            let stored_key: Value = row
-                .try_get("key_snapshot")
+            let remote_id: Option<String> = row
+                .try_get("remote_channel_id")
                 .map_err(|_| BindingError::Unavailable)?;
-            if stored_key != key {
-                return Err(BindingError::Conflict);
-            }
-            // 同一绑定键的并发重试只允许重新复核；已终态直接回读，不再远端写入。
-            let mut state: String = row
-                .try_get("state")
-                .map_err(|_| BindingError::Unavailable)?;
-            let id: String = row.try_get("id").map_err(|_| BindingError::Unavailable)?;
-            let result: Option<Value> = row
-                .try_get("result")
-                .map_err(|_| BindingError::Unavailable)?;
-            let old_approval: String = row
-                .try_get("approval_ref")
-                .map_err(|_| BindingError::Unavailable)?;
-            let old_approval_version: i64 = row
-                .try_get("approval_version")
-                .map_err(|_| BindingError::Unavailable)?;
-            let old_rule: i64 = row
-                .try_get("rule_version")
-                .map_err(|_| BindingError::Unavailable)?;
-            let old_plan: i64 = row
-                .try_get("plan_version")
-                .map_err(|_| BindingError::Unavailable)?;
-            if old_approval != request.approval_ref
-                || old_approval_version != request.approval_version
-                || old_rule != request.rule_version
-                || old_plan != request.plan_version
-            {
-                return Err(BindingError::Conflict);
-            }
-            if state == "retryable_not_submitted" {
-                state = "submitting".into();
-                should_submit = true;
-                sqlx::query("UPDATE downstream_binding_intents SET state='submitting',result=NULL,updated_at=now() WHERE id=$1").bind(&id).execute(&mut *tx).await.map_err(|_|BindingError::Unavailable)?;
-                (id, state, None)
-            } else {
-                (id, state, result)
-            }
-        };
-        if should_submit {
-            sqlx::query("INSERT INTO downstream_binding_audit(binding_id,operation_id,state,safe_details) VALUES ($1,$2,$3,$4)")
-                .bind(&id).bind(&request.request_id).bind("intent_recorded").bind(json!({"event":"intent_reserved","key":key,"approval_version":request.approval_version,"rule_version":request.rule_version,"plan_version":request.plan_version}))
-                .execute(&mut *tx).await.map_err(|_|BindingError::Unavailable)?;
-            sqlx::query("INSERT INTO downstream_binding_audit(binding_id,operation_id,state,safe_details) VALUES ($1,$2,'submitting',$3)")
-                .bind(&id).bind(&request.request_id).bind(json!({"event":"serialized_claim"}))
-                .execute(&mut *tx).await.map_err(|_|BindingError::Unavailable)?;
+            self.audit(&mut tx, &id, &operation_id, "intent_recorded", json!({"key":key,"approval_version":request.approval_version,"rule_version":request.rule_version,"plan_version":request.plan_version})).await?;
+            self.audit(
+                &mut tx,
+                &id,
+                &operation_id,
+                "submitting",
+                json!({"event":"claim_acquired","mode":"submit","request_id":request.request_id}),
+            )
+            .await?;
+            tx.commit().await.map_err(|_| BindingError::Unavailable)?;
+            return Ok(Reservation::Claimed(OperationClaim {
+                binding_id: id,
+                operation_id,
+                fencing_token: token,
+                mode: ClaimMode::Submit,
+                remote_channel_id: remote_id,
+            }));
         }
+
+        let row = sqlx::query(
+            "SELECT id,key_snapshot,approval_ref,approval_version,rule_version,plan_version,write_snapshot,state,\
+                    result,remote_channel_id,claim_mode,claim_token,current_operation_id,claim_until > now() AS active\
+             FROM downstream_binding_intents WHERE binding_key=$1 FOR UPDATE",
+        )
+        .bind(&binding_key).fetch_optional(&mut *tx).await.map_err(|_| BindingError::Unavailable)?.ok_or(BindingError::Unavailable)?;
+        let stored_key: Value = row
+            .try_get("key_snapshot")
+            .map_err(|_| BindingError::Unavailable)?;
+        let stored_write: Value = row
+            .try_get("write_snapshot")
+            .map_err(|_| BindingError::Unavailable)?;
+        let approval_ref: String = row
+            .try_get("approval_ref")
+            .map_err(|_| BindingError::Unavailable)?;
+        let approval_version: i64 = row
+            .try_get("approval_version")
+            .map_err(|_| BindingError::Unavailable)?;
+        let rule_version: i64 = row
+            .try_get("rule_version")
+            .map_err(|_| BindingError::Unavailable)?;
+        let plan_version: i64 = row
+            .try_get("plan_version")
+            .map_err(|_| BindingError::Unavailable)?;
+        if stored_key != key
+            || stored_write != write_snapshot
+            || approval_ref != request.approval_ref
+            || approval_version != request.approval_version
+            || rule_version != request.rule_version
+            || plan_version != request.plan_version
+        {
+            return Err(BindingError::Conflict);
+        }
+        let id: String = row.try_get("id").map_err(|_| BindingError::Unavailable)?;
+        let state: String = row
+            .try_get("state")
+            .map_err(|_| BindingError::Unavailable)?;
+        let active: bool = row
+            .try_get("active")
+            .map_err(|_| BindingError::Unavailable)?;
+        if state == "conflict" {
+            let result: Option<Value> = row
+                .try_get("result")
+                .map_err(|_| BindingError::Unavailable)?;
+            let result = result
+                .and_then(|v| serde_json::from_value(v).ok())
+                .ok_or(BindingError::Unavailable)?;
+            tx.commit().await.map_err(|_| BindingError::Unavailable)?;
+            return Ok(Reservation::Existing(result));
+        }
+        if active {
+            let operation_id: Option<String> = row
+                .try_get("current_operation_id")
+                .map_err(|_| BindingError::Unavailable)?;
+            tx.commit().await.map_err(|_| BindingError::Unavailable)?;
+            return Ok(Reservation::InProgress {
+                binding_id: id,
+                operation_id: operation_id.ok_or(BindingError::Unavailable)?,
+            });
+        }
+
+        let old_operation: Option<String> = row
+            .try_get("current_operation_id")
+            .map_err(|_| BindingError::Unavailable)?;
+        let recovery = state == "submitting" || state == "outcome_unknown";
+        let mode = if recovery {
+            "readback"
+        } else if state == "confirmed" || state == "unchanged" {
+            "verify"
+        } else if state == "retryable_not_submitted" {
+            "submit"
+        } else {
+            return Err(BindingError::Unavailable);
+        };
+        let claim = sqlx::query(
+            "UPDATE downstream_binding_intents SET state=CASE WHEN $2='submit' THEN 'submitting' ELSE 'outcome_unknown' END,\
+                claim_mode=$2,claim_token=gen_random_uuid()::text,current_operation_id=gen_random_uuid()::text,\
+                claim_until=now()+($3 * interval '1 second'),result=CASE WHEN $2='submit' THEN NULL ELSE result END,updated_at=now()\
+             WHERE id=$1 RETURNING claim_token,current_operation_id,state,remote_channel_id",
+        )
+        .bind(&id).bind(mode).bind(CLAIM_LEASE_SECONDS).fetch_one(&mut *tx).await.map_err(|_| BindingError::Unavailable)?;
+        let token: String = claim
+            .try_get("claim_token")
+            .map_err(|_| BindingError::Unavailable)?;
+        let operation_id: String = claim
+            .try_get("current_operation_id")
+            .map_err(|_| BindingError::Unavailable)?;
+        let remote_id: Option<String> = claim
+            .try_get("remote_channel_id")
+            .map_err(|_| BindingError::Unavailable)?;
+        let claimed_state: String = claim
+            .try_get("state")
+            .map_err(|_| BindingError::Unavailable)?;
+        if let Some(old_operation) = old_operation {
+            self.audit(
+                &mut tx,
+                &id,
+                &old_operation,
+                &claimed_state,
+                json!({"event":"claim_replaced_by_fence"}),
+            )
+            .await?;
+        }
+        self.audit(
+            &mut tx,
+            &id,
+            &operation_id,
+            &claimed_state,
+            json!({"event":"claim_acquired","mode":mode,"request_id":request.request_id}),
+        )
+        .await?;
         tx.commit().await.map_err(|_| BindingError::Unavailable)?;
-        let parsed = result.and_then(|v| serde_json::from_value(v).ok());
-        let result = parsed.or_else(|| {
-            if should_submit {
-                None
-            } else {
-                let bind_state = match state.as_str() {
-                    "submitting" | "outcome_unknown" => BindingState::OutcomeUnknown,
-                    "confirmed" => BindingState::Confirmed,
-                    "conflict" => BindingState::Conflict,
-                    "unchanged" => BindingState::Unchanged,
-                    "retryable_not_submitted" => BindingState::RetryableNotSubmitted,
-                    _ => BindingState::OutcomeUnknown,
-                };
-                Some(BindingResult {
-                    state: bind_state,
-                    binding_id: id.clone(),
-                    remote_channel_id: None,
-                    reason: Some("existing_intent_requires_readback".into()),
-                    simulated: false,
-                    evidence: vec![],
-                })
-            }
-        });
-        Ok((id, result))
+        let claim_mode = match mode {
+            "submit" => ClaimMode::Submit,
+            "verify" => ClaimMode::Verify,
+            _ => ClaimMode::Readback,
+        };
+        Ok(Reservation::Claimed(OperationClaim {
+            binding_id: id,
+            operation_id,
+            fencing_token: token,
+            mode: claim_mode,
+            remote_channel_id: remote_id,
+        }))
     }
 
-    async fn set_state(
+    async fn transition(
         &self,
-        id: &str,
-        state: BindingState,
-        remote: Option<&str>,
-        reason: Option<&str>,
-        evidence: &[ReadbackEvidence],
-        simulated: bool,
+        claim: &OperationClaim,
+        change: &StateChange,
     ) -> Result<(), BindingError> {
-        let state_name = serde_json::to_value(&state)
+        if change.keep_claim && change.state != BindingState::OutcomeUnknown {
+            return Err(BindingError::InvalidRequest);
+        }
+        let state_name = serde_json::to_value(&change.state)
             .map_err(|_| BindingError::InvalidRequest)?
             .as_str()
             .ok_or(BindingError::InvalidRequest)?
             .to_owned();
-        let details = json!({"reason":reason,"evidence":evidence});
-        // state 由 serde snake_case；响应体仅含可审计的字段与分类原因。
-        let result = json!({"state":state,"binding_id":id,"remote_channel_id":remote,"reason":reason,"simulated":simulated,"evidence":evidence});
+        let details =
+            json!({"reason":change.reason,"evidence":change.evidence,"simulated":change.simulated});
+        let persisted_remote = change
+            .remote_id
+            .as_deref()
+            .or(claim.remote_channel_id.as_deref());
+        let result = json!({"state":change.state,"binding_id":claim.binding_id,"operation_id":claim.operation_id,"remote_channel_id":persisted_remote,"reason":change.reason,"simulated":change.simulated,"evidence":change.evidence});
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|_| BindingError::Unavailable)?;
-        sqlx::query("UPDATE downstream_binding_intents SET state=$2,remote_channel_id=$3,result=$4,updated_at=now() WHERE id=$1")
-            .bind(id).bind(&state_name).bind(remote).bind(result).execute(&mut *tx).await.map_err(|_|BindingError::Unavailable)?;
-        sqlx::query("INSERT INTO downstream_binding_audit(binding_id,operation_id,state,safe_details) SELECT id,request_id,$2,$3 FROM downstream_binding_intents WHERE id=$1")
-            .bind(id).bind(state_name).bind(details).execute(&mut *tx).await.map_err(|_|BindingError::Unavailable)?;
+        let rows=sqlx::query(
+            "UPDATE downstream_binding_intents SET state=$4,remote_channel_id=COALESCE($5,remote_channel_id),result=$6,updated_at=now(),\
+                claim_until=CASE WHEN $7 THEN now()+($8 * interval '1 second') ELSE NULL END,\
+                claim_token=CASE WHEN $7 THEN claim_token ELSE NULL END,\
+                claim_mode=CASE WHEN $7 THEN claim_mode ELSE NULL END,\
+                current_operation_id=CASE WHEN $7 THEN current_operation_id ELSE NULL END\
+             WHERE id=$1 AND current_operation_id=$2 AND claim_token=$3 AND claim_until>now()\
+               AND state IN ('submitting','outcome_unknown')\
+               AND (($4 IN ('retryable_not_submitted','conflict') AND state='submitting')\
+                    OR ($4 IN ('outcome_unknown','confirmed','unchanged','conflict') AND state='outcome_unknown')\
+                    OR ($4 IN ('confirmed','unchanged') AND state='submitting')\
+                    OR ($4='outcome_unknown' AND state='submitting'))",
+        )
+        .bind(&claim.binding_id).bind(&claim.operation_id).bind(&claim.fencing_token).bind(&state_name).bind(persisted_remote).bind(result).bind(change.keep_claim).bind(CLAIM_LEASE_SECONDS)
+        .execute(&mut *tx).await.map_err(|_|BindingError::Unavailable)?.rows_affected();
+        if rows != 1 {
+            return Err(BindingError::StaleClaim);
+        }
+        self.audit(
+            &mut tx,
+            &claim.binding_id,
+            &claim.operation_id,
+            &state_name,
+            details,
+        )
+        .await?;
         tx.commit().await.map_err(|_| BindingError::Unavailable)?;
+        Ok(())
+    }
+}
+
+impl PostgresBindingStore {
+    async fn audit(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        binding_id: &str,
+        operation_id: &str,
+        state: &str,
+        details: Value,
+    ) -> Result<(), BindingError> {
+        sqlx::query("INSERT INTO downstream_binding_audit(binding_id,operation_id,state,safe_details) VALUES ($1,$2,$3,$4)")
+            .bind(binding_id).bind(operation_id).bind(state).bind(details).execute(&mut **tx).await.map_err(|_|BindingError::Unavailable)?;
         Ok(())
     }
 }

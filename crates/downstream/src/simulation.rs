@@ -1,4 +1,4 @@
-//! 确定性本地适配器。返回的所有状态均为模拟数据，不代表真实下游能力。
+//! 确定性本地适配器。可信归属来自模拟器私有映射，不来自渠道可复制字段。
 use crate::{application::*, domain::*};
 use std::{collections::BTreeMap, sync::Mutex};
 
@@ -13,6 +13,12 @@ pub enum Scenario {
     PermissionDenied,
     RemoteChanged,
     MultipleCandidates,
+    PreflightPageTimeout,
+    PostSubmitPageTimeout,
+    UnprovenOwnership,
+    WrongPointReadId,
+    ManualSameName,
+    RemoteDisabled,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +34,7 @@ pub struct DeterministicAdapter {
     calls: Mutex<Calls>,
     channels: Mutex<BTreeMap<String, ChannelSnapshot>>,
 }
+
 impl DeterministicAdapter {
     pub fn new(scenario: Scenario) -> Self {
         Self {
@@ -39,40 +46,98 @@ impl DeterministicAdapter {
     pub fn calls(&self) -> Calls {
         *self.calls.lock().expect("模拟计数器锁")
     }
-    fn create_fixture(&self, request: &BindingRequest, binding_id: &str) -> String {
-        let channel_id = format!("sim-channel-{binding_id}");
-        let changed = self.scenario == Scenario::RemoteChanged;
+    pub fn change_model(&self, id: &str, model: &str) {
+        if let Some(channel) = self.channels.lock().expect("模拟渠道锁").get_mut(id) {
+            channel.models = vec![model.into()]
+        }
+    }
+    pub fn change_multiplier(&self, id: &str, multiplier: &str) {
+        if let Some(channel) = self.channels.lock().expect("模拟渠道锁").get_mut(id) {
+            channel.multiplier = multiplier.into()
+        }
+    }
+    pub fn seed_manual_channel(&self, id: &str, request: &BindingRequest) {
+        self.seed_manual_channel_state(id, request, true);
+    }
+    pub fn seed_manual_channel_state(&self, id: &str, request: &BindingRequest, enabled: bool) {
         self.channels.lock().expect("模拟渠道锁").insert(
-            channel_id.clone(),
+            id.into(),
             ChannelSnapshot {
-                channel_id: channel_id.clone(),
-                managed_binding_ref: Some(binding_id.to_owned()),
+                channel_id: id.into(),
                 instance: request.key.downstream_instance.clone(),
                 group: request.group.clone(),
+                models: vec![request.model.clone()],
+                upstream_line_id: request.key.upstream_line_id.clone(),
+                channel_name: request.channel_name.clone(),
+                multiplier: request.normalized_multiplier().unwrap_or_default(),
+                enabled,
+                ownership: OwnershipProof::Unproven,
+            },
+        );
+    }
+    pub fn seed_other_line(&self, id: &str, request: &BindingRequest) {
+        self.channels.lock().expect("模拟渠道锁").insert(
+            id.into(),
+            ChannelSnapshot {
+                channel_id: id.into(),
+                instance: request.key.downstream_instance.clone(),
+                group: request.group.clone(),
+                models: vec![request.model.clone()],
+                upstream_line_id: format!("{}-other", request.key.upstream_line_id),
+                channel_name: request.channel_name.clone(),
+                multiplier: request.normalized_multiplier().unwrap_or_default(),
+                enabled: true,
+                ownership: OwnershipProof::LocalBinding(format!(
+                    "binding-for-{}",
+                    request.key.upstream_line_id
+                )),
+            },
+        );
+    }
+    fn create_fixture(&self, r: &BindingRequest, binding_id: &str) -> String {
+        let id = format!("sim-channel-{binding_id}");
+        let changed = self.scenario == Scenario::RemoteChanged;
+        let ownership = if self.scenario == Scenario::UnprovenOwnership {
+            OwnershipProof::Unproven
+        } else {
+            OwnershipProof::LocalBinding(binding_id.into())
+        };
+        self.channels.lock().expect("模拟渠道锁").insert(
+            id.clone(),
+            ChannelSnapshot {
+                channel_id: id.clone(),
+                instance: r.key.downstream_instance.clone(),
+                group: r.group.clone(),
                 models: vec![if changed {
                     "unexpected/model".into()
                 } else {
-                    request.model.clone()
+                    r.model.clone()
                 }],
-                multiplier: request.multiplier.clone(),
-                enabled: true,
+                upstream_line_id: r.key.upstream_line_id.clone(),
+                channel_name: r.channel_name.clone(),
+                multiplier: r.normalized_multiplier().unwrap_or_default(),
+                enabled: self.scenario != Scenario::RemoteDisabled,
+                ownership,
             },
         );
         if self.scenario == Scenario::MultipleCandidates {
+            let duplicate = format!("{id}-duplicate");
             self.channels.lock().expect("模拟渠道锁").insert(
-                format!("{channel_id}-duplicate"),
+                duplicate.clone(),
                 ChannelSnapshot {
-                    channel_id: format!("{channel_id}-duplicate"),
-                    managed_binding_ref: Some(binding_id.to_owned()),
-                    instance: request.key.downstream_instance.clone(),
-                    group: request.group.clone(),
-                    models: vec![request.model.clone()],
-                    multiplier: request.multiplier.clone(),
+                    channel_id: duplicate,
+                    instance: r.key.downstream_instance.clone(),
+                    group: r.group.clone(),
+                    models: vec![r.model.clone()],
+                    upstream_line_id: r.key.upstream_line_id.clone(),
+                    channel_name: r.channel_name.clone(),
+                    multiplier: r.normalized_multiplier().unwrap_or_default(),
                     enabled: true,
+                    ownership: OwnershipProof::LocalBinding(binding_id.into()),
                 },
             );
         }
-        channel_id
+        id
     }
 }
 
@@ -81,85 +146,139 @@ impl BindingAdapter for DeterministicAdapter {
         self.calls.lock().expect("模拟计数器锁").revalidate += 1;
         Ok(())
     }
-    async fn list_page(&self, request: &BindingRequest, page: u32) -> Result<Page, SubmitError> {
+    async fn list_page(&self, r: &BindingRequest, page: u32) -> Result<Page, SubmitError> {
         let mut calls = self.calls.lock().expect("模拟计数器锁");
         calls.pages += 1;
-        let channels = self.channels.lock().expect("模拟渠道锁");
+        if self.scenario == Scenario::PreflightPageTimeout && calls.creates == 0 {
+            return Err(SubmitError::TemporarilyUnavailable);
+        }
+        if self.scenario == Scenario::PostSubmitPageTimeout && calls.creates > 0 {
+            return Err(SubmitError::TemporarilyUnavailable);
+        }
         if self.scenario == Scenario::TimeoutAfterSubmitInvisible {
             return Ok(Page {
                 candidates: vec![],
                 has_more: false,
             });
         }
-        let ids: Vec<_> = channels
+        let channels = self.channels.lock().expect("模拟渠道锁");
+        let mut candidates: Vec<_> = channels
             .values()
             .filter(|c| {
-                c.instance == request.key.downstream_instance
-                    && c.group == request.group
-                    && c.models == [request.model.clone()]
+                c.instance == r.key.downstream_instance
+                    && c.group == r.group
+                    && (c.channel_name == r.channel_name
+                        || (c.models == [r.model.clone()]
+                            && c.upstream_line_id != r.key.upstream_line_id))
             })
-            .map(|c| c.channel_id.clone())
+            .map(|c| CandidateRef {
+                channel_id: c.channel_id.clone(),
+                page,
+                kind: if c.models == [r.model.clone()]
+                    && c.upstream_line_id != r.key.upstream_line_id
+                {
+                    CandidateKind::SameModelDifferentLine
+                } else {
+                    CandidateKind::SameName
+                },
+                owner_binding_id: match &c.ownership {
+                    OwnershipProof::LocalBinding(id) => Some(id.clone()),
+                    OwnershipProof::Unproven => None,
+                },
+            })
             .collect();
-        if self.scenario == Scenario::PagedReadback && page == 1 {
+        candidates.sort_by(|a, b| a.channel_id.cmp(&b.channel_id));
+        if self.scenario == Scenario::PagedReadback && calls.creates > 0 && page == 1 {
             return Ok(Page {
                 candidates: vec![],
                 has_more: true,
             });
         }
-        let effective_page = if self.scenario == Scenario::PagedReadback {
-            page - 1
+        let offset = if self.scenario == Scenario::PagedReadback && calls.creates > 0 {
+            (page.saturating_sub(2)) as usize
         } else {
-            page
+            (page - 1) as usize * 2
         };
-        let selected = if effective_page == 1 {
-            ids.first().cloned()
-        } else if effective_page == 2 {
-            ids.get(1).cloned()
+        let size = if self.scenario == Scenario::PagedReadback && calls.creates > 0 {
+            1
         } else {
-            None
+            2
+        };
+        let selected: Vec<_> = candidates
+            .into_iter()
+            .skip(offset)
+            .take(size)
+            .map(|mut c| {
+                c.page = page;
+                c
+            })
+            .collect();
+        let has_more = if self.scenario == Scenario::PagedReadback && calls.creates > 0 {
+            page == 1
+        } else {
+            offset + selected.len()
+                < channels
+                    .values()
+                    .filter(|c| {
+                        c.instance == r.key.downstream_instance
+                            && c.group == r.group
+                            && (c.channel_name == r.channel_name
+                                || (c.models == [r.model.clone()]
+                                    && c.upstream_line_id != r.key.upstream_line_id))
+                    })
+                    .count()
         };
         Ok(Page {
-            candidates: selected
-                .map(|channel_id| vec![CandidateRef { channel_id, page }])
-                .unwrap_or_default(),
-            has_more: (self.scenario == Scenario::PagedReadback && page == 1)
-                || (self.scenario == Scenario::MultipleCandidates
-                    && effective_page == 1
-                    && ids.len() > 1),
+            candidates: selected,
+            has_more,
         })
     }
-    async fn read_channel(&self, id: &str) -> Result<ChannelSnapshot, SubmitError> {
+    async fn read_channel(
+        &self,
+        id: &str,
+        expected_binding_id: &str,
+    ) -> Result<ChannelSnapshot, SubmitError> {
         self.calls.lock().expect("模拟计数器锁").point_reads += 1;
-        self.channels
+        let found = self
+            .channels
             .lock()
             .expect("模拟渠道锁")
             .get(id)
             .cloned()
-            .ok_or(SubmitError::RejectedConflict)
+            .ok_or(SubmitError::RejectedConflict)?;
+        let mut found = found;
+        if found.ownership != OwnershipProof::LocalBinding(expected_binding_id.into()) {
+            found.ownership = OwnershipProof::Unproven;
+        }
+        if self.scenario == Scenario::WrongPointReadId {
+            let mut wrong = found;
+            wrong.channel_id = format!("{id}-wrong");
+            return Ok(wrong);
+        }
+        Ok(found)
     }
     async fn create(
         &self,
-        request: &BindingRequest,
+        r: &BindingRequest,
         binding_id: &str,
     ) -> Result<Option<String>, SubmitError> {
         self.calls.lock().expect("模拟计数器锁").creates += 1;
         match self.scenario {
             Scenario::TimeoutBeforeSubmit => Err(SubmitError::DefinitelyNotSubmitted),
-            Scenario::TimeoutAfterSubmit => {
-                self.create_fixture(request, binding_id);
-                Err(SubmitError::OutcomeUnknown)
-            }
-            Scenario::TimeoutAfterSubmitInvisible => {
-                self.create_fixture(request, binding_id);
+            Scenario::TimeoutAfterSubmit | Scenario::TimeoutAfterSubmitInvisible => {
+                self.create_fixture(r, binding_id);
                 Err(SubmitError::OutcomeUnknown)
             }
             Scenario::PermissionDenied => Err(SubmitError::PermissionDenied),
             _ => {
-                let id = self.create_fixture(request, binding_id);
-                if self.scenario == Scenario::SuccessWithoutId
-                    || self.scenario == Scenario::PagedReadback
-                    || self.scenario == Scenario::MultipleCandidates
-                {
+                let id = self.create_fixture(r, binding_id);
+                if matches!(
+                    self.scenario,
+                    Scenario::SuccessWithoutId
+                        | Scenario::PagedReadback
+                        | Scenario::MultipleCandidates
+                        | Scenario::PostSubmitPageTimeout
+                ) {
                     Ok(None)
                 } else {
                     Ok(Some(id))

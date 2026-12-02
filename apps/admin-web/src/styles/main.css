@@ -1,0 +1,130 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+/* 语义色板：组件只引用语义变量，不直接写十六进制。
+   正文与背景对比度均不低于 4.5:1；状态同时用文字和图标表达，不只靠颜色。 */
+:root {
+  color-scheme: light;
+  --background: #f5f7f8;
+  --foreground: #14202b;
+  --card: #ffffff;
+  --card-foreground: #14202b;
+  --muted: #e8eef1;
+  --muted-foreground: #475766;
+  --border: #d0dae1;
+  --input: #b7c4ce;
+  --ring: #0f766e;
+  --primary: #0f766e;
+  --primary-foreground: #ffffff;
+  --secondary: #e8eef1;
+  --secondary-foreground: #14202b;
+  --accent: #dcebe9;
+  --accent-foreground: #0b4f49;
+  --destructive: #b42318;
+  --destructive-foreground: #ffffff;
+  --success: #166534;
+  --success-soft: #e3f3e8;
+  --warning: #8a4b00;
+  --warning-soft: #fdefd8;
+  --danger: #b42318;
+  --danger-soft: #fdeae8;
+  --sidebar: #ffffff;
+  --radius: 0.5rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --background: #0e151b;
+    --foreground: #e6edf3;
+    --card: #151e26;
+    --card-foreground: #e6edf3;
+    --muted: #1c2731;
+    --muted-foreground: #9fb0bf;
+    --border: #2a3844;
+    --input: #3a4b5a;
+    --ring: #2dd4bf;
+    --primary: #2dd4bf;
+    --primary-foreground: #04201d;
+    --secondary: #1c2731;
+    --secondary-foreground: #e6edf3;
+    --accent: #12332f;
+    --accent-foreground: #8ff0e1;
+    --destructive: #f87171;
+    --destructive-foreground: #2a0a08;
+    --success: #4ade80;
+    --success-soft: #11301d;
+    --warning: #fbbf24;
+    --warning-soft: #33260a;
+    --danger: #f87171;
+    --danger-soft: #3a1614;
+    --sidebar: #11191f;
+  }
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-sidebar: var(--sidebar);
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 2px);
+  --font-sans: Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, system-ui, sans-serif;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 键盘焦点始终可见：统一用 ring 色描边，不依赖浏览器默认样式。 */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+/* 减少动态效果：系统开启后，动画与过渡基本取消，状态变化立即生效。 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}

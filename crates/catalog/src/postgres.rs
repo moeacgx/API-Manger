@@ -569,8 +569,18 @@ impl Catalog {
         {
             return Err(Error::Invalid);
         }
-        sqlx::query("INSERT INTO catalog_suggestions(group_id,tag_key,verdict,confidence,reason,evidence) SELECT $1,key,$3,$4,$5,$6 FROM catalog_tags WHERE key=$2 AND active")
-            .bind(id).bind(tag_key).bind(verdict).bind(i16::from(confidence)).bind(reason).bind(evidence).execute(&self.pool).await.map_err(Into::into).and_then(|r|if r.rows_affected()==1{Ok(())}else{Err(Error::NotFound)})
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT id FROM catalog_groups WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let result = sqlx::query("INSERT INTO catalog_suggestions(group_id,tag_key,verdict,confidence,reason,evidence) SELECT $1,key,$3,$4,$5,$6 FROM catalog_tags WHERE key=$2 AND active")
+            .bind(id).bind(tag_key).bind(verdict).bind(i16::from(confidence)).bind(reason).bind(evidence).execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            return Err(Error::NotFound);
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn lines(&self, search: &LineSearch) -> Result<Page<Line>, Error> {
@@ -620,44 +630,79 @@ impl Catalog {
     }
 
     pub async fn eligibility(&self, id: &str, max: Option<Decimal>) -> Result<Eligibility, Error> {
-        if max.is_some_and(|n| n <= Decimal::ZERO || n.scale() > 12) {
+        let mut connection = self.pool.acquire().await?;
+        Self::intake_candidate_on(&mut connection, id)
+            .await?
+            .ok_or(Error::NotFound)?
+            .eligibility(max, Utc::now())
+    }
+
+    /// 只冻结一条线路所属站点、分组、线路和关联标签；不锁全表。
+    /// 建议写入和人工分类必须先锁对应分组，防止关联集合发生幻读。
+    pub async fn lock_intake_line(
+        connection: &mut sqlx::PgConnection,
+        id: &str,
+    ) -> Result<(), Error> {
+        sqlx::query("SELECT s.id FROM catalog_sites s JOIN catalog_groups g ON g.site_id=s.id JOIN catalog_lines l ON l.group_id=g.id WHERE l.id=$1 FOR SHARE OF s")
+            .bind(id).fetch_optional(&mut *connection).await?;
+        sqlx::query("SELECT g.id FROM catalog_groups g JOIN catalog_lines l ON l.group_id=g.id WHERE l.id=$1 FOR SHARE OF g")
+            .bind(id).fetch_optional(&mut *connection).await?;
+        sqlx::query("SELECT id FROM catalog_lines WHERE id=$1 FOR SHARE")
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await?;
+        sqlx::query("SELECT t.key FROM catalog_tags t WHERE EXISTS(SELECT 1 FROM catalog_group_tags gt JOIN catalog_lines l ON l.group_id=gt.group_id WHERE l.id=$1 AND gt.tag_key=t.key) OR EXISTS(SELECT 1 FROM catalog_suggestions sg JOIN catalog_lines l ON l.group_id=sg.group_id WHERE l.id=$1 AND sg.tag_key=t.key) ORDER BY t.key FOR SHARE OF t")
+            .bind(id).fetch_all(&mut *connection).await?;
+        Ok(())
+    }
+
+    pub async fn intake_scope_on(
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<(String, i64), Error> {
+        let snapshot: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+            .fetch_one(&mut *connection)
+            .await?;
+        let count:i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_lines WHERE pg_visible_in_snapshot(intake_created_xid,$1::pg_snapshot)").bind(&snapshot).fetch_one(connection).await?;
+        Ok((snapshot, count))
+    }
+
+    /// 稳定键集扫描，数据库最多返回 limit 条；scope 固定创建执行时已提交的线路集合。
+    pub async fn intake_page_on(
+        connection: &mut sqlx::PgConnection,
+        after: Option<(&str, &str)>,
+        limit: i64,
+        scope: Option<&str>,
+    ) -> Result<Vec<crate::domain::IntakeCandidate>, Error> {
+        if !(1..=100).contains(&limit) {
             return Err(Error::Invalid);
         }
-        let row = sqlx::query(&format!("{LINE_SELECT} WHERE l.id=$1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
+        let query = format!(
+            "{} WHERE ($1::text IS NULL OR (g.id COLLATE \"C\",l.id COLLATE \"C\")>($1 COLLATE \"C\",$2 COLLATE \"C\")) AND ($4::text IS NULL OR pg_visible_in_snapshot(l.intake_created_xid,$4::pg_snapshot)) ORDER BY g.id COLLATE \"C\",l.id COLLATE \"C\" LIMIT $3",
+            intake_select()
+        );
+        sqlx::query(&query)
+            .bind(after.map(|a| a.0))
+            .bind(after.map(|a| a.1))
+            .bind(limit)
+            .bind(scope)
+            .fetch_all(connection)
             .await?
-            .ok_or(Error::NotFound)?;
-        let item = line(&row, Utc::now())?;
-        let mut reasons = Vec::new();
-        if item.collection_state != "collected" {
-            reasons.push("site_uncollected")
-        }
-        if item.authorization_state != "authorized" {
-            reasons.push("site_unauthorized")
-        }
-        if !item.group_listed {
-            reasons.push("group_unlisted")
-        }
-        if !item.listed {
-            reasons.push("line_unlisted")
-        }
-        if item.quote.state != "comparable" {
-            reasons.push(item.quote.reason.unwrap_or("quote_unverified"))
-        } else if max.is_some_and(|limit| {
-            item.quote
-                .effective_multiplier
-                .as_ref()
-                .and_then(|v| v.parse::<Decimal>().ok())
-                .is_none_or(|v| v > limit)
-        }) {
-            reasons.push("multiplier_exceeded")
-        }
-        Ok(Eligibility {
-            eligible: reasons.is_empty(),
-            reasons,
-            quote: item.quote,
-        })
+            .iter()
+            .map(intake_candidate)
+            .collect()
+    }
+
+    pub async fn intake_candidate_on(
+        connection: &mut sqlx::PgConnection,
+        id: &str,
+    ) -> Result<Option<crate::domain::IntakeCandidate>, Error> {
+        sqlx::query(&format!("{} WHERE l.id=$1", intake_select()))
+            .bind(id)
+            .fetch_optional(connection)
+            .await?
+            .as_ref()
+            .map(intake_candidate)
+            .transpose()
     }
 
     pub async fn insert_group(
@@ -775,4 +820,29 @@ impl Catalog {
             .ok_or(Error::NotFound)?;
         self.site_detail(row.try_get("site_id")?).await
     }
+}
+
+fn intake_select() -> String {
+    LINE_SELECT.replace("SELECT l.id,", "SELECT l.current_quote_id,s.version site_version,g.version group_version,l.version line_version, ARRAY(SELECT t.key FROM catalog_group_tags gt JOIN catalog_tags t ON t.key=gt.tag_key WHERE gt.group_id=g.id AND t.active ORDER BY t.key) active_confirmed_tags, ARRAY(SELECT latest.tag_key FROM (SELECT DISTINCT ON (tag_key) tag_key,verdict,evidence FROM catalog_suggestions WHERE group_id=g.id ORDER BY tag_key,created_at DESC,id DESC) latest JOIN catalog_tags t ON t.key=latest.tag_key WHERE t.active AND latest.verdict='match' AND length(trim(latest.evidence))>0 ORDER BY latest.tag_key) evidence_suggested_tags, l.id,")
+}
+fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error> {
+    Ok(crate::domain::IntakeCandidate {
+        line_id: row.try_get("id")?,
+        site_id: row.try_get("site_id")?,
+        site_name: row.try_get("site_name")?,
+        group_id: row.try_get("group_id")?,
+        group_name: row.try_get("group_name")?,
+        model_key: row.try_get("model_key")?,
+        collected: row.try_get("collected")?,
+        authorization_state: row.try_get("authorization_state")?,
+        group_listed: row.try_get("group_listed")?,
+        listed: row.try_get("listed")?,
+        site_version: row.try_get("site_version")?,
+        group_version: row.try_get("group_version")?,
+        line_version: row.try_get("line_version")?,
+        quote_id: row.try_get("current_quote_id")?,
+        quote: quote_input(row)?,
+        confirmed_tags: row.try_get("active_confirmed_tags")?,
+        suggested_tags: row.try_get("evidence_suggested_tags")?,
+    })
 }

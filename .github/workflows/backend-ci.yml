@@ -49,6 +49,8 @@ jobs:
         run: |
           timeout 40s target/debug/api-server --migrate
           timeout 40s target/debug/api-server --migrate
+      - name: 默认工作区测试（最多 60 秒）
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test --locked --workspace
       - name: 单元与真实 PostgreSQL 集成测试（最多 60 秒）
         run: timeout --signal=TERM --kill-after=5s 55s cargo test --workspace --all-features --locked
       - name: 验证两个运行角色正常退出

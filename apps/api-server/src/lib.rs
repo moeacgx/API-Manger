@@ -14,11 +14,13 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+mod intake_http;
 
 #[derive(Clone)]
 struct AppState {
     pool: PgPool,
     catalog: Catalog,
+    intake: api_manger_intake::Intake,
     admin_token: Option<Arc<str>>,
     allow_authorization_fixture: bool,
 }
@@ -82,6 +84,7 @@ pub fn router(pool: PgPool) -> Router {
 fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
     let state = AppState {
         catalog: Catalog::new(pool.clone()),
+        intake: api_manger_intake::Intake::new(pool.clone()),
         pool,
         admin_token,
         allow_authorization_fixture: std::env::var("API_MANGER_ENABLE_AUTH_FIXTURE").as_deref()
@@ -109,6 +112,7 @@ fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
         .route("/api/v1/catalog/lines/{id}/eligibility", get(eligibility))
         .route("/api/v1/catalog/lines/{id}/quote", post(add_quote))
         .route("/api/v1/catalog/groups/{group_id}/lines", post(insert_line))
+        .merge(intake_http::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
         .route("/api/v1/health/live", get(live))

@@ -58,7 +58,8 @@ pub struct Claim {
 }
 
 pub trait Queue: Sync {
-    fn claim(&self) -> impl Future<Output = Result<Option<Claim>, Error>> + Send;
+    fn claim(&self, prefer: ClaimKind)
+    -> impl Future<Output = Result<Option<Claim>, Error>> + Send;
     fn step(&self, claim: &Claim) -> impl Future<Output = Result<bool, Error>> + Send;
     fn release(&self, claim: &Claim) -> impl Future<Output = Result<(), Error>> + Send;
 }
@@ -67,16 +68,34 @@ pub trait Queue: Sync {
 pub async fn run_worker(queue: &impl Queue, shutdown: impl Future<Output = ()>) {
     tokio::pin!(shutdown);
     let mut current: Option<Claim> = None;
+    let mut prefer = ClaimKind::Execution;
     loop {
         tokio::select! {
             biased;
             _ = &mut shutdown => break,
             result = async {
                 if let Some(claim) = &current {
-                    queue.step(claim).await.map(|done| if done { None } else { Some(claim.clone()) })
-                } else { queue.claim().await }
+                    queue.step(claim).await.map(|done| {
+                        if done { (None, None) } else { (None, Some(claim.clone())) }
+                    })
+                } else { queue.claim(prefer).await.map(|claim| (claim, None)) }
             } => match result {
-                Ok(next) => current = next,
+                Ok((next, resume)) => {
+                    if let Some(claim) = resume {
+                        // 每个有限工作片后释放租约并轮换类型，持续积压时也不会饿死另一队列。
+                        if queue.release(&claim).await.is_err() {
+                            current = None;
+                        } else {
+                            prefer = match claim.kind { ClaimKind::Execution => ClaimKind::Job, ClaimKind::Job => ClaimKind::Execution };
+                            current = None;
+                        }
+                    } else {
+                        if let Some(claim) = &current {
+                            prefer = match claim.kind { ClaimKind::Execution => ClaimKind::Job, ClaimKind::Job => ClaimKind::Execution };
+                        }
+                        current = next;
+                    }
+                }
                 Err(_) => {
                     eprintln!("模拟试测任务暂不可处理；保留租约等待恢复");
                     current = None;

@@ -181,6 +181,51 @@ pub fn preview_item(
     })
 }
 
+/// 写任务前的唯一资格判定；调用方须将返回值作为插入门禁，禁止失败后落库。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionFailure {
+    pub reasons: Vec<String>,
+    pub conflicts: Vec<String>,
+}
+
+pub fn admission_at(
+    candidate: &IntakeCandidate,
+    rule: Option<&Rule>,
+    rules: &[Rule],
+    max: Decimal,
+    now: DateTime<Utc>,
+) -> Result<Result<(), AdmissionFailure>, Error> {
+    let qualification = candidate.eligibility(Some(max), now)?;
+    let mut reasons: Vec<String> = qualification
+        .reasons
+        .iter()
+        .map(|reason| (*reason).into())
+        .collect();
+    let mut conflict_ids = Vec::new();
+    if let Some(rule) = rule {
+        if !rule.spec.enabled || rule.deleted {
+            reasons.push("rule_disabled".into());
+        }
+        if !rule_matches(rule, candidate) {
+            reasons.push("tags_not_matched".into());
+        }
+        conflict_ids = conflicts(rule, rules, candidate);
+        if !conflict_ids.is_empty() {
+            reasons.push("target_conflict".into());
+        }
+    }
+    reasons.sort();
+    reasons.dedup();
+    if reasons.is_empty() {
+        Ok(Ok(()))
+    } else {
+        Ok(Err(AdmissionFailure {
+            reasons,
+            conflicts: conflict_ids,
+        }))
+    }
+}
+
 pub fn conflicts(rule: &Rule, rules: &[Rule], candidate: &IntakeCandidate) -> Vec<String> {
     if !rule_matches(rule, candidate) {
         return vec![];
@@ -341,5 +386,45 @@ mod tests {
             &suggested
         ));
         assert!(!matches_tags(&tags, MatchMode::Any, true, &[], &[]));
+    }
+
+    #[test]
+    fn admission_uses_fixed_instant_and_expires_at_the_boundary() {
+        let mut candidate = IntakeCandidate {
+            line_id: "line".into(),
+            site_id: "site".into(),
+            site_name: "站点".into(),
+            group_id: "group".into(),
+            group_name: "分组".into(),
+            model_key: "simulation/pass".into(),
+            collected: true,
+            authorization_state: "authorized".into(),
+            group_listed: true,
+            listed: true,
+            site_version: 1,
+            group_version: 1,
+            line_version: 1,
+            quote_id: Some("quote".into()),
+            quote: api_manger_catalog::domain::QuoteInput::default(),
+            confirmed_tags: vec!["codex_plus".into()],
+            suggested_tags: vec![],
+        };
+        let instant = DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        candidate.quote.nominal_multiplier = Some(Decimal::new(2, 1));
+        candidate.quote.already_effective = true;
+        candidate.quote.currency = Some("CNY".into());
+        candidate.quote.billing_unit = Some("token_reference".into());
+        candidate.quote.checked_at = Some(instant - chrono::Duration::seconds(1));
+        candidate.quote.valid_until = Some(instant);
+        let result = admission_at(&candidate, None, &[], Decimal::new(25, 2), instant).unwrap();
+        assert_eq!(result.unwrap_err().reasons, vec!["quote_stale"]);
+        candidate.quote.valid_until = Some(instant + chrono::Duration::nanoseconds(1));
+        assert!(
+            admission_at(&candidate, None, &[], Decimal::new(25, 2), instant)
+                .unwrap()
+                .is_ok()
+        );
     }
 }

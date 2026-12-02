@@ -4,7 +4,7 @@ use crate::{
     application::{self, Claim, ClaimKind, Queue},
     domain::*,
     postgres::{
-        Pagination, assess_job, decode, encode, find_rule, job_from_row, lock_rules, rules_on,
+        Pagination, assess_job_at, decode, encode, find_rule, job_from_row, lock_rules, rules_on,
     },
     simulation::Simulation,
 };
@@ -197,7 +197,8 @@ impl Intake {
         // 获取锁后重读，不能沿用等待锁前观察到的报价或授权。
         let current_candidate = Catalog::intake_candidate_on(&mut tx, &candidate.line_id).await?;
         let assessment = if let Some(current_candidate) = current_candidate {
-            let preview = preview_item(rule, &rules, current_candidate, Utc::now())?;
+            let decision_time = Utc::now();
+            let preview = preview_item(rule, &rules, current_candidate, decision_time)?;
             if !preview.eligible {
                 ExecutionItem {
                     line_id: candidate.line_id.clone(),
@@ -208,13 +209,14 @@ impl Intake {
                     conflicts: preview.conflicts,
                 }
             } else {
-                match assess_job(
+                match assess_job_at(
                     &mut tx,
                     Some(rule),
                     preview.candidate,
                     rule.spec.max_multiplier,
                     &rule.spec.plan,
                     &rules,
+                    decision_time,
                 )
                 .await?
                 {
@@ -282,12 +284,19 @@ impl Intake {
 }
 
 impl Queue for Intake {
-    async fn claim(&self) -> Result<Option<Claim>, Error> {
+    async fn claim(&self, prefer: ClaimKind) -> Result<Option<Claim>, Error> {
         // 内部固定表名；两个队列均以行锁跳过并发领取，重领必须产生新令牌。
-        for (table, kind) in [
-            ("intake_executions", ClaimKind::Execution),
-            ("intake_jobs", ClaimKind::Job),
-        ] {
+        let order = match prefer {
+            ClaimKind::Execution => [
+                ("intake_executions", ClaimKind::Execution),
+                ("intake_jobs", ClaimKind::Job),
+            ],
+            ClaimKind::Job => [
+                ("intake_jobs", ClaimKind::Job),
+                ("intake_executions", ClaimKind::Execution),
+            ],
+        };
+        for (table, kind) in order {
             let sql = format!(
                 "WITH next AS (SELECT id FROM {table} WHERE status='queued' OR (status='running' AND lease_until<=clock_timestamp()) ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE {table} j SET status='running',claim_token=gen_random_uuid()::text,lease_until=clock_timestamp()+interval '30 seconds',attempts=attempts+1 FROM next WHERE j.id=next.id RETURNING j.id,j.claim_token"
             );

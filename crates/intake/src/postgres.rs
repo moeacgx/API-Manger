@@ -288,15 +288,17 @@ impl Intake {
                 });
                 continue;
             };
-            let qualification = candidate.eligibility(Some(input.max_multiplier), Utc::now())?;
+            let now = Utc::now();
+            let qualification = candidate.eligibility(Some(input.max_multiplier), now)?;
             if qualification.eligible {
-                match assess_job(
+                match assess_job_at(
                     &mut tx,
                     None,
                     candidate,
                     input.max_multiplier,
                     &input.plan,
                     &[],
+                    now,
                 )
                 .await?
                 {
@@ -394,6 +396,7 @@ async fn insert_job(
     candidate: api_manger_catalog::domain::IntakeCandidate,
     max: Decimal,
     plan: &Plan,
+    now: chrono::DateTime<Utc>,
 ) -> Result<Enqueued, Error> {
     let source = if rule.is_some() { "rule" } else { "manual" };
     let key = json!([
@@ -418,7 +421,7 @@ async fn insert_job(
         .fetch_one(&mut *conn)
         .await?;
     let effective_multiplier = candidate
-        .eligibility(Some(max), Utc::now())?
+        .eligibility(Some(max), now)?
         .quote
         .effective_multiplier;
     let job = Job {
@@ -438,7 +441,7 @@ async fn insert_job(
         evidence: vec![],
         simulated: true,
         label: "模拟测试 · 仅供流程验证，非真实质量证据".into(),
-        created_at: Utc::now(),
+        created_at: now,
     };
     let inserted = sqlx::query("INSERT INTO intake_jobs(id,dedupe_key,source,rule_id,rule_version,site_id,line_id,status,payload) VALUES($1,$2,$3,$4,$5,$6,$7,'queued',$8) ON CONFLICT(dedupe_key) DO NOTHING")
         .bind(&job.id).bind(&key).bind(source).bind(&job.rule_id).bind(job.rule_version).bind(&job.candidate.site_id).bind(&job.candidate.line_id).bind(encode(&job)?).execute(&mut *conn).await?;
@@ -467,21 +470,32 @@ pub(super) async fn lock_rules(conn: &mut PgConnection, exclusive: bool) -> Resu
 }
 
 /// 重用旧任务前必须再核对其快照，旧终态不代表本次复核通过。
-pub(super) async fn assess_job(
+pub(super) async fn assess_job_at(
     conn: &mut PgConnection,
     rule: Option<&Rule>,
     candidate: api_manger_catalog::domain::IntakeCandidate,
     max: Decimal,
     plan: &Plan,
     rules: &[Rule],
+    now: chrono::DateTime<Utc>,
 ) -> Result<Result<Enqueued, Excluded>, Error> {
-    let enqueued = insert_job(conn, rule, candidate.clone(), max, plan).await?;
-    let (reasons, conflicts) = revalidate(&enqueued.job, &candidate, rules, Utc::now())?;
+    if let Err(failure) = admission_at(&candidate, rule, rules, max, now)? {
+        return Ok(Err(Excluded {
+            line_id: candidate.line_id,
+            reasons: failure.reasons,
+            conflicts: failure.conflicts,
+        }));
+    }
+
+    // 新任务只会在资格和规则复核全部通过后插入；唯一键处理并发重试。
+    let enqueued = insert_job(conn, rule, candidate.clone(), max, plan, now).await?;
+    // 重用任务必须对比其原快照与固定判定时刻的当前事实。历史终态保持原样。
+    let (reasons, existing_conflicts) = revalidate(&enqueued.job, &candidate, rules, now)?;
     if !reasons.is_empty() {
         return Ok(Err(Excluded {
             line_id: candidate.line_id,
             reasons,
-            conflicts,
+            conflicts: existing_conflicts,
         }));
     }
     Ok(Ok(enqueued))

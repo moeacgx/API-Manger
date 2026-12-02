@@ -44,7 +44,11 @@ fn spec(tag: &str) -> RuleSpec {
     }
 }
 async fn drain(intake: &Intake) {
-    while let Some(claim) = intake.claim().await.unwrap() {
+    while let Some(claim) = intake
+        .claim(api_manger_intake::application::ClaimKind::Job)
+        .await
+        .unwrap()
+    {
         while !intake.step(&claim).await.unwrap() {}
     }
 }
@@ -301,7 +305,10 @@ async fn isolated_postgres_full_intake_contract() {
         .id
         .clone();
     // 并发领取互不重叠；释放后恢复同一任务已完成轮次。
-    let (a, b) = tokio::join!(intake.claim(), intake.claim());
+    let (a, b) = tokio::join!(
+        intake.claim(api_manger_intake::application::ClaimKind::Job),
+        intake.claim(api_manger_intake::application::ClaimKind::Job)
+    );
     let a = a.unwrap().unwrap();
     let b = b.unwrap().unwrap();
     assert_ne!(a.job_id, b.job_id);
@@ -310,14 +317,22 @@ async fn isolated_postgres_full_intake_contract() {
     intake.release(&a).await.unwrap();
     assert_eq!(intake.step(&a).await.unwrap_err(), Error::Conflict);
     intake.release(&b).await.unwrap();
-    let recovered = intake.claim().await.unwrap().unwrap();
+    let recovered = intake
+        .claim(api_manger_intake::application::ClaimKind::Job)
+        .await
+        .unwrap()
+        .unwrap();
     // 模拟崩溃后过期：只改隔离夹具租约，验证旧令牌不能提交。
     sqlx::query("UPDATE intake_jobs SET lease_until=now()-interval '1 second' WHERE id=$1")
         .bind(&recovered.job_id)
         .execute(&pool)
         .await
         .unwrap();
-    let replacement = intake.claim().await.unwrap().unwrap();
+    let replacement = intake
+        .claim(api_manger_intake::application::ClaimKind::Job)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(replacement.job_id, recovered.job_id);
     assert_ne!(replacement.token, recovered.token);
     assert_eq!(intake.step(&recovered).await.unwrap_err(), Error::Conflict);
@@ -601,8 +616,11 @@ struct StopAfterRound<'a> {
     stopped: std::sync::atomic::AtomicBool,
 }
 impl Queue for StopAfterRound<'_> {
-    async fn claim(&self) -> Result<Option<api_manger_intake::application::Claim>, Error> {
-        self.intake.claim().await
+    async fn claim(
+        &self,
+        prefer: api_manger_intake::application::ClaimKind,
+    ) -> Result<Option<api_manger_intake::application::Claim>, Error> {
+        self.intake.claim(prefer).await
     }
     async fn step(&self, claim: &api_manger_intake::application::Claim) -> Result<bool, Error> {
         let done = self.intake.step(claim).await?;
@@ -639,7 +657,7 @@ async fn enqueue_complete(
         if matches!(execution.status.as_str(), "completed" | "blocked") {
             break;
         }
-        let claim = intake.claim().await?.unwrap();
+        let claim = intake.claim(ClaimKind::Execution).await?.unwrap();
         assert_eq!(claim.kind, ClaimKind::Execution);
         while !intake.step(&claim).await? {}
     }

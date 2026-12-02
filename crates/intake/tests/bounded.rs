@@ -2,7 +2,7 @@
 use api_manger_catalog::{Catalog, Classification, CreateSite, CreateTag, domain::QuoteInput};
 use api_manger_intake::{
     Error, Intake,
-    application::{ClaimKind, Queue},
+    application::{Claim, ClaimKind, Queue, run_worker},
     domain::*,
     executions::EnqueueRequest,
     postgres::{Pagination, UpdateRule},
@@ -28,7 +28,7 @@ async fn finish_execution(intake: &Intake, id: &str) {
         intake.execution(id).await.unwrap().status.as_str(),
         "queued" | "running"
     ) {
-        let claim = intake.claim().await.unwrap().unwrap();
+        let claim = intake.claim(ClaimKind::Execution).await.unwrap().unwrap();
         assert_eq!(claim.kind, ClaimKind::Execution);
         while !intake.step(&claim).await.unwrap() {}
     }
@@ -97,6 +97,27 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
         }
         groups.push(group);
     }
+    let expired = catalog
+        .insert_line(&groups[0], "simulation/expired", "边界报价过期", true)
+        .await
+        .unwrap();
+    let expiry = Utc::now();
+    catalog
+        .add_quote(
+            &expired,
+            1,
+            QuoteInput {
+                nominal_multiplier: Some(Decimal::new(2, 1)),
+                already_effective: true,
+                currency: Some("CNY".into()),
+                billing_unit: Some("token_reference".into()),
+                checked_at: Some(expiry - Duration::seconds(1)),
+                valid_until: Some(expiry - Duration::nanoseconds(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let mut rule = intake
         .create(RuleSpec {
             name: "完整范围".into(),
@@ -209,6 +230,24 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
     assert_ne!(a.replayed, b.replayed);
     assert_eq!(a.execution.total, total);
     assert_eq!(a.execution.processed, 0);
+    let model_job = intake
+        .manual(api_manger_intake::postgres::Manual {
+            line_ids: vec![lines[0].1.clone()],
+            max_multiplier: Decimal::new(25, 2),
+            plan: Plan {
+                key: format!("{key}_manual"),
+                version: 1,
+                executor: "deterministic_simulation".into(),
+                rounds: 2,
+                checks: vec![Check::Availability],
+            },
+        })
+        .await
+        .unwrap()
+        .items
+        .remove(0)
+        .job;
+    assert_eq!(model_job.status, Status::Queued);
     // 创建执行后新增线路不属于旧执行的完整快照，即使它落在尚未遍历的键范围内。
     let late = catalog
         .insert_line(&groups[0], "simulation/late", "后续线路", true)
@@ -218,7 +257,10 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
         .add_quote(&late, 1, quote(Decimal::new(2, 1)))
         .await
         .unwrap();
-    let (first_claim, competing) = tokio::join!(intake.claim(), intake.claim());
+    let (first_claim, competing) = tokio::join!(
+        intake.claim(ClaimKind::Execution),
+        intake.claim(ClaimKind::Execution)
+    );
     let mut claims = [first_claim.unwrap(), competing.unwrap()];
     let claim = claims.iter_mut().find_map(Option::take).unwrap();
     assert_eq!(claim.kind, ClaimKind::Execution);
@@ -226,6 +268,32 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
     assert!(!intake.step(&claim).await.unwrap());
     let progress = intake.execution(&a.execution.id).await.unwrap();
     assert_eq!(progress.processed, 25);
+    let fair_queue = FairQueue {
+        intake: &intake,
+        stopped: std::sync::atomic::AtomicBool::new(false),
+        model_job_id: model_job.id.clone(),
+    };
+    intake.release(&claim).await.unwrap();
+    let shutdown = async {
+        while !fair_queue.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run_worker(&fair_queue, shutdown),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        intake.job(&model_job.id).await.unwrap().completed_rounds,
+        1,
+        "队列同时有规则执行和模型 Job 时，Worker 必须在又一批规则线路前推进模型 Job"
+    );
+    assert_eq!(
+        intake.execution(&a.execution.id).await.unwrap().processed,
+        50
+    );
     let processed = intake
         .execution_items(
             &a.execution.id,
@@ -250,14 +318,14 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
     // 正常关闭释放和崩溃租约恢复，都不丢失游标或重复计数。
     intake.release(&claim).await.unwrap();
     assert_eq!(intake.step(&claim).await.unwrap_err(), Error::Conflict);
-    let recovered = intake.claim().await.unwrap().unwrap();
+    let recovered = intake.claim(ClaimKind::Execution).await.unwrap().unwrap();
     assert_eq!(recovered.job_id, claim.job_id);
     assert_eq!(
         intake.execution(&a.execution.id).await.unwrap().processed,
-        25
+        50
     );
     sqlx::query("UPDATE intake_executions SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1").bind(&claim.job_id).execute(&pool).await.unwrap();
-    let replacement = intake.claim().await.unwrap().unwrap();
+    let replacement = intake.claim(ClaimKind::Execution).await.unwrap().unwrap();
     assert_ne!(recovered.token, replacement.token);
     assert_eq!(intake.step(&recovered).await.unwrap_err(), Error::Conflict);
     while !intake.step(&replacement).await.unwrap() {}
@@ -292,6 +360,17 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
             .reasons
             .contains(&"multiplier_exceeded".into())
     );
+    let expired_result = results.iter().find(|i| i.line_id == expired).unwrap();
+    assert_eq!(expired_result.outcome, "excluded");
+    assert!(expired_result.reasons.contains(&"quote_stale".into()));
+    assert!(expired_result.job_id.is_none());
+    let leaked_expired_jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM intake_jobs WHERE line_id=$1")
+            .bind(&expired)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(leaked_expired_jobs, 0);
     let pass = lines
         .iter()
         .find(|(_, line, model)| model == "simulation/pass" && *line != changed)
@@ -305,7 +384,7 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
         .job_id
         .clone()
         .unwrap();
-    while let Some(claim) = intake.claim().await.unwrap() {
+    while let Some(claim) = intake.claim(ClaimKind::Job).await.unwrap() {
         while !intake.step(&claim).await.unwrap() {}
     }
     assert_eq!(
@@ -403,7 +482,7 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
         )
         .await
         .unwrap();
-    let claim = intake.claim().await.unwrap().unwrap();
+    let claim = intake.claim(ClaimKind::Execution).await.unwrap().unwrap();
     assert_eq!(claim.kind, ClaimKind::Execution);
     assert!(!intake.step(&claim).await.unwrap());
     rule.spec.name = "改版阻断".into();
@@ -422,8 +501,30 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
     assert_eq!(stopped.status, "blocked");
     assert!(stopped.processed < stopped.total);
     assert!(stopped.reasons.contains(&"rule_version_changed".into()));
-    while let Some(claim) = intake.claim().await.unwrap() {
+    while let Some(claim) = intake.claim(ClaimKind::Job).await.unwrap() {
         while !intake.step(&claim).await.unwrap() {}
     }
     api_manger_runtime::close_pool(&pool).await.unwrap();
+}
+
+struct FairQueue<'a> {
+    intake: &'a Intake,
+    stopped: std::sync::atomic::AtomicBool,
+    model_job_id: String,
+}
+impl Queue for FairQueue<'_> {
+    async fn claim(&self, prefer: ClaimKind) -> Result<Option<Claim>, Error> {
+        self.intake.claim(prefer).await
+    }
+    async fn step(&self, claim: &Claim) -> Result<bool, Error> {
+        let done = self.intake.step(claim).await?;
+        if claim.kind == ClaimKind::Job && claim.job_id == self.model_job_id {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(done)
+    }
+    async fn release(&self, claim: &Claim) -> Result<(), Error> {
+        self.intake.release(claim).await
+    }
 }

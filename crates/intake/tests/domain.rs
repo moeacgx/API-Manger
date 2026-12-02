@@ -303,7 +303,10 @@ struct StalledQueue {
     released: AtomicBool,
 }
 impl Queue for StalledQueue {
-    async fn claim(&self) -> Result<Option<Claim>, Error> {
+    async fn claim(
+        &self,
+        _prefer: api_manger_intake::application::ClaimKind,
+    ) -> Result<Option<Claim>, Error> {
         self.claims.fetch_add(1, Ordering::SeqCst);
         Ok(Some(Claim {
             kind: api_manger_intake::application::ClaimKind::Job,
@@ -337,4 +340,79 @@ async fn shutdown_interrupts_inflight_step_and_releases_claim() {
         .unwrap();
     assert_eq!(q.claims.load(Ordering::SeqCst), 1);
     assert!(q.released.load(Ordering::SeqCst));
+}
+
+struct FairQueue {
+    execution_claimed: AtomicBool,
+    job_claimed: AtomicBool,
+    execution_steps: AtomicUsize,
+    released: AtomicBool,
+    stopped: AtomicBool,
+}
+impl Queue for FairQueue {
+    async fn claim(
+        &self,
+        prefer: api_manger_intake::application::ClaimKind,
+    ) -> Result<Option<Claim>, Error> {
+        use api_manger_intake::application::ClaimKind;
+        let kind = match prefer {
+            ClaimKind::Execution if !self.execution_claimed.swap(true, Ordering::SeqCst) => {
+                ClaimKind::Execution
+            }
+            ClaimKind::Job if !self.job_claimed.swap(true, Ordering::SeqCst) => ClaimKind::Job,
+            ClaimKind::Execution if !self.job_claimed.swap(true, Ordering::SeqCst) => {
+                ClaimKind::Job
+            }
+            ClaimKind::Job if !self.execution_claimed.swap(true, Ordering::SeqCst) => {
+                ClaimKind::Execution
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Claim {
+            kind,
+            job_id: format!("{kind:?}"),
+            token: "claim".into(),
+        }))
+    }
+    async fn step(&self, claim: &Claim) -> Result<bool, Error> {
+        match claim.kind {
+            api_manger_intake::application::ClaimKind::Execution => {
+                self.execution_steps.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            }
+            api_manger_intake::application::ClaimKind::Job => {
+                self.stopped.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+    }
+    async fn release(&self, _: &Claim) -> Result<(), Error> {
+        self.released.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn queued_model_job_advances_between_unfinished_rule_execution_batches() {
+    let queue = FairQueue {
+        execution_claimed: AtomicBool::new(false),
+        job_claimed: AtomicBool::new(false),
+        execution_steps: AtomicUsize::new(0),
+        released: AtomicBool::new(false),
+        stopped: AtomicBool::new(false),
+    };
+    let shutdown = async {
+        while !queue.stopped.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        run_worker(&queue, shutdown),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queue.execution_steps.load(Ordering::SeqCst), 1);
+    assert!(queue.released.load(Ordering::SeqCst));
+    assert!(queue.job_claimed.load(Ordering::SeqCst));
 }

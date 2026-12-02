@@ -7,6 +7,50 @@ use api_manger_access::{Permission as AccessPermission, Role, authorization::Req
 use sqlx::{PgConnection, PgPool, Row};
 use std::future::Future;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Principal {
+    Human(Id),
+    RegisteredAgent(Id),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvidencePurpose {
+    UseKnowledge(OperationKind),
+    DiscloseHistory,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationKind {
+    Hypothesis,
+    Edit,
+    Confirm,
+    Check,
+    Invalidate,
+    Rollback,
+}
+/// 只由服务完成身份核验后构造；不能由请求、模型或浏览器自行创建。
+pub struct EvidenceAccess {
+    principal: Principal,
+    purpose: EvidencePurpose,
+}
+impl EvidenceAccess {
+    pub fn principal(&self) -> &Principal {
+        &self.principal
+    }
+    pub fn purpose(&self) -> EvidencePurpose {
+        self.purpose
+    }
+}
+
+/// 仅服务端组合根可以安装时钟；默认取数据库可信时间，不接受请求时间。
+pub trait StoreClock: Send + Sync {
+    fn now(&self, conn: &mut PgConnection) -> impl Future<Output = Result<u64, Error>> + Send;
+}
+pub struct DatabaseClock;
+impl StoreClock for DatabaseClock {
+    async fn now(&self, conn: &mut PgConnection) -> Result<u64, Error> {
+        clock(conn).await
+    }
+}
+
 /// 仅由服务端组合层安装；在当前短事务锁定真实资源关系及权威版本。
 /// 不允许网络请求；#17/#18/#19/操作历史适配器须分别验证来源、权限与不可变引用。
 /// 未接线时使用 Unconfigured，禁止把浏览器 JSON 或模型输出作为此端口实现。
@@ -15,7 +59,19 @@ pub trait VerifiedEvidence: Send + Sync {
         &self,
         conn: &mut PgConnection,
         target: &Target,
+        access: &EvidenceAccess,
     ) -> impl Future<Output = Result<VerifiedSnapshot, Error>> + Send;
+    /// 校验全部历史引用的当前披露权并保持权限锁至提交；不得查询最新事实替换历史。
+    /// 默认不披露；false 时服务隐藏整个材料及其派生字段，仍返回知识版本元数据。
+    fn lock_disclosure(
+        &self,
+        _conn: &mut PgConnection,
+        _target: &Target,
+        _access: &EvidenceAccess,
+        _refs: &[EvidenceRef],
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        async { Ok(false) }
+    }
 }
 pub struct VerifiedSnapshot {
     pub snapshot: Snapshot,
@@ -36,6 +92,7 @@ impl VerifiedEvidence for Unconfigured {
         &self,
         _: &mut PgConnection,
         _: &Target,
+        _: &EvidenceAccess,
     ) -> Result<VerifiedSnapshot, Error> {
         Err(Error::Unavailable)
     }
@@ -62,43 +119,72 @@ pub struct Write {
 pub struct Page {
     pub head: u64,
     pub through: u64,
-    pub revisions: Vec<StoredRevision>,
+    pub revisions: Vec<RevisionView>,
 }
-#[derive(Debug)]
+/// 命令回执只确认提交版本，不包含证据、来源版本或派生结论。
+#[derive(Debug, serde::Serialize)]
+pub struct WriteReceipt {
+    pub number: u64,
+    pub business_version: u64,
+}
+/// 只有全部原始引用仍获披露许可时才返回 details；部分许可不泄露引用数量或结论。
+#[derive(Debug, serde::Serialize)]
+pub struct RevisionView {
+    pub number: u64,
+    pub business_version: u64,
+    pub created_at: u64,
+    pub details: Option<StoredRevision>,
+}
+#[derive(Debug, serde::Serialize)]
 pub struct StoredRevision {
     pub revision: Revision,
     pub business_version: u64,
     pub evidence_version: u64,
     pub qualified_refs: Vec<EvidenceRef>,
 }
-pub struct KnowledgeStore<E = Unconfigured> {
+pub struct KnowledgeStore<E = Unconfigured, C = DatabaseClock> {
     pool: PgPool,
     evidence: E,
+    clock: C,
 }
 impl KnowledgeStore<Unconfigured> {
     pub fn unconfigured(pool: PgPool) -> Self {
         Self {
             pool,
             evidence: Unconfigured,
+            clock: DatabaseClock,
         }
     }
 }
 impl<E: VerifiedEvidence> KnowledgeStore<E> {
     pub fn with_trusted_evidence(pool: PgPool, evidence: E) -> Self {
-        Self { pool, evidence }
+        Self {
+            pool,
+            evidence,
+            clock: DatabaseClock,
+        }
+    }
+}
+impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
+    pub fn with_trusted_ports(pool: PgPool, evidence: E, clock: C) -> Self {
+        Self {
+            pool,
+            evidence,
+            clock,
+        }
     }
     pub async fn write_human(
         &self,
         identity: &RequestIdentity,
         write: Write,
-    ) -> Result<StoredRevision, Error> {
+    ) -> Result<WriteReceipt, Error> {
         self.write(Some(identity), &Unconfigured, write).await
     }
     pub async fn propose_agent(
         &self,
         identity: &impl RegisteredAgent,
         write: Write,
-    ) -> Result<StoredRevision, Error> {
+    ) -> Result<WriteReceipt, Error> {
         if !matches!(
             write.operation,
             Operation::Append(Change {
@@ -115,7 +201,7 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
         human: Option<&RequestIdentity>,
         agent: &impl RegisteredAgent,
         write: Write,
-    ) -> Result<StoredRevision, Error> {
+    ) -> Result<WriteReceipt, Error> {
         Id::new(write.id.as_str())?;
         validate_target(&write.target)?;
         let expected = number(write.expected_head)?;
@@ -136,7 +222,18 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
                 "registered_agent",
             )
         };
-        let verified = self.evidence.lock_snapshot(&mut tx, &write.target).await?;
+        let source_access = EvidenceAccess {
+            principal: if human.is_some() {
+                Principal::Human(principal.clone())
+            } else {
+                Principal::RegisteredAgent(principal.clone())
+            },
+            purpose: EvidencePurpose::UseKnowledge(operation_kind(write.operation)),
+        };
+        let verified = self
+            .evidence
+            .lock_snapshot(&mut tx, &write.target, &source_access)
+            .await?;
         if verified.snapshot.target != write.target {
             return Err(Error::Forbidden);
         }
@@ -150,7 +247,7 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
             return Err(Error::Invalid);
         }
         let evidence_version = number(verified.evidence_version)?;
-        let now = clock(&mut tx).await?;
+        let now = self.clock.now(&mut tx).await?;
         evidence::assess(&verified.snapshot, now, Policy::default())?;
         sqlx::query("INSERT INTO ops_knowledge_entries(id,instance_id,channel_id,group_id,model_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING")
             .bind(write.id.as_str()).bind(instance(&write.target)?).bind(write.target.channel.as_str()).bind(write.target.group.as_str()).bind(write.target.model.as_str()).execute(&mut *tx).await.map_err(db)?;
@@ -170,6 +267,24 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
                 loaded.insert(0, load_revision(&mut tx, &write.id, source).await?.revision);
             }
         }
+        if let Some(identity) = human {
+            authorize(identity, &mut tx, &write.target, grant).await?;
+        } else if agent.lock_proposer(&mut tx, &write.target).await? != principal {
+            return Err(Error::Forbidden);
+        }
+        let final_snapshot = self
+            .evidence
+            .lock_snapshot(&mut tx, &write.target, &source_access)
+            .await?;
+        if final_snapshot.evidence_version != verified.evidence_version
+            || final_snapshot.snapshot != verified.snapshot
+        {
+            return Err(Error::Conflict);
+        }
+        let final_now = self.clock.now(&mut tx).await?;
+        if final_now < now {
+            return Err(Error::Invalid);
+        }
         let mut domain = Knowledge::restore(write.id.clone(), write.target.clone(), loaded, head);
         let reader = Frozen(verified.snapshot);
         let permits = TransactionGrant;
@@ -177,7 +292,7 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
             reader: &reader,
             authorizer: &permits,
             actor: &actor,
-            now,
+            now: final_now,
             policy: Policy::default(),
         };
         let revision = match write.operation {
@@ -200,7 +315,7 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
                         e,
                         &revision.evidence.evidence,
                         revision.change.lesson,
-                        now,
+                        final_now,
                         Policy::default(),
                     )
                 })
@@ -212,27 +327,6 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
         let json = serde_json::to_value(&revision).map_err(|_| Error::Invalid)?;
         if serde_json::to_vec(&json).map_err(|_| Error::Invalid)?.len() > 60_000 {
             return Err(Error::Invalid);
-        }
-        // 等锁后再次校验会话/专用权限与可信时间，拒绝事务中已经过期的证据。
-        if let Some(identity) = human {
-            authorize(identity, &mut tx, &write.target, grant).await?;
-        } else if agent.lock_proposer(&mut tx, &write.target).await? != principal {
-            return Err(Error::Forbidden);
-        }
-        let final_now = clock(&mut tx).await?;
-        if matches!(
-            revision.change.status,
-            Status::ObservedSupport | Status::Reviewed
-        ) && !revision.evidence.evidence.iter().any(|e| {
-            evidence::qualifies_for_lesson(
-                e,
-                &revision.evidence.evidence,
-                revision.change.lesson,
-                final_now,
-                Policy::default(),
-            )
-        }) {
-            return Err(Error::EvidenceInsufficient);
         }
         sqlx::query("INSERT INTO ops_knowledge_revisions(entry_id,version,business_version,evidence_version,revision,qualified_refs,rollback_of) VALUES($1,$2,$3,$4,$5,$6,$7)")
             .bind(write.id.as_str()).bind(number(revision.number)?).bind(number(reader.0.business_version)?).bind(evidence_version).bind(json).bind(serde_json::to_value(&qualified_refs).map_err(|_| Error::Invalid)?).bind(revision.rollback_of.map(number).transpose()?).execute(&mut *tx).await.map_err(db)?;
@@ -249,11 +343,9 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
             return Err(Error::Conflict);
         }
         tx.commit().await.map_err(db)?;
-        Ok(StoredRevision {
-            revision,
+        Ok(WriteReceipt {
+            number: revision.number,
             business_version: reader.0.business_version,
-            evidence_version: verified.evidence_version,
-            qualified_refs,
         })
     }
     /// 读取锁定头后限量取历史；through 固定首个页面的边界，游标是修订号。
@@ -272,7 +364,7 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
         validate_target(target)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         configure(&mut tx).await?;
-        authorize(identity, &mut tx, target, "read").await?;
+        let principal = authorize(identity, &mut tx, target, "read").await?;
         let head = lock_head(&mut tx, id, target, false).await?;
         let through = through.unwrap_or(head);
         if through > head || after > through {
@@ -280,7 +372,34 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
         }
         let rows=sqlx::query("SELECT revision,business_version,evidence_version,qualified_refs FROM ops_knowledge_revisions WHERE entry_id=$1 AND version>$2 AND version<=$3 ORDER BY version LIMIT $4")
             .bind(id.as_str()).bind(number(after)?).bind(number(through)?).bind(i64::from(limit)).fetch_all(&mut *tx).await.map_err(db)?;
-        let revisions = rows.into_iter().map(decode).collect::<Result<_, _>>()?;
+        let stored = rows
+            .into_iter()
+            .map(decode)
+            .collect::<Result<Vec<_>, _>>()?;
+        let access = EvidenceAccess {
+            principal: Principal::Human(principal),
+            purpose: EvidencePurpose::DiscloseHistory,
+        };
+        let mut revisions = Vec::with_capacity(stored.len());
+        for archive in stored {
+            let refs: Vec<_> = archive
+                .revision
+                .evidence
+                .evidence
+                .iter()
+                .map(|e| e.reference.clone())
+                .collect();
+            let visible = self
+                .evidence
+                .lock_disclosure(&mut tx, target, &access, &refs)
+                .await?;
+            revisions.push(RevisionView {
+                number: archive.revision.number,
+                business_version: archive.business_version,
+                created_at: archive.revision.created_at,
+                details: visible.then_some(archive),
+            });
+        }
         authorize(identity, &mut tx, target, "read").await?;
         tx.commit().await.map_err(db)?;
         Ok(Page {
@@ -288,6 +407,18 @@ impl<E: VerifiedEvidence> KnowledgeStore<E> {
             through,
             revisions,
         })
+    }
+}
+fn operation_kind(operation: Operation) -> OperationKind {
+    match operation {
+        Operation::Rollback { .. } => OperationKind::Rollback,
+        Operation::Append(c) => match c.status {
+            Status::Hypothesis => OperationKind::Hypothesis,
+            Status::ObservedSupport => OperationKind::Edit,
+            Status::Reviewed => OperationKind::Confirm,
+            Status::NeedsCheck => OperationKind::Check,
+            Status::Invalidated => OperationKind::Invalidate,
+        },
     }
 }
 fn operation_names(operation: Operation) -> (&'static str, &'static str) {

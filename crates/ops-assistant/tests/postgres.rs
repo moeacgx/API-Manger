@@ -868,7 +868,7 @@ async fn rollback_lineage_regressions(
     let mut tx = pool.begin().await.unwrap();
     for _ in 0..2 {
         let next = head + 1;
-        sqlx::query("INSERT INTO ops_knowledge_revisions(entry_id,version,business_version,evidence_version,revision,qualified_refs,rollback_of) SELECT entry_id,$2,business_version,evidence_version,jsonb_set(revision,'{number}',to_jsonb($2::bigint)),qualified_refs,$3 FROM ops_knowledge_revisions WHERE entry_id=$1 AND version=$3")
+        sqlx::query("INSERT INTO ops_knowledge_revisions(entry_id,version,business_version,evidence_version,revision,qualified_refs,rollback_of) SELECT entry_id,$2,business_version,evidence_version,jsonb_set(jsonb_set(revision,'{number}',to_jsonb($2::bigint)),'{rollback_of}',to_jsonb($3::bigint)),qualified_refs,$3 FROM ops_knowledge_revisions WHERE entry_id=$1 AND version=$3")
             .bind("rollback-lineage").bind(next as i64).bind(head as i64).execute(&mut *tx).await.unwrap();
         sqlx::query("INSERT INTO ops_knowledge_audit(entry_id,version,principal_kind,principal_ref,operation) VALUES($1,$2,'human',$3,'rollback')")
             .bind("rollback-lineage").bind(next as i64).bind(owner_id.to_string()).execute(&mut *tx).await.unwrap();

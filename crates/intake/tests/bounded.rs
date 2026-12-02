@@ -73,7 +73,7 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
                 &group,
                 1,
                 Classification {
-                    category_key: "codex".into(),
+                    category_key: Some("codex".into()),
                     tag_keys: vec![tag.key.clone()],
                 },
             )
@@ -337,6 +337,10 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
     let replacement = intake.claim(ClaimKind::Execution).await.unwrap().unwrap();
     assert_ne!(recovered.token, replacement.token);
     assert_eq!(intake.step(&recovered).await.unwrap_err(), Error::Conflict);
+    assert_eq!(
+        intake.release(&recovered).await.unwrap_err(),
+        Error::Conflict
+    );
     while !intake.step(&replacement).await.unwrap() {}
     let done = intake.execution(&a.execution.id).await.unwrap();
     assert_eq!(done.status, "completed");

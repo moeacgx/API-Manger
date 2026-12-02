@@ -301,6 +301,9 @@ struct StalledQueue {
     claims: AtomicUsize,
     entered: AtomicBool,
     released: AtomicBool,
+    stall_release: bool,
+    release_entered: AtomicBool,
+    token: std::sync::Mutex<String>,
 }
 impl Queue for StalledQueue {
     async fn claim(
@@ -316,9 +319,22 @@ impl Queue for StalledQueue {
     }
     async fn step(&self, _: &Claim) -> Result<bool, Error> {
         self.entered.store(true, Ordering::SeqCst);
-        std::future::pending().await
+        if self.stall_release {
+            Ok(false)
+        } else {
+            std::future::pending().await
+        }
     }
-    async fn release(&self, _: &Claim) -> Result<(), Error> {
+    async fn release(&self, claim: &Claim) -> Result<(), Error> {
+        self.release_entered.store(true, Ordering::SeqCst);
+        if self.stall_release {
+            std::future::pending::<()>().await;
+        }
+        let mut token = self.token.lock().unwrap();
+        if *token != claim.token {
+            return Err(Error::Conflict);
+        }
+        token.clear();
         self.released.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -329,6 +345,9 @@ async fn shutdown_interrupts_inflight_step_and_releases_claim() {
         claims: AtomicUsize::new(0),
         entered: AtomicBool::new(false),
         released: AtomicBool::new(false),
+        stall_release: false,
+        release_entered: AtomicBool::new(false),
+        token: std::sync::Mutex::new("token".into()),
     };
     let stop = async {
         while !q.entered.load(Ordering::SeqCst) {
@@ -340,6 +359,42 @@ async fn shutdown_interrupts_inflight_step_and_releases_claim() {
         .unwrap();
     assert_eq!(q.claims.load(Ordering::SeqCst), 1);
     assert!(q.released.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_release_after_one_batch_and_preserves_successor() {
+    let mut queue = StalledQueue {
+        claims: AtomicUsize::new(0),
+        entered: AtomicBool::new(false),
+        released: AtomicBool::new(false),
+        stall_release: true,
+        release_entered: AtomicBool::new(false),
+        token: std::sync::Mutex::new("token".into()),
+    };
+    let shutdown = async {
+        while !queue.release_entered.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        // 模拟租约到期后被后继领取；取消中的旧释放不得覆盖新令牌。
+        *queue.token.lock().unwrap() = "successor".into();
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        run_worker(&queue, shutdown),
+    )
+    .await
+    .expect("批次释放挂起时，关闭仍须在有限时间内返回");
+    assert_eq!(queue.claims.load(Ordering::SeqCst), 1);
+    assert!(queue.entered.load(Ordering::SeqCst));
+    assert!(!queue.released.load(Ordering::SeqCst));
+    queue.stall_release = false;
+    let old = Claim {
+        kind: api_manger_intake::application::ClaimKind::Job,
+        job_id: "job".into(),
+        token: "token".into(),
+    };
+    assert_eq!(queue.release(&old).await, Err(Error::Conflict));
+    assert_eq!(*queue.token.lock().unwrap(), "successor");
 }
 
 struct FairQueue {

@@ -70,6 +70,7 @@ pub async fn run_worker(queue: &impl Queue, shutdown: impl Future<Output = ()>) 
     let mut current: Option<Claim> = None;
     let mut prefer = ClaimKind::Execution;
     loop {
+        let mut backoff = false;
         tokio::select! {
             biased;
             _ = &mut shutdown => break,
@@ -83,27 +84,43 @@ pub async fn run_worker(queue: &impl Queue, shutdown: impl Future<Output = ()>) 
                 Ok((next, resume)) => {
                     if let Some(claim) = resume {
                         // 每个有限工作片后释放租约并轮换类型，持续积压时也不会饿死另一队列。
-                        if queue.release(&claim).await.is_err() {
-                            current = None;
-                        } else {
-                            prefer = match claim.kind { ClaimKind::Execution => ClaimKind::Job, ClaimKind::Job => ClaimKind::Execution };
-                            current = None;
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown => break,
+                            result = tokio::time::timeout(Duration::from_secs(2), queue.release(&claim)) => {
+                                match result {
+                                    Ok(Ok(())) => {
+                                        prefer = match claim.kind { ClaimKind::Execution => ClaimKind::Job, ClaimKind::Job => ClaimKind::Execution };
+                                    }
+                                    Ok(Err(error)) => {
+                                        eprintln!("模拟试测任务租约释放失败；保留租约等待恢复：{error:?}");
+                                        backoff = true;
+                                    }
+                                    Err(_) => {
+                                        eprintln!("模拟试测任务租约释放超时；保留租约等待恢复");
+                                        backoff = true;
+                                    }
+                                }
+                                current = None;
+                            }
                         }
                     } else {
                         if let Some(claim) = &current {
                             prefer = match claim.kind { ClaimKind::Execution => ClaimKind::Job, ClaimKind::Job => ClaimKind::Execution };
                         }
                         current = next;
+                        backoff = current.is_none();
                     }
                 }
                 Err(_) => {
                     eprintln!("模拟试测任务暂不可处理；保留租约等待恢复");
                     current = None;
+                    backoff = true;
                 }
             }
         }
-        // 无任务或依赖失败时有界退避，不积压 tick，也不高速重试。
-        if current.is_none() {
+        // 仅空队列或真实错误时退避；成功批次立即公平领取下一类任务。
+        if backoff {
             tokio::select! { biased; _ = &mut shutdown => break, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
         }
     }

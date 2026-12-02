@@ -333,8 +333,11 @@ impl Queue for Intake {
             ClaimKind::Job => "intake_jobs",
             ClaimKind::Execution => "intake_executions",
         };
-        sqlx::query(&format!("UPDATE {table} SET status='queued',claim_token=NULL,lease_until=NULL WHERE id=$1 AND claim_token=$2 AND status='running'"))
+        let result = sqlx::query(&format!("UPDATE {table} SET status='queued',claim_token=NULL,lease_until=NULL WHERE id=$1 AND claim_token=$2 AND status='running'"))
             .bind(&claim.job_id).bind(&claim.token).execute(&self.pool).await?;
+        if result.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
         Ok(())
     }
 }

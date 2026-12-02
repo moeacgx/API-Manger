@@ -101,7 +101,7 @@ async fn isolated_postgres_full_intake_contract() {
                 g,
                 1,
                 Classification {
-                    category_key: "codex".into(),
+                    category_key: Some("codex".into()),
                     tag_keys: tags,
                 },
             )
@@ -336,6 +336,10 @@ async fn isolated_postgres_full_intake_contract() {
     assert_eq!(replacement.job_id, recovered.job_id);
     assert_ne!(replacement.token, recovered.token);
     assert_eq!(intake.step(&recovered).await.unwrap_err(), Error::Conflict);
+    assert_eq!(
+        intake.release(&recovered).await.unwrap_err(),
+        Error::Conflict
+    );
     intake.release(&replacement).await.unwrap();
     drain(&intake).await;
     let passed = intake.job(&pass_id).await.unwrap();

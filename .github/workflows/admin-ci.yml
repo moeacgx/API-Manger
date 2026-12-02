@@ -6,7 +6,7 @@ on:
       - "apps/admin-web/**"
       - ".github/workflows/admin-ci.yml"
   push:
-    branches: [main]
+    branches: [main, 'feat/integration-m1-candidate']
     paths:
       - "apps/admin-web/**"
       - ".github/workflows/admin-ci.yml"
@@ -51,5 +51,8 @@ jobs:
         run: pnpm test
         timeout-minutes: 1
 
-      - name: 类型检查与构建
+      - name: 类型检查
+        run: pnpm typecheck
+
+      - name: 构建
         run: pnpm build

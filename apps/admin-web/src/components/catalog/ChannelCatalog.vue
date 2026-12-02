@@ -20,8 +20,6 @@ import TagManagerDialog from './TagManagerDialog.vue'
 
 const {
   view,
-  token,
-  hasToken,
   lines,
   sites,
   tags,
@@ -36,8 +34,6 @@ const {
   categories,
   activeTags,
   hasFilters,
-  setToken,
-  clearToken,
   setTab,
   submitSearch,
   setCategory,
@@ -61,8 +57,6 @@ const {
   dismissNotice,
 } = useCatalog()
 
-const tokenDraft = ref('')
-const editingToken = ref(false)
 const addOpen = ref(false)
 const tagOpen = ref(false)
 const addError = ref<string | null>(null)
@@ -79,14 +73,6 @@ const manualMaxMultiplier = computed(() => {
   const value = quote.effective_multiplier?.trim()
   return value && /^\d+(?:\.\d+)?$/.test(value) ? value : null
 })
-
-function applyToken() {
-  const value = tokenDraft.value.trim()
-  if (!value) return
-  setToken(value)
-  tokenDraft.value = ''
-  editingToken.value = false
-}
 
 function onTab(value: string | number) {
   if (typeof value === 'string') setTab(value as CatalogTab)
@@ -147,51 +133,6 @@ async function onSaveClassification(payload: {
       </div>
     </div>
 
-    <section aria-labelledby="catalog-token-title" class="rounded-lg border bg-card p-4">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div class="min-w-0">
-          <h3 id="catalog-token-title" class="text-sm font-semibold">管理员访问令牌</h3>
-          <p class="mt-0.5 text-xs text-muted-foreground">
-            只保存在本页内存，同源以 Bearer 头发送；刷新后清空，不写入存储、不回显、不进日志。
-          </p>
-        </div>
-        <Badge v-if="hasToken" variant="success">
-          <ShieldCheck aria-hidden="true" />
-          已载入
-        </Badge>
-        <Badge v-else variant="warning">
-          <KeyRound aria-hidden="true" />
-          未载入
-        </Badge>
-      </div>
-
-      <form
-        v-if="!hasToken || editingToken"
-        class="mt-3 flex flex-wrap items-end gap-2"
-        @submit.prevent="applyToken"
-      >
-        <div class="min-w-56 flex-1">
-          <label for="catalog-token" class="sr-only">管理员访问令牌</label>
-          <Input
-            id="catalog-token"
-            v-model="tokenDraft"
-            type="password"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="输入当前部署配置的管理员访问令牌"
-          />
-        </div>
-        <Button type="submit" :disabled="!tokenDraft.trim()">载入令牌</Button>
-        <Button v-if="hasToken" type="button" variant="ghost" @click="editingToken = false">
-          取消
-        </Button>
-      </form>
-      <div v-else class="mt-3 flex flex-wrap gap-2">
-        <Button variant="outline" size="sm" @click="editingToken = true">更换令牌</Button>
-        <Button variant="ghost" size="sm" @click="clearToken()">清除令牌</Button>
-      </div>
-    </section>
-
     <Alert v-if="notice" :variant="notice.tone === 'error' ? 'destructive' : 'default'">
       <TriangleAlert
         v-if="notice.tone === 'error'"
@@ -232,7 +173,6 @@ async function onSaveClassification(payload: {
           :model-key="view.modelKey"
           :categories="categories"
           :tags="activeTags"
-          :disabled="!hasToken"
           @search="submitSearch"
           @category="setCategory"
           @tag="toggleTag"
@@ -352,7 +292,6 @@ async function onSaveClassification(payload: {
     <ManualIntakeDialog
       v-if="manualLine"
       :open="manualLine !== null"
-      :token="token"
       :line-id="manualLine?.id ?? ''"
       :model-name="manualLine?.model_name ?? ''"
       :model-key="manualLine?.model_key ?? ''"

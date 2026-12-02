@@ -30,7 +30,8 @@ export interface CatalogView {
   page: number
 }
 
-export type LoadPhase = 'needs_token' | 'loading' | 'ready' | 'error'
+/** idle：尚未发起读取（仅 autoLoad 关闭时出现）。 */
+export type LoadPhase = 'idle' | 'loading' | 'ready' | 'error'
 
 export interface ListState<T> {
   phase: LoadPhase
@@ -75,9 +76,7 @@ export type ActionResult<T> = { ok: true; value: T } | { ok: false; error: unkno
 export interface UseCatalogOptions {
   api?: CatalogApi
   limit?: number
-  /** 初始令牌仅供测试或已持有令牌的调用方使用；界面输入走 setToken。 */
-  initialToken?: string
-  /** 默认创建后立即载入列表。 */
+  /** 默认创建后立即载入列表；身份来自会话 cookie，由受保护页面的挂载时机保证。 */
   autoLoad?: boolean
 }
 
@@ -91,7 +90,7 @@ const DEFAULT_VIEW: CatalogView = {
 }
 
 function emptyList<T>(limit: number): ListState<T> {
-  return { phase: 'needs_token', items: [], total: 0, page: 1, limit, error: null }
+  return { phase: 'idle', items: [], total: 0, page: 1, limit, error: null }
 }
 
 function targetState(tab: CatalogTab): 'collected' | 'uncollected' {
@@ -103,7 +102,6 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   const limit = options.limit ?? 25
 
   const view = shallowRef<CatalogView>({ ...DEFAULT_VIEW })
-  const token = shallowRef('')
   const lines = shallowRef<ListState<LineItem>>(emptyList<LineItem>(limit))
   const sites = shallowRef<ListState<SiteSummary>>(emptyList<SiteSummary>(limit))
   const tags = shallowRef<TagState>({ phase: 'idle', items: [], error: null })
@@ -114,6 +112,9 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   const lastSavedGroupId = shallowRef<string | null>(null)
   const detailRefresh = shallowRef<DetailRefreshState>({ phase: 'idle' })
   const classificationFailure = shallowRef<ClassificationFailure | null>(null)
+
+  // 会话结束（页面卸载）后不再发起任何请求：旧会话的组合式函数不能在新会话里继续取数据。
+  let stopped = false
 
   let listController: AbortController | null = null
   let tagController: AbortController | null = null
@@ -151,20 +152,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
       view.value.modelKey !== null,
   )
 
-  function setNeedsToken() {
-    listController?.abort()
-    detailController?.abort()
-    detailSequence++
-    detailRefresh.value = { phase: 'idle' }
-    detail.value = { phase: 'closed' }
-    if (view.value.tab === 'models') {
-      lines.value = { ...emptyList<LineItem>(limit), page: view.value.page }
-    } else {
-      sites.value = { ...emptyList<SiteSummary>(limit), page: view.value.page }
-    }
-  }
-
   async function loadLines() {
+    if (stopped) return
     const controller = new AbortController()
     listController?.abort()
     listController = controller
@@ -182,7 +171,6 @@ export function useCatalog(options: UseCatalogOptions = {}) {
           page: view.value.page,
           limit,
         },
-        token.value,
         { signal: controller.signal },
       )
       if (id !== listSequence) return
@@ -209,6 +197,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   }
 
   async function loadSites() {
+    if (stopped) return
     const controller = new AbortController()
     listController?.abort()
     listController = controller
@@ -224,7 +213,6 @@ export function useCatalog(options: UseCatalogOptions = {}) {
           limit,
           collection_state: expected,
         },
-        token.value,
         { signal: controller.signal },
       )
       if (id !== listSequence) return
@@ -253,19 +241,12 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   }
 
   async function reload() {
-    if (!token.value.trim()) {
-      setNeedsToken()
-      return
-    }
     if (view.value.tab === 'models') await loadLines()
     else await loadSites()
   }
 
   async function loadTags() {
-    if (!token.value.trim()) {
-      tags.value = { phase: 'idle', items: [], error: null }
-      return
-    }
+    if (stopped) return
     const controller = new AbortController()
     tagController?.abort()
     tagController = controller
@@ -273,7 +254,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     tags.value = { ...tags.value, phase: 'loading', error: null }
 
     try {
-      const result = await api.fetchTags(token.value, { signal: controller.signal })
+      const result = await api.fetchTags({ signal: controller.signal })
       if (id !== tagSequence) return
       tags.value = { phase: 'ready', items: result.items, error: null }
     } catch (error) {
@@ -281,23 +262,6 @@ export function useCatalog(options: UseCatalogOptions = {}) {
       if (error instanceof CatalogApiError && error.kind === 'cancelled') return
       tags.value = { phase: 'error', items: [], error }
     }
-  }
-
-  function setToken(value: string) {
-    const next = value.trim()
-    token.value = next
-    notice.value = null
-    if (!next) {
-      setNeedsToken()
-      tags.value = { phase: 'idle', items: [], error: null }
-      return
-    }
-    void loadTags()
-    void reload()
-  }
-
-  function clearToken() {
-    setToken('')
   }
 
   function setTab(tab: CatalogTab) {
@@ -360,6 +324,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   }
 
   async function loadDetail(id: string) {
+    if (stopped) return
     const controller = new AbortController()
     detailController?.abort()
     detailController = controller
@@ -369,7 +334,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     detail.value = { phase: 'loading', id }
 
     try {
-      const result = await api.fetchSite(id, token.value, { signal: controller.signal })
+      const result = await api.fetchSite(id, { signal: controller.signal })
       if (seq !== detailSequence) return
       detail.value = { phase: 'ready', id, detail: result }
     } catch (error) {
@@ -385,6 +350,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
    * 编辑器持有自己的草稿快照，详情被替换也不会把旧草稿改成新版本。
    */
   async function refreshDetail(id: string) {
+    if (stopped) return
     if (detail.value.phase !== 'ready' || detail.value.id !== id) {
       await loadDetail(id)
       return
@@ -396,7 +362,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     detailRefresh.value = { phase: 'loading', id }
 
     try {
-      const result = await api.fetchSite(id, token.value, { signal: controller.signal })
+      const result = await api.fetchSite(id, { signal: controller.signal })
       if (seq !== detailSequence) return
       detail.value = { phase: 'ready', id, detail: result }
       detailRefresh.value = { phase: 'idle' }
@@ -503,7 +469,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     collectingId.value = id
     try {
       const result = await mutate(
-        () => api.collectSite(id, token.value),
+        () => api.collectSite(id),
         '已收录该站点；授权接入仍需单独配置。',
       )
       if (result.ok) {
@@ -517,7 +483,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   }
 
   async function addSite(input: CreateSiteInput): Promise<ActionResult<SiteSummary>> {
-    const result = await mutate(() => api.createSite(input, token.value), '已添加站点；重复入口会复用原收录记录。')
+    const result = await mutate(() => api.createSite(input), '已添加站点；重复入口会复用原收录记录。')
     if (result.ok) {
       view.value = { ...view.value, tab: 'collected', page: 1, modelKey: null }
       await reload()
@@ -527,7 +493,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   }
 
   async function createTag(input: CreateTagInput): Promise<ActionResult<TagItem>> {
-    const result = await mutate(() => api.createTag(input, token.value), '已创建稳定标签。')
+    const result = await mutate(() => api.createTag(input), '已创建稳定标签。')
     if (result.ok) await loadTags()
     return result
   }
@@ -554,7 +520,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     }
     mutating.value = true
     try {
-      const value = await api.saveClassification(groupId, input, token.value)
+      const value = await api.saveClassification(groupId, input)
       applyGroup(value)
       notice.value = { tone: 'success', text: '已保存分组分类；建议值不会被这次确认覆盖。' }
       lastSavedGroupId.value = groupId
@@ -570,6 +536,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   }
 
   function stop() {
+    stopped = true
     listController?.abort()
     tagController?.abort()
     detailController?.abort()
@@ -580,23 +547,13 @@ export function useCatalog(options: UseCatalogOptions = {}) {
 
   if (getCurrentScope()) onScopeDispose(stop)
 
-  if (options.initialToken) {
-    token.value = options.initialToken.trim()
-  }
-
   if (options.autoLoad !== false) {
-    if (options.initialToken?.trim()) {
-      void loadTags()
-      void reload()
-    } else {
-      setNeedsToken()
-    }
+    void loadTags()
+    void reload()
   }
 
   return {
     view,
-    token,
-    hasToken: computed(() => token.value.trim() !== ''),
     lines,
     sites,
     tags,
@@ -611,8 +568,6 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     categories,
     activeTags,
     hasFilters,
-    setToken,
-    clearToken,
     setTab,
     submitSearch,
     setCategory,

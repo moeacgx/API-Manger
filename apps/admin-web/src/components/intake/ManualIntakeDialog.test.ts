@@ -103,7 +103,6 @@ describe('ManualIntakeDialog：资格检查与入队', () => {
     const wrapper = mount(ManualIntakeDialog, {
       props: {
         open: true,
-        token: 'token',
         lineId: 'l1',
         modelName: 'GPT-5',
         modelKey: 'gpt-5',
@@ -114,7 +113,7 @@ describe('ManualIntakeDialog：资格检查与入队', () => {
     })
     await flushPromises()
 
-    expect(client.fetchLineEligibility).toHaveBeenCalledWith('l1', '0.30', 'token', expect.anything())
+    expect(client.fetchLineEligibility).toHaveBeenCalledWith('l1', '0.30', expect.anything())
     const text = document.body.textContent ?? ''
     expect(text).toContain('不符合入队条件')
     expect(text).toContain('站点未收录')
@@ -138,7 +137,6 @@ describe('ManualIntakeDialog：资格检查与入队', () => {
     const wrapper = mount(ManualIntakeDialog, {
       props: {
         open: true,
-        token: 'token',
         lineId: 'l1',
         modelName: 'GPT-5',
         modelKey: 'gpt-5',
@@ -164,7 +162,6 @@ describe('ManualIntakeDialog：资格检查与入队', () => {
           executor: 'deterministic_simulation',
         }),
       },
-      'token',
     )
     expect(wrapper.emitted('enqueued')).toHaveLength(1)
     expect(document.body.textContent ?? '').toContain('通过后只进入待管理员确认')
@@ -182,7 +179,6 @@ describe('ManualIntakeDialog：资格检查与入队', () => {
     const wrapper = mount(ManualIntakeDialog, {
       props: {
         open: true,
-        token: 'token',
         lineId: 'l1',
         modelName: 'GPT-5',
         modelKey: 'gpt-5',
@@ -210,7 +206,6 @@ describe('ManualIntakeDialog：资格检查与入队', () => {
     const wrapper = mount(ManualIntakeDialog, {
       props: {
         open: true,
-        token: 'token',
         lineId: 'l1',
         modelName: 'GPT-5',
         modelKey: 'gpt-5',
@@ -239,7 +234,6 @@ describe('ManualIntakeDialog：资格检查与入队', () => {
     const wrapper = mount(ManualIntakeDialog, {
       props: {
         open: true,
-        token: 'token',
         lineId: 'l1',
         modelName: 'GPT-5',
         modelKey: 'gpt-5',

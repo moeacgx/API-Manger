@@ -17,8 +17,6 @@ interface FakeGroup {
   lines: unknown[]
 }
 
-const TOKEN = 'tok-for-test'
-
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -133,8 +131,8 @@ describe('分类编辑：两页同时编辑', () => {
     const server = makeServer()
     vi.stubGlobal('fetch', vi.fn(server.handler))
 
-    const pageA = useCatalog({ initialToken: TOKEN })
-    const pageB = useCatalog({ initialToken: TOKEN })
+    const pageA = useCatalog()
+    const pageB = useCatalog()
     await flushPromises()
     pageA.openSite('s1')
     pageB.openSite('s1')
@@ -198,11 +196,6 @@ describe('分类编辑：页面内流程', () => {
 
   async function openEditor() {
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
-    await wrapper.find('#catalog-token').setValue(TOKEN)
-    await wrapper
-      .findAll('button')
-      .find((button) => button.text() === '载入令牌')!
-      .trigger('click')
     await flushPromises()
     await wrapper
       .findAll('tbody tr button')

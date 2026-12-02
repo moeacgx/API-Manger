@@ -16,3 +16,13 @@ export const APP_PAGES: AppPageItem[] = [
   { id: 'catalog', label: '渠道与分组', icon: FolderTree },
   { id: 'intake', label: '渠道入库', icon: Tags },
 ]
+
+export const DEFAULT_PAGE: AppPage = 'readiness'
+
+/**
+ * 登录后“回到哪里”只允许是上面登记过的内部页面。
+ * 不接受 URL、路径或任何调用者给的跳转目标：未知值一律回到默认页。
+ */
+export function resolveLandingPage(candidate: unknown): AppPage {
+  return APP_PAGES.find((item) => item.id === candidate)?.id ?? DEFAULT_PAGE
+}

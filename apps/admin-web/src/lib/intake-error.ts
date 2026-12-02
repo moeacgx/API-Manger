@@ -6,19 +6,19 @@ export interface IntakeErrorCopy {
 }
 
 // 错误说明面向管理员：发生了什么、下一步做什么。
-// 只使用契约里的 error.message；令牌、驱动信息和请求原文一律不进入界面。
+// 只使用契约里的 error.message；凭据、驱动信息和请求原文一律不进入界面。
 export function describeIntakeError(error: unknown): IntakeErrorCopy {
   if (error instanceof IntakeApiError) {
     switch (error.kind) {
       case 'unauthorized':
         return {
-          title: '需要有效的管理员访问令牌',
-          detail: '入库接口的读写都需要管理员访问令牌。请在上方输入当前部署配置的令牌后再试；令牌只保存在本页内存。',
+          title: '登录已失效',
+          detail: '服务端不再认可当前会话。请重新登录后再试。',
         }
       case 'forbidden':
         return {
           title: '没有执行这个操作的权限',
-          detail: error.message?.trim() || '当前管理员身份不能执行这次操作。请确认部署配置后再试。',
+          detail: '会话仍然有效，但服务端没有授予这次操作所需的权限。请联系管理员调整授权后再试。',
         }
       case 'not_found':
         return {
@@ -72,8 +72,8 @@ export function describeIntakeError(error: unknown): IntakeErrorCopy {
   return { title: '请求失败', detail: '未能完成这次请求。请稍后重试。' }
 }
 
-/** 401 与取消之外的可重试错误；令牌无效需要先更新令牌，不提供无意义的重复请求。 */
+/** 401、403 与取消之外的可重试错误；会话失效或无权限时重复请求没有意义。 */
 export function isIntakeRetryable(error: unknown): boolean {
   if (!(error instanceof IntakeApiError)) return true
-  return error.kind !== 'unauthorized' && error.kind !== 'cancelled'
+  return error.kind !== 'unauthorized' && error.kind !== 'forbidden' && error.kind !== 'cancelled'
 }

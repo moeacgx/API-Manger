@@ -48,8 +48,8 @@ function errorCopy() {
 
 <template>
   <div :aria-busy="state.phase === 'loading'" class="space-y-3">
-    <p v-if="state.phase === 'needs_token'" class="rounded-lg border bg-card p-4 text-sm">
-      载入管理员访问令牌后，这里显示同源后端返回的试测队列。
+    <p v-if="state.phase === 'idle'" class="rounded-lg border bg-card p-4 text-sm">
+      尚未读取：这里显示同源后端返回的试测队列。
     </p>
 
     <div

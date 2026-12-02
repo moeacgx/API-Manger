@@ -73,10 +73,14 @@ impl AuthorizedTarget {
             || endpoint.fragment().is_some()
             || (fixture && (!loopback || endpoint.scheme() != "http"))
             || (!fixture && endpoint.scheme() != "https")
-            || key.is_empty()
-            || key.len() > 4096
         {
             return Err(Reason::AuthorizationDenied);
+        }
+        if key.is_empty()
+            || key.len() > 4096
+            || key.bytes().any(|byte| !(0x21..=0x7e).contains(&byte))
+        {
+            return Err(Reason::CredentialUnavailable);
         }
         let path = format!("{}/chat/completions", endpoint.path().trim_end_matches('/'));
         endpoint.set_path(&path);
@@ -132,6 +136,7 @@ pub(crate) async fn request(
     prompt: &str,
     timeout: Duration,
     max_bytes: usize,
+    mut on_attempt: impl FnMut(),
 ) -> Result<Reply, RequestFailure> {
     // 禁止在此打印 reqwest 错误、URL、headers 或 body，错误只映射为封闭原因码。
     let failure = |reason, status| RequestFailure { reason, status };
@@ -140,17 +145,25 @@ pub(crate) async fn request(
         .map_err(|_| failure(Reason::CredentialUnavailable, None))?;
     authorization.set_sensitive(true);
     let operation = async {
-        let mut response = client
+        let body = serde_json::to_vec(&json!({
+            "model": target.binding.request_model,
+            "messages": [{"role":"user", "content":prompt}],
+            "temperature": 0,
+            "stream": false,
+            "max_tokens": 64
+        }))
+        .map_err(|_| failure(Reason::RequestError, None))?;
+        let request = client
             .post(target.endpoint.clone())
             .header(header::AUTHORIZATION, authorization)
-            .json(&json!({
-                "model": target.binding.request_model,
-                "messages": [{"role":"user", "content":prompt}],
-                "temperature": 0,
-                "stream": false,
-                "max_tokens": 64
-            }))
-            .send()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .build()
+            .map_err(|_| failure(Reason::RequestError, None))?;
+        // 到这里请求已完成本地校验与构建，接下来交给 HTTP 客户端发送。
+        on_attempt();
+        let mut response = client
+            .execute(request)
             .await
             .map_err(|_| failure(Reason::RequestError, None))?;
         let status = response.status();

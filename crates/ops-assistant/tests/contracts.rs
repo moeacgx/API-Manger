@@ -1091,3 +1091,66 @@ fn identifiers_reject_credentials_requests_and_executable_text() {
         assert_eq!(Id::new(raw), Err(Error::Invalid));
     }
 }
+
+#[tokio::test]
+async fn review_round_two_evidence_expires_during_provider_before_ttl() {
+    for max_age_seconds in [10, 100] {
+        let reader = Reader::new(vec![traffic()]);
+        let before = reader.snapshot();
+        let grants = Grants::default();
+        let actor = Actor::Agent(AssistantRole::Operations);
+        let mut context = access(&reader, &grants, &actor);
+        context.policy.max_age_seconds = max_age_seconds;
+        let mut req = request();
+        req.budget.timeout = Duration::from_secs(5);
+        let provider = CountProvider {
+            delay: Duration::from_millis(1100),
+            ..count_provider(VALID)
+        };
+        let result = preview(&context, req, &provider).await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reader.snapshot(), before);
+        if max_age_seconds == 10 {
+            assert_eq!(result, Err(Error::EvidenceInsufficient));
+        } else {
+            assert!(matches!(result, Ok(Outcome::Preview(_))));
+        }
+    }
+}
+
+#[test]
+fn review_round_two_invalidation_must_preserve_supported_lesson() {
+    let reader = Reader::new(vec![traffic()]);
+    let grants = Grants::default();
+    let actor = Actor::User(id("admin"));
+    let context = access(&reader, &grants, &actor);
+    let mut knowledge = Knowledge::new(id("lesson-1"), target());
+    knowledge
+        .append(
+            0,
+            change(Status::ObservedSupport, Reason::EvidenceUpdate),
+            &context,
+        )
+        .unwrap();
+    let history = knowledge.revisions().to_vec();
+    let expired = Access {
+        now: 5000,
+        ..context
+    };
+    let wrong = Change {
+        lesson: Lesson::ReconcileCost,
+        ..change(Status::Invalidated, Reason::EvidenceExpired)
+    };
+    assert_eq!(knowledge.append(1, wrong, &expired), Err(Error::Conflict));
+    assert_eq!(knowledge.revisions(), history);
+    knowledge
+        .append(
+            1,
+            change(Status::Invalidated, Reason::EvidenceExpired),
+            &expired,
+        )
+        .unwrap();
+    assert_eq!(knowledge.revisions()[0], history[0]);
+    assert_eq!(knowledge.revisions()[1].change.lesson, Lesson::CheckTraffic);
+    assert_eq!(knowledge.revisions()[1].change.status, Status::Invalidated);
+}

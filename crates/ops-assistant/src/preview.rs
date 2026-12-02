@@ -157,6 +157,8 @@ pub async fn preview<R: EvidenceRead, A: CommandAuthorizer>(
     request: PreviewRequest,
     provider: &impl Provider,
 ) -> Result<Outcome, Error> {
+    // 服务端可信秒级基点与单调计时共同覆盖读取及提供者等待。
+    let issued = Instant::now();
     if !request.enabled {
         return Ok(Outcome::ManualTakeover(ProviderFailure::Disabled));
     }
@@ -196,7 +198,6 @@ pub async fn preview<R: EvidenceRead, A: CommandAuthorizer>(
         .filter_map(|(i, item)| eligible_evidence.contains(&item.reference).then_some(i))
         .collect();
     let permission = request.action.permission();
-    let issued = Instant::now();
     access.require(permission, &request.target)?;
     let input = ProviderInput {
         target: request.target.clone(),
@@ -255,7 +256,11 @@ pub async fn preview<R: EvidenceRead, A: CommandAuthorizer>(
     if current.business_version != snapshot.business_version {
         return Err(Error::Conflict);
     }
-    let mut current_assessment = crate::evidence::assess(&current, access.now, access.policy)?;
+    let current_now = access
+        .now
+        .checked_add(issued.elapsed().as_secs())
+        .ok_or(Error::Invalid)?;
+    let mut current_assessment = crate::evidence::assess(&current, current_now, access.policy)?;
     current_assessment
         .evidence
         .sort_by(|a, b| a.reference.cmp(&b.reference));
@@ -265,7 +270,7 @@ pub async fn preview<R: EvidenceRead, A: CommandAuthorizer>(
     if eligible(
         &current_assessment,
         request.action,
-        access.now,
+        current_now,
         access.policy,
     ) != eligible_evidence
     {

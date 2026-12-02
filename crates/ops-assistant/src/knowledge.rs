@@ -140,6 +140,9 @@ impl Knowledge {
                         matches!(r.change.status, Status::ObservedSupport | Status::Reviewed)
                     })
                     .ok_or(Error::Conflict)?;
+                if change.lesson != supported.change.lesson {
+                    return Err(Error::Conflict);
+                }
                 let old: Vec<_> = supported
                     .evidence
                     .evidence

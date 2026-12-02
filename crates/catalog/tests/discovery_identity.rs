@@ -212,7 +212,7 @@ async fn source_history_pagination_is_bounded_and_ignores_later_snapshots() {
             source_url: "https://feed.example.test/history".into(),
             captured_at: Utc::now() + Duration::days(1),
             ambiguous: false,
-            payload: json!({"index":"concurrent"}),
+            payload: json!({"fields":{"category":{"state":"available","value":"concurrent"}}}),
         })
         .await
         .unwrap();
@@ -246,7 +246,7 @@ async fn source_history_pagination_is_bounded_and_ignores_later_snapshots() {
     assert_eq!(detail["sources"].as_array().unwrap().len(), 1);
     assert_eq!(detail["sources"][0]["history_count"], 301);
     assert_eq!(
-        detail["sources"][0]["raw_snapshot"]["fields"]["index"],
+        detail["sources"][0]["raw_snapshot"]["fields"]["category"]["value"],
         "concurrent"
     );
     pool.close().await;

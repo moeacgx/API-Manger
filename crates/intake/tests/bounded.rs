@@ -1,0 +1,429 @@
+#![cfg(feature = "postgres-integration")]
+use api_manger_catalog::{Catalog, Classification, CreateSite, CreateTag, domain::QuoteInput};
+use api_manger_intake::{
+    Error, Intake,
+    application::{ClaimKind, Queue},
+    domain::*,
+    executions::EnqueueRequest,
+    postgres::{Pagination, UpdateRule},
+};
+use api_manger_runtime::DatabaseConfig;
+use chrono::{Duration, Utc};
+use rust_decimal::Decimal;
+use std::collections::BTreeSet;
+
+fn quote(value: Decimal) -> QuoteInput {
+    QuoteInput {
+        nominal_multiplier: Some(value),
+        already_effective: true,
+        currency: Some("CNY".into()),
+        billing_unit: Some("token_reference".into()),
+        checked_at: Some(Utc::now()),
+        valid_until: Some(Utc::now() + Duration::days(1)),
+        ..Default::default()
+    }
+}
+async fn finish_execution(intake: &Intake, id: &str) {
+    while matches!(
+        intake.execution(id).await.unwrap().status.as_str(),
+        "queued" | "running"
+    ) {
+        let claim = intake.claim().await.unwrap().unwrap();
+        assert_eq!(claim.kind, ClaimKind::Execution);
+        while !intake.step(&claim).await.unwrap() {}
+    }
+}
+#[tokio::test]
+async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
+    let pool = DatabaseConfig::from_env().expect("仅 CI 隔离数据库").pool();
+    let catalog = Catalog::new(pool.clone());
+    let intake = Intake::new(pool.clone());
+    let key = format!("bounded{}", Utc::now().timestamp_nanos_opt().unwrap());
+    let tag = catalog
+        .create_tag(CreateTag {
+            key: key.clone(),
+            name: key.clone(),
+            category_key: "codex".into(),
+            description: String::new(),
+            match_prompt: String::new(),
+            exclude_prompt: String::new(),
+        })
+        .await
+        .unwrap();
+    let site = catalog
+        .create_site(CreateSite {
+            name: "跨批模拟夹具".into(),
+            entry_url: format!("https://{key}.example.test"),
+        })
+        .await
+        .unwrap();
+    catalog
+        .set_authorization(&site.id, "authorized")
+        .await
+        .unwrap();
+    let mut lines = Vec::new();
+    let mut groups = Vec::new();
+    for g in 0..2 {
+        let group = catalog
+            .insert_group(&site.id, &g.to_string(), "跨页组", "模拟", true)
+            .await
+            .unwrap();
+        catalog
+            .classify(
+                &group,
+                1,
+                Classification {
+                    category_key: "codex".into(),
+                    tag_keys: vec![tag.key.clone()],
+                },
+            )
+            .await
+            .unwrap();
+        for i in 0..65 {
+            let model = if i == 0 {
+                "simulation/pass".into()
+            } else {
+                format!("simulation/unmapped-{i}")
+            };
+            let line = catalog
+                .insert_line(&group, &model, "模拟线路", true)
+                .await
+                .unwrap();
+            catalog
+                .add_quote(&line, 1, quote(Decimal::new(2, 1)))
+                .await
+                .unwrap();
+            lines.push((group.clone(), line, model));
+        }
+        groups.push(group);
+    }
+    let mut rule = intake
+        .create(RuleSpec {
+            name: "完整范围".into(),
+            enabled: false,
+            tag_keys: vec![tag.key.clone()],
+            match_mode: MatchMode::Any,
+            allow_suggested_tags: false,
+            max_multiplier: Decimal::new(25, 2),
+            plan: Plan {
+                key: key.clone(),
+                version: 1,
+                executor: "deterministic_simulation".into(),
+                rounds: 2,
+                checks: vec![Check::Availability],
+            },
+            target: Target {
+                instance_id: "bounded".into(),
+                group_id: key.clone(),
+            },
+        })
+        .await
+        .unwrap();
+    rule.spec.enabled = true;
+    rule = intake
+        .update(
+            &rule.id,
+            UpdateRule {
+                expected_version: 1,
+                rule: rule.spec.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let first = intake
+        .preview(
+            &rule.id,
+            &Pagination {
+                page: Some(1),
+                limit: Some(17),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.eligible_models, 130);
+    assert_eq!(first.matched_groups, 2);
+    assert_eq!(first.items.len(), 17);
+    assert_eq!(first.blocked_models, first.total - 130);
+    let total = first.total;
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for page in 1..=(total as u32 / 17 + 2) {
+        let response = intake
+            .preview(
+                &rule.id,
+                &Pagination {
+                    page: Some(page),
+                    limit: Some(17),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.total, total);
+        assert_eq!(response.eligible_models, 130);
+        assert!(response.items.len() <= 17);
+        for item in response.items {
+            assert!(seen.insert(item.candidate.line_id.clone()));
+            ordered.push((item.candidate.group_id, item.candidate.line_id));
+        }
+    }
+    assert_eq!(seen.len(), total as usize);
+    let mut sorted = ordered.clone();
+    sorted.sort();
+    assert_eq!(ordered, sorted);
+    assert!(matches!(
+        intake
+            .preview(
+                &rule.id,
+                &Pagination {
+                    page: Some(1),
+                    limit: Some(101)
+                }
+            )
+            .await,
+        Err(Error::Invalid)
+    ));
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM intake_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    intake
+        .preview(&rule.id, &Pagination::default())
+        .await
+        .unwrap();
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM intake_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+
+    let request = || EnqueueRequest {
+        expected_version: rule.version,
+        request_key: Some(format!("{key}-request")),
+    };
+    let (a, b) = tokio::join!(
+        intake.enqueue(&rule.id, request()),
+        intake.enqueue(&rule.id, request())
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.execution.id, b.execution.id);
+    assert_ne!(a.replayed, b.replayed);
+    assert_eq!(a.execution.total, total);
+    assert_eq!(a.execution.processed, 0);
+    // 创建执行后新增线路不属于旧执行的完整快照，即使它落在尚未遍历的键范围内。
+    let late = catalog
+        .insert_line(&groups[0], "simulation/late", "后续线路", true)
+        .await
+        .unwrap();
+    catalog
+        .add_quote(&late, 1, quote(Decimal::new(2, 1)))
+        .await
+        .unwrap();
+    let (first_claim, competing) = tokio::join!(intake.claim(), intake.claim());
+    let mut claims = [first_claim.unwrap(), competing.unwrap()];
+    let claim = claims.iter_mut().find_map(Option::take).unwrap();
+    assert_eq!(claim.kind, ClaimKind::Execution);
+    assert!(claims.into_iter().all(|c| c.is_none()));
+    assert!(!intake.step(&claim).await.unwrap());
+    let progress = intake.execution(&a.execution.id).await.unwrap();
+    assert_eq!(progress.processed, 25);
+    let processed = intake
+        .execution_items(
+            &a.execution.id,
+            &Pagination {
+                page: Some(1),
+                limit: Some(100),
+            },
+        )
+        .await
+        .unwrap();
+    let processed_ids: BTreeSet<_> = processed.items.into_iter().map(|i| i.line_id).collect();
+    let changed = lines
+        .iter()
+        .find(|(_, line, _)| !processed_ids.contains(line))
+        .unwrap()
+        .1
+        .clone();
+    catalog
+        .add_quote(&changed, 2, quote(Decimal::ONE))
+        .await
+        .unwrap();
+    // 正常关闭释放和崩溃租约恢复，都不丢失游标或重复计数。
+    intake.release(&claim).await.unwrap();
+    assert_eq!(intake.step(&claim).await.unwrap_err(), Error::Conflict);
+    let recovered = intake.claim().await.unwrap().unwrap();
+    assert_eq!(recovered.job_id, claim.job_id);
+    assert_eq!(
+        intake.execution(&a.execution.id).await.unwrap().processed,
+        25
+    );
+    sqlx::query("UPDATE intake_executions SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1").bind(&claim.job_id).execute(&pool).await.unwrap();
+    let replacement = intake.claim().await.unwrap().unwrap();
+    assert_ne!(recovered.token, replacement.token);
+    assert_eq!(intake.step(&recovered).await.unwrap_err(), Error::Conflict);
+    while !intake.step(&replacement).await.unwrap() {}
+    let done = intake.execution(&a.execution.id).await.unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.processed, total);
+    assert_eq!(done.created, 129);
+    assert_eq!(done.created + done.reused + done.excluded, done.total);
+    let mut results = Vec::new();
+    for page in 1..=(total as u32 / 23 + 1) {
+        results.extend(
+            intake
+                .execution_items(
+                    &a.execution.id,
+                    &Pagination {
+                        page: Some(page),
+                        limit: Some(23),
+                    },
+                )
+                .await
+                .unwrap()
+                .items,
+        );
+    }
+    assert_eq!(results.len(), total as usize);
+    assert!(results.iter().all(|i| i.line_id != late));
+    assert!(
+        results
+            .iter()
+            .find(|i| i.line_id == changed)
+            .unwrap()
+            .reasons
+            .contains(&"multiplier_exceeded".into())
+    );
+    let pass = lines
+        .iter()
+        .find(|(_, line, model)| model == "simulation/pass" && *line != changed)
+        .unwrap()
+        .1
+        .clone();
+    let pass_job = results
+        .iter()
+        .find(|i| i.line_id == pass)
+        .unwrap()
+        .job_id
+        .clone()
+        .unwrap();
+    while let Some(claim) = intake.claim().await.unwrap() {
+        while !intake.step(&claim).await.unwrap() {}
+    }
+    assert_eq!(
+        intake.job(&pass_job).await.unwrap().status,
+        Status::PassedPendingConfirmation
+    );
+
+    // 仅锁当前线路。无关报价和授权写入可以并行；同一线路的写入等复核事务结束。
+    let mut locked = pool.begin().await.unwrap();
+    Catalog::lock_intake_line(&mut locked, &pass).await.unwrap();
+    let unrelated = lines
+        .iter()
+        .find(|(_, line, _)| *line != pass && *line != changed)
+        .unwrap()
+        .1
+        .clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        catalog.add_quote(&unrelated, 2, quote(Decimal::new(21, 2))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let other_site = catalog
+        .create_site(CreateSite {
+            name: "独立写入站点".into(),
+            entry_url: format!("https://{key}-writer.example.test"),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        catalog.set_authorization(&other_site.id, "authorized"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let writer = catalog.add_quote(&pass, 2, quote(Decimal::new(21, 2)));
+    tokio::pin!(writer);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut writer)
+            .await
+            .is_err()
+    );
+    locked.commit().await.unwrap();
+    writer.await.unwrap();
+    // 相同键明确为历史回执；新请求必须重新评估，不能把旧达标终态当成本次成功。
+    let replay = intake.enqueue(&rule.id, request()).await.unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.execution.id, a.execution.id);
+    let fresh = intake
+        .enqueue(
+            &rule.id,
+            EnqueueRequest {
+                expected_version: rule.version,
+                request_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    finish_execution(&intake, &fresh.execution.id).await;
+    let mut outcomes = Vec::new();
+    for page in 1..=(fresh.execution.total as u32 / 100 + 1) {
+        outcomes.extend(
+            intake
+                .execution_items(
+                    &fresh.execution.id,
+                    &Pagination {
+                        page: Some(page),
+                        limit: Some(100),
+                    },
+                )
+                .await
+                .unwrap()
+                .items,
+        );
+    }
+    let stale = outcomes.iter().find(|i| i.line_id == pass).unwrap();
+    assert_eq!(stale.outcome, "excluded");
+    assert!(stale.reasons.contains(&"quote_changed".into()));
+    assert!(stale.job_id.is_none());
+    assert_eq!(
+        intake.job(&pass_job).await.unwrap().status,
+        Status::PassedPendingConfirmation
+    );
+    assert!(outcomes.iter().any(|i| i.line_id == late));
+    // 跨批改版中止执行，进度保留且不宣称扫描完成。
+    let interrupted = intake
+        .enqueue(
+            &rule.id,
+            EnqueueRequest {
+                expected_version: rule.version,
+                request_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    let claim = intake.claim().await.unwrap().unwrap();
+    assert_eq!(claim.kind, ClaimKind::Execution);
+    assert!(!intake.step(&claim).await.unwrap());
+    rule.spec.name = "改版阻断".into();
+    intake
+        .update(
+            &rule.id,
+            UpdateRule {
+                expected_version: rule.version,
+                rule: rule.spec.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(intake.step(&claim).await.unwrap());
+    let stopped = intake.execution(&interrupted.execution.id).await.unwrap();
+    assert_eq!(stopped.status, "blocked");
+    assert!(stopped.processed < stopped.total);
+    assert!(stopped.reasons.contains(&"rule_version_changed".into()));
+    while let Some(claim) = intake.claim().await.unwrap() {
+        while !intake.step(&claim).await.unwrap() {}
+    }
+    api_manger_runtime::close_pool(&pool).await.unwrap();
+}

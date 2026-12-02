@@ -3,7 +3,8 @@ use super::*;
 use api_manger_intake::{
     Error as IntakeError,
     domain::RuleSpec,
-    postgres::{ExpectedVersion, JobSearch, Manual, UpdateRule},
+    executions::EnqueueRequest,
+    postgres::{ExpectedVersion, JobSearch, Manual, Pagination, UpdateRule},
 };
 
 struct IntakeHttpError(IntakeError);
@@ -44,6 +45,8 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/api/v1/intake/rules/{id}/preview", post(preview))
         .route("/api/v1/intake/rules/{id}/enqueue", post(enqueue))
+        .route("/api/v1/intake/executions/{id}", get(execution))
+        .route("/api/v1/intake/executions/{id}/items", get(execution_items))
         .route("/api/v1/intake/jobs/manual", post(manual))
         .route("/api/v1/intake/jobs", get(jobs))
         .route("/api/v1/intake/jobs/{id}", get(job))
@@ -81,15 +84,19 @@ async fn delete(
 async fn preview(
     State(s): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<Pagination>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
-    Ok(Json(s.intake.preview(&id).await?))
+    Ok(Json(s.intake.preview(&id, &query).await?))
 }
 async fn enqueue(
     State(s): State<AppState>,
     Path(id): Path<String>,
-    Json(input): Json<ExpectedVersion>,
+    Json(input): Json<EnqueueRequest>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
-    Ok(Json(s.intake.enqueue(&id, input.expected_version).await?))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(s.intake.enqueue(&id, input).await?),
+    ))
 }
 async fn manual(
     State(s): State<AppState>,
@@ -108,6 +115,20 @@ async fn job(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(s.intake.job(&id).await?))
+}
+
+async fn execution(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, IntakeHttpError> {
+    Ok(Json(s.intake.execution(&id).await?))
+}
+async fn execution_items(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<Pagination>,
+) -> Result<impl IntoResponse, IntakeHttpError> {
+    Ok(Json(s.intake.execution_items(&id, &query).await?))
 }
 
 #[cfg(test)]
@@ -295,9 +316,31 @@ mod tests {
             true,
         )
         .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(jobs["execution"]["status"], "queued");
+        assert_eq!(jobs["execution"]["processed"], 0);
+        assert_eq!(jobs["replayed"], false);
+        let execution_id = jobs["execution"]["id"].as_str().unwrap();
+        let (status, progress) = request(
+            app.clone(),
+            "GET",
+            &format!("/api/v1/intake/executions/{execution_id}"),
+            Value::Null,
+            true,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(jobs["items"].is_array());
-        assert!(jobs["excluded"].is_array());
+        assert_eq!(progress["id"], execution_id);
+        let (status, items) = request(
+            app.clone(),
+            "GET",
+            &format!("/api/v1/intake/executions/{execution_id}/items?limit=1"),
+            Value::Null,
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(items["limit"], 1);
         let (status, manual) = request(
             app.clone(),
             "POST",

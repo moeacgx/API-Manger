@@ -44,8 +44,15 @@ pub fn advance(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimKind {
+    Job,
+    Execution,
+}
+
 #[derive(Clone, Debug)]
 pub struct Claim {
+    pub kind: ClaimKind,
     pub job_id: String,
     pub token: String,
 }

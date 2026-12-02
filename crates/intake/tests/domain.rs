@@ -306,6 +306,7 @@ impl Queue for StalledQueue {
     async fn claim(&self) -> Result<Option<Claim>, Error> {
         self.claims.fetch_add(1, Ordering::SeqCst);
         Ok(Some(Claim {
+            kind: api_manger_intake::application::ClaimKind::Job,
             job_id: "job".into(),
             token: "token".into(),
         }))

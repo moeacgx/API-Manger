@@ -128,7 +128,7 @@ async fn isolated_postgres_full_intake_contract() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let preview = intake.preview(&rule.id).await.unwrap();
+    let preview = preview_all(&intake, &rule.id).await.unwrap();
     assert_eq!(preview.matched_groups, 2);
     assert_eq!(preview.eligible_models, 0);
     assert!(
@@ -144,8 +144,7 @@ async fn isolated_postgres_full_intake_contract() {
         .unwrap();
     assert_eq!(before, after);
     assert!(
-        intake
-            .enqueue(&rule.id, rule.version)
+        enqueue_complete(&intake, &rule.id, rule.version)
             .await
             .unwrap()
             .items
@@ -202,12 +201,24 @@ async fn isolated_postgres_full_intake_contract() {
         )
         .await
         .unwrap();
-    assert_eq!(intake.preview(&rule.id).await.unwrap().eligible_models, 2);
+    assert_eq!(
+        preview_all(&intake, &rule.id)
+            .await
+            .unwrap()
+            .eligible_models,
+        2
+    );
     catalog
         .suggest(&g2, &tag2, "match", 90, "公开描述", "明确证据")
         .await
         .unwrap();
-    assert_eq!(intake.preview(&rule.id).await.unwrap().eligible_models, 2);
+    assert_eq!(
+        preview_all(&intake, &rule.id)
+            .await
+            .unwrap()
+            .eligible_models,
+        2
+    );
     rule.spec.allow_suggested_tags = true;
     rule = intake
         .update(
@@ -219,12 +230,24 @@ async fn isolated_postgres_full_intake_contract() {
         )
         .await
         .unwrap();
-    assert_eq!(intake.preview(&rule.id).await.unwrap().eligible_models, 3);
+    assert_eq!(
+        preview_all(&intake, &rule.id)
+            .await
+            .unwrap()
+            .eligible_models,
+        3
+    );
     catalog
         .suggest(&g2, &tag2, "no_match", 90, "新描述否定", "新证据")
         .await
         .unwrap();
-    assert_eq!(intake.preview(&rule.id).await.unwrap().eligible_models, 2);
+    assert_eq!(
+        preview_all(&intake, &rule.id)
+            .await
+            .unwrap()
+            .eligible_models,
+        2
+    );
     rule.spec.match_mode = MatchMode::Any;
     rule = intake
         .update(
@@ -250,10 +273,8 @@ async fn isolated_postgres_full_intake_contract() {
         .await
         .unwrap();
     assert_eq!(intake.rule(&rule.id).await.unwrap().version, rule.version);
-    let (left, right) = tokio::join!(
-        intake.enqueue(&rule.id, rule.version),
-        intake.enqueue(&rule.id, rule.version)
-    );
+    let left = enqueue_complete(&intake, &rule.id, rule.version).await;
+    let right = enqueue_complete(&intake, &rule.id, rule.version).await;
     let left = left.unwrap();
     let right = right.unwrap();
     assert_eq!(left.items.len(), 3);
@@ -382,7 +403,9 @@ async fn isolated_postgres_full_intake_contract() {
         )
         .await
         .unwrap();
-    let queued = intake.enqueue(&rule.id, rule.version).await.unwrap();
+    let queued = enqueue_complete(&intake, &rule.id, rule.version)
+        .await
+        .unwrap();
     rule.spec.name = "排队后再改".into();
     rule = intake
         .update(
@@ -416,7 +439,7 @@ async fn isolated_postgres_full_intake_contract() {
         )
         .await
         .unwrap();
-    let preview = intake.preview(&rule.id).await.unwrap();
+    let preview = preview_all(&intake, &rule.id).await.unwrap();
     assert_eq!(preview.eligible_models, 0);
     assert!(
         preview
@@ -426,8 +449,7 @@ async fn isolated_postgres_full_intake_contract() {
             .all(|i| i.conflicts.contains(&conflict.id))
     );
     assert!(
-        intake
-            .enqueue(&rule.id, rule.version)
+        enqueue_complete(&intake, &rule.id, rule.version)
             .await
             .unwrap()
             .items
@@ -516,8 +538,7 @@ async fn isolated_postgres_full_intake_contract() {
     stale.valid_until = Some(Utc::now() - Duration::days(1));
     catalog.add_quote(&other, 2, stale).await.unwrap();
     assert!(
-        intake
-            .preview(&rule.id)
+        preview_all(&intake, &rule.id)
             .await
             .unwrap()
             .items
@@ -532,8 +553,7 @@ async fn isolated_postgres_full_intake_contract() {
         .await
         .unwrap();
     assert!(
-        intake
-            .preview(&rule.id)
+        preview_all(&intake, &rule.id)
             .await
             .unwrap()
             .items
@@ -593,4 +613,100 @@ impl Queue for StopAfterRound<'_> {
     async fn release(&self, claim: &api_manger_intake::application::Claim) -> Result<(), Error> {
         self.intake.release(claim).await
     }
+}
+
+async fn enqueue_complete(
+    intake: &Intake,
+    id: &str,
+    expected: i64,
+) -> Result<api_manger_intake::postgres::EnqueueResult, Error> {
+    use api_manger_intake::{
+        application::ClaimKind,
+        executions::EnqueueRequest,
+        postgres::{EnqueueResult, Enqueued, Excluded, Pagination},
+    };
+    let receipt = intake
+        .enqueue(
+            id,
+            EnqueueRequest {
+                expected_version: expected,
+                request_key: None,
+            },
+        )
+        .await?;
+    loop {
+        let execution = intake.execution(&receipt.execution.id).await?;
+        if matches!(execution.status.as_str(), "completed" | "blocked") {
+            break;
+        }
+        let claim = intake.claim().await?.unwrap();
+        assert_eq!(claim.kind, ClaimKind::Execution);
+        while !intake.step(&claim).await? {}
+    }
+    let mut result = EnqueueResult {
+        items: vec![],
+        excluded: vec![],
+    };
+    let mut page = 1;
+    loop {
+        let entries = intake
+            .execution_items(
+                &receipt.execution.id,
+                &Pagination {
+                    page: Some(page),
+                    limit: Some(100),
+                },
+            )
+            .await?;
+        if entries.items.is_empty() {
+            break;
+        }
+        for item in entries.items {
+            if let Some(job_id) = item.job_id {
+                result.items.push(Enqueued {
+                    job: intake.job(&job_id).await?,
+                    created: item.created,
+                });
+            } else {
+                result.excluded.push(Excluded {
+                    line_id: item.line_id,
+                    reasons: item.reasons,
+                    conflicts: item.conflicts,
+                });
+            }
+        }
+        page += 1;
+    }
+    Ok(result)
+}
+
+async fn preview_all(
+    intake: &Intake,
+    id: &str,
+) -> Result<api_manger_intake::postgres::Preview, Error> {
+    use api_manger_intake::postgres::Pagination;
+    let mut result = intake
+        .preview(
+            id,
+            &Pagination {
+                page: Some(1),
+                limit: Some(100),
+            },
+        )
+        .await?;
+    for page in 2..=(result.total as u32 / 100 + 1) {
+        result.items.extend(
+            intake
+                .preview(
+                    id,
+                    &Pagination {
+                        page: Some(page),
+                        limit: Some(100),
+                    },
+                )
+                .await?
+                .items,
+        );
+    }
+    Ok(result)
 }

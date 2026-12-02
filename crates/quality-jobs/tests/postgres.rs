@@ -749,3 +749,105 @@ async fn empty_database_migration_is_repeatable_and_unique() {
     drop(conn);
     root.close().await;
 }
+
+#[tokio::test]
+async fn moved_scope_never_stores_or_exposes_the_new_instance_snapshot() {
+    let f = Fixture::new().await;
+    let mut target = f.line("moved").await;
+    f.admin
+        .save(
+            "scope_move",
+            SavePlan {
+                expected_version: 0,
+                spec: one(&["moved"]),
+            },
+        )
+        .await
+        .unwrap();
+    let other: i64 = sqlx::query_scalar(
+        "INSERT INTO access_instances(display_name) VALUES('未授权实例B') RETURNING id",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    target.registration_version = 2;
+    target.instance_id = Some(other);
+    target.credential_id = Some(991);
+    target.upstream_target_id = Some(992);
+    target.credential_version = Some(3);
+    f.register(&target).await;
+    let receipt = f
+        .admin
+        .enqueue(
+            "scope_move",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "moved".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let job = f.admin.job(&job_id(&receipt, 0)).await.unwrap();
+    let saved: Option<Value> = sqlx::query_scalar("SELECT snapshot FROM quality_jobs WHERE id=$1")
+        .bind(job_id(&receipt, 0))
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    f.cleanup().await;
+    assert_eq!(job["reason"], "scope_changed");
+    assert!(
+        saved.is_none(),
+        "跨范围阻断不得持久化 B 快照，实际={saved:?}"
+    );
+    assert!(job["snapshot"].is_null(), "不能在 A 范围回执中返回 B 快照");
+}
+
+#[tokio::test]
+async fn already_queued_operation_cannot_send_after_an_unknown_predecessor() {
+    let f = Fixture::new().await;
+    f.line("unknown").await;
+    let first = f.enqueue("unknown_queue", one(&["unknown"])).await;
+    let second = f
+        .admin
+        .enqueue(
+            "unknown_queue",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "already-queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (port, count, server) = server().await;
+    let executor = QualityExecutor::new(1).unwrap();
+    let first_claim = f.worker.claim().await.unwrap().unwrap();
+    f.worker
+        .execute(&first_claim, &executor, &port)
+        .await
+        .unwrap();
+    let next = f.worker.claim().await.unwrap();
+    if let Some(claim) = &next {
+        f.worker.execute(claim, &executor, &port).await.unwrap();
+    }
+    let sent = count.load(Ordering::SeqCst);
+    let budget = f.admin.plan("unknown_queue").await.unwrap();
+    let receipts = [
+        f.admin
+            .operation(first["id"].as_str().unwrap())
+            .await
+            .unwrap(),
+        f.admin
+            .operation(second["id"].as_str().unwrap())
+            .await
+            .unwrap(),
+    ];
+    server.abort();
+    let _ = server.await;
+    f.cleanup().await;
+    assert_eq!(
+        sent, 1,
+        "两个操作先排队，首个未知后不得再次发送，回执={receipts:?}"
+    );
+    assert_eq!(budget["reserved"]["requests"], 1);
+    assert_eq!(budget["reserved"]["tokens"], 4096);
+}

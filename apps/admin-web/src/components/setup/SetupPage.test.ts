@@ -522,3 +522,92 @@ describe('入口与会话（真实 App）', () => {
     expect(document.body.textContent).not.toContain('同名实例')
   })
 })
+
+describe('写入回执与读取失败时的写入门禁', () => {
+  async function failRefresh(api: ReturnType<typeof makeApi>, times = 1) {
+    for (let i = 0; i < times; i++) api.fetchSetup.mockRejectedValueOnce(new AccessApiError('unavailable', 503))
+  }
+
+  it('成功写入后刷新 503：保留已写入回执，按钮锁住，再次提交不发请求', async () => {
+    const api = makeApi(EMPTY)
+    await mountPage(api)
+    await type('setup-instance-name', '首个实例')
+    await failRefresh(api)
+    submit('setup-instance-name')
+    await settle()
+
+    expect(api.runSetupCommand).toHaveBeenCalledTimes(1)
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('已写入')
+    expect(text).toContain('操作号 1')
+    expect(text).toContain('instance-9')
+    expect(text).toContain('列表暂未更新')
+
+    expect(button('登记实例').disabled).toBe(true)
+    submit('setup-instance-name')
+    await settle()
+    expect(api.runSetupCommand).toHaveBeenCalledTimes(1)
+  })
+
+  it('重新读取成功后回执清除、写入口恢复；下一条独立操作正常发出且没有自动重发', async () => {
+    const api = makeApi(EMPTY)
+    await mountPage(api)
+    await type('setup-instance-name', '首个实例')
+    await failRefresh(api)
+    submit('setup-instance-name')
+    await settle()
+    expect(document.body.textContent).toContain('已写入')
+
+    button('重新读取当前状态').click()
+    await settle()
+    expect(document.body.textContent).not.toContain('已写入')
+    expect(button('登记实例').disabled).toBe(false)
+
+    await type('setup-instance-name', '第二个实例')
+    submit('setup-instance-name')
+    await settle()
+    expect(api.runSetupCommand).toHaveBeenCalledTimes(2)
+    expect(api.runSetupCommand.mock.calls[1]![0]).toEqual({ command: 'create_instance', expected_version: 0, display_name: '第二个实例' })
+  })
+
+  it('一次正常创建：刷新成功时回执不残留，列表采用服务端结果', async () => {
+    const api = makeApi(EMPTY)
+    await mountPage(api)
+    await type('setup-instance-name', '首个实例')
+    submit('setup-instance-name')
+    await settle()
+
+    expect(api.runSetupCommand).toHaveBeenCalledTimes(1)
+    expect(document.body.textContent).not.toContain('已写入')
+    expect(document.body.textContent).toContain('还没有实例')
+  })
+
+  it('读取失败：旧快照只读可见并标注不是最新，所有写入口禁用', async () => {
+    const api = makeApi()
+    await mountPage(api)
+    await failRefresh(api)
+    button('重新读取').click()
+    await settle()
+
+    expect(document.body.textContent).toContain('同名实例')
+    expect(document.body.textContent).toContain('不是最新')
+    expect(button('登记实例').disabled).toBe(true)
+    expect(document.querySelector<HTMLButtonElement>('[aria-label="为实例 ID 7 登记目标"]')!.disabled).toBe(true)
+    submit('setup-instance-name')
+    await settle()
+    expect(api.runSetupCommand).not.toHaveBeenCalled()
+  })
+
+  it('切页后不保留上一次写入回执', async () => {
+    const api = makeApi(EMPTY)
+    await mountPage(api)
+    await type('setup-instance-name', '首个实例')
+    await failRefresh(api)
+    submit('setup-instance-name')
+    await settle()
+    expect(document.body.textContent).toContain('已写入')
+
+    await openTab('人员与授权')
+    expect(document.body.textContent).not.toContain('已写入')
+  })
+})

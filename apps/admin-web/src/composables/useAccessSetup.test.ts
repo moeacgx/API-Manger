@@ -169,3 +169,89 @@ describe('useAccessSetup：命令', () => {
     setup.stop()
   })
 })
+
+describe('useAccessSetup：读取失败时的写入门禁与安全回执', () => {
+  it('暂时性读取失败保留旧快照供核对，但不再是 ready：组合式入口拒绝提交', async () => {
+    const { api, setup } = await start()
+    api.fetchSetup.mockRejectedValueOnce(new AccessApiError('unavailable', 503))
+
+    await setup.load()
+    expect(setup.phase.value).toBe('error')
+    expect(setup.snapshot.value).toEqual(SNAP)
+
+    const blocked = await setup.run(COMMAND)
+    expect(blocked.ok).toBe(false)
+    expect(api.runSetupCommand).not.toHaveBeenCalled()
+
+    api.fetchSetup.mockResolvedValueOnce(SNAP)
+    await setup.load()
+    expect((await setup.run(COMMAND)).ok).toBe(true)
+    expect(api.runSetupCommand).toHaveBeenCalledTimes(1)
+    setup.stop()
+  })
+
+  it('成功后刷新 503：保留已投影的安全回执与“列表未更新”，只重读不重发', async () => {
+    const { api, setup } = await start()
+    api.fetchSetup.mockRejectedValueOnce(new AccessApiError('unavailable', 503))
+
+    const outcome = await setup.run(COMMAND)
+    expect(outcome).toEqual({ ok: true, receipt: RECEIPT })
+    expect(setup.phase.value).toBe('error')
+    expect(setup.receipt.value).toEqual(RECEIPT)
+    expect(api.runSetupCommand).toHaveBeenCalledTimes(1)
+
+    // 刷新失败后不能继续提交新命令；恢复只有重读。
+    expect((await setup.run(COMMAND)).ok).toBe(false)
+    expect(api.runSetupCommand).toHaveBeenCalledTimes(1)
+    await setup.load()
+    expect(setup.phase.value).toBe('ready')
+    expect(setup.receipt.value).toBeNull()
+  })
+
+  it('只收到不确定的传输结果时不标成功，也不产生回执', async () => {
+    const { api, setup } = await start()
+    api.runSetupCommand.mockRejectedValueOnce(new AccessApiError('network'))
+
+    const outcome = await setup.run(COMMAND)
+    expect(outcome).toMatchObject({ ok: false, uncertain: true })
+    expect(setup.receipt.value).toBeNull()
+    setup.stop()
+  })
+
+  it('失去读取许可（403）与会话结束：不保留旧回执', async () => {
+    const { api, setup } = await start()
+    api.fetchSetup.mockRejectedValueOnce(new AccessApiError('unavailable', 503))
+    await setup.run(COMMAND)
+    expect(setup.receipt.value).not.toBeNull()
+
+    api.fetchSetup.mockRejectedValueOnce(new AccessApiError('forbidden', 403))
+    await setup.load()
+    expect(setup.receipt.value).toBeNull()
+    expect(setup.snapshot.value).toBeNull()
+
+    // 403 之后不再是 ready：即使再次写入也不会发请求，更不会产生回执。
+    expect((await setup.run(COMMAND)).ok).toBe(false)
+    expect(setup.receipt.value).toBeNull()
+
+    // 重新读回 ready 后的一次成功写入（刷新失败）才产生回执；会话结束随即清空。
+    api.fetchSetup.mockResolvedValueOnce(SNAP)
+    await setup.load()
+    api.fetchSetup.mockRejectedValueOnce(new AccessApiError('unavailable', 503))
+    await setup.run(COMMAND)
+    expect(setup.receipt.value).not.toBeNull()
+    setup.stop()
+    expect(setup.receipt.value).toBeNull()
+  })
+
+  it('clearReceipt 只清回执，不影响快照', async () => {
+    const { api, setup } = await start()
+    api.fetchSetup.mockRejectedValueOnce(new AccessApiError('unavailable', 503))
+    await setup.run(COMMAND)
+    expect(setup.receipt.value).not.toBeNull()
+
+    setup.clearReceipt()
+    expect(setup.receipt.value).toBeNull()
+    expect(setup.snapshot.value).toEqual(SNAP)
+    setup.stop()
+  })
+})

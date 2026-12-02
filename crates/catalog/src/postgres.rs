@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -174,7 +174,14 @@ pub struct SnapshotReceipt {
 }
 
 const SITE_SELECT: &str = "SELECT s.*, (SELECT count(*) FROM catalog_groups g WHERE g.site_id=s.id) group_count FROM catalog_sites s";
-const LINE_SELECT: &str = "SELECT l.id,l.model_key,l.model_name,l.listed,g.id group_id,g.name group_name,g.listed group_listed,g.category_key,s.id site_id,s.name site_name,s.collected,s.authorization_state,s.review_required, ARRAY(SELECT tag_key FROM catalog_group_tags t WHERE t.group_id=g.id ORDER BY tag_key) confirmed_tag_keys,q.nominal_multiplier::text nominal,q.paid_cny::text paid,q.credited_usd::text credited,q.already_effective,q.currency,q.billing_unit,q.checked_at,q.valid_until FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id LEFT JOIN catalog_quotes q ON q.id=l.current_quote_id";
+const LINE_SELECT: &str = "SELECT l.id,l.model_key,l.model_name,l.listed,g.id group_id,g.name group_name,g.listed group_listed,g.category_key,s.id site_id,s.name site_name,s.collected,s.authorization_state,s.review_required, ARRAY(SELECT tag_key FROM catalog_group_tags t WHERE t.group_id=g.id ORDER BY tag_key) confirmed_tag_keys,q.nominal_multiplier::text nominal,q.paid_cny::text paid,q.credited_usd::text credited,q.already_effective,q.currency,q.billing_unit,q.checked_at,q.valid_until,q.rank_multiplier::text rank_multiplier,q.rank_ready FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id LEFT JOIN catalog_quotes q ON q.id=l.current_quote_id";
+
+fn catalog_now() -> DateTime<Utc> {
+    let now = Utc::now();
+    // PostgreSQL timestamptz 精确到微秒；对齐后 SQL 排序与 Rust 报价状态使用同一时点。
+    now.with_nanosecond((now.nanosecond() / 1_000) * 1_000)
+        .expect("有效 UTC 时间可转换为微秒精度")
+}
 
 fn site(row: &PgRow) -> Result<Site, Error> {
     Ok(Site {
@@ -239,6 +246,24 @@ fn line(row: &PgRow, now: DateTime<Utc>) -> Result<Line, Error> {
 impl Catalog {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// 分批使用领域 Decimal 规则回填新增的数据库排序键，不让 SQL 重算价格。
+    pub async fn backfill_quote_rank_keys(&self) -> Result<(), Error> {
+        let now = catalog_now();
+        loop {
+            let rows = sqlx::query("SELECT id,nominal_multiplier::text nominal,paid_cny::text paid,credited_usd::text credited,already_effective,currency,billing_unit,checked_at,valid_until FROM catalog_quotes WHERE NOT rank_ready ORDER BY id LIMIT 100")
+                .fetch_all(&self.pool).await?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in rows {
+                let id: String = row.try_get("id")?;
+                let rank = quote_input(&row)?.evaluate(now).effective_multiplier;
+                sqlx::query("UPDATE catalog_quotes SET rank_multiplier=$2::numeric,rank_ready=true WHERE id=$1 AND NOT rank_ready")
+                    .bind(id).bind(rank).execute(&self.pool).await?;
+            }
+        }
     }
 
     pub async fn site(&self, id: &str) -> Result<Site, Error> {
@@ -550,46 +575,44 @@ impl Catalog {
 
     pub async fn lines(&self, search: &LineSearch) -> Result<Page<Line>, Error> {
         let (page, limit, offset) = search.pagination()?;
-        let rows=sqlx::query(&format!("{LINE_SELECT} WHERE ($1::text IS NULL OR l.model_key=$1) AND ($2::text IS NULL OR g.category_key=$2) AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM catalog_group_tags t WHERE t.group_id=g.id AND t.tag_key=$3)) AND ($4::text IS NULL OR strpos(lower(l.model_name || ' ' || g.name || ' ' || s.name),lower($4))>0)"))
-            .bind(&search.model_key).bind(&search.category_key).bind(&search.tag_key).bind(&search.q).fetch_all(&self.pool).await?;
-        let now = Utc::now();
-        let mut items = rows
-            .iter()
-            .map(|r| line(r, now))
-            .collect::<Result<Vec<_>, _>>()?;
-        let total = items.len() as i64;
-        if search.sort.as_deref() == Some("multiplier") {
-            items.sort_by(|left, right| {
-                match (
-                    &left.quote.effective_multiplier,
-                    &right.quote.effective_multiplier,
-                ) {
-                    (Some(a), Some(b)) => a
-                        .parse::<Decimal>()
-                        .unwrap_or_default()
-                        .cmp(&b.parse::<Decimal>().unwrap_or_default())
-                        .then(left.id.cmp(&right.id)),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    _ => left.id.cmp(&right.id),
-                }
-            });
+        let now = catalog_now();
+        let filter = " WHERE ($1::text IS NULL OR l.model_key=$1) AND ($2::text IS NULL OR g.category_key=$2) AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM catalog_group_tags t WHERE t.group_id=g.id AND t.tag_key=$3)) AND ($4::text IS NULL OR strpos(lower(l.model_name || ' ' || g.name || ' ' || s.name),lower($4))>0)";
+        let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id{filter}"))
+            .bind(&search.model_key).bind(&search.category_key).bind(&search.tag_key).bind(&search.q)
+            .fetch_one(&self.pool).await?;
+        let order = if search.sort.as_deref() == Some("multiplier") {
+            " ORDER BY CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.valid_until > $5 THEN 0 ELSE 1 END, CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.valid_until > $5 THEN q.rank_multiplier END ASC, l.id ASC"
         } else {
-            items.sort_by(|a, b| {
-                (&a.site_name, &a.group_name, &a.model_name, &a.id).cmp(&(
-                    &b.site_name,
-                    &b.group_name,
-                    &b.model_name,
-                    &b.id,
-                ))
-            });
-        }
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(items.len());
-        let end = start.saturating_add(limit as usize).min(items.len());
+            " ORDER BY s.name COLLATE \"C\", g.name COLLATE \"C\", l.model_name COLLATE \"C\", l.id COLLATE \"C\""
+        };
+        let rows = if search.sort.as_deref() == Some("multiplier") {
+            sqlx::query(&format!("{LINE_SELECT}{filter}{order} LIMIT $6 OFFSET $7"))
+                .bind(&search.model_key)
+                .bind(&search.category_key)
+                .bind(&search.tag_key)
+                .bind(&search.q)
+                .bind(now)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            sqlx::query(&format!("{LINE_SELECT}{filter}{order} LIMIT $5 OFFSET $6"))
+                .bind(&search.model_key)
+                .bind(&search.category_key)
+                .bind(&search.tag_key)
+                .bind(&search.q)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+        };
+        let items = rows
+            .iter()
+            .map(|row| line(row, now))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Page {
-            items: items.drain(start..end).collect(),
+            items,
             total,
             page,
             limit,
@@ -672,7 +695,9 @@ impl Catalog {
         expected_version: i64,
         quote: QuoteInput,
     ) -> Result<(), Error> {
-        quote.validate(Utc::now())?;
+        let now = Utc::now();
+        quote.validate(now)?;
+        let rank_multiplier = quote.evaluate(now).effective_multiplier;
         let mut tx = self.pool.begin().await?;
         let exists = sqlx::query("SELECT version FROM catalog_lines WHERE id=$1 FOR UPDATE")
             .bind(id)
@@ -682,8 +707,8 @@ impl Catalog {
         if exists.try_get::<i64, _>("version")? != expected_version {
             return Err(Error::Conflict);
         }
-        let quote_id:String=sqlx::query_scalar("INSERT INTO catalog_quotes(line_id,nominal_multiplier,paid_cny,credited_usd,already_effective,currency,billing_unit,checked_at,valid_until) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id")
-            .bind(id).bind(quote.nominal_multiplier).bind(quote.paid_cny).bind(quote.credited_usd).bind(quote.already_effective).bind(quote.currency).bind(quote.billing_unit).bind(quote.checked_at).bind(quote.valid_until).fetch_one(&mut *tx).await?;
+        let quote_id:String=sqlx::query_scalar("INSERT INTO catalog_quotes(line_id,nominal_multiplier,paid_cny,credited_usd,already_effective,currency,billing_unit,checked_at,valid_until,rank_multiplier,rank_ready) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::numeric,true) RETURNING id")
+            .bind(id).bind(quote.nominal_multiplier).bind(quote.paid_cny).bind(quote.credited_usd).bind(quote.already_effective).bind(quote.currency).bind(quote.billing_unit).bind(quote.checked_at).bind(quote.valid_until).bind(rank_multiplier).fetch_one(&mut *tx).await?;
         sqlx::query("UPDATE catalog_lines SET current_quote_id=$2,version=version+1 WHERE id=$1")
             .bind(id)
             .bind(quote_id)

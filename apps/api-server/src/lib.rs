@@ -653,6 +653,219 @@ mod tests {
 
     #[cfg(feature = "postgres-integration")]
     #[tokio::test]
+    async fn line_pages_are_database_sorted_with_decimal_quote_semantics() {
+        let pool = DatabaseConfig::from_env()
+            .expect("CI 必须提供隔离 PostgreSQL")
+            .pool();
+        let catalog = Catalog::new(pool.clone());
+        let now = Utc::now();
+        let marker = format!("linepage{}", now.timestamp_nanos_opt().unwrap());
+        let mut ids = Vec::new();
+        for index in 0..5 {
+            let site = catalog
+                .create_site(CreateSite {
+                    name: format!("{marker}-{index}"),
+                    entry_url: format!("https://{marker}-{index}.example.test"),
+                })
+                .await
+                .unwrap();
+            let group = catalog
+                .insert_group(&site.id, "group", "group", "", true)
+                .await
+                .unwrap();
+            let line_id = catalog
+                .insert_line(
+                    &group,
+                    &format!("{marker}-model"),
+                    &format!("{marker}-{index}"),
+                    true,
+                )
+                .await
+                .unwrap();
+            match index {
+                0 => catalog
+                    .add_quote(
+                        &line_id,
+                        1,
+                        QuoteInput {
+                            nominal_multiplier: Some(Decimal::ONE),
+                            paid_cny: Some(Decimal::ONE),
+                            credited_usd: Some(Decimal::TEN),
+                            currency: Some("CNY".into()),
+                            billing_unit: Some("token_reference".into()),
+                            checked_at: Some(now),
+                            valid_until: Some(now + chrono::Duration::days(2)),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                1 | 2 => catalog
+                    .add_quote(
+                        &line_id,
+                        1,
+                        QuoteInput {
+                            nominal_multiplier: Some(Decimal::from(2)),
+                            paid_cny: Some(Decimal::ONE),
+                            credited_usd: Some(Decimal::TEN),
+                            currency: Some("CNY".into()),
+                            billing_unit: Some("token_reference".into()),
+                            checked_at: Some(now),
+                            valid_until: Some(now + chrono::Duration::days(2)),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                3 => catalog
+                    .add_quote(
+                        &line_id,
+                        1,
+                        QuoteInput {
+                            nominal_multiplier: Some(Decimal::new(1, 1)),
+                            paid_cny: Some(Decimal::ONE),
+                            credited_usd: Some(Decimal::ONE),
+                            currency: Some("CNY".into()),
+                            billing_unit: Some("token_reference".into()),
+                            checked_at: Some(now - chrono::Duration::days(2)),
+                            valid_until: Some(now - chrono::Duration::days(1)),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                _ => {}
+            }
+            ids.push(line_id);
+        }
+        let other_site = catalog
+            .create_site(CreateSite {
+                name: "unrelated line search row".into(),
+                entry_url: format!("https://other-{marker}.example.test"),
+            })
+            .await
+            .unwrap();
+        let other_group = catalog
+            .insert_group(&other_site.id, "group", "group", "", true)
+            .await
+            .unwrap();
+        catalog
+            .insert_line(
+                &other_group,
+                &format!("{marker}-model"),
+                "outside search",
+                true,
+            )
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE catalog_quotes SET rank_multiplier=NULL,rank_ready=false WHERE id=(SELECT current_quote_id FROM catalog_lines WHERE id=$1)")
+            .bind(&ids[0]).execute(&pool).await.unwrap();
+        catalog.backfill_quote_rank_keys().await.unwrap();
+        let backfilled_rank: String = sqlx::query_scalar(
+            "SELECT rank_multiplier::text FROM catalog_quotes WHERE id=(SELECT current_quote_id FROM catalog_lines WHERE id=$1)",
+        ).bind(&ids[0]).fetch_one(&pool).await.unwrap();
+        assert_eq!(backfilled_rank, "0.1");
+
+        let mut ordered = Vec::new();
+        for page in 1..=4 {
+            let result = catalog
+                .lines(&LineSearch {
+                    model_key: Some(format!("{marker}-model")),
+                    q: Some(marker.clone()),
+                    sort: Some("multiplier".into()),
+                    page: Some(page),
+                    limit: Some(2),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.total, 5);
+            assert_eq!(result.page, page as i64);
+            assert_eq!(
+                result.items.len(),
+                if page <= 2 {
+                    2
+                } else if page == 3 {
+                    1
+                } else {
+                    0
+                }
+            );
+            ordered.extend(result.items);
+        }
+        assert_eq!(ordered[0].id, ids[0]);
+        assert_eq!(
+            ordered[0].quote.effective_multiplier.as_deref(),
+            Some("0.1")
+        );
+        let mut tied_ids = vec![ids[1].clone(), ids[2].clone()];
+        tied_ids.sort();
+        assert_eq!(vec![ordered[1].id.clone(), ordered[2].id.clone()], tied_ids);
+        assert_eq!(
+            ordered[1].quote.effective_multiplier.as_deref(),
+            Some("0.2")
+        );
+        assert_eq!(
+            ordered[2].quote.effective_multiplier.as_deref(),
+            Some("0.2")
+        );
+        assert!(matches!(ordered[3].quote.state, "stale" | "unverified"));
+        assert!(matches!(ordered[4].quote.state, "stale" | "unverified"));
+        let mut non_comparable_ids = vec![ordered[3].id.clone(), ordered[4].id.clone()];
+        non_comparable_ids.sort();
+        assert_eq!(
+            vec![ordered[3].id.clone(), ordered[4].id.clone()],
+            non_comparable_ids
+        );
+        assert_ne!(ordered[3].quote.state, ordered[4].quote.state);
+        assert!(
+            ordered[3..]
+                .iter()
+                .all(|item| item.quote.effective_multiplier.is_none())
+        );
+
+        let names = catalog
+            .lines(&LineSearch {
+                model_key: Some(format!("{marker}-model")),
+                q: Some(marker),
+                sort: Some("name".into()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut expected_names: Vec<_> = names
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.site_name.clone(),
+                    item.group_name.clone(),
+                    item.model_name.clone(),
+                    item.id.clone(),
+                )
+            })
+            .collect();
+        expected_names.sort();
+        let actual_names: Vec<_> = names
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.site_name.clone(),
+                    item.group_name.clone(),
+                    item.model_name.clone(),
+                    item.id.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(actual_names, expected_names);
+        api_manger_runtime::close_pool(&pool).await.unwrap();
+    }
+
+    #[cfg(feature = "postgres-integration")]
+    #[tokio::test]
     async fn catalog_requires_a_migrated_isolated_database() {
         let pool = DatabaseConfig::from_env()
             .expect("CI 必须提供隔离 PostgreSQL")

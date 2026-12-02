@@ -51,7 +51,7 @@ flowchart LR
 
 跨模块只能通过公开应用接口、查询模型或版本化事件协作，不直接写其他模块的表。领域模块在出现真实需求时逐个引入，不提前创建空 crate 或 SaaS 租户 schema。
 
-渠道目录由 `crates/catalog` 提供纯领域规则与 PostgreSQL 应用入口，HTTP 入口只负责管理员 Bearer 校验、请求解析和错误状态映射。`catalog_quotes` 由目录维护经核对的不可变历史版本，线路只指向当前版本；财务未来可引用已核对版本，但不得改写目录报价。报价用十进制倍率，并由目录列表与入队资格共用计算规则。授权状态模拟路由只有显式设置 `API_MANGER_ENABLE_AUTH_FIXTURE=true` 才开放；该接口仅接收状态枚举，不接受或返回凭据。首期迁移 `202612020002_catalog.sql` 仅追加；执行前备份和迁移窗口由安装/升级负责人安排。
+渠道目录由 `crates/catalog` 提供纯领域规则与 PostgreSQL 应用入口，HTTP 入口只负责管理员 Bearer 校验、请求解析和错误状态映射。`catalog_quotes` 由目录维护经核对的不可变历史版本，线路只指向当前版本；财务未来可引用已核对版本，但不得改写目录报价。报价用十进制倍率，并由目录列表与入队资格共用计算规则。倍率排序键在 Rust 中用同一个 `QuoteInput::evaluate` 计算后存入报价历史，SQL 只比较 Decimal 值、检查固定请求时点的过期状态，并执行总数、排序及分页，避免 PostgreSQL 除法改变 Rust Decimal 精度语义。迁移 `202612030001_catalog_quote_sort_key.sql` 后，显式 `--migrate` 以 Rust 规则分批回填历史排序键再完成；业务服务不可在该回填完成前开放。授权状态模拟路由只有显式设置 `API_MANGER_ENABLE_AUTH_FIXTURE=true` 才开放；该接口仅接收状态枚举，不接受或返回凭据。迁移均只追加；执行前备份和迁移窗口由安装/升级负责人安排。
 
 ## 适配器和业务不变量
 

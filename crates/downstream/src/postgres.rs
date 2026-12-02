@@ -78,7 +78,7 @@ impl BindingStore for PostgresBindingStore {
 
         let row = sqlx::query(
             "SELECT id,key_snapshot,approval_ref,approval_version,rule_version,plan_version,write_snapshot,state,\
-                    result,remote_channel_id,claim_mode,claim_token,current_operation_id,claim_until > now() AS active\
+                    result,remote_channel_id,claim_mode,claim_token,current_operation_id,claim_until > now() AS active \
              FROM downstream_binding_intents WHERE binding_key=$1 FOR UPDATE",
         )
         .bind(&binding_key).fetch_optional(&mut *tx).await.map_err(|_| BindingError::StorageStage("intent_select"))?.ok_or(BindingError::StorageStage("intent_missing_after_conflict"))?;
@@ -232,7 +232,7 @@ impl BindingStore for PostgresBindingStore {
                 claim_until=CASE WHEN $7 THEN now()+($8 * interval '1 second') ELSE NULL END,\
                 claim_token=CASE WHEN $7 THEN claim_token ELSE NULL END,\
                 claim_mode=CASE WHEN $7 THEN claim_mode ELSE NULL END,\
-                current_operation_id=CASE WHEN $7 THEN current_operation_id ELSE NULL END\
+                current_operation_id=CASE WHEN $7 THEN current_operation_id ELSE NULL END \
              WHERE id=$1 AND current_operation_id=$2 AND claim_token=$3 AND claim_until>now()\
                AND state IN ('submitting','outcome_unknown')\
                AND (($4 IN ('retryable_not_submitted','conflict') AND state='submitting')\
@@ -241,7 +241,7 @@ impl BindingStore for PostgresBindingStore {
                     OR ($4='outcome_unknown' AND state='submitting'))",
         )
         .bind(&claim.binding_id).bind(&claim.operation_id).bind(&claim.fencing_token).bind(&state_name).bind(persisted_remote).bind(result).bind(change.keep_claim).bind(CLAIM_LEASE_SECONDS)
-        .execute(&mut *tx).await.map_err(|_|BindingError::Unavailable)?.rows_affected();
+        .execute(&mut *tx).await.map_err(|_|BindingError::StorageStage("state_transition"))?.rows_affected();
         if rows != 1 {
             return Err(BindingError::StaleClaim);
         }
@@ -253,7 +253,9 @@ impl BindingStore for PostgresBindingStore {
             details,
         )
         .await?;
-        tx.commit().await.map_err(|_| BindingError::Unavailable)?;
+        tx.commit()
+            .await
+            .map_err(|_| BindingError::StorageStage("state_commit"))?;
         Ok(())
     }
 }

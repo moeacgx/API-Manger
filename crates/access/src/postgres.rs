@@ -4,7 +4,7 @@ use sqlx::{PgPool, Row};
 
 #[derive(Clone)]
 pub struct PostgresStore {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
 }
 impl PostgresStore {
     pub fn new(pool: PgPool) -> Self {

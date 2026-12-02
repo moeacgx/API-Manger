@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Filter, LoaderCircle, PackageCheck, PackageX, TriangleAlert } from '@lucide/vue'
+import { Filter, FlaskConical, LoaderCircle, PackageCheck, PackageX, TriangleAlert } from '@lucide/vue'
 import type { LineItem, TagItem } from '@/api/catalog'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -26,6 +26,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   'open-site': [id: string]
   'focus-model': [key: string]
+  /** 手动加入试测：把整条线路交给入库页的资格检查入口。 */
+  'manual-intake': [line: LineItem]
   'clear-filters': []
   retry: []
 }>()
@@ -100,6 +102,7 @@ function errorCopy() {
             <th scope="col" aria-sort="ascending" class="px-4 py-3 font-medium">折算倍率</th>
             <th scope="col" class="px-4 py-3 font-medium">报价状态</th>
             <th scope="col" class="px-4 py-3 font-medium">检查时间</th>
+            <th scope="col" class="px-4 py-3 text-right font-medium">试测</th>
           </tr>
         </thead>
         <tbody>
@@ -171,6 +174,18 @@ function errorCopy() {
             </td>
             <td class="px-4 py-3 text-xs text-muted-foreground">
               {{ formatTimestamp(line.quote.checked_at) }}
+            </td>
+            <td class="px-4 py-3">
+              <!-- 手动入口与规则试测走同一个后端资格检查；这里不推算资格。 -->
+              <button
+                type="button"
+                class="ml-auto flex min-h-9 items-center gap-1.5 rounded-md px-2 text-sm font-medium text-foreground hover:bg-accent hover:text-accent-foreground"
+                :aria-label="`把 ${line.model_name} 手动加入试测`"
+                @click="emit('manual-intake', line)"
+              >
+                <FlaskConical class="size-4" aria-hidden="true" />
+                加入试测
+              </button>
             </td>
           </tr>
         </tbody>

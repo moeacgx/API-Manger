@@ -100,6 +100,14 @@ pub fn router(pool: PgPool) -> Router {
     )
 }
 pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
+    router_with_configuration(pool, config, None)
+}
+
+fn router_with_configuration(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    credential_writes: Option<setup_http::Writes>,
+) -> Router {
     let (fetcher, fetch_sources) = parse_fetch_sources();
     let mut sources = std::env::var("API_MANGER_DISCOVERY_SOURCES_JSON")
         .ok()
@@ -129,7 +137,7 @@ pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
         config,
         sources,
         fetcher,
-        None,
+        credential_writes,
         #[cfg(test)]
         None,
     )
@@ -393,13 +401,10 @@ pub fn router_with_trusted_credentials(
         keys,
         validators,
     )?;
-    Ok(router_configured(
+    Ok(router_with_configuration(
         pool,
         config,
-        Vec::new(),
         Some(Arc::new(writes)),
-        #[cfg(test)]
-        None,
     ))
 }
 

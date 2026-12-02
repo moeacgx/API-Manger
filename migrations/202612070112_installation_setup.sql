@@ -18,5 +18,5 @@ CREATE TABLE access_setup_audit (
     committed_version bigint NOT NULL CHECK(committed_version > expected_version),
     result_code text NOT NULL DEFAULT 'succeeded' CHECK(result_code = 'succeeded'),
     occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    schema_version bigint NOT NULL DEFAULT 202612070001
+    schema_version bigint NOT NULL DEFAULT 202612070112
 );

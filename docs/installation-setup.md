@@ -2,6 +2,8 @@
 
 本片基于正式 Cookie 草稿 #29 的 `d5d988acdbe61204d88a4709f2a8a85f7a5de63c`，Refs #12。本机 `--init-admin` 仍是唯一首个管理员初始化入口；不增加初始化 HTTP、静态令牌、SQL 或种子 HTTP。正式生产用途默认关闭，下面的受信组装端口不表示厂商连接已经实现。
 
+设置 schema 追加迁移为 `202612070112_installation_setup.sql`。`202612070001` 已由分类历史使用，因此不复用或改写该版本；后续 `202612070113_taxonomy_scoped_source_fingerprint.sql` 让分类资格校验只依赖与分析上下文一致的有界、分组相关来源证据。
+
 ## 从空库到业务授权
 
 1. 部署者本机执行已有迁移和交互式 `--init-admin`；安装管理员通过同源登录取得 HttpOnly Cookie。

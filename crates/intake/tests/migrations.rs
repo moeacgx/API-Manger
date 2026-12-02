@@ -17,6 +17,7 @@ async fn empty_and_catalog_only_upgrade_repeat_without_version_collision() {
         202612060003,
         202612060004,
         202612070015,
+        202612070016,
     ] {
         let old_catalog = base != 0;
         let schema = format!(
@@ -72,9 +73,15 @@ async fn empty_and_catalog_only_upgrade_repeat_without_version_collision() {
             .await
             .unwrap();
         assert_eq!(count, all.iter().count() as i64);
+        let setup_version: String = sqlx::query_scalar("SELECT column_default FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='access_setup_audit' AND column_name='schema_version'")
+            .fetch_one(&mut *conn).await.unwrap();
+        assert!(setup_version.contains("202612070112"));
         if base == 202612060004 {
             let preserved:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation IN ('discovery_fetch','discovery_icon')").fetch_one(&mut *conn).await.unwrap();
             assert_eq!(preserved, 2, "分类应用迁移必须保留先前写入的发现审计类型");
+            let resource_versions: bool = sqlx::query_scalar("SELECT bool_and(resource_version=1 AND result_code='committed' AND schema_version=202612070015 AND resource_ref IS NOT NULL) FROM access_business_audit WHERE operation IN ('discovery_fetch','discovery_icon')")
+                .fetch_one(&mut *conn).await.unwrap();
+            assert!(resource_versions, "追加设置迁移必须保留既有审计资源和版本");
             let actor: i64 =
                 sqlx::query_scalar("SELECT id FROM access_users WHERE login='migration_audit'")
                     .fetch_one(&mut *conn)

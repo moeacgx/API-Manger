@@ -3,16 +3,18 @@ import { computed } from 'vue'
 import { LogOut, Network, UserRound } from '@lucide/vue'
 import type { SessionUser } from '@/api/auth'
 import { Button } from '@/components/ui/button'
-import { APP_PAGES, type AppPage } from '@/lib/app-pages'
+import { APP_PAGES, pagesForRole, type AppPage } from '@/lib/app-pages'
 import { describeRole } from '@/lib/auth-text'
 
 const props = defineProps<{ page: AppPage; user: SessionUser }>()
 const emit = defineEmits<{ navigate: [page: AppPage]; logout: [] }>()
 
 const current = computed(() => APP_PAGES.find((item) => item.id === props.page) ?? APP_PAGES[0]!)
+// 导航只列出服务端角色可见的页面：隐藏入口只是辅助，授权始终由后端裁决。
+const pages = computed(() => pagesForRole(props.user.role))
 // 目录与入库都是密集表格页，需要更宽的版心；运行状态页保持阅读宽度。
 const mainWidth = computed(() =>
-  props.page === 'catalog' || props.page === 'intake' ? 'max-w-7xl' : 'max-w-4xl',
+  ['catalog', 'intake', 'setup'].includes(props.page) ? 'max-w-7xl' : 'max-w-4xl',
 )
 </script>
 
@@ -39,7 +41,7 @@ const mainWidth = computed(() =>
       </div>
       <nav aria-label="主导航" class="order-last w-full px-2 pb-2 md:order-none md:w-auto md:flex-1 md:px-3 md:pb-4">
         <ul class="space-y-1">
-          <li v-for="item in APP_PAGES" :key="item.id">
+          <li v-for="item in pages" :key="item.id">
             <!-- 当前页用 aria-current 标记；其它页面是可用的切换按钮，不放没有反应的入口。 -->
             <span
               v-if="item.id === page"

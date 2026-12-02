@@ -526,12 +526,25 @@ pub struct ImportReceipt {
 #[derive(Clone)]
 pub struct Discovery {
     pool: sqlx::PgPool,
+    identity: Option<api_manger_access::authorization::RequestIdentity>,
 }
 impl Discovery {
     pub fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            identity: None,
+        }
     }
 
+    pub fn authorized(
+        pool: sqlx::PgPool,
+        identity: api_manger_access::authorization::RequestIdentity,
+    ) -> Self {
+        Self {
+            pool,
+            identity: Some(identity),
+        }
+    }
     pub async fn import(
         &self,
         config: &SourceConfig,
@@ -555,6 +568,16 @@ impl Discovery {
         canonical_lists(&mut content);
         let request_hash = digest(&content)?;
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout='5s'")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(identity) = &self.identity {
+            identity.installation(&mut tx, true).await?;
+            identity.audit(&mut tx, None, "discovery_import").await?;
+        }
         // 先串行化操作重放，再取得目录身份锁，固定加锁顺序。
         sqlx::query("SELECT pg_advisory_xact_lock(20003)")
             .execute(&mut *tx)
@@ -565,7 +588,9 @@ impl Discovery {
             if hash != request_hash {
                 return Err(Error::Conflict);
             }
-            return serde_json::from_value(receipt).map_err(|_| Error::Unavailable);
+            let receipt = serde_json::from_value(receipt).map_err(|_| Error::Unavailable)?;
+            tx.commit().await?;
+            return Ok(receipt);
         }
         let mut status = if !config.enabled {
             Status::Disabled

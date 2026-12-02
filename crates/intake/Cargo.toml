@@ -9,6 +9,7 @@ publish.workspace = true
 postgres-integration = ["api-manger-catalog/postgres-integration"]
 
 [dependencies]
+api-manger-access.workspace = true
 api-manger-catalog.workspace = true
 sqlx.workspace = true
 serde.workspace = true

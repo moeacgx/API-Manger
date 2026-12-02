@@ -90,7 +90,7 @@ impl AuthConfig {
         )
     }
 
-    fn check_origin(&self, headers: &HeaderMap) -> Result<(), HttpError> {
+    pub(crate) fn check_origin(&self, headers: &HeaderMap) -> Result<(), HttpError> {
         let mut origins = headers.get_all(header::ORIGIN).iter();
         let exact = origins.next().and_then(|v| v.to_str().ok()) == Some(self.origin.as_str())
             && origins.next().is_none();
@@ -103,7 +103,7 @@ impl AuthConfig {
             Err(HttpError(Error::Forbidden))
         }
     }
-    fn session(&self, headers: &HeaderMap) -> Result<Secret, HttpError> {
+    pub(crate) fn session(&self, headers: &HeaderMap) -> Result<Secret, HttpError> {
         let mut values = headers
             .get_all(header::COOKIE)
             .iter()
@@ -147,7 +147,7 @@ struct Login {
 struct Status {
     status: &'static str,
 }
-struct HttpError(Error);
+pub(crate) struct HttpError(pub(crate) Error);
 impl From<Error> for HttpError {
     fn from(value: Error) -> Self {
         Self(value)

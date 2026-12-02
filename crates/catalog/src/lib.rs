@@ -6,6 +6,8 @@ pub use postgres::*;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
+    Unauthenticated,
+    Forbidden,
     Invalid,
     NotFound,
     Conflict,
@@ -22,6 +24,16 @@ impl From<sqlx::Error> for Error {
             {
                 Self::Invalid
             }
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<api_manger_access::Error> for Error {
+    fn from(error: api_manger_access::Error) -> Self {
+        match error {
+            api_manger_access::Error::Unauthenticated => Self::Unauthenticated,
+            api_manger_access::Error::Forbidden => Self::Forbidden,
             _ => Self::Unavailable,
         }
     }

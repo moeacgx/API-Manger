@@ -242,3 +242,52 @@ async fn no_http_initialization_or_state_changing_get_routes_exist() {
         assert_eq!(response.status(), status);
     }
 }
+
+#[tokio::test]
+async fn business_routes_never_accept_static_bearer_or_implicit_origin() {
+    let pool = DatabaseConfig::parse("postgres://fixture:fixture@127.0.0.1/fixture")
+        .unwrap()
+        .pool();
+    pool.close().await;
+    let app = api_server::router(pool);
+    for (method, path) in [
+        ("GET", "/api/v1/catalog/sites"),
+        ("POST", "/api/v1/catalog/sites"),
+        ("GET", "/api/v1/intake/rules"),
+        ("POST", "/api/v1/intake/jobs/manual"),
+        ("POST", "/api/v1/discovery/sources/x/imports"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", "Bearer development-token")
+                    .header("x-role", "administrator")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    for origin in [None, Some("https://evil.example"), Some("null")] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/catalog/sites")
+            .header(
+                "cookie",
+                format!("__Host-api_manger_session={}", "a".repeat(64)),
+            );
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from("{}")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}

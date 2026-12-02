@@ -8,6 +8,7 @@ use crate::{
     },
     simulation::Simulation,
 };
+use api_manger_access::Permission;
 use api_manger_catalog::{Catalog, Page};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -82,6 +83,27 @@ impl Intake {
             return Err(Error::Invalid);
         }
         let mut tx = self.transaction(true).await?;
+        lock_rules(&mut tx, false).await?;
+        let rule = find_rule(
+            &self.visible_rules(&mut tx, Permission::Configure).await?,
+            id,
+        )
+        .map_err(|e| {
+            if self.identity.is_some() {
+                Error::Forbidden
+            } else {
+                e
+            }
+        })?;
+        let scope = self
+            .rule_scope(&mut tx, &rule.id, rule.version, Permission::Configure)
+            .await?;
+        if rule.version != input.expected_version {
+            return Err(Error::Conflict);
+        }
+        if let Some(identity) = &self.identity {
+            identity.audit(&mut tx, scope, "rule_enqueue").await?;
+        }
         let request_key = match input.request_key {
             Some(k) => k,
             None => {
@@ -126,12 +148,26 @@ impl Intake {
         })
     }
     pub async fn execution(&self, id: &str) -> Result<Execution, Error> {
-        execution(
-            &sqlx::query("SELECT * FROM intake_executions WHERE id=$1")
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await?,
+        let mut tx = self.transaction(false).await?;
+        let row = sqlx::query("SELECT * FROM intake_executions WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(if self.identity.is_some() {
+                Error::Forbidden
+            } else {
+                Error::NotFound
+            })?;
+        let result = execution(&row)?;
+        self.rule_scope(
+            &mut tx,
+            &result.rule_id,
+            result.rule_version,
+            Permission::Read,
         )
+        .await?;
+        tx.commit().await?;
+        Ok(result)
     }
     pub async fn execution_items(
         &self,
@@ -140,12 +176,29 @@ impl Intake {
     ) -> Result<Page<ExecutionItem>, Error> {
         let (page, limit, offset) = query.values()?;
         let mut tx = self.transaction(false).await?;
+        let scope_row: (String, i64) =
+            sqlx::query_as("SELECT rule_id,rule_version FROM intake_executions WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(if self.identity.is_some() {
+                    Error::Forbidden
+                } else {
+                    Error::NotFound
+                })?;
+        self.rule_scope(&mut tx, &scope_row.0, scope_row.1, Permission::Read)
+            .await?;
         let total: i64 = sqlx::query_scalar("SELECT processed FROM intake_executions WHERE id=$1")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
-        let items=sqlx::query_scalar("SELECT payload FROM intake_execution_items WHERE execution_id=$1 ORDER BY ordinal LIMIT $2 OFFSET $3")
+        let mut items:Vec<ExecutionItem>=sqlx::query_scalar("SELECT payload FROM intake_execution_items WHERE execution_id=$1 ORDER BY ordinal LIMIT $2 OFFSET $3")
             .bind(id).bind(limit).bind(offset).fetch_all(&mut *tx).await?.into_iter().map(decode).collect::<Result<Vec<_>,_>>()?;
+        if self.identity.is_some() {
+            for item in &mut items {
+                item.conflicts.clear();
+            }
+        }
         tx.commit().await?;
         Ok(Page {
             items,

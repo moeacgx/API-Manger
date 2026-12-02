@@ -1,5 +1,6 @@
 //! PostgreSQL 工作单元：只负责事务、版本持久化、幂等和租约，不复制领域判断。
 use crate::{Error, domain::*};
+use api_manger_access::{Permission, authorization::RequestIdentity};
 use api_manger_catalog::Catalog;
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -10,6 +11,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 #[derive(Clone)]
 pub struct Intake {
     pub(super) pool: PgPool,
+    pub(super) identity: Option<RequestIdentity>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,18 +116,101 @@ async fn register_plan(conn: &mut PgConnection, plan: &Plan) -> Result<(), Error
 
 impl Intake {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            identity: None,
+        }
     }
 
+    pub fn authorized(pool: PgPool, identity: RequestIdentity) -> Self {
+        Self {
+            pool,
+            identity: Some(identity),
+        }
+    }
+    pub(super) async fn rule_scope(
+        &self,
+        conn: &mut PgConnection,
+        id: &str,
+        version: i64,
+        permission: Permission,
+    ) -> Result<Option<i64>, Error> {
+        let Some(identity) = &self.identity else {
+            return Ok(None);
+        };
+        let instance: i64=sqlx::query_scalar("SELECT instance_id FROM intake_rule_scopes WHERE rule_id=$1 AND rule_version=$2 FOR SHARE")
+            .bind(id).bind(version).fetch_optional(&mut *conn).await?.ok_or(Error::Forbidden)?;
+        identity.instance(conn, instance, permission).await?;
+        Ok(Some(instance))
+    }
+    async fn target_scope(
+        &self,
+        conn: &mut PgConnection,
+        spec: &RuleSpec,
+    ) -> Result<Option<i64>, Error> {
+        match &self.identity {
+            Some(identity) => Ok(Some(
+                identity
+                    .target(conn, &spec.target.instance_id, Permission::Configure)
+                    .await?,
+            )),
+            None => Ok(None),
+        }
+    }
+    async fn save_scope(
+        &self,
+        conn: &mut PgConnection,
+        rule: &Rule,
+        scope: Option<i64>,
+        event: &'static str,
+    ) -> Result<(), Error> {
+        if let (Some(identity), Some(instance)) = (&self.identity, scope) {
+            sqlx::query(
+                "INSERT INTO intake_rule_scopes(rule_id,rule_version,instance_id) VALUES($1,$2,$3)",
+            )
+            .bind(&rule.id)
+            .bind(rule.version)
+            .bind(instance)
+            .execute(&mut *conn)
+            .await?;
+            identity.audit(conn, Some(instance), event).await?;
+        }
+        Ok(())
+    }
+    pub(super) async fn visible_rules(
+        &self,
+        conn: &mut PgConnection,
+        permission: Permission,
+    ) -> Result<Vec<Rule>, Error> {
+        let rules = rules_on(conn).await?;
+        let Some(identity) = &self.identity else {
+            return Ok(rules);
+        };
+        let instances = identity.instances(conn, permission).await?;
+        let scopes: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT rule_id,rule_version FROM intake_rule_scopes WHERE instance_id=ANY($1)",
+        )
+        .bind(instances)
+        .fetch_all(conn)
+        .await?;
+        Ok(rules
+            .into_iter()
+            .filter(|r| scopes.contains(&(r.id.clone(), r.version)))
+            .collect())
+    }
     pub(super) async fn transaction(
         &self,
         write: bool,
     ) -> Result<Transaction<'_, Postgres>, Error> {
         let mut tx = self.pool.begin().await?;
         if !write {
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(if self.identity.is_none() {
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+            } else {
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+            })
+            .execute(&mut *tx)
+            .await?;
         }
         sqlx::query("SET LOCAL statement_timeout = '5s'")
             .execute(&mut *tx)
@@ -133,19 +218,32 @@ impl Intake {
         sqlx::query("SET LOCAL lock_timeout = '2s'")
             .execute(&mut *tx)
             .await?;
+        if let Some(identity) = &self.identity {
+            identity.lock(&mut tx).await?;
+        }
         Ok(tx)
     }
 
     pub async fn rules(&self) -> Result<Vec<Rule>, Error> {
-        let mut conn = self.pool.acquire().await?;
-        Ok(rules_on(&mut conn)
+        let mut tx = self.transaction(false).await?;
+        lock_rules(&mut tx, false).await?;
+        let result = self
+            .visible_rules(&mut tx, Permission::Read)
             .await?
             .into_iter()
             .filter(|r| !r.deleted)
-            .collect())
+            .collect();
+        tx.commit().await?;
+        Ok(result)
     }
     pub async fn rule(&self, id: &str) -> Result<Rule, Error> {
-        find_rule(&self.rules().await?, id)
+        find_rule(&self.rules().await?, id).map_err(|e| {
+            if self.identity.is_some() {
+                Error::Forbidden
+            } else {
+                e
+            }
+        })
     }
     pub async fn create(&self, spec: RuleSpec) -> Result<Rule, Error> {
         spec.validate()?;
@@ -155,6 +253,7 @@ impl Intake {
         }
         let mut tx = self.transaction(true).await?;
         lock_rules(&mut tx, true).await?;
+        let scope = self.target_scope(&mut tx, &spec).await?;
         register_plan(&mut tx, &spec.plan).await?;
         let id: String = sqlx::query_scalar("INSERT INTO intake_rules DEFAULT VALUES RETURNING id")
             .fetch_one(&mut *tx)
@@ -166,6 +265,8 @@ impl Intake {
             spec,
         };
         save_version(&mut tx, &rule).await?;
+        self.save_scope(&mut tx, &rule, scope, "rule_create")
+            .await?;
         tx.commit().await?;
         Ok(rule)
     }
@@ -173,7 +274,20 @@ impl Intake {
         input.rule.validate()?;
         let mut tx = self.transaction(true).await?;
         lock_rules(&mut tx, true).await?;
-        let old = find_rule(&rules_on(&mut tx).await?, id)?;
+        let old = find_rule(
+            &self.visible_rules(&mut tx, Permission::Configure).await?,
+            id,
+        )
+        .map_err(|e| {
+            if self.identity.is_some() {
+                Error::Forbidden
+            } else {
+                e
+            }
+        })?;
+        self.rule_scope(&mut tx, &old.id, old.version, Permission::Configure)
+            .await?;
+        let scope = self.target_scope(&mut tx, &input.rule).await?;
         if old.version != input.expected_version {
             return Err(Error::Conflict);
         }
@@ -185,13 +299,28 @@ impl Intake {
             spec: input.rule,
         };
         save_version(&mut tx, &rule).await?;
+        self.save_scope(&mut tx, &rule, scope, "rule_update")
+            .await?;
         tx.commit().await?;
         Ok(rule)
     }
     pub async fn delete(&self, id: &str, expected: i64) -> Result<(), Error> {
         let mut tx = self.transaction(true).await?;
         lock_rules(&mut tx, true).await?;
-        let mut rule = find_rule(&rules_on(&mut tx).await?, id)?;
+        let mut rule = find_rule(
+            &self.visible_rules(&mut tx, Permission::Configure).await?,
+            id,
+        )
+        .map_err(|e| {
+            if self.identity.is_some() {
+                Error::Forbidden
+            } else {
+                e
+            }
+        })?;
+        let scope = self
+            .rule_scope(&mut tx, &rule.id, rule.version, Permission::Configure)
+            .await?;
         if rule.version != expected {
             return Err(Error::Conflict);
         }
@@ -199,15 +328,31 @@ impl Intake {
         rule.deleted = true;
         rule.spec.enabled = false;
         save_version(&mut tx, &rule).await?;
+        self.save_scope(&mut tx, &rule, scope, "rule_delete")
+            .await?;
         tx.commit().await?;
         Ok(())
     }
     pub async fn preview(&self, id: &str, query: &Pagination) -> Result<Preview, Error> {
         let (page, limit, offset) = query.values()?;
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            let mut tx = self.transaction(false).await?;
+            let mut tx = self.transaction(self.identity.is_some()).await?;
+            lock_rules(&mut tx, false).await?;
+            let visible = self.visible_rules(&mut tx, Permission::Configure).await?;
             let rules = rules_on(&mut tx).await?;
-            let rule = find_rule(&rules, id)?;
+            let rule = find_rule(&visible, id).map_err(|e| {
+                if self.identity.is_some() {
+                    Error::Forbidden
+                } else {
+                    e
+                }
+            })?;
+            let scope = self
+                .rule_scope(&mut tx, &rule.id, rule.version, Permission::Configure)
+                .await?;
+            if let Some(identity) = &self.identity {
+                identity.audit(&mut tx, scope, "rule_preview").await?;
+            }
             let now = Utc::now();
             let mut cursor: Option<(String, String)> = None;
             let mut items = Vec::new();
@@ -226,7 +371,10 @@ impl Intake {
                 }
                 for candidate in candidates {
                     cursor = Some((candidate.group_id.clone(), candidate.line_id.clone()));
-                    let item = preview_item(&rule, &rules, candidate, now)?;
+                    let mut item = preview_item(&rule, &rules, candidate, now)?;
+                    if self.identity.is_some() {
+                        item.conflicts.clear();
+                    }
                     if item.matched
                         && last_matched_group.as_deref() != Some(&item.candidate.group_id)
                     {
@@ -269,15 +417,17 @@ impl Intake {
             return Err(Error::Invalid);
         }
         let mut tx = self.transaction(true).await?;
+        if let Some(identity) = &self.identity {
+            identity.installation(&mut tx, true).await?;
+            identity.audit(&mut tx, None, "manual_test").await?;
+        }
         register_plan(&mut tx, &input.plan).await?;
-        tx.commit().await?;
         let mut result = EnqueueResult {
             items: vec![],
             excluded: vec![],
         };
         let ids: std::collections::BTreeSet<_> = input.line_ids.into_iter().collect();
         for id in ids {
-            let mut tx = self.transaction(true).await?;
             Catalog::lock_intake_line(&mut tx, &id).await?;
             let candidate = Catalog::intake_candidate_on(&mut tx, &id).await?;
             let Some(candidate) = candidate else {
@@ -312,16 +462,39 @@ impl Intake {
                     conflicts: vec![],
                 });
             }
-            tx.commit().await?;
         }
+        tx.commit().await?;
         Ok(result)
     }
     pub async fn job(&self, id: &str) -> Result<Job, Error> {
-        let row = sqlx::query("SELECT payload,status FROM intake_jobs WHERE id=$1")
-            .bind(id)
-            .fetch_one(&self.pool)
+        let mut tx = self.transaction(false).await?;
+        let row =
+            sqlx::query("SELECT payload,status,rule_id,rule_version FROM intake_jobs WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(if self.identity.is_some() {
+                    Error::Forbidden
+                } else {
+                    Error::NotFound
+                })?;
+        if let Some(rule_id) = row.try_get::<Option<String>, _>("rule_id")? {
+            self.rule_scope(
+                &mut tx,
+                &rule_id,
+                row.try_get("rule_version")?,
+                Permission::Read,
+            )
             .await?;
-        job_from_row(&row)
+        } else if let Some(identity) = &self.identity {
+            identity.installation(&mut tx, false).await?;
+        }
+        let mut job = job_from_row(&row)?;
+        if self.identity.is_some() {
+            job.conflicts.clear();
+        }
+        tx.commit().await?;
+        Ok(job)
     }
     pub async fn jobs(&self, search: &JobSearch) -> Result<api_manger_catalog::Page<Job>, Error> {
         let page = i64::from(search.page.unwrap_or(1));
@@ -336,21 +509,29 @@ impl Intake {
             return Err(Error::Invalid);
         }
         let mut tx = self.transaction(false).await?;
-        let filter = "FROM intake_jobs WHERE ($1::text IS NULL OR rule_id=$1) AND ($2::text IS NULL OR site_id=$2) AND ($3::text IS NULL OR status=$3) AND ($4::text IS NULL OR source=$4)";
+        let (scoped, instances) = match &self.identity {
+            Some(identity) => (true, identity.instances(&mut tx, Permission::Read).await?),
+            None => (false, Vec::<i64>::new()),
+        };
+        let filter = "FROM intake_jobs WHERE ($1::text IS NULL OR rule_id=$1) AND ($2::text IS NULL OR site_id=$2) AND ($3::text IS NULL OR status=$3) AND ($4::text IS NULL OR source=$4) AND (NOT $5 OR source='manual' OR EXISTS(SELECT 1 FROM intake_rule_scopes rs WHERE rs.rule_id=intake_jobs.rule_id AND rs.rule_version=intake_jobs.rule_version AND rs.instance_id=ANY($6)))";
         let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) {filter}"))
             .bind(&search.rule_id)
             .bind(&search.site_id)
             .bind(search.status.map(Status::as_str))
             .bind(&search.source)
+            .bind(scoped)
+            .bind(&instances)
             .fetch_one(&mut *tx)
             .await?;
-        let items = sqlx::query(&format!(
-            "SELECT payload,status {filter} ORDER BY created_at DESC,id LIMIT $5 OFFSET $6"
+        let mut items = sqlx::query(&format!(
+            "SELECT payload,status {filter} ORDER BY created_at DESC,id LIMIT $7 OFFSET $8"
         ))
         .bind(&search.rule_id)
         .bind(&search.site_id)
         .bind(search.status.map(Status::as_str))
         .bind(&search.source)
+        .bind(scoped)
+        .bind(&instances)
         .bind(limit)
         .bind((page - 1) * limit)
         .fetch_all(&mut *tx)
@@ -358,6 +539,11 @@ impl Intake {
         .iter()
         .map(job_from_row)
         .collect::<Result<Vec<_>, _>>()?;
+        if scoped {
+            for job in &mut items {
+                job.conflicts.clear();
+            }
+        }
         tx.commit().await?;
         Ok(api_manger_catalog::Page {
             items,

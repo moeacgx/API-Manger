@@ -16,6 +16,10 @@ impl From<IntakeError> for IntakeHttpError {
 impl IntoResponse for IntakeHttpError {
     fn into_response(self) -> Response {
         let (status, code, message) = match self.0 {
+            IntakeError::Unauthenticated => {
+                (StatusCode::UNAUTHORIZED, "unauthenticated", "需要有效会话")
+            }
+            IntakeError::Forbidden => (StatusCode::FORBIDDEN, "forbidden", "无权访问"),
             IntakeError::Invalid => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_input",
@@ -51,30 +55,30 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/intake/jobs", get(jobs))
         .route("/api/v1/intake/jobs/{id}", get(job))
 }
-async fn rules(State(s): State<AppState>) -> Result<impl IntoResponse, IntakeHttpError> {
+async fn rules(Extension(s): Extension<AppState>) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(serde_json::json!({"items":s.intake.rules().await?})))
 }
 async fn rule(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(s.intake.rule(&id).await?))
 }
 async fn create(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Json(input): Json<RuleSpec>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok((StatusCode::CREATED, Json(s.intake.create(input).await?)))
 }
 async fn update(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Path(id): Path<String>,
     Json(input): Json<UpdateRule>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(s.intake.update(&id, input).await?))
 }
 async fn delete(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Path(id): Path<String>,
     Query(input): Query<ExpectedVersion>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
@@ -82,14 +86,14 @@ async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 async fn preview(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Path(id): Path<String>,
     Query(query): Query<Pagination>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(s.intake.preview(&id, &query).await?))
 }
 async fn enqueue(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Path(id): Path<String>,
     Json(input): Json<EnqueueRequest>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
@@ -99,32 +103,32 @@ async fn enqueue(
     ))
 }
 async fn manual(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Json(input): Json<Manual>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(s.intake.manual(input).await?))
 }
 async fn jobs(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Query(input): Query<JobSearch>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(s.intake.jobs(&input).await?))
 }
 async fn job(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(s.intake.job(&id).await?))
 }
 
 async fn execution(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {
     Ok(Json(s.intake.execution(&id).await?))
 }
 async fn execution_items(
-    State(s): State<AppState>,
+    Extension(s): Extension<AppState>,
     Path(id): Path<String>,
     Query(query): Query<Pagination>,
 ) -> Result<impl IntoResponse, IntakeHttpError> {

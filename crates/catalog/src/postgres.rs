@@ -14,6 +14,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Catalog {
     pool: PgPool,
+    identity: Option<api_manger_access::authorization::RequestIdentity>,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,8 +246,35 @@ fn line(row: &PgRow, now: DateTime<Utc>) -> Result<Line, Error> {
 }
 
 impl Catalog {
+    pub fn authorized(
+        pool: PgPool,
+        identity: api_manger_access::authorization::RequestIdentity,
+    ) -> Self {
+        Self {
+            pool,
+            identity: Some(identity),
+        }
+    }
+    async fn write_transaction(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout='5s'")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(identity) = &self.identity {
+            identity.installation(&mut tx, true).await?;
+            identity.audit(&mut tx, None, "catalog_write").await?;
+        }
+        Ok(tx)
+    }
+
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            identity: None,
+        }
     }
 
     /// 分批使用领域 Decimal 规则回填新增的数据库排序键，不让 SQL 重算价格。
@@ -310,7 +338,7 @@ impl Catalog {
             return Err(Error::Invalid);
         }
         let entry = normalize_entry(&input.entry_url)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_transaction().await?;
         // 所有身份写入共用事务锁，避免“查不到后分别插入”的并发窗口。
         sqlx::query("SELECT pg_advisory_xact_lock(20002)")
             .execute(&mut *tx)
@@ -334,20 +362,22 @@ impl Catalog {
     }
 
     pub async fn collect_site(&self, id: &str) -> Result<Site, Error> {
+        let mut tx = self.write_transaction().await?;
         let updated =
             sqlx::query("UPDATE catalog_sites SET collected=true,version=version+1 WHERE id=$1")
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         if updated.rows_affected() == 0 {
             return Err(Error::NotFound);
         }
+        tx.commit().await?;
         self.site(id).await
     }
 
     pub async fn add_alias(&self, id: &str, entry_url: &str) -> Result<(), Error> {
         let entry = normalize_entry(entry_url)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_transaction().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(20002)")
             .execute(&mut *tx)
             .await?;
@@ -386,7 +416,7 @@ impl Catalog {
         }
         validate_source_url(&input.source_url)?;
         normalize_entry(&input.entry_url)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_transaction().await?;
         let result = Self::record_snapshot_in(&mut tx, input).await?;
         tx.commit().await?;
         Ok(result)
@@ -477,7 +507,7 @@ impl Catalog {
 
     pub async fn resolve_ambiguity(&self, id: &str, canonical_entry: &str) -> Result<(), Error> {
         let entry = normalize_entry(canonical_entry)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_transaction().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(20002)")
             .execute(&mut *tx)
             .await?;
@@ -499,16 +529,18 @@ impl Catalog {
         if !matches!(state, "unconfigured" | "authorized" | "expired") {
             return Err(Error::Invalid);
         }
+        let mut tx = self.write_transaction().await?;
         let result = sqlx::query(
             "UPDATE catalog_sites SET authorization_state=$2,version=version+1 WHERE id=$1 AND ($2<>'authorized' OR NOT review_required)",
         )
         .bind(id)
         .bind(state)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
             return Err(Error::NotFound);
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -521,8 +553,11 @@ impl Catalog {
         {
             return Err(Error::Invalid);
         }
-        Ok(sqlx::query_as::<_,Tag>("INSERT INTO catalog_tags(key,name,category_key,description,match_prompt,exclude_prompt) VALUES($1,$2,$3,$4,$5,$6) RETURNING key,name,category_key,active,description,match_prompt,exclude_prompt")
-            .bind(input.key).bind(input.name).bind(input.category_key).bind(input.description).bind(input.match_prompt).bind(input.exclude_prompt).fetch_one(&self.pool).await?)
+        let mut tx = self.write_transaction().await?;
+        let result=sqlx::query_as::<_,Tag>("INSERT INTO catalog_tags(key,name,category_key,description,match_prompt,exclude_prompt) VALUES($1,$2,$3,$4,$5,$6) RETURNING key,name,category_key,active,description,match_prompt,exclude_prompt")
+            .bind(input.key).bind(input.name).bind(input.category_key).bind(input.description).bind(input.match_prompt).bind(input.exclude_prompt).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result)
     }
 
     pub async fn tags(&self) -> Result<Vec<Tag>, Error> {
@@ -548,7 +583,7 @@ impl Catalog {
         let mut keys = input.tag_keys;
         keys.sort();
         keys.dedup();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_transaction().await?;
         let version: Option<i64> =
             sqlx::query_scalar("SELECT version FROM catalog_groups WHERE id=$1 FOR UPDATE")
                 .bind(id)
@@ -615,7 +650,7 @@ impl Catalog {
         {
             return Err(Error::Invalid);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_transaction().await?;
         sqlx::query("SELECT id FROM catalog_groups WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_one(&mut *tx)
@@ -762,8 +797,11 @@ impl Catalog {
         if key.is_empty() || name.trim().is_empty() {
             return Err(Error::Invalid);
         }
-        Ok(sqlx::query_scalar("INSERT INTO catalog_groups(site_id,upstream_key,name,description,listed) VALUES($1,$2,$3,$4,$5) ON CONFLICT(site_id,upstream_key) DO UPDATE SET upstream_key=EXCLUDED.upstream_key RETURNING id")
-            .bind(site_id).bind(key).bind(name).bind(description).bind(listed).fetch_one(&self.pool).await?)
+        let mut tx = self.write_transaction().await?;
+        let result=sqlx::query_scalar("INSERT INTO catalog_groups(site_id,upstream_key,name,description,listed) VALUES($1,$2,$3,$4,$5) ON CONFLICT(site_id,upstream_key) DO UPDATE SET upstream_key=EXCLUDED.upstream_key RETURNING id")
+            .bind(site_id).bind(key).bind(name).bind(description).bind(listed).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result)
     }
 
     pub async fn insert_line(
@@ -776,8 +814,11 @@ impl Catalog {
         if key.is_empty() || name.trim().is_empty() {
             return Err(Error::Invalid);
         }
-        Ok(sqlx::query_scalar("INSERT INTO catalog_lines(group_id,model_key,model_name,listed) VALUES($1,$2,$3,$4) ON CONFLICT(group_id,model_key) DO UPDATE SET model_key=EXCLUDED.model_key RETURNING id")
-            .bind(group_id).bind(key).bind(name).bind(listed).fetch_one(&self.pool).await?)
+        let mut tx = self.write_transaction().await?;
+        let result=sqlx::query_scalar("INSERT INTO catalog_lines(group_id,model_key,model_name,listed) VALUES($1,$2,$3,$4) ON CONFLICT(group_id,model_key) DO UPDATE SET model_key=EXCLUDED.model_key RETURNING id")
+            .bind(group_id).bind(key).bind(name).bind(listed).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result)
     }
 
     pub async fn add_quote(
@@ -789,7 +830,7 @@ impl Catalog {
         let now = Utc::now();
         quote.validate(now)?;
         let rank_multiplier = quote.evaluate(now).effective_multiplier;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_transaction().await?;
         let exists = sqlx::query("SELECT version FROM catalog_lines WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -816,13 +857,15 @@ impl Catalog {
         group_listed: bool,
         listed: bool,
     ) -> Result<(), Error> {
+        let mut tx = self.write_transaction().await?;
         let result=sqlx::query("UPDATE catalog_lines l SET listed=$3,version=l.version+1 FROM catalog_groups g WHERE l.id=$1 AND l.group_id=g.id AND g.version=$2")
-            .bind(id).bind(expected_version).bind(listed).execute(&self.pool).await?;
+            .bind(id).bind(expected_version).bind(listed).execute(&mut *tx).await?;
         if result.rows_affected() == 0 {
             return Err(Error::Conflict);
         }
         sqlx::query("UPDATE catalog_groups SET listed=$2,version=version+1 WHERE id=(SELECT group_id FROM catalog_lines WHERE id=$1) AND listed<>$2")
-            .bind(id).bind(group_listed).execute(&self.pool).await?;
+            .bind(id).bind(group_listed).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 

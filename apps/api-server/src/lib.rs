@@ -4,7 +4,7 @@ use api_manger_catalog::{
     Catalog, CreateSite, CreateTag, Error, LineSearch, SiteSearch, domain::QuoteInput,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -14,8 +14,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-mod intake_http;
 pub mod auth;
+mod intake_http;
 
 #[cfg(test)]
 mod classification_tests;
@@ -27,7 +27,10 @@ struct AppState {
     intake: api_manger_intake::Intake,
     discovery: api_manger_discovery::Discovery,
     discovery_sources: Arc<Vec<api_manger_discovery::SourceConfig>>,
+    auth: auth::AuthConfig,
+    #[cfg(test)]
     admin_token: Option<Arc<str>>,
+    #[cfg(test)]
     allow_authorization_fixture: bool,
 }
 
@@ -55,6 +58,8 @@ impl From<Error> for HttpError {
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response<Body> {
         let (status, code, message) = match self.0 {
+            Error::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated", "需要有效会话"),
+            Error::Forbidden => (StatusCode::FORBIDDEN, "forbidden", "无权访问"),
             Error::Invalid => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_input",
@@ -78,16 +83,18 @@ impl IntoResponse for HttpError {
     }
 }
 
-pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
-    router(pool.clone()).merge(auth::router(pool, config))
-}
-
 pub fn router(pool: PgPool) -> Router {
-    // 环境变量从不在请求路径反复读取，也不会在调试输出中格式化。
-    let admin_token = std::env::var("API_MANGER_ADMIN_TOKEN")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(Arc::from);
+    router_with_auth(
+        pool,
+        auth::AuthConfig::parse(
+            "https://localhost",
+            false,
+            "127.0.0.1:8080".parse().expect("固定回环地址"),
+        )
+        .expect("固定 HTTPS origin"),
+    )
+}
+pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
     let sources = std::env::var("API_MANGER_DISCOVERY_SOURCES_JSON")
         .ok()
         .filter(|text| text.len() <= 32768)
@@ -102,27 +109,70 @@ pub fn router(pool: PgPool) -> Router {
                     .all(|s| s.validate().is_ok() && ids.insert(&s.id))
         })
         .unwrap_or_default();
-    router_with_discovery(pool, admin_token, sources)
+    router_configured(
+        pool,
+        config,
+        sources,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// 来源配置来自服务端启动配置，不接受浏览器提交权限声明。
+pub fn router_with_sources(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    sources: Vec<api_manger_discovery::SourceConfig>,
+) -> Router {
+    router_configured(
+        pool,
+        config,
+        sources,
+        #[cfg(test)]
+        None,
+    )
 }
 
 #[cfg(test)]
 fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
     router_with_discovery(pool, admin_token, Vec::new())
 }
+#[cfg(test)]
 fn router_with_discovery(
     pool: PgPool,
     admin_token: Option<Arc<str>>,
     sources: Vec<api_manger_discovery::SourceConfig>,
+) -> Router {
+    router_configured(
+        pool,
+        auth::AuthConfig::parse(
+            "https://localhost",
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+        )
+        .unwrap(),
+        sources,
+        admin_token,
+    )
+}
+fn router_configured(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    sources: Vec<api_manger_discovery::SourceConfig>,
+    #[cfg(test)] admin_token: Option<Arc<str>>,
 ) -> Router {
     let state = AppState {
         catalog: Catalog::new(pool.clone()),
         intake: api_manger_intake::Intake::new(pool.clone()),
         discovery: api_manger_discovery::Discovery::new(pool.clone()),
         discovery_sources: Arc::new(sources),
-        pool,
+        pool: pool.clone(),
+        auth: config.clone(),
+        #[cfg(test)]
         admin_token,
-        allow_authorization_fixture: std::env::var("API_MANGER_ENABLE_AUTH_FIXTURE").as_deref()
-            == Ok("true"),
+        #[cfg(test)]
+        allow_authorization_fixture: cfg!(test)
+            && std::env::var("API_MANGER_ENABLE_AUTH_FIXTURE").as_deref() == Ok("true"),
     };
     let discovery = Router::new()
         .route(
@@ -139,11 +189,6 @@ fn router_with_discovery(
         .route("/api/v1/catalog/sites", get(sites).post(create_site))
         .route("/api/v1/catalog/sites/{id}", get(site_detail))
         .route("/api/v1/catalog/sites/{id}/collect", post(collect_site))
-        .route(
-            "/api/v1/catalog/sites/{id}/authorization",
-            put(set_authorization),
-        )
-        .route("/api/v1/catalog/sites/{id}/groups", post(create_group))
         .route("/api/v1/catalog/aliases", post(add_alias))
         .route(
             "/api/v1/catalog/ambiguities/{id}/resolve",
@@ -151,22 +196,30 @@ fn router_with_discovery(
         )
         .route("/api/v1/catalog/tags", get(tags).post(create_tag))
         .route("/api/v1/catalog/groups/{id}/classification", put(classify))
-        .route("/api/v1/catalog/groups/{id}/suggestions", post(suggest))
         .route("/api/v1/catalog/lines", get(lines))
         .route("/api/v1/catalog/lines/{id}/eligibility", get(eligibility))
         .route("/api/v1/catalog/lines/{id}/quote", post(add_quote))
-        .route("/api/v1/catalog/groups/{group_id}/lines", post(insert_line))
-        .merge(intake_http::routes())
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
+        .merge(intake_http::routes());
+    #[cfg(test)]
+    let admin = admin
+        .route(
+            "/api/v1/catalog/sites/{id}/authorization",
+            put(set_authorization),
+        )
+        .route("/api/v1/catalog/sites/{id}/groups", post(create_group))
+        .route("/api/v1/catalog/groups/{id}/suggestions", post(suggest))
+        .route("/api/v1/catalog/groups/{group_id}/lines", post(insert_line));
+    let admin = admin.route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
         .route("/api/v1/health/live", get(live))
         .route("/api/v1/health/ready", get(ready))
         .merge(admin)
         .with_state(state)
+        .merge(auth::router(pool, config))
 }
 
 async fn import_discovery(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
     Json(request): Json<api_manger_discovery::ImportRequest>,
 ) -> Result<impl IntoResponse, HttpError> {
@@ -184,7 +237,7 @@ async fn import_discovery(
     Ok(Json(receipt))
 }
 async fn discovery_receipts(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, HttpError> {
     if !state.discovery_sources.iter().any(|s| s.id == id) {
@@ -194,35 +247,75 @@ async fn discovery_receipts(
 }
 
 async fn require_admin(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     headers: HeaderMap,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let Some(expected) = state.admin_token else {
-        return auth_error(StatusCode::UNAUTHORIZED, "unauthorized", "管理员访问未配置");
-    };
-    let supplied = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    let valid = supplied
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|v| {
-            use std::hint::black_box;
-            let a = v.as_bytes();
-            let b = expected.as_bytes();
-            let mut diff = a.len() ^ b.len();
-            for i in 0..a.len().max(b.len()) {
-                diff |=
-                    usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
-            }
-            black_box(diff) == 0
-        });
-    if valid {
-        next.run(request).await
-    } else {
-        auth_error(StatusCode::UNAUTHORIZED, "unauthorized", "管理员令牌无效")
+    // 静态令牌仅编入单元测试；正式路由永远先要求 Cookie，不做失败降级。
+    #[cfg(test)]
+    if let Some(expected) = &state.admin_token {
+        if headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            == Some(expected.as_ref())
+        {
+            request.extensions_mut().insert(state);
+            return next.run(request).await;
+        }
+        return auth_error(StatusCode::UNAUTHORIZED, "unauthorized", "需要有效会话");
     }
+    let identity = match state.auth.session(&headers).and_then(|token| {
+        api_manger_access::authorization::RequestIdentity::from_cookie(&token)
+            .map_err(auth::HttpError)
+    }) {
+        Ok(identity) => identity,
+        Err(error) => return error.into_response(),
+    };
+    let write = !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    if write && let Err(error) = state.auth.check_origin(&headers) {
+        return error.into_response();
+    }
+    // 此处只做提前拒绝；写入模块在其自身事务内重新锁定全部权威权限。
+    let intake_request = request.uri().path().starts_with("/api/v1/intake/");
+    let result = async {
+        let mut tx = state
+            .pool
+            .begin()
+            .await
+            .map_err(|_| api_manger_access::Error::Unavailable)?;
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| api_manger_access::Error::Unavailable)?;
+        if intake_request {
+            identity.lock(&mut tx).await?;
+        } else {
+            identity.installation(&mut tx, write).await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|_| api_manger_access::Error::Unavailable)
+    }
+    .await;
+    if let Err(error) = result {
+        return auth::HttpError(error).into_response();
+    }
+    state.catalog = Catalog::authorized(state.pool.clone(), identity.clone());
+    state.discovery =
+        api_manger_discovery::Discovery::authorized(state.pool.clone(), identity.clone());
+    state.intake = api_manger_intake::Intake::authorized(state.pool.clone(), identity);
+    request.extensions_mut().insert(state);
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 fn auth_error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
@@ -252,19 +345,19 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
 }
 
 async fn sites(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Query(q): Query<SiteSearch>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.sites(&q).await?))
 }
 async fn site_detail(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.site_detail(&id).await?))
 }
 async fn create_site(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Json(input): Json<CreateSite>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok((
@@ -273,7 +366,7 @@ async fn create_site(
     ))
 }
 async fn collect_site(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.collect_site(&id).await?))
@@ -281,11 +374,13 @@ async fn collect_site(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(test)]
 struct Authorization {
     state: String,
 }
+#[cfg(test)]
 async fn set_authorization(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
     Json(input): Json<Authorization>,
 ) -> Result<impl IntoResponse, HttpError> {
@@ -298,14 +393,16 @@ async fn set_authorization(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(test)]
 struct NewGroup {
     upstream_key: String,
     name: String,
     description: String,
     listed: bool,
 }
+#[cfg(test)]
 async fn create_group(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(site_id): Path<String>,
     Json(input): Json<NewGroup>,
 ) -> Result<impl IntoResponse, HttpError> {
@@ -329,7 +426,7 @@ struct Alias {
     entry_url: String,
 }
 async fn add_alias(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Json(input): Json<Alias>,
 ) -> Result<impl IntoResponse, HttpError> {
     state
@@ -345,7 +442,7 @@ struct Resolve {
     entry_url: String,
 }
 async fn resolve_ambiguity(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
     Json(input): Json<Resolve>,
 ) -> Result<impl IntoResponse, HttpError> {
@@ -356,13 +453,13 @@ async fn resolve_ambiguity(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn tags(State(state): State<AppState>) -> Result<impl IntoResponse, HttpError> {
+async fn tags(Extension(state): Extension<AppState>) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(
         serde_json::json!({"items":state.catalog.tags().await?}),
     ))
 }
 async fn create_tag(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Json(input): Json<CreateTag>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok((
@@ -380,7 +477,7 @@ struct ClassificationInput {
     expected_version: i64,
 }
 async fn classify(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
     Json(input): Json<ClassificationInput>,
 ) -> Result<impl IntoResponse, HttpError> {
@@ -397,6 +494,7 @@ async fn classify(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(test)]
 struct Suggestion {
     tag_key: String,
     verdict: String,
@@ -404,8 +502,9 @@ struct Suggestion {
     reason: String,
     evidence: String,
 }
+#[cfg(test)]
 async fn suggest(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
     Json(input): Json<Suggestion>,
 ) -> Result<impl IntoResponse, HttpError> {
@@ -424,13 +523,13 @@ async fn suggest(
 }
 
 async fn lines(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Query(q): Query<LineSearch>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.lines(&q).await?))
 }
 async fn eligibility(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<impl IntoResponse, HttpError> {
@@ -448,7 +547,7 @@ struct QuoteRequest {
     quote: QuoteInput,
 }
 async fn add_quote(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
     Json(input): Json<QuoteRequest>,
 ) -> Result<impl IntoResponse, HttpError> {
@@ -461,13 +560,15 @@ async fn add_quote(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(test)]
 struct NewLine {
     model_key: String,
     model_name: String,
     listed: bool,
 }
+#[cfg(test)]
 async fn insert_line(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(group_id): Path<String>,
     Json(input): Json<NewLine>,
 ) -> Result<impl IntoResponse, HttpError> {

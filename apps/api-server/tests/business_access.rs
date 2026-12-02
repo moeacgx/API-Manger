@@ -1,0 +1,775 @@
+#![cfg(feature = "postgres-integration")]
+//! 只使用 CI 隔离 PostgreSQL；通过正式 Cookie 路由和实际角色验证业务权限。
+use api_manger_access::{Access, Secret, authorization::RequestIdentity, postgres::PostgresStore};
+use api_manger_catalog::{Catalog, Classification, CreateSite, domain::QuoteInput};
+use api_manger_intake::{Intake, domain::RuleSpec, postgres::UpdateRule};
+use api_manger_runtime::DatabaseConfig;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use tower::ServiceExt;
+
+async fn call(
+    app: &Router,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    origin: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer static-token-must-never-authorize")
+        .header("x-role", "administrator")
+        .header("x-instance-id", "upstream-b");
+    if let Some(cookie) = cookie {
+        req = req.header("cookie", cookie);
+    }
+    if let Some(origin) = origin {
+        req = req.header("origin", origin);
+    }
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+async fn login(app: &Router, name: &str) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("origin", "https://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"login":name,"password":"synthetic-ci-passphrase-only"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    // 不在失败信息中回显 Cookie 或登录请求。
+    let cookie = response.headers()["set-cookie"].to_str().unwrap();
+    assert!(cookie.contains("Secure; HttpOnly; SameSite=Strict"));
+    cookie.split(';').next().unwrap().to_owned()
+}
+fn spec(instance: &str) -> Value {
+    json!({"name":"合成规则","tag_keys":["codex_plus"],"match_mode":"any","max_multiplier":"0.25",
+        "plan":{"key":"secure_fixture","version":1,"executor":"deterministic_simulation","rounds":1,"checks":["availability"]},
+        "target":{"instance_id":instance,"group_id":"simulated-target-only"}})
+}
+async fn fingerprint(pool: &PgPool) -> Value {
+    sqlx::query_scalar("SELECT jsonb_build_array((SELECT count(*) FROM intake_rule_versions),(SELECT count(*) FROM intake_executions),(SELECT count(*) FROM intake_jobs),(SELECT count(*) FROM intake_plans),(SELECT count(*) FROM catalog_sites),(SELECT coalesce(sum(version),0) FROM catalog_groups),(SELECT count(*) FROM catalog_quotes),(SELECT count(*) FROM discovery_operations),(SELECT count(*) FROM access_business_audit))")
+        .fetch_one(pool).await.unwrap()
+}
+async fn grant(pool: &PgPool, actor: i64, instance: i64, permission: &str) {
+    sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,$3)")
+        .bind(actor)
+        .bind(instance)
+        .bind(permission)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
+    let root = DatabaseConfig::from_env()
+        .expect("CI 专用库不可省略")
+        .pool();
+    let schema = format!(
+        "m2_access_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&root)
+        .await
+        .unwrap();
+    let options = root
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+    let access = Access::new(PostgresStore::new(pool.clone()));
+    let admin = access
+        .initialize(
+            "m2_admin",
+            Secret::new("synthetic-ci-passphrase-only".into()),
+        )
+        .await
+        .unwrap();
+    let mut actors = Vec::new();
+    for (name, role) in [
+        ("config_a", "configurator"),
+        ("config_b", "configurator"),
+        ("reader", "reader"),
+        ("approver", "approver"),
+        ("agent", "agent"),
+    ] {
+        let id:i64=sqlx::query_scalar("INSERT INTO access_users(login,password_hash,role) SELECT $1,password_hash,$2 FROM access_users WHERE id=$3 RETURNING id")
+            .bind(name).bind(role).bind(admin).fetch_one(&pool).await.unwrap();
+        actors.push(id);
+    }
+    let instance_a: i64 = sqlx::query_scalar(
+        "INSERT INTO access_instances(display_name) VALUES('同名实例') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let instance_b: i64 = sqlx::query_scalar(
+        "INSERT INTO access_instances(display_name) VALUES('同名实例') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (key, id) in [("upstream-a", instance_a), ("upstream-b", instance_b)] {
+        sqlx::query("INSERT INTO access_instance_targets(stable_key,instance_id) VALUES($1,$2)")
+            .bind(key)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for (actor, instance) in [
+        (actors[0], instance_a),
+        (actors[1], instance_b),
+        (actors[2], instance_a),
+        (actors[3], instance_a),
+        (actors[4], instance_a),
+    ] {
+        grant(&pool, actor, instance, "read").await;
+        grant(&pool, actor, instance, "configure").await;
+    }
+    let source=serde_json::from_value(json!({"id":"secure_source","kind":"administrator","enabled":true,"permission":"administrator_owned","permission_reference":"synthetic-fixture","acquisition":"administrator_import"})).unwrap();
+    let app = api_server::router_with_sources(
+        pool.clone(),
+        api_server::auth::AuthConfig::parse(
+            "https://localhost",
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+        )
+        .unwrap(),
+        vec![source],
+    );
+    let admin_cookie = login(&app, "m2_admin").await;
+    let config_a = login(&app, "config_a").await;
+    let config_b = login(&app, "config_b").await;
+    let reader = login(&app, "reader").await;
+    let approver = login(&app, "approver").await;
+    let agent = login(&app, "agent").await;
+    let origin = Some("https://localhost");
+    // 管理员同样需要明确实例授权；显示名称不是稳定映射。
+    let before = fingerprint(&pool).await;
+    for target in ["upstream-a", "同名实例", "123456"] {
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/v1/intake/rules",
+                Some(&admin_cookie),
+                origin,
+                spec(target)
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(before, fingerprint(&pool).await);
+    for instance in [instance_a, instance_b] {
+        for permission in ["read", "configure"] {
+            grant(&pool, admin, instance, permission).await;
+        }
+    }
+    for cookie in [&admin_cookie, &reader, &config_a, &approver] {
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/v1/catalog/sites",
+                Some(cookie),
+                None,
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/api/v1/catalog/sites",
+            Some(&agent),
+            None,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    // 静态 Bearer、自报角色/实例、缺 Origin、跨域和只读写入均无业务变化。
+    let before = fingerprint(&pool).await;
+    for (cookie, origin, status) in [
+        (None, origin, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), origin, StatusCode::FORBIDDEN),
+        (Some(admin_cookie.as_str()), None, StatusCode::FORBIDDEN),
+        (
+            Some(admin_cookie.as_str()),
+            Some("https://foreign.example"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/v1/catalog/sites",
+                cookie,
+                origin,
+                json!({"name":"拒绝站点","entry_url":"https://denied.example.test"})
+            )
+            .await
+            .0,
+            status
+        );
+    }
+    for cookie in [&reader, &approver, &agent] {
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/v1/intake/rules",
+                Some(cookie),
+                origin,
+                spec("upstream-a")
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(before, fingerprint(&pool).await);
+    let (status, site) = call(
+        &app,
+        "POST",
+        "/api/v1/catalog/sites",
+        Some(&admin_cookie),
+        origin,
+        json!({"name":"安装级站点","entry_url":"https://secure-install.example.test"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let site_id = site["id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/api/v1/catalog/sites/{site_id}/collect"),
+            Some(&admin_cookie),
+            origin,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    for path in [
+        "/api/v1/catalog/snapshots",
+        &format!("/api/v1/catalog/sites/{site_id}/authorization"),
+        &format!("/api/v1/catalog/sites/{site_id}/groups"),
+    ] {
+        let method = if path.ends_with("authorization") {
+            "PUT"
+        } else {
+            "POST"
+        };
+        assert_eq!(
+            call(&app, method, path, Some(&admin_cookie), origin, json!({}))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let (status, a) = call(
+        &app,
+        "POST",
+        "/api/v1/intake/rules",
+        Some(&config_a),
+        origin,
+        spec("upstream-a"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let a = a["id"].as_str().unwrap().to_owned();
+    let (status, b) = call(
+        &app,
+        "POST",
+        "/api/v1/intake/rules",
+        Some(&config_b),
+        origin,
+        spec("upstream-b"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let b = b["id"].as_str().unwrap().to_owned();
+    let path_a = format!("/api/v1/intake/rules/{a}");
+    let path_b = format!("/api/v1/intake/rules/{b}");
+    let legacy = Intake::new(pool.clone())
+        .create(serde_json::from_value(spec("upstream-a")).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &format!("/api/v1/intake/rules/{}", legacy.id),
+            Some(&admin_cookie),
+            None,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, list) = call(
+        &app,
+        "GET",
+        "/api/v1/intake/rules",
+        Some(&reader),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["id"], a);
+    let before = fingerprint(&pool).await;
+    for (method, path, body) in [
+        ("GET", path_b.clone(), Value::Null),
+        ("POST", format!("{path_b}/preview"), Value::Null),
+        (
+            "POST",
+            format!("{path_b}/enqueue"),
+            json!({"expected_version":1}),
+        ),
+        (
+            "PUT",
+            path_b.clone(),
+            json!({"expected_version":1,"rule":spec("upstream-b")}),
+        ),
+        (
+            "DELETE",
+            format!("{path_b}?expected_version=1"),
+            Value::Null,
+        ),
+    ] {
+        let (status, value) = call(&app, method, &path, Some(&config_a), origin, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!value.to_string().contains(&b));
+    }
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &path_a,
+            Some(&config_a),
+            origin,
+            json!({"expected_version":1,"rule":spec("upstream-b")})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for suffix in ["preview", "enqueue"] {
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("{path_a}/{suffix}"),
+                Some(&reader),
+                origin,
+                json!({"expected_version":1})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mut forged = spec("upstream-a");
+    forged["role"] = json!("administrator");
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/v1/intake/rules",
+            Some(&config_a),
+            origin,
+            forged
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(before, fingerprint(&pool).await);
+    // 通过内部服务构造合成目录，不开放快照/授权 HTTP 后门。
+    let catalog = Catalog::new(pool.clone());
+    let seeded = catalog
+        .create_site(CreateSite {
+            name: "合成测试".into(),
+            entry_url: "https://secure-seeded.example.test".into(),
+        })
+        .await
+        .unwrap();
+    catalog.fixture_authorize(&seeded.id).await.unwrap();
+    let group = catalog
+        .insert_group(&seeded.id, "fixture", "合成分组", "", true)
+        .await
+        .unwrap();
+    catalog
+        .classify(
+            &group,
+            1,
+            Classification {
+                category_key: Some("codex".into()),
+                tag_keys: vec!["codex_plus".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let line = catalog
+        .insert_line(&group, "simulation/pass", "合成模型", true)
+        .await
+        .unwrap();
+    let quote = QuoteInput {
+        nominal_multiplier: Some("0.2".parse().unwrap()),
+        already_effective: true,
+        currency: Some("CNY".into()),
+        billing_unit: Some("token_reference".into()),
+        checked_at: Some(chrono::Utc::now()),
+        valid_until: Some(chrono::Utc::now() + chrono::Duration::days(1)),
+        ..Default::default()
+    };
+    catalog.add_quote(&line, 1, quote).await.unwrap();
+    for (cookie, path, target) in [
+        (&config_a, &path_a, "upstream-a"),
+        (&config_b, &path_b, "upstream-b"),
+    ] {
+        let mut enabled = spec(target);
+        enabled["enabled"] = json!(true);
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                path,
+                Some(cookie),
+                origin,
+                json!({"expected_version":1,"rule":enabled})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("{path}/preview"),
+                Some(cookie),
+                origin,
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    let (status, enqueued) = call(
+        &app,
+        "POST",
+        &format!("{path_a}/enqueue"),
+        Some(&config_a),
+        origin,
+        json!({"expected_version":2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let exec = enqueued["execution"]["id"].as_str().unwrap();
+    for suffix in ["", "/items?limit=1"] {
+        let path = format!("/api/v1/intake/executions/{exec}{suffix}");
+        assert_eq!(
+            call(&app, "GET", &path, Some(&reader), None, Value::Null)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (status, body) = call(&app, "GET", &path, Some(&config_b), None, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.to_string().contains(exec));
+    }
+    // 建立两个已归属版本的合成任务，验证列表与总数相同过滤条件。
+    let manual =
+        json!({"line_ids":[line],"max_multiplier":"0.25","plan":spec("upstream-a")["plan"]});
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/v1/intake/jobs/manual",
+            Some(&config_a),
+            origin,
+            manual.clone()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(before, fingerprint(&pool).await);
+    let (status, manual_receipt) = call(
+        &app,
+        "POST",
+        "/api/v1/intake/jobs/manual",
+        Some(&admin_cookie),
+        origin,
+        manual,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let manual_id = manual_receipt["items"][0]["job"]["id"].as_str().unwrap();
+    for (id, rule) in [("scoped-a", &a), ("scoped-b", &b)] {
+        sqlx::query("INSERT INTO intake_jobs(id,dedupe_key,source,rule_id,rule_version,site_id,line_id,status,payload) SELECT $1,$1,'rule',$2,2,site_id,line_id,'queued',payload || jsonb_build_object('id',$1::text,'source','rule','rule_id',$2::text,'rule_version',2) FROM intake_jobs WHERE id=$3")
+            .bind(id).bind(rule).bind(manual_id).execute(&pool).await.unwrap();
+    }
+    let (_, jobs) = call(
+        &app,
+        "GET",
+        "/api/v1/intake/jobs?source=rule&limit=1",
+        Some(&reader),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(jobs["total"], 1);
+    assert_eq!(jobs["items"][0]["id"], "scoped-a");
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/api/v1/intake/jobs/scoped-b",
+            Some(&reader),
+            None,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, hidden) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/intake/jobs?rule_id={b}"),
+        Some(&reader),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(hidden["total"], 0);
+    assert_eq!(hidden["items"], json!([]));
+    // 来源导入和回执采用安装级权限，成功与失败回执保留最近成功。
+    let import = json!({"operation_id":"secure_import","captured_at":"2026-12-01T00:00:00Z","status":"success","items":[{"stable_id":"one","detail_url":"https://feed.example.test/one","record":{"kind":"administrator","name":"虚构来源","website_url":"https://secure-import.example.test","facts":{}}}]});
+    let import_path = "/api/v1/discovery/sources/secure_source/imports";
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            import_path,
+            Some(&reader),
+            origin,
+            import.clone()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(before, fingerprint(&pool).await);
+    let (status, receipt) = call(
+        &app,
+        "POST",
+        import_path,
+        Some(&admin_cookie),
+        origin,
+        import.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["status"], "success");
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            import_path,
+            Some(&admin_cookie),
+            origin,
+            import
+        )
+        .await
+        .1["snapshots"],
+        receipt["snapshots"]
+    );
+    assert_eq!(call(&app,"POST",import_path,Some(&admin_cookie),origin,json!({"operation_id":"denied_source","captured_at":"2026-12-01T00:00:00Z","status":"forbidden","items":[]})).await.0,StatusCode::OK);
+    let (_, receipts) = call(
+        &app,
+        "GET",
+        "/api/v1/discovery/sources/secure_source/receipts",
+        Some(&reader),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(receipts["latest"]["status"], "forbidden");
+    assert_eq!(receipts["last_success"]["operation_id"], "secure_import");
+    // 撤权后，已经构造的服务对象也必须在业务事务中重新核验。
+    let token = config_a.split_once('=').unwrap().1;
+    let identity = RequestIdentity::from_cookie(token).unwrap();
+    let secured = Intake::authorized(pool.clone(), identity.clone());
+    sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND permission='configure'")
+        .bind(actors[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = fingerprint(&pool).await;
+    let update = UpdateRule {
+        expected_version: 2,
+        rule: serde_json::from_value::<RuleSpec>(spec("upstream-a")).unwrap(),
+    };
+    assert!(matches!(
+        secured.update(&a, update).await,
+        Err(api_manger_intake::Error::Forbidden)
+    ));
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("{path_a}/enqueue"),
+            Some(&config_a),
+            origin,
+            json!({"expected_version":2})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(before, fingerprint(&pool).await);
+    // 已持锁的写事务阻塞撤权，撤权成功提交后的下一次命令拒绝。
+    grant(&pool, actors[0], instance_a, "configure").await;
+    let mut tx = pool.begin().await.unwrap();
+    identity
+        .instance(
+            &mut tx,
+            instance_a,
+            api_manger_access::Permission::Configure,
+        )
+        .await
+        .unwrap();
+    let mut revocation = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='100ms'")
+        .execute(&mut *revocation)
+        .await
+        .unwrap();
+    assert!(sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='configure'").bind(actors[0]).bind(instance_a).execute(&mut *revocation).await.is_err());
+    revocation.rollback().await.unwrap();
+    tx.rollback().await.unwrap();
+    sqlx::query("UPDATE access_instances SET enabled=false WHERE id=$1")
+        .bind(instance_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&app, "GET", &path_a, Some(&reader), None, Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE access_instances SET enabled=true WHERE id=$1")
+        .bind(instance_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE access_users SET role='reader' WHERE id=$1")
+        .bind(actors[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("{path_a}/preview"),
+            Some(&config_a),
+            origin,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(before, fingerprint(&pool).await);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/v1/auth/logout",
+            Some(&config_a),
+            origin,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&app, "GET", &path_a, Some(&config_a), None, Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let audit_count: i64 = sqlx::query_scalar("SELECT count(*) FROM access_business_audit")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(audit_count > 0);
+    let audit: Value =
+        sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(a)) FROM access_business_audit a")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!audit.to_string().contains("synthetic-ci-passphrase-only"));
+    assert!(!audit.to_string().contains(token));
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&root)
+        .await
+        .unwrap();
+    root.close().await;
+}

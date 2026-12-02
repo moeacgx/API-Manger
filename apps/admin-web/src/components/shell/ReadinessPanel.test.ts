@@ -10,11 +10,31 @@ function render(view: ReadinessView) {
 }
 
 describe('ReadinessPanel', () => {
-  it('检查中：显示文字状态，标记忙碌，且没有重试按钮', () => {
+  it('检查中：显示文字状态，标记忙碌，且不能重复触发检查', async () => {
     const wrapper = render({ phase: 'loading' })
     expect(wrapper.text()).toContain('检查中')
     expect(wrapper.find('section').attributes('aria-busy')).toBe('true')
-    expect(wrapper.find('button').exists()).toBe(false)
+
+    // 操作按钮保持挂载（焦点不丢），但检查中的激活被忽略。
+    const action = wrapper.find('button')
+    expect(action.text()).toBe('检查中')
+    expect(action.attributes('aria-disabled')).toBe('true')
+    await action.trigger('click')
+    expect(wrapper.emitted('retry')).toBeUndefined()
+  })
+
+  it('三种状态共用同一个操作按钮，标签随状态变化', async () => {
+    const wrapper = render({ phase: 'loading' })
+    const action = wrapper.find('button')
+    expect(action.text()).toBe('检查中')
+
+    await wrapper.setProps({ view: { phase: 'unavailable', reason: 'not_ready', httpStatus: 503, checkedAt } })
+    expect(wrapper.find('button').element).toBe(action.element)
+    expect(wrapper.find('button').text()).toBe('重试')
+
+    await wrapper.setProps({ view: { phase: 'connected', checkedAt } })
+    expect(wrapper.find('button').element).toBe(action.element)
+    expect(wrapper.find('button').text()).toBe('重新检查')
   })
 
   it('已连接：显示“已连接”，提供重新检查', async () => {

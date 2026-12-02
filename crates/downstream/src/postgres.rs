@@ -78,7 +78,7 @@ impl BindingStore for PostgresBindingStore {
 
         let row = sqlx::query(
             "SELECT id,key_snapshot,approval_ref,approval_version,rule_version,plan_version,write_snapshot,state,\
-                    result,remote_channel_id,claim_mode,claim_token,current_operation_id,claim_until > now() AS active \
+                    result,remote_channel_id,claim_mode,claim_token,current_operation_id,COALESCE(claim_until > now(), false) AS active \
              FROM downstream_binding_intents WHERE binding_key=$1 FOR UPDATE",
         )
         .bind(&binding_key).fetch_optional(&mut *tx).await.map_err(|_| BindingError::StorageStage("intent_select"))?.ok_or(BindingError::StorageStage("intent_missing_after_conflict"))?;
@@ -113,9 +113,10 @@ impl BindingStore for PostgresBindingStore {
         let state: String = row
             .try_get("state")
             .map_err(|_| BindingError::Unavailable)?;
+        // 已释放租约的终态和未知状态允许 NULL；没有租约就不是活跃领取。
         let active: bool = row
             .try_get("active")
-            .map_err(|_| BindingError::Unavailable)?;
+            .map_err(|_| BindingError::StorageStage("claim_active_decode"))?;
         if state == "conflict" {
             let result: Option<Value> = row
                 .try_get("result")

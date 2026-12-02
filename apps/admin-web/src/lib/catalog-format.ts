@@ -158,6 +158,17 @@ export function positiveSuggestionKeys(suggestions: readonly TagSuggestion[]): s
   return result
 }
 
+/** 每个标签的最新建议（后端按 created_at 倒序，先出现的为准）。 */
+export function latestSuggestions(
+  suggestions: readonly TagSuggestion[],
+): Map<string, TagSuggestion> {
+  const result = new Map<string, TagSuggestion>()
+  for (const suggestion of suggestions) {
+    if (!result.has(suggestion.key)) result.set(suggestion.key, suggestion)
+  }
+  return result
+}
+
 export function groupSuggestionsByVerdict(
   suggestions: readonly TagSuggestion[],
 ): Record<TagVerdict, TagSuggestion[]> {

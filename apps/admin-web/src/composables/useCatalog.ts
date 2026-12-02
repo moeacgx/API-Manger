@@ -2,6 +2,7 @@ import { computed, getCurrentScope, onScopeDispose, shallowRef } from 'vue'
 import {
   CatalogApiError,
   catalogApi,
+  isUsableVersion,
   type CatalogApi,
   type ClassificationInput,
   type CreateSiteInput,
@@ -57,6 +58,18 @@ export interface Notice {
   text: string
 }
 
+/** 静默重新读取详情的状态：不替换已显示的详情，避免正在编辑的草稿被换掉。 */
+export type DetailRefreshState =
+  | { phase: 'idle' }
+  | { phase: 'loading'; id: string }
+  | { phase: 'error'; id: string; error: unknown }
+
+/** 最近一次保存分类失败的原因，留在对应分组的编辑器里原地展示。 */
+export interface ClassificationFailure {
+  groupId: string
+  error: unknown
+}
+
 export type ActionResult<T> = { ok: true; value: T } | { ok: false; error: unknown }
 
 export interface UseCatalogOptions {
@@ -99,6 +112,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   const mutating = shallowRef(false)
   const collectingId = shallowRef<string | null>(null)
   const lastSavedGroupId = shallowRef<string | null>(null)
+  const detailRefresh = shallowRef<DetailRefreshState>({ phase: 'idle' })
+  const classificationFailure = shallowRef<ClassificationFailure | null>(null)
 
   let listController: AbortController | null = null
   let tagController: AbortController | null = null
@@ -139,6 +154,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   function setNeedsToken() {
     listController?.abort()
     detailController?.abort()
+    detailSequence++
+    detailRefresh.value = { phase: 'idle' }
     detail.value = { phase: 'closed' }
     if (view.value.tab === 'models') {
       lines.value = { ...emptyList<LineItem>(limit), page: view.value.page }
@@ -347,6 +364,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     detailController?.abort()
     detailController = controller
     const seq = ++detailSequence
+    detailRefresh.value = { phase: 'idle' }
+    classificationFailure.value = null
     detail.value = { phase: 'loading', id }
 
     try {
@@ -360,6 +379,51 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     }
   }
 
+  /**
+   * 静默重新读取已打开的详情：读取期间保留当前详情，成功后才整体替换，
+   * 失败时保留旧详情并给出原因。用于冲突后的显式重新读取、收录后的刷新。
+   * 编辑器持有自己的草稿快照，详情被替换也不会把旧草稿改成新版本。
+   */
+  async function refreshDetail(id: string) {
+    if (detail.value.phase !== 'ready' || detail.value.id !== id) {
+      await loadDetail(id)
+      return
+    }
+    const controller = new AbortController()
+    detailController?.abort()
+    detailController = controller
+    const seq = ++detailSequence
+    detailRefresh.value = { phase: 'loading', id }
+
+    try {
+      const result = await api.fetchSite(id, token.value, { signal: controller.signal })
+      if (seq !== detailSequence) return
+      detail.value = { phase: 'ready', id, detail: result }
+      detailRefresh.value = { phase: 'idle' }
+    } catch (error) {
+      if (seq !== detailSequence) return
+      if (error instanceof CatalogApiError && error.kind === 'cancelled') {
+        detailRefresh.value = { phase: 'idle' }
+        return
+      }
+      detailRefresh.value = { phase: 'error', id, error }
+    }
+  }
+
+  /** 把服务端返回的分组并入已打开的详情（分类与版本以服务端为准）。 */
+  function applyGroup(updated: GroupInfo) {
+    const current = detail.value
+    if (current.phase !== 'ready') return
+    let touched = false
+    const groups = current.detail.groups.map((group) => {
+      if (group.id !== updated.id) return group
+      touched = true
+      return { ...group, ...updated }
+    })
+    if (!touched) return
+    detail.value = { ...current, detail: { ...current.detail, groups } }
+  }
+
   function openSite(id: string) {
     returnSiteId.value = id
     returnTab.value = view.value.tab === 'models' ? 'collected' : view.value.tab
@@ -369,6 +433,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   function closeDetail() {
     detailController?.abort()
     detailSequence++
+    detailRefresh.value = { phase: 'idle' }
+    classificationFailure.value = null
     detail.value = { phase: 'closed' }
   }
 
@@ -380,6 +446,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     }
     detailController?.abort()
     detailSequence++
+    detailRefresh.value = { phase: 'idle' }
+    classificationFailure.value = null
     detail.value = { phase: 'closed' }
     view.value = {
       ...view.value,
@@ -409,6 +477,10 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     void loadDetail(siteId)
   }
 
+  function dismissClassificationFailure() {
+    classificationFailure.value = null
+  }
+
   function dismissNotice() {
     notice.value = null
   }
@@ -436,7 +508,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
       )
       if (result.ok) {
         await reload()
-        if (detail.value.phase !== 'closed' && detail.value.id === id) await loadDetail(id)
+        if (detail.value.phase !== 'closed' && detail.value.id === id) await refreshDetail(id)
       }
       return result
     } finally {
@@ -460,20 +532,41 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     return result
   }
 
+  /**
+   * 保存分组分类。expected_version 缺失或不是正整数时不发请求；
+   * 409 等失败只记录在 classificationFailure，由对应编辑器原地展示，
+   * 绝不自动重新读取、重试或改写草稿。
+   */
   async function saveClassification(
     groupId: string,
     input: ClassificationInput,
   ): Promise<ActionResult<GroupInfo>> {
     lastSavedGroupId.value = null
-    const result = await mutate(
-      () => api.saveClassification(groupId, input, token.value),
-      '已保存分组分类；建议值不会被这次确认覆盖。',
-    )
-    if (result.ok) {
-      lastSavedGroupId.value = groupId
-      if (detail.value.phase !== 'closed') await loadDetail(detail.value.id)
+    classificationFailure.value = null
+    if (!isUsableVersion(input.expected_version)) {
+      const error = new CatalogApiError(
+        'invalid',
+        undefined,
+        '缺少可用的分组版本，已阻止保存；请重新读取后再试。',
+      )
+      classificationFailure.value = { groupId, error }
+      return { ok: false, error }
     }
-    return result
+    mutating.value = true
+    try {
+      const value = await api.saveClassification(groupId, input, token.value)
+      applyGroup(value)
+      notice.value = { tone: 'success', text: '已保存分组分类；建议值不会被这次确认覆盖。' }
+      lastSavedGroupId.value = groupId
+      // 以服务端详情为准做一次静默对账；失败也不影响已应用的保存结果。
+      if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+      return { ok: true, value }
+    } catch (error) {
+      classificationFailure.value = { groupId, error }
+      return { ok: false, error }
+    } finally {
+      mutating.value = false
+    }
   }
 
   function stop() {
@@ -512,6 +605,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     mutating,
     collectingId,
     lastSavedGroupId,
+    detailRefresh,
+    classificationFailure,
     canReturnToSite,
     categories,
     activeTags,
@@ -530,6 +625,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     closeDetail,
     showModel,
     backToSite,
+    refreshDetail,
+    dismissClassificationFailure,
     collectSite,
     addSite,
     createTag,

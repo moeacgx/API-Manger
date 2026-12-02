@@ -97,7 +97,7 @@ describe('目录接口客户端', () => {
     )
     await saveClassification(
       'g1',
-      { category_key: 'codex', tag_keys: ['codex_plus'] },
+      { category_key: 'codex', tag_keys: ['codex_plus'], expected_version: 3 },
       TOKEN,
       { fetchImpl },
     )
@@ -121,7 +121,36 @@ describe('目录接口客户端', () => {
     expect(JSON.parse(String(calls[3]!.init.body))).toEqual({
       category_key: 'codex',
       tag_keys: ['codex_plus'],
+      expected_version: 3,
     })
+  })
+
+  it('保存分类：待判断发显式 null；缺少或非法版本不发请求', async () => {
+    const { fetchImpl, calls } = recordingFetch(jsonResponse({ id: 'g1' }))
+
+    await saveClassification(
+      'g1',
+      { category_key: null, tag_keys: [], expected_version: 7 },
+      TOKEN,
+      { fetchImpl },
+    )
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
+      category_key: null,
+      tag_keys: [],
+      expected_version: 7,
+    })
+
+    for (const bad of [undefined, null, 0, -1, 1.5, '3', Number.NaN]) {
+      await expect(
+        saveClassification(
+          'g1',
+          { category_key: 'codex', tag_keys: [], expected_version: bad as unknown as number },
+          TOKEN,
+          { fetchImpl },
+        ),
+      ).rejects.toMatchObject({ kind: 'invalid' })
+    }
+    expect(calls).toHaveLength(1)
   })
 
   it('详情与标签：路径编码稳定 ID', async () => {

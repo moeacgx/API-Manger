@@ -61,7 +61,8 @@ impl QualityExecutor {
             return Err(Reason::InvalidConfiguration);
         }
         let started_at_ms = now_ms();
-        let deadline = Instant::now() + limits.maximum_duration;
+        let round_started = Instant::now();
+        let deadline = round_started + limits.maximum_duration;
         // 授权端口及排队等待也占用本轮时限，不能无限等待凭据或并发许可。
         let target = tokio::time::timeout_at(deadline.into(), port.authorize(&binding))
             .await
@@ -113,9 +114,13 @@ impl QualityExecutor {
                         if scheduled > budget.deadline {
                             evidence.samples.push(SampleEvidence {
                                 sample_id: format!("{:?}-{}", spec.kind, index + 1),
+                                concurrency_wait_ms: 0,
                                 started_at_ms: now_ms(),
                                 ended_at_ms: now_ms(),
-                                latency_ms: 0,
+                                latency_ms: None,
+                                request_attempted: false,
+                                request_started_at_ms: None,
+                                request_ended_at_ms: None,
                                 outcome: Outcome::BudgetExhausted,
                                 reason: budget.limit_reason(),
                                 http_status: None,
@@ -149,6 +154,8 @@ impl QualityExecutor {
             round: plan.round,
             started_at_ms,
             ended_at_ms: now_ms(),
+            duration_ms: round_started.elapsed().as_millis() as u64,
+            maximum_duration_ms: limits.maximum_duration.as_millis() as u64,
             outcome,
             checks,
             requests_used: budget.used,
@@ -164,12 +171,15 @@ impl QualityExecutor {
         budget: &mut Budget,
     ) -> SampleEvidence {
         let started_at_ms = now_ms();
-        let started = Instant::now();
         let mut sample = SampleEvidence {
             sample_id: format!("{:?}-{}", spec.kind, index + 1),
+            concurrency_wait_ms: 0,
             started_at_ms,
             ended_at_ms: started_at_ms,
-            latency_ms: 0,
+            latency_ms: None,
+            request_attempted: false,
+            request_started_at_ms: None,
+            request_ended_at_ms: None,
             outcome: Outcome::InsufficientEvidence,
             reason: Reason::SamplesInsufficient,
             http_status: None,
@@ -178,16 +188,17 @@ impl QualityExecutor {
             prompt_tokens: None,
             score: None,
         };
+        let queue_started = Instant::now();
         let permit =
             match tokio::time::timeout_at(budget.deadline.into(), self.permits.acquire()).await {
-                Ok(Ok(permit)) => permit,
-                _ => {
-                    sample.outcome = Outcome::BudgetExhausted;
-                    sample.reason = budget.limit_reason();
-                    return sample;
-                }
+                Ok(Ok(permit)) => Some(permit),
+                _ => None,
             };
-        if budget.used >= budget.limits.maximum_requests || Instant::now() >= budget.deadline {
+        sample.concurrency_wait_ms = queue_started.elapsed().as_millis() as u64;
+        if budget.used >= budget.limits.maximum_requests
+            || Instant::now() >= budget.deadline
+            || permit.is_none()
+        {
             sample.outcome = Outcome::BudgetExhausted;
             sample.reason = budget.limit_reason();
         } else if let Some(reason) = budget.stopped {
@@ -201,23 +212,36 @@ impl QualityExecutor {
             } else {
                 reason
             };
-        } else {
+        } else if let Some(permit) = permit {
             let (prompt, answer) = prompt(spec.kind, index);
-            budget.used += 1;
             let remaining = budget.deadline.saturating_duration_since(Instant::now());
-            match upstream::request(
+            let mut request_started = None;
+            let result = upstream::request(
                 &self.client,
                 target,
                 &prompt,
                 remaining.min(budget.limits.request_timeout),
                 budget.limits.maximum_response_bytes,
+                || {
+                    budget.used += 1;
+                    sample.request_attempted = true;
+                    sample.request_started_at_ms = Some(now_ms());
+                    request_started = Some(Instant::now());
+                },
             )
-            .await
-            {
+            .await;
+            if sample.request_attempted {
+                sample.request_ended_at_ms = Some(now_ms());
+            }
+            if let Ok(reply) = &result {
+                sample.latency_ms =
+                    request_started.map(|started| started.elapsed().as_millis() as u64);
+                sample.http_status = Some(reply.status);
+            }
+            match result {
                 Ok(reply) => {
                     sample.outcome = Outcome::Passed;
                     sample.reason = Reason::Measured;
-                    sample.http_status = Some(reply.status);
                     sample.response_sha256 = Some(reply.digest);
                     sample.cached_tokens = reply.cached_tokens;
                     sample.prompt_tokens = reply.prompt_tokens;
@@ -247,10 +271,13 @@ impl QualityExecutor {
                     budget.rate_limited |= failure.reason == Reason::RateLimited;
                 }
             }
+            drop(permit);
         }
-        drop(permit);
         sample.ended_at_ms = now_ms();
-        sample.latency_ms = started.elapsed().as_millis() as u64;
+        // Request failure/timeout remains observable in its timestamps, never as a zero latency sample.
+        if sample.outcome != Outcome::Passed {
+            sample.latency_ms = None;
+        }
         sample
     }
 }
@@ -329,10 +356,7 @@ fn prompt(kind: CheckKind, index: u32) -> (String, Option<u32>) {
 fn summarize(evidence: &mut CheckEvidence, spec: &CheckSpec, plan: &QualityPlan) {
     let samples = &evidence.samples;
     evidence.statistics = SampleStatistics {
-        attempted: samples
-            .iter()
-            .filter(|s| s.outcome != Outcome::BudgetExhausted && s.http_status.is_some())
-            .count() as u32,
+        attempted: samples.iter().filter(|s| s.request_attempted).count() as u32,
         successful: samples
             .iter()
             .filter(|s| s.outcome == Outcome::Passed)
@@ -344,13 +368,13 @@ fn summarize(evidence: &mut CheckEvidence, spec: &CheckSpec, plan: &QualityPlan)
             .count() as u32,
         minimum_latency_ms: samples
             .iter()
-            .filter(|s| s.http_status.is_some())
-            .map(|s| s.latency_ms)
+            .filter(|s| s.outcome == Outcome::Passed)
+            .filter_map(|s| s.latency_ms)
             .min(),
         maximum_latency_ms: samples
             .iter()
-            .filter(|s| s.http_status.is_some())
-            .map(|s| s.latency_ms)
+            .filter(|s| s.outcome == Outcome::Passed)
+            .filter_map(|s| s.latency_ms)
             .max(),
         observation_ms: samples
             .last()

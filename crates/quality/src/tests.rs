@@ -41,13 +41,28 @@ struct Response {
     status: u16,
     body: Value,
     headers: Vec<String>,
+    delay: Duration,
+    close_without_response: bool,
 }
 
 async fn fixture(responses: Vec<Response>) -> (Port, Arc<Mutex<Vec<(String, Value)>>>) {
+    let (port, received, _) = fixture_control(responses).await;
+    (port, received)
+}
+
+async fn fixture_control(
+    responses: Vec<Response>,
+) -> (
+    Port,
+    Arc<Mutex<Vec<(String, Value)>>>,
+    Arc<tokio::sync::Notify>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let received = Arc::new(Mutex::new(Vec::new()));
     let captured = received.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let server_entered = entered.clone();
     tokio::spawn(async move {
         let mut responses: VecDeque<_> = responses.into();
         while let Some(response) = responses.pop_front() {
@@ -56,6 +71,12 @@ async fn fixture(responses: Vec<Response>) -> (Port, Arc<Mutex<Vec<(String, Valu
             };
             let request = read_request(&mut stream).await;
             captured.lock().unwrap().push(request);
+            server_entered.notify_one();
+            if response.close_without_response {
+                let _ = stream.shutdown().await;
+                continue;
+            }
+            tokio::time::sleep(response.delay).await;
             let body = serde_json::to_vec(&response.body).unwrap();
             let reason = if response.status == 200 {
                 "OK"
@@ -82,6 +103,7 @@ async fn fixture(responses: Vec<Response>) -> (Port, Arc<Mutex<Vec<(String, Valu
             key: "test-secret-do-not-log".into(),
         },
         received,
+        entered,
     )
 }
 
@@ -133,6 +155,8 @@ fn response(text: &str, include_cache: bool) -> Response {
             "usage": if include_cache { json!({"prompt_tokens":20,"prompt_tokens_details":{"cached_tokens":10}}) } else { json!({"prompt_tokens":20}) }
         }),
         headers: vec![],
+        delay: Duration::ZERO,
+        close_without_response: false,
     }
 }
 
@@ -247,6 +271,8 @@ async fn token_failure_and_upstream_error_are_distinguished_without_body_leaks()
             status,
             body: json!({"error":"secret response text"}),
             headers: vec![],
+            delay: Duration::ZERO,
+            close_without_response: false,
         }])
         .await;
         let evidence = QualityExecutor::new(1)
@@ -316,6 +342,8 @@ async fn cache_without_vendor_fields_is_unknown_and_budget_blocks_extra_samples(
         .unwrap();
     assert_eq!(evidence.checks[0].outcome, Outcome::BudgetExhausted);
     assert_eq!(evidence.checks[0].samples[1].reason, Reason::BudgetLimit);
+    assert_eq!(evidence.checks[0].statistics.attempted, 1);
+    assert!(!evidence.checks[0].samples[1].request_attempted);
 }
 
 #[tokio::test]
@@ -338,6 +366,8 @@ async fn unconfigured_checks_and_rate_limit_budget_are_not_success() {
         status: 429,
         body: json!({}),
         headers: vec![],
+        delay: Duration::ZERO,
+        close_without_response: false,
     }])
     .await;
     let evidence = QualityExecutor::new(1)
@@ -357,6 +387,86 @@ async fn unconfigured_checks_and_rate_limit_budget_are_not_success() {
     assert_eq!(
         evidence.checks[1].samples[0].reason,
         Reason::BudgetAfterRateLimit
+    );
+}
+
+#[tokio::test]
+async fn semaphore_queue_wait_is_not_reported_as_upstream_latency() {
+    let mut delayed = response("OK", true);
+    delayed.delay = Duration::from_millis(240);
+    let (port, _, entered) = fixture_control(vec![delayed, response("OK", true)]).await;
+    let executor = Arc::new(QualityExecutor::new(1).unwrap());
+    let first = {
+        let executor = executor.clone();
+        let port = port.clone();
+        tokio::spawn(async move {
+            executor
+                .run_round(
+                    &port,
+                    port.binding.clone(),
+                    plan(vec![check(CheckKind::Availability, 1, true)]),
+                    limits(2),
+                )
+                .await
+                .unwrap()
+        })
+    };
+    entered.notified().await;
+    let queued = executor
+        .run_round(
+            &port,
+            port.binding.clone(),
+            plan(vec![check(CheckKind::CacheStability, 1, true)]),
+            limits(2),
+        )
+        .await
+        .unwrap();
+    first.await.unwrap();
+    assert!(
+        queued.checks[0].samples[0]
+            .latency_ms
+            .is_some_and(|latency| latency < 120),
+        "permit wait must be excluded from the measured request latency"
+    );
+    assert!(queued.checks[0].samples[0].concurrency_wait_ms >= 100);
+    assert!(
+        queued.duration_ms >= 200,
+        "the overall round duration includes queue wait"
+    );
+    assert_eq!(queued.maximum_duration_ms, 5000);
+}
+
+#[tokio::test]
+async fn received_request_without_http_status_counts_as_attempt() {
+    let mut response = response("unread", false);
+    response.close_without_response = true;
+    let (port, requests) = fixture(vec![response]).await;
+    let binding = port.binding.clone();
+    let evidence = QualityExecutor::new(1)
+        .unwrap()
+        .run_round(
+            &port,
+            binding,
+            plan(vec![check(CheckKind::Availability, 1, true)]),
+            limits(1),
+        )
+        .await
+        .unwrap();
+    let sample = &evidence.checks[0].samples[0];
+    assert_eq!(sample.reason, Reason::RequestError);
+    assert_eq!(sample.http_status, None);
+    assert!(sample.request_attempted);
+    assert!(sample.request_started_at_ms.is_some());
+    assert!(sample.request_ended_at_ms.is_some());
+    assert_eq!(sample.latency_ms, None);
+    assert_eq!(
+        evidence.checks[0].statistics.attempted, 1,
+        "an emitted request counts even if no HTTP response status arrived"
+    );
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "fixture received the full request"
     );
 }
 
@@ -389,6 +499,17 @@ fn endpoint_registration_rejects_arbitrary_frontend_destinations() {
         },
     );
     assert!(matches!(result, Err(Reason::AuthorizationDenied)));
+    let invalid_key = AuthorizedTarget::registered_https(
+        binding("line", "alias", "expected"),
+        "https://api.example.test/",
+        "bad\r\nheader".into(),
+        Capabilities {
+            text: true,
+            html_drawing: false,
+            image_generation: false,
+        },
+    );
+    assert!(matches!(invalid_key, Err(Reason::CredentialUnavailable)));
     let request_text = Zeroizing::new("sample body".to_owned());
     assert_eq!(&*request_text, "sample body");
 }

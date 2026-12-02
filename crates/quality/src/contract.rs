@@ -129,9 +129,15 @@ pub struct QualityPlan {
 #[derive(Clone, Debug, Serialize)]
 pub struct SampleEvidence {
     pub sample_id: String,
+    /// 单样本开始到获得并发许可的等待时间，不计入渠道请求延迟。
+    pub concurrency_wait_ms: u64,
     pub started_at_ms: u64,
     pub ended_at_ms: u64,
-    pub latency_ms: u64,
+    /// 只有成功且可计时的上游响应才有延迟值；失败或超时保持 None。
+    pub latency_ms: Option<u64>,
+    pub request_attempted: bool,
+    pub request_started_at_ms: Option<u64>,
+    pub request_ended_at_ms: Option<u64>,
     pub outcome: Outcome,
     pub reason: Reason,
     pub http_status: Option<u16>,
@@ -175,6 +181,8 @@ pub struct RoundEvidence {
     pub round: u32,
     pub started_at_ms: u64,
     pub ended_at_ms: u64,
+    pub duration_ms: u64,
+    pub maximum_duration_ms: u64,
     pub outcome: Outcome,
     pub checks: Vec<CheckEvidence>,
     pub requests_used: u32,

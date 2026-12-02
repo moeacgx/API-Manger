@@ -1,0 +1,90 @@
+name: Private Linux install package
+
+on:
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'docs/installation.md'
+      - 'docs/upgrade-recovery.md'
+      - '.github/workflows/install-package-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-package-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    # 仅同仓私有分支；不把归档传给 fork 或公开发布入口。
+    if: github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PACKAGE_PRIVATE_CI: '1'
+      PG_CONTAINER: ${{ job.services.postgres.id }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: 检出确切候选头提交（不使用合成 merge SHA）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: 检出确切旧包基线
+        uses: actions/checkout@v4
+        with:
+          ref: d5d988acdbe61204d88a4709f2a8a85f7a5de63c
+          path: .tmp/install-package/baseline-source
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 10.20.0
+          run_install: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.15.0
+      - name: 核对 SHA、冻结工具链并执行打包防护单测（不启动服务）
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          timeout --signal=TERM --kill-after=5s 55s python3 -B -m unittest discover -s packaging -p 'test_*.py' -v
+      - name: 编译旧包与候选（编译独立于测试超时）
+        run: |
+          python3 -B packaging/build.py --source .tmp/install-package/baseline-source --output .tmp/install-package/artifacts --expected-sha d5d988acdbe61204d88a4709f2a8a85f7a5de63c
+          python3 -B packaging/build.py --source . --output .tmp/install-package/artifacts --expected-sha "$CANDIDATE_SHA"
+      - name: 校验归档并解压到两个安装位置
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py setup
+      - name: 旧包空库、重复迁移、交互初始化、同源登录与备份
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py baseline
+      - name: 候选包升级、权限和真实目录读取
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py upgrade
+      - name: 旧包恢复到新位置、比对规则作用域和脱敏审计摘要
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py recovery
+      - name: 坏校验、错误配置、管道初始化与未迁移 schema 拒绝
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py negative
+      - name: 清理隔离数据库、配置、口令、备份与安装目录
+        if: always()
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py cleanup
+      - name: 仅保留私有临时构建归档与固定字段证据
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-package-${{ env.CANDIDATE_SHA }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            .tmp/install-package/artifacts/*.tar.gz
+            .tmp/install-package/artifacts/*.tar.gz.sha256
+            .tmp/install-package/artifacts/installation-evidence.json

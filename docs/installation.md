@@ -1,0 +1,55 @@
+# Linux 安装包：私有候选安装与证据范围
+
+本片为 #21 的安装包草稿。唯一支持目标是 **Ubuntu 24.04 / Linux x86-64、PostgreSQL 18**；只有对应 SHA 的 `Private Linux install package` CI 全部通过，才可称该归档完成安装演练。它不是 GitHub Release，也不声明已有真实试测、绑定、监测、财务、Agent 或完整业务验收能力。最终签收必须使用最终同一候选包的组合证据。本次没有生产部署、读取旧生产库或实际迁移业务数据。
+
+Windows 保留 README 的源码开发方式；Windows/macOS/其他 Linux 发行版、ARM 不在已验证安装平台内。安装前由运维另行审批准备 Linux 主机、专用非 root 运行账号、Python 3.12+、PostgreSQL 18 客户端与专用数据库服务。本入口不会安装系统依赖、创建主机用户、注册服务、卸载旧版或自动改已有数据库。
+
+## 包身份与完整性
+
+构建使用 `packaging/toolchain.json`：Rust/Cargo 1.99.1、Node 24.15.0、pnpm 10.20.0，Cargo `--locked` 和 pnpm `--frozen-lockfile`。两个运行角色显式编译，禁用默认特性，不编译 `m2-seed` / `isolated-fixture`。Vue 只交付入口、favicon 与允许的编译 assets。包中没有源码、迁移 SQL 原文、锁文件原文、`.env`、日志、浏览器 trace、数据库、备份、凭据、合成口令或 CI 演练程序。
+
+文件名：`api-manger-<应用版本>-<40位应用SHA>-linux-x86_64.tar.gz`。`manifest.json` 包含应用版本、实际源码 checkout SHA、打包配方 checkout SHA、工具版本、平台、锁文件 SHA-256、迁移 SHA-256/SQLx SHA-384 和每个交付文件 SHA-256。`SHA256SUMS` 还涵盖清单自身；归档旁另有 `.tar.gz.sha256`。这些是**完整性散列，不是发布者签名**。必须从已核实的私有 CI run、head SHA 与 artifact 获取归档和散列；不能把攻击者一并提供的包和散列当作身份认证。
+
+PR 工作流明确 checkout `pull_request.head.sha`，不用 GitHub 合成 merge 提交表示构建源码。历史对照包固定应用 SHA `d5d988acdbe61204d88a4709f2a8a85f7a5de63c`，配方 SHA 则为当前草稿头；这两个事实分开记录，绝不声称新安装脚本存在于旧应用提交。候选包两者相同。初始基线尚无已发布前一版本：此演练是 `0.1.0@旧SHA → 0.1.0@候选SHA` 的包身份升级，当前无新增迁移，不冒称跨正式发布版的兼容承诺。
+
+## 显式安装步骤
+
+以下路径仅作布局示例；先由运维在受控流程准备所有目录和文件，切勿直接把示例当作修改主机的自动脚本。
+
+1. 专用运行账号拥有独立持久目录（例如 `/var/lib/api-manger`，权限 `0700`）。数据库数据目录由 PostgreSQL 专用账号管理，不能放在应用包目录；每个版本的包放在独立目录，保留旧包。包文件宜由部署账号管理、运行账号只读。
+2. PostgreSQL 18 仅监听本机回环，禁止公网数据库端口。通过受控 DBA 流程创建空专用数据库及独立登录角色；角色不能为 superuser、CREATEDB 或 CREATEROLE。数据库和表归专用角色所有；如分离迁移/服务角色，需由 DBA 赋予服务角色必要读写权限，且两个配置均须通过检查。不要借用已有业务数据库。准备 SCRAM 认证和受控密码，禁止 `trust`；CI 的 trust 只用于独占容器初始化，端口仅映射 runner 回环。
+3. 从可信私有 CI 下载包与对应散列，在全新空目录解压前，执行 `sha256sum -c <归档名>.sha256`。检查 `tar -tzf <归档名>` 仅有单一根目录与允许文件，不含链接；以非 root 用户解压 `tar --no-same-owner -xzf <归档名> -C <新空目录>`。不要覆盖旧安装目录。
+4. 在包外手工复制 `config.example.json` 为绝对路径配置文件，设置所属用户和 `0600`。通过受控编辑器填入 `DATABASE_URL`，不用命令行、shell 历史或日志传输秘密。数据库 URL 必须为回环地址、明确用户名/密码/专用库、不带查询参数；`dedicated_database` 必须匹配。运行目录必须存在且为该用户的 `0700` 独立目录，配置与运行目录均不在包内。示例配置故意不能直接运行。
+5. `HTTP_ADDR` 是回环监听，例如 `127.0.0.1:8080`。正式 `AUTH_ORIGIN` 必须是浏览器实际访问的精确 HTTPS origin，包括非默认端口，不带尾斜杠/路径；`isolated_loopback` 必须为 `false`。只有 CI 合成夹具才允许显式回环 HTTP，且 origin 端口与监听端口一致。不能为远程初始化或 CI 放宽正式程序终端限制。
+6. 以运行账号从包目录执行下列命令。`verify` / `version` 不访问数据库；其他入口先验证所有交付文件、配置和 PostgreSQL 身份。`migrate` 是唯一显式 schema 变更入口，检查已有 SQLx 版本和校验、拒绝未知表/其他用户 schema/更高版本及校验分歧，然后执行二进制内嵌迁移与复核。服务入口要求所有迁移已经完成。
+
+```sh
+python3 -B install.py verify
+python3 -B install.py version
+python3 -B install.py migrate --config /etc/api-manger/installation.json
+python3 -B install.py check --config /etc/api-manger/installation.json
+python3 -B install.py init-admin --config /etc/api-manger/installation.json
+```
+
+`version` 是两个角色共用的版本命令，返回应用版本、应用 SHA、配方 SHA 和架构；不从运行目录名推测版本。`init-admin` 最终执行包内原有 `api-server --init-admin`，仍要求 stdin/stderr 为本机交互终端、回环数据库无 query；手工输入并确认密码，不接受参数、管道或远程数据库。重复初始化必须失败，不用删除初始化标记解决失败。CI 的合成 PTY 只测试这条原有路径，不交付模拟终端工具。
+
+## 启动、TLS 与核验
+
+先迁移、初始化并核对 schema，再在独立终端启动 API，然后 Worker：
+
+```sh
+python3 -B install.py api --config /etc/api-manger/installation.json
+python3 -B install.py worker --config /etc/api-manger/installation.json
+```
+
+两者为前台进程；用 SIGTERM 正常关闭并等待退出。入口不会后台化或安装 systemd。服务管理器需单独审批，以同一专用运行账号、包的绝对路径启动；不要直接启动包内二进制跳过检查。`ADMIN_WEB_ROOT` 由入口固定到当前包的 `web`，同一 API 进程发布 `/`、`/assets/` 和 `/api/v1/`，不另开 Vite/开发代理。
+
+由可信反代终止 TLS，完整代理该同一 origin 的所有路径至回环 API；限制主机防火墙，阻止直连应用端口。反代覆盖而非信任客户端转发头，保留正确 Host；不改写 Origin，不移除 Secure/HttpOnly/SameSite=Strict Cookie，不缓存认证响应。正式 Cookie 为 `__Host-api_manger_session`，必须走 HTTPS；TLS 私钥与证书使用主机专用权限和轮换流程，不能复制进包或 CI。
+
+`check` 只证明包、配置和 schema。HTTP 200 / 健康检查也不等于验收：必须在实际 HTTPS 入口成功登录，确认 Cookie 与同源拒绝行为，读取已知目录项，核对只读角色和跨实例拒绝，再确认服务正常停止。本片私有 CI 无浏览器地验证原始 HTTP 登录及目录/规则权限；公网 TLS、浏览器和完整业务流程留给最终同一候选的**单次**隔离验收，不能重跑旧网页脚本充数。
+
+## 密钥和持久资产
+
+数据库备份不包含完整主机恢复条件。凭据仓需要的 `CREDENTIAL_STORE_KEYS` 与历史密钥版本、TLS 私钥/证书、反代配置、服务管理配置和非数据库资产须按受控密钥流程独立加密备份、访问审计与恢复。此安装片尚不装配真实凭据用途，也不从父进程自动继承该密钥变量；需要真实业务调用时必须另行完成安全装配与验收。不得用包内明文、CI artifact 或打印环境变量解决密钥注入。
+
+恢复和升级见同包 `UPGRADE.md`；源码仓库对应 `docs/upgrade-recovery.md`。

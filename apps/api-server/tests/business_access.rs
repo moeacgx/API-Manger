@@ -445,6 +445,7 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         .insert_group(&seeded.id, "fixture", "合成分组", "", true)
         .await
         .unwrap();
+    assert_eq!(call(&app,"POST","/api/v1/catalog/tags",Some(&admin_cookie),origin,json!({"key":"codex_plus","name":"合成标签","category_key":"codex","description":"","match_prompt":"","exclude_prompt":""})).await.0,StatusCode::CREATED);
     catalog
         .classify(
             &group,

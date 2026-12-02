@@ -47,6 +47,12 @@ impl Reference {
     fn valid(self) -> bool {
         self.id > 0 && self.version >= 0 && self.scope.valid(self.purpose)
     }
+    fn next(self) -> Result<Self, Reason> {
+        Ok(Self {
+            version: self.version.checked_add(1).ok_or(Reason::StaleVersion)?,
+            ..self
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +130,8 @@ pub struct Pending {
     id: i64,
     actor_id: i64,
     reference: Reference,
+    // 经预期版本检查后只计算一次；加密、存储和回执共用同一提交引用。
+    committed_reference: Reference,
 }
 
 /// 仅供受信适配器实现；必须使用真实 access 会话及授权行，不能信任 Actor 快照。
@@ -274,7 +282,7 @@ impl<S: CredentialStore, V: Validator> Credentials<S, V> {
             )
             .await
             {
-                Ok(Verdict::Approved) => self.keys.encrypt(pending.reference, &candidate),
+                Ok(Verdict::Approved) => self.keys.encrypt(pending.committed_reference, &candidate),
                 Ok(Verdict::Rejected) => Err(Reason::Rejected),
                 Ok(Verdict::Unproven) => Err(Reason::Unproven),
                 Err(_) => Err(Reason::TimedOut),
@@ -310,4 +318,154 @@ impl<S: CredentialStore, V: Validator> Credentials<S, V> {
 }
 fn digest(token: &str) -> Result<String, Reason> {
     token_digest(token).map_err(|_| Reason::Unauthenticated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    // 仅模拟版本持久化，用实际应用命令与真实 AEAD 验证版本契约；授权由隔离数据库覆盖。
+    #[derive(Clone, Default)]
+    struct MemoryStore(Arc<Mutex<Option<(Reference, Envelope)>>>);
+    impl CredentialStore for MemoryStore {
+        async fn begin(
+            &self,
+            _: Option<&str>,
+            mut reference: Reference,
+            create: bool,
+        ) -> Result<Pending, Failure> {
+            let state = self.0.lock().unwrap();
+            if create {
+                if state.is_some() {
+                    return Err(Reason::StaleVersion.into());
+                }
+                reference.id = 42;
+            } else if state.as_ref().map(|(stored, _)| *stored) != Some(reference) {
+                return Err(Reason::StaleVersion.into());
+            }
+            Ok(Pending {
+                id: 1,
+                actor_id: 1,
+                reference,
+                committed_reference: reference.next()?,
+            })
+        }
+        async fn finish(
+            &self,
+            _: &str,
+            pending: Pending,
+            outcome: Result<Envelope, Reason>,
+        ) -> Result<Receipt, Failure> {
+            *self.0.lock().unwrap() = Some((pending.committed_reference, outcome?));
+            Ok(Receipt {
+                operation_id: pending.id,
+                reference: pending.committed_reference,
+            })
+        }
+        async fn load(&self, _: &str, reference: Reference) -> Result<Envelope, Reason> {
+            let state = self.0.lock().unwrap();
+            let (stored, envelope) = state.as_ref().ok_or(Reason::StaleVersion)?;
+            if *stored != reference {
+                return Err(Reason::StaleVersion);
+            }
+            Ok(Envelope {
+                key_version: envelope.key_version,
+                nonce: envelope.nonce.clone(),
+                ciphertext: envelope.ciphertext.clone(),
+            })
+        }
+        async fn register_upstream_target(&self, _: &str, _: i64) -> Result<i64, Reason> {
+            Err(Reason::Forbidden)
+        }
+        async fn set_grant(
+            &self,
+            _: &str,
+            _: i64,
+            _: Scope,
+            _: Purpose,
+            _: bool,
+        ) -> Result<(), Reason> {
+            Err(Reason::Forbidden)
+        }
+    }
+    struct Approved;
+    impl Validator for Approved {
+        async fn validate(&self, _: Scope, _: Purpose, _: &Secret) -> Verdict {
+            Verdict::Approved
+        }
+    }
+    fn keys() -> KeyRing {
+        KeyRing::from_test_config(Secret::new(format!("1;1:{}", "03".repeat(32)))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn creation_and_rotations_bind_the_committed_version() {
+        let store = MemoryStore::default();
+        let service =
+            Credentials::new(store.clone(), keys(), Approved, Duration::from_secs(1)).unwrap();
+        let token = Secret::new("c".repeat(64));
+        let scope = Scope {
+            instance_id: 7,
+            upstream_target_id: Some(11),
+        };
+        let first = service
+            .create(
+                &token,
+                scope,
+                Purpose::ModelTest,
+                Secret::new("synthetic-created".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.reference.id, 42);
+        assert_eq!(first.reference.version, 1);
+        assert!(
+            service
+                .read_for_command(&token, first.reference, scope, Purpose::ModelTest)
+                .await
+                .unwrap()
+                .as_str()
+                == "synthetic-created"
+        );
+        let mut reference = first.reference;
+        for expected_version in [2, 3] {
+            let receipt = service
+                .rotate(&token, reference, Secret::new("synthetic-rotated".into()))
+                .await
+                .unwrap();
+            assert_eq!(receipt.reference.version, expected_version);
+            assert!(
+                service
+                    .read_for_command(&token, receipt.reference, scope, Purpose::ModelTest)
+                    .await
+                    .unwrap()
+                    .as_str()
+                    == "synthetic-rotated"
+            );
+            assert!(matches!(
+                service
+                    .read_for_command(&token, reference, scope, Purpose::ModelTest)
+                    .await,
+                Err(Reason::StaleVersion)
+            ));
+            reference = receipt.reference;
+        }
+        let state = store.0.lock().unwrap();
+        let (stored, envelope) = state.as_ref().unwrap();
+        for version in [0, 1, 2, 4] {
+            assert!(matches!(
+                keys().decrypt(Reference { version, ..*stored }, envelope),
+                Err(Reason::CryptoFailed)
+            ));
+        }
+        assert_eq!(
+            Reference {
+                version: i64::MAX,
+                ..reference
+            }
+            .next(),
+            Err(Reason::StaleVersion)
+        );
+    }
 }

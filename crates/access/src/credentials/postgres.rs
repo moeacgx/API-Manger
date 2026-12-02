@@ -10,12 +10,28 @@ fn unavailable(_: sqlx::Error) -> Reason {
 }
 
 async fn identity(db: &mut PgConnection, digest: &str) -> Result<(i64, String), Reason> {
-    let row = sqlx::query("SELECT u.id,u.role FROM access_sessions s JOIN access_users u ON u.id=s.actor_id WHERE s.token_digest=$1 AND u.enabled AND s.session_version=u.session_version AND s.created_at>clock_timestamp()-interval '12 hours' AND s.last_seen_at>clock_timestamp()-interval '30 minutes' FOR SHARE OF u,s")
+    // 与 access 会话签发一致：先用户、后会话。会话一开始取得更新锁，
+    // 避免两个读取者持有共享锁后同时续期产生锁升级死锁。
+    let row = sqlx::query("SELECT u.id,u.role,u.session_version FROM access_users u WHERE u.id=(SELECT actor_id FROM access_sessions WHERE token_digest=$1) AND u.enabled FOR SHARE OF u")
         .bind(digest).fetch_optional(&mut *db).await.map_err(unavailable)?.ok_or(Reason::Unauthenticated)?;
-    Ok((
-        row.try_get("id").map_err(unavailable)?,
-        row.try_get("role").map_err(unavailable)?,
-    ))
+    let actor_id: i64 = row.try_get("id").map_err(unavailable)?;
+    let version: i64 = row.try_get("session_version").map_err(unavailable)?;
+    let session: Option<i64> =
+        sqlx::query_scalar("SELECT actor_id FROM access_sessions WHERE token_digest=$1 FOR UPDATE")
+            .bind(digest)
+            .fetch_optional(&mut *db)
+            .await
+            .map_err(unavailable)?;
+    if session != Some(actor_id) {
+        return Err(Reason::Unauthenticated);
+    }
+    // 获锁可能等待其他事务；获锁后再用数据库当前时间检查，不能复用等待前的有效期。
+    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM access_sessions WHERE token_digest=$1 AND actor_id=$2 AND session_version=$3 AND created_at>clock_timestamp()-interval '12 hours' AND last_seen_at>clock_timestamp()-interval '30 minutes')")
+        .bind(digest).bind(actor_id).bind(version).fetch_one(&mut *db).await.map_err(unavailable)?;
+    if !active {
+        return Err(Reason::Unauthenticated);
+    }
+    Ok((actor_id, row.try_get("role").map_err(unavailable)?))
 }
 async fn scope_authorized(
     db: &mut PgConnection,
@@ -126,15 +142,17 @@ impl CredentialStore for PostgresStore {
             }
             Err(reason) => Err(reason),
         };
+        let result = result.and_then(|()| reference.next());
         let status = result.err().map(Reason::as_str).unwrap_or("validating");
         let id = sqlx::query_scalar("INSERT INTO access_credential_operations(actor_id,credential_id,purpose,instance_id,target_id,expected_version,result,finished_at) VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $7='validating' THEN NULL ELSE clock_timestamp() END) RETURNING id")
             .bind(actor_id).bind(reference.id).bind(reference.purpose.as_str()).bind(reference.scope.instance_id).bind(reference.scope.upstream_target_id).bind(reference.version).bind(status).fetch_one(&mut *tx).await.map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
         match result {
-            Ok(()) => Ok(Pending {
+            Ok(committed_reference) => Ok(Pending {
                 id,
                 actor_id: actor_id.ok_or(Reason::Unauthenticated)?,
                 reference,
+                committed_reference,
             }),
             Err(reason) => Err(Failure {
                 operation_id: Some(id),
@@ -257,10 +275,7 @@ async fn finish(
     }
     .await;
     let envelope = checked.and(outcome);
-    let next_version = reference
-        .version
-        .checked_add(1)
-        .ok_or(Reason::StaleVersion)?;
+    let next_version = pending.committed_reference.version;
     let failure = envelope.as_ref().err().copied();
     if let Ok(envelope) = envelope {
         sqlx::query("INSERT INTO access_credentials(id,purpose,instance_id,target_id,version,key_version,nonce,ciphertext) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET version=EXCLUDED.version,key_version=EXCLUDED.key_version,nonce=EXCLUDED.nonce,ciphertext=EXCLUDED.ciphertext")
@@ -277,9 +292,6 @@ async fn finish(
     }
     Ok(Receipt {
         operation_id: pending.id,
-        reference: Reference {
-            version: next_version,
-            ..reference
-        },
+        reference: pending.committed_reference,
     })
 }

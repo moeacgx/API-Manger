@@ -364,7 +364,7 @@ mod credential_rotation {
     use api_manger_access::{
         Secret,
         credentials::{
-            CredentialStore, Credentials, KeyRing, Purpose, Reason, Scope, Validator, Verdict,
+            Credentials, KeyRing, Purpose, Reason, Reference, Scope, Validator, Verdict,
         },
         postgres::PostgresStore,
     };
@@ -386,14 +386,7 @@ mod credential_rotation {
     }
 
     pub async fn exercise(pool: sqlx::PgPool, token: &str, actor_id: i64, instance_id: i64) {
-        let target = PostgresStore::new(pool.clone())
-            .register_upstream_target(token, instance_id)
-            .await
-            .unwrap();
-        let scope = Scope {
-            instance_id,
-            upstream_target_id: Some(target),
-        };
+        legacy_lock_upgrade_is_rejected(&pool, actor_id).await;
         let keys =
             || KeyRing::from_test_config(Secret::new(format!("1;1:{}", "02".repeat(32)))).unwrap();
         let credentials = Credentials::new(
@@ -403,6 +396,15 @@ mod credential_rotation {
             Duration::from_secs(2),
         )
         .unwrap();
+        // 应用服务负责令牌转摘要；存储端口绝不接收原始令牌。
+        let target = credentials
+            .register_upstream_target(token, instance_id)
+            .await
+            .unwrap();
+        let scope = Scope {
+            instance_id,
+            upstream_target_id: Some(target),
+        };
         let denied = credentials
             .create(
                 token,
@@ -432,6 +434,8 @@ mod credential_rotation {
             )
             .await
             .unwrap();
+        assert_eq!(first.reference.version, 1);
+        concurrent_reads(&pool, token, first.reference).await;
         let rejected = Credentials::new(
             PostgresStore::new(pool.clone()),
             keys(),
@@ -449,13 +453,13 @@ mod credential_rotation {
             .unwrap_err();
         assert_eq!(error.reason, Reason::Rejected);
         assert!(error.operation_id.is_some());
-        assert_eq!(
+        assert!(
             credentials
                 .read_for_command(token, first.reference, scope, Purpose::ModelTest)
                 .await
                 .unwrap()
-                .as_str(),
-            "synthetic-first-candidate"
+                .as_str()
+                == "synthetic-first-candidate"
         );
         assert!(matches!(
             credentials
@@ -514,13 +518,13 @@ mod credential_rotation {
             .await
             .unwrap_err();
         assert_eq!(timeout.reason, Reason::TimedOut);
-        assert_eq!(
+        assert!(
             credentials
                 .read_for_command(token, first.reference, scope, Purpose::ModelTest,)
                 .await
                 .unwrap()
-                .as_str(),
-            "synthetic-first-candidate"
+                .as_str()
+                == "synthetic-first-candidate"
         );
 
         let race_a = credentials.rotate(
@@ -535,7 +539,187 @@ mod credential_rotation {
         );
         let (race_a, race_b) = tokio::join!(race_a, race_b);
         assert_eq!(usize::from(race_a.is_ok()) + usize::from(race_b.is_ok()), 1);
-        let loser = race_a.err().or(race_b.err()).unwrap();
+        let (winner, loser, expected) = match (race_a, race_b) {
+            (Ok(winner), Err(loser)) => (winner, loser, "synthetic-race-a"),
+            (Err(loser), Ok(winner)) => (winner, loser, "synthetic-race-b"),
+            _ => panic!("并发轮换必须恰好一次成功"),
+        };
         assert_eq!(loser.reason, Reason::StaleVersion);
+        assert!(matches!(
+            credentials
+                .read_for_command(token, first.reference, scope, Purpose::ModelTest)
+                .await,
+            Err(Reason::StaleVersion)
+        ));
+        let current = winner.reference;
+        assert_eq!(current.version, first.reference.version + 1);
+        assert!(
+            credentials
+                .read_for_command(token, current, scope, Purpose::ModelTest)
+                .await
+                .unwrap()
+                .as_str()
+                == expected
+        );
+        credentials
+            .set_grant(token, actor_id, scope, Purpose::ModelTest, false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            credentials
+                .read_for_command(token, current, scope, Purpose::ModelTest)
+                .await,
+            Err(Reason::Forbidden)
+        ));
+        credentials
+            .set_grant(token, actor_id, scope, Purpose::ModelTest, true)
+            .await
+            .unwrap();
+        // 只有用途授权也不够：必须保留真实 access 实例 configure 授权。
+        sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='configure'")
+            .bind(actor_id).bind(instance_id).execute(&pool).await.unwrap();
+        assert!(matches!(
+            credentials
+                .read_for_command(token, current, scope, Purpose::ModelTest)
+                .await,
+            Err(Reason::Forbidden)
+        ));
+        sqlx::query(
+            "INSERT INTO access_grants(actor_id,instance_id,permission) VALUES ($1,$2,'configure')",
+        )
+        .bind(actor_id)
+        .bind(instance_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE access_users SET role='agent' WHERE id=$1")
+            .bind(actor_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            credentials
+                .read_for_command(token, current, scope, Purpose::ModelTest)
+                .await,
+            Err(Reason::Forbidden)
+        ));
+        sqlx::query("UPDATE access_users SET role='administrator' WHERE id=$1")
+            .bind(actor_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '31 minutes' WHERE actor_id=$1")
+            .bind(actor_id).execute(&pool).await.unwrap();
+        assert!(matches!(
+            credentials
+                .read_for_command(token, current, scope, Purpose::ModelTest)
+                .await,
+            Err(Reason::Unauthenticated)
+        ));
+        let still_expired: bool = sqlx::query_scalar("SELECT bool_and(last_seen_at<clock_timestamp()-interval '30 minutes') FROM access_sessions WHERE actor_id=$1")
+            .bind(actor_id).fetch_one(&pool).await.unwrap();
+        assert!(still_expired, "失败读取不得续期过期会话");
+        sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp() WHERE actor_id=$1")
+            .bind(actor_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    async fn legacy_lock_upgrade_is_rejected(pool: &sqlx::PgPool, actor_id: i64) {
+        // 两个事务都先拿到同一会话的共享锁，再并发升级，稳定复现旧策略。
+        // 只在 CI 使用合成会话；两事务最后都回滚，不保留测试续期。
+        let mut first = pool.begin().await.unwrap();
+        let mut second = pool.begin().await.unwrap();
+        for tx in [&mut first, &mut second] {
+            sqlx::query("SET LOCAL lock_timeout='2s'")
+                .execute(&mut **tx)
+                .await
+                .unwrap();
+            sqlx::query("SELECT actor_id FROM access_sessions WHERE actor_id=$1 FOR SHARE")
+                .bind(actor_id)
+                .execute(&mut **tx)
+                .await
+                .unwrap();
+        }
+        let (a, b) = tokio::join!(
+            sqlx::query(
+                "UPDATE access_sessions SET last_seen_at=clock_timestamp() WHERE actor_id=$1"
+            )
+            .bind(actor_id)
+            .execute(&mut *first),
+            sqlx::query(
+                "UPDATE access_sessions SET last_seen_at=clock_timestamp() WHERE actor_id=$1"
+            )
+            .bind(actor_id)
+            .execute(&mut *second),
+        );
+        first.rollback().await.unwrap();
+        second.rollback().await.unwrap();
+        assert!(
+            [a, b].iter().any(|result| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(sqlx::Error::as_database_error)
+                    .and_then(|error| error.code())
+                    .is_some_and(|code| code == "40P01" || code == "55P03")
+            }),
+            "旧共享锁升级必须出现死锁或锁超时"
+        );
+    }
+
+    async fn concurrent_reads(pool: &sqlx::PgPool, token: &str, reference: Reference) {
+        // 独立双连接池只用于标识本用例，观察计数不输出查询、会话或凭据内容。
+        let readers = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(2))
+            .connect_with(
+                pool.connect_options()
+                    .as_ref()
+                    .clone()
+                    .application_name("credential-read-regression"),
+            )
+            .await
+            .unwrap();
+        let credentials = Credentials::new(
+            PostgresStore::new(readers.clone()),
+            KeyRing::from_test_config(Secret::new(format!("1;1:{}", "02".repeat(32)))).unwrap(),
+            FixedValidator(Verdict::Approved),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM access_credentials WHERE id=$1 FOR UPDATE")
+            .bind(reference.id)
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let release = async {
+            // 旧实现两者在凭据行等待，均已持有会话共享锁；新实现一个等待
+            // 凭据行、另一个等待会话更新锁。等两者到位再释放，稳定覆盖锁升级。
+            let observed = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name='credential-read-regression' AND state='active' AND wait_event_type='Lock'")
+                        .fetch_one(pool).await.unwrap();
+                    if waiting == 2 { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            blocker.rollback().await.unwrap();
+            observed
+        };
+        let (first, second, observed) = tokio::join!(
+            credentials.read_for_command(token, reference, reference.scope, reference.purpose),
+            credentials.read_for_command(token, reference, reference.scope, reference.purpose),
+            release,
+        );
+        readers.close().await;
+        assert!(observed.is_ok(), "两个读取必须实际重叠等待");
+        // 不使用 assert_eq!，断言失败时也不输出候选正文。
+        assert!(first.is_ok(), "第一个同会话读取失败");
+        assert!(second.is_ok(), "第二个同会话读取失败");
+        assert!(first.unwrap().as_str() == "synthetic-first-candidate");
+        assert!(second.unwrap().as_str() == "synthetic-first-candidate");
     }
 }

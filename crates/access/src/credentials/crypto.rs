@@ -19,7 +19,7 @@ impl KeyRing {
         let raw = std::env::var("CREDENTIAL_STORE_KEYS").map_err(|_| Reason::Unavailable)?;
         Self::parse(Secret::new(raw))
     }
-    #[cfg(feature = "postgres-integration")]
+    #[cfg(any(test, feature = "postgres-integration"))]
     /// 仅 CI 隔离集成测试可用，禁止产品调用。
     pub fn from_test_config(config: Secret) -> Result<Self, Reason> {
         Self::parse(config)

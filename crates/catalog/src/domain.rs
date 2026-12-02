@@ -176,6 +176,8 @@ pub struct IntakeCandidate {
     pub group_name: String,
     pub model_key: String,
     pub collected: bool,
+    #[serde(default = "require_review")]
+    pub review_required: bool,
     pub authorization_state: String,
     pub group_listed: bool,
     pub listed: bool,
@@ -186,6 +188,10 @@ pub struct IntakeCandidate {
     pub quote: QuoteInput,
     pub confirmed_tags: Vec<String>,
     pub suggested_tags: Vec<String>,
+}
+
+fn require_review() -> bool {
+    true
 }
 
 impl IntakeCandidate {
@@ -204,6 +210,9 @@ impl IntakeCandidate {
         }
         if self.authorization_state != "authorized" {
             reasons.push("site_unauthorized");
+        }
+        if self.review_required {
+            reasons.push("site_review_required");
         }
         if !self.group_listed {
             reasons.push("group_unlisted");

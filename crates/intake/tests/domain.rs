@@ -19,6 +19,7 @@ fn candidate() -> IntakeCandidate {
         group_name: "分组".into(),
         model_key: "simulation/pass".into(),
         collected: true,
+        review_required: false,
         authorization_state: "authorized".into(),
         group_listed: true,
         listed: true,
@@ -470,4 +471,17 @@ async fn queued_model_job_advances_between_unfinished_rule_execution_batches() {
     assert_eq!(queue.execution_steps.load(Ordering::SeqCst), 1);
     assert!(queue.released.load(Ordering::SeqCst));
     assert!(queue.job_claimed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn discovery_review_blocks_shared_qualification_and_old_snapshots_fail_closed() {
+    let mut item = candidate();
+    item.review_required = true;
+    let result = item.eligibility(None, Utc::now()).unwrap();
+    assert!(!result.eligible);
+    assert!(result.reasons.contains(&"site_review_required"));
+    let mut old = serde_json::to_value(&item).unwrap();
+    old.as_object_mut().unwrap().remove("review_required");
+    let restored: IntakeCandidate = serde_json::from_value(old).unwrap();
+    assert!(restored.review_required);
 }

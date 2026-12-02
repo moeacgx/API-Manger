@@ -398,6 +398,7 @@ mod tests {
             group_name: "分组".into(),
             model_key: "simulation/pass".into(),
             collected: true,
+            review_required: false,
             authorization_state: "authorized".into(),
             group_listed: true,
             listed: true,

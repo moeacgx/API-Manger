@@ -923,6 +923,7 @@ fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error
         group_name: row.try_get("group_name")?,
         model_key: row.try_get("model_key")?,
         collected: row.try_get("collected")?,
+        review_required: row.try_get("review_required")?,
         authorization_state: row.try_get("authorization_state")?,
         group_listed: row.try_get("group_listed")?,
         listed: row.try_get("listed")?,

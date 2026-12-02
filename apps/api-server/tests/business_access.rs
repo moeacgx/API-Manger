@@ -470,6 +470,52 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         ..Default::default()
     };
     catalog.add_quote(&line, 1, quote).await.unwrap();
+    let classification_path = format!("/api/v1/catalog/groups/{group}/classification");
+    let classification =
+        json!({"category_key":"codex","tag_keys":["codex_plus"],"expected_version":2});
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &classification_path,
+            Some(&reader),
+            origin,
+            classification.clone()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(before, fingerprint(&pool).await);
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &classification_path,
+            Some(&admin_cookie),
+            origin,
+            classification.clone()
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &classification_path,
+            Some(&admin_cookie),
+            origin,
+            classification
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(before, fingerprint(&pool).await);
     for (cookie, path, target) in [
         (&config_a, &path_a, "upstream-a"),
         (&config_b, &path_b, "upstream-b"),
@@ -503,6 +549,41 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
             StatusCode::OK
         );
     }
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("{path_b}/enqueue"),
+            Some(&config_b),
+            origin,
+            json!({"expected_version":2})
+        )
+        .await
+        .0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        call(&app, "GET", &path_b, Some(&config_b), None, Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // 只有新目标授权不能编辑旧实例资源；管理员拥有两端权限才可改目标。
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &path_a,
+            Some(&config_b),
+            origin,
+            json!({"expected_version":2,"rule":spec("upstream-b")})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(before, fingerprint(&pool).await);
     let (status, enqueued) = call(
         &app,
         "POST",

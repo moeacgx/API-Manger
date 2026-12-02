@@ -10,7 +10,6 @@ import type { ExecutionView } from '@/composables/useIntake'
 
 // 组件级测试桩：数据只用于断言界面如何呈现后端结果。
 // 页面本身没有任何内置示例数据，所有内容都来自注入的 API。
-const TOKEN = 'page-memory-token'
 
 const PLAN = {
   key: 'm1_simulation',
@@ -112,7 +111,7 @@ describe('IntakePage：规则分组与显示范围', () => {
       }),
     })
     // 用途分类由目录标签提供；这里给出同样的映射，避免依赖真实目录请求。
-    const wrapper = mount(IntakePage, { props: { api: asApi(api), token: TOKEN } })
+    const wrapper = mount(IntakePage, { props: { api: asApi(api) } })
     await flushPromises()
 
     const text = wrapper.text()
@@ -136,7 +135,7 @@ describe('IntakePage：规则分组与显示范围', () => {
         ],
       }),
     })
-    const wrapper = mount(IntakePage, { props: { api: asApi(api), token: TOKEN } })
+    const wrapper = mount(IntakePage, { props: { api: asApi(api) } })
     await flushPromises()
     const fetchCalls = api.fetchRules.mock.calls.length
     const writeCalls =
@@ -159,19 +158,19 @@ describe('IntakePage：规则分组与显示范围', () => {
 
   it('规则列表为空时给出空状态，不伪造规则', async () => {
     const api = makeApi({ fetchRules: vi.fn().mockResolvedValue({ items: [] }) })
-    const wrapper = mount(IntakePage, { props: { api: asApi(api), token: TOKEN } })
+    const wrapper = mount(IntakePage, { props: { api: asApi(api) } })
     await flushPromises()
 
     expect(wrapper.text()).toContain('还没有入库规则')
     wrapper.unmount()
   })
 
-  it('规则接口 401 时显示令牌错误，不显示空规则表', async () => {
+  it('规则接口 401 时显示登录已失效，不显示空规则表', async () => {
     const api = makeApi({ fetchRules: vi.fn().mockRejectedValue(new IntakeApiError('unauthorized', 401)) })
-    const wrapper = mount(IntakePage, { props: { api: asApi(api), token: TOKEN } })
+    const wrapper = mount(IntakePage, { props: { api: asApi(api) } })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('需要有效的管理员访问令牌')
+    expect(wrapper.text()).toContain('登录已失效')
     expect(wrapper.findAll('tbody tr')).toHaveLength(0)
     wrapper.unmount()
   })
@@ -180,7 +179,7 @@ describe('IntakePage：规则分组与显示范围', () => {
     const api = makeApi({
       fetchRules: vi.fn().mockResolvedValue({ items: [rule({ enabled: false })] }),
     })
-    const wrapper = mount(IntakePage, { props: { api: asApi(api), token: TOKEN } })
+    const wrapper = mount(IntakePage, { props: { api: asApi(api) } })
     await flushPromises()
 
     const enqueue = wrapper.findAll('button').find((button) => button.text() === '入队')
@@ -260,7 +259,7 @@ describe('IntakePage：预览拦截说明', () => {
       } satisfies RulePreview),
     })
     const wrapper = mount(IntakePage, {
-      props: { api: asApi(api), token: TOKEN },
+      props: { api: asApi(api) },
       attachTo: document.body,
     })
     await flushPromises()
@@ -299,7 +298,7 @@ describe('IntakePage：预览拦截说明', () => {
       } satisfies RulePreview),
     })
     const wrapper = mount(IntakePage, {
-      props: { api: asApi(api), token: TOKEN },
+      props: { api: asApi(api) },
       attachTo: document.body,
     })
     await flushPromises()
@@ -315,7 +314,7 @@ describe('IntakePage：预览拦截说明', () => {
   it('预览失败时显示错误说明，不展示空结论', async () => {
     const api = makeApi({ previewRule: vi.fn().mockRejectedValue(new IntakeApiError('timeout')) })
     const wrapper = mount(IntakePage, {
-      props: { api: asApi(api), token: TOKEN },
+      props: { api: asApi(api) },
       attachTo: document.body,
     })
     await flushPromises()
@@ -628,7 +627,7 @@ describe('IntakePage：入队回执丢失', () => {
   it('网络失败不显示「未创建执行」，而是暂未收到回执并可同键查询重放', async () => {
     const api = makeApi({ enqueueRule: vi.fn().mockRejectedValue(new IntakeApiError('network')) })
     const wrapper = mount(IntakePage, {
-      props: { api: asApi(api), token: TOKEN },
+      props: { api: asApi(api) },
       attachTo: document.body,
     })
     await flushPromises()
@@ -677,7 +676,7 @@ describe('IntakePage：受理后跳转与确定拒绝', () => {
       fetchExecutionItems: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 }),
     })
     const wrapper = mount(IntakePage, {
-      props: { api: asApi(api), token: TOKEN },
+      props: { api: asApi(api) },
       attachTo: document.body,
     })
     await flushPromises()
@@ -702,7 +701,7 @@ describe('IntakePage：受理后跳转与确定拒绝', () => {
       enqueueRule: vi.fn().mockRejectedValue(new IntakeApiError('forbidden', 403)),
     })
     const wrapper = mount(IntakePage, {
-      props: { api: asApi(api), token: TOKEN },
+      props: { api: asApi(api) },
       attachTo: document.body,
     })
     await flushPromises()
@@ -725,7 +724,7 @@ describe('IntakePage：受理后跳转与确定拒绝', () => {
   it('暂未收到回执时关闭再打开仍是同一操作，查询重放沿用原请求键', async () => {
     const api = makeApi({ enqueueRule: vi.fn().mockRejectedValue(new IntakeApiError('network')) })
     const wrapper = mount(IntakePage, {
-      props: { api: asApi(api), token: TOKEN },
+      props: { api: asApi(api) },
       attachTo: document.body,
     })
     await flushPromises()

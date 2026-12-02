@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Network } from '@lucide/vue'
+import { LogOut, Network, UserRound } from '@lucide/vue'
+import type { SessionUser } from '@/api/auth'
+import { Button } from '@/components/ui/button'
 import { APP_PAGES, type AppPage } from '@/lib/app-pages'
+import { describeRole } from '@/lib/auth-text'
 
-const props = defineProps<{ page: AppPage }>()
-const emit = defineEmits<{ navigate: [page: AppPage] }>()
+const props = defineProps<{ page: AppPage; user: SessionUser }>()
+const emit = defineEmits<{ navigate: [page: AppPage]; logout: [] }>()
 
 const current = computed(() => APP_PAGES.find((item) => item.id === props.page) ?? APP_PAGES[0]!)
 // 目录与入库都是密集表格页，需要更宽的版心；运行状态页保持阅读宽度。
@@ -22,7 +25,9 @@ const mainWidth = computed(() =>
       跳到主要内容
     </a>
 
-    <aside class="border-b bg-sidebar md:sticky md:top-0 md:h-dvh md:border-r md:border-b-0">
+    <aside
+      class="flex flex-wrap items-center justify-between border-b bg-sidebar md:sticky md:top-0 md:h-dvh md:flex-col md:items-stretch md:justify-start md:border-r md:border-b-0"
+    >
       <div class="flex items-center gap-3 px-4 py-3 md:px-5 md:py-5">
         <span class="grid size-9 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground">
           <Network class="size-5" aria-hidden="true" />
@@ -32,7 +37,7 @@ const mainWidth = computed(() =>
           <p class="text-xs text-muted-foreground">管理端</p>
         </div>
       </div>
-      <nav aria-label="主导航" class="px-2 pb-2 md:px-3 md:pb-4">
+      <nav aria-label="主导航" class="order-last w-full px-2 pb-2 md:order-none md:w-auto md:flex-1 md:px-3 md:pb-4">
         <ul class="space-y-1">
           <li v-for="item in APP_PAGES" :key="item.id">
             <!-- 当前页用 aria-current 标记；其它页面是可用的切换按钮，不放没有反应的入口。 -->
@@ -56,6 +61,18 @@ const mainWidth = computed(() =>
           </li>
         </ul>
       </nav>
+      <!-- 角色来自服务端会话，只用于展示：浏览器不会据此认可任何实例操作，授权始终由后端判定。 -->
+      <div class="flex items-center gap-2 px-4 py-2 md:border-t md:px-5 md:py-4">
+        <UserRound class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <div class="min-w-0 text-sm leading-tight">
+          <p class="truncate font-medium">{{ user.login }}</p>
+          <p class="text-xs text-muted-foreground">{{ describeRole(user.role) }}</p>
+        </div>
+        <Button variant="ghost" size="sm" class="ml-1 md:ml-auto" @click="emit('logout')">
+          <LogOut aria-hidden="true" />
+          退出登录
+        </Button>
+      </div>
     </aside>
 
     <div class="min-w-0">

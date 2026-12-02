@@ -2,12 +2,15 @@
 // .tmp/m1-kickoff-2026-12-02/catalog-contract.md。
 //
 // 约定：
-// - 所有请求都要求管理员访问令牌，以 Bearer 头发送；令牌只存在于调用方内存，
-//   客户端不写入存储、不回显、不放进错误信息或日志。
+// - 身份来自同源 HttpOnly 会话 cookie，由浏览器自动携带；客户端不读取、不存储、
+//   不回显任何凭据，请求不带 Authorization 头（传输层见 http.ts）。
+// - 401 会结束当前会话代际并取消在途请求；403 保留会话，由调用方显示权限不足。
 // - 不提供任何 mock 回退：请求失败就按错误返回，由界面显示真实状态。
 // - 请求与响应使用 snake_case；金额与倍率是服务端给出的十进制字符串，这里只透传，
 //   不做浮点折算，避免把未知值补成 0。
 // - 错误体为 {"error":{"code","message"}}；只取 code/message，不展示驱动详情。
+
+import { readErrorMessage, sendProtected, TransportError } from './http'
 
 export const CATALOG_BASE = '/api/v1/catalog'
 export const DEFAULT_CATALOG_TIMEOUT_MS = 8000
@@ -162,6 +165,7 @@ export function isUsableVersion(value: unknown): value is number {
 
 export type CatalogErrorKind =
   | 'unauthorized'
+  | 'forbidden'
   | 'not_found'
   | 'conflict'
   | 'invalid'
@@ -186,7 +190,6 @@ export class CatalogApiError extends Error {
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT'
   body?: unknown
-  token: string
   signal?: AbortSignal
   timeoutMs?: number
   fetchImpl?: typeof fetch
@@ -204,84 +207,38 @@ function buildQuery(params: Record<string, string | number | undefined | null>):
 
 function kindForStatus(status: number): CatalogErrorKind {
   if (status === 401) return 'unauthorized'
+  if (status === 403) return 'forbidden'
   if (status === 404) return 'not_found'
   if (status === 409) return 'conflict'
   if (status === 422) return 'invalid'
   return 'failed'
 }
 
-async function readError(response: Response): Promise<string | undefined> {
-  try {
-    const text = await response.text()
-    if (!text) return undefined
-    const data: unknown = JSON.parse(text)
-    if (typeof data === 'object' && data !== null && 'error' in data) {
-      const error = (data as { error: unknown }).error
-      if (typeof error === 'object' && error !== null && 'message' in error) {
-        const message = (error as { message: unknown }).message
-        if (typeof message === 'string' && message.trim()) return message
-      }
-    }
-  } catch {
-    // 错误体解析失败时只保留状态码，不把原文带进界面。
-  }
-  return undefined
-}
-
 async function request<T>(path: string, options: RequestOptions): Promise<T> {
-  const { token, signal, timeoutMs = DEFAULT_CATALOG_TIMEOUT_MS } = options
-  const fetchImpl: typeof fetch =
-    options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
-
-  if (!token.trim()) throw new CatalogApiError('unauthorized')
-  if (signal?.aborted) throw new CatalogApiError('cancelled')
-
-  const controller = new AbortController()
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort()
-  }, timeoutMs)
-  const forwardAbort = () => controller.abort()
-  signal?.addEventListener('abort', forwardAbort, { once: true })
-
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    Authorization: `Bearer ${token.trim()}`,
-  }
-  if (options.body !== undefined) headers['Content-Type'] = 'application/json'
-
+  let response
   try {
-    const response = await fetchImpl(`${CATALOG_BASE}${path}`, {
-      method: options.method ?? 'GET',
-      headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      cache: 'no-store',
-      credentials: 'same-origin',
-      signal: controller.signal,
+    response = await sendProtected(`${CATALOG_BASE}${path}`, {
+      method: options.method,
+      body: options.body,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS,
+      fetchImpl: options.fetchImpl,
     })
-
-    if (!response.ok) {
-      const message = await readError(response)
-      throw new CatalogApiError(kindForStatus(response.status), response.status, message)
-    }
-
-    if (response.status === 204) return undefined as T
-
-    const text = await response.text()
-    try {
-      return JSON.parse(text) as T
-    } catch {
-      throw new CatalogApiError('invalid_response', response.status)
-    }
   } catch (error) {
-    if (error instanceof CatalogApiError) throw error
-    if (timedOut) throw new CatalogApiError('timeout')
-    if (signal?.aborted) throw new CatalogApiError('cancelled')
+    if (error instanceof TransportError) throw new CatalogApiError(error.failure)
     throw new CatalogApiError('network')
-  } finally {
-    clearTimeout(timer)
-    signal?.removeEventListener('abort', forwardAbort)
+  }
+
+  if (!response.ok) {
+    // 403 只给固定文案，不回显服务端正文。
+    const message = response.status === 403 ? undefined : readErrorMessage(response.text)
+    throw new CatalogApiError(kindForStatus(response.status), response.status, message)
+  }
+  if (response.status === 204) return undefined as T
+  try {
+    return JSON.parse(response.text) as T
+  } catch {
+    throw new CatalogApiError('invalid_response', response.status)
   }
 }
 
@@ -293,7 +250,6 @@ export interface CatalogRequestOptions {
 
 export function fetchLines(
   query: LineQuery,
-  token: string,
   options: CatalogRequestOptions = {},
 ): Promise<PageResult<LineItem>> {
   const suffix = buildQuery({
@@ -305,12 +261,11 @@ export function fetchLines(
     page: query.page ?? 1,
     limit: query.limit ?? DEFAULT_LIMIT,
   })
-  return request<PageResult<LineItem>>(`/lines${suffix}`, { token, ...options })
+  return request<PageResult<LineItem>>(`/lines${suffix}`, { ...options })
 }
 
 export function fetchSites(
   query: SiteQuery,
-  token: string,
   options: CatalogRequestOptions = {},
 ): Promise<PageResult<SiteSummary>> {
   const suffix = buildQuery({
@@ -319,56 +274,49 @@ export function fetchSites(
     limit: query.limit ?? DEFAULT_LIMIT,
     collection_state: query.collection_state,
   })
-  return request<PageResult<SiteSummary>>(`/sites${suffix}`, { token, ...options })
+  return request<PageResult<SiteSummary>>(`/sites${suffix}`, { ...options })
 }
 
 export function fetchSite(
   id: string,
-  token: string,
   options: CatalogRequestOptions = {},
 ): Promise<SiteDetail> {
-  return request<SiteDetail>(`/sites/${encodeURIComponent(id)}`, { token, ...options })
+  return request<SiteDetail>(`/sites/${encodeURIComponent(id)}`, { ...options })
 }
 
 export function fetchTags(
-  token: string,
   options: CatalogRequestOptions = {},
 ): Promise<{ items: TagItem[] }> {
-  return request<{ items: TagItem[] }>('/tags', { token, ...options })
+  return request<{ items: TagItem[] }>('/tags', { ...options })
 }
 
 export function createSite(
   input: CreateSiteInput,
-  token: string,
   options: CatalogRequestOptions = {},
 ): Promise<SiteSummary> {
-  return request<SiteSummary>('/sites', { method: 'POST', body: input, token, ...options })
+  return request<SiteSummary>('/sites', { method: 'POST', body: input, ...options })
 }
 
 export function collectSite(
   id: string,
-  token: string,
   options: CatalogRequestOptions = {},
 ): Promise<SiteSummary> {
   return request<SiteSummary>(`/sites/${encodeURIComponent(id)}/collect`, {
     method: 'POST',
-    token,
     ...options,
   })
 }
 
 export function createTag(
   input: CreateTagInput,
-  token: string,
   options: CatalogRequestOptions = {},
 ): Promise<TagItem> {
-  return request<TagItem>('/tags', { method: 'POST', body: input, token, ...options })
+  return request<TagItem>('/tags', { method: 'POST', body: input, ...options })
 }
 
 export function saveClassification(
   groupId: string,
   input: ClassificationInput,
-  token: string,
   options: CatalogRequestOptions = {},
 ): Promise<GroupInfo> {
   // 缺少可用版本时不发写请求：没有版本就无法判断是否覆盖了别人的修改。
@@ -380,7 +328,6 @@ export function saveClassification(
   return request<GroupInfo>(`/groups/${encodeURIComponent(groupId)}/classification`, {
     method: 'PUT',
     body: input,
-    token,
     ...options,
   })
 }

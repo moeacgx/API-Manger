@@ -20,7 +20,6 @@ import {
 } from '@/lib/intake-format'
 import { useIntake } from './useIntake'
 
-const TOKEN = 'page-memory-token'
 
 function plan(overrides: Partial<IntakeRule['plan']> = {}) {
   return {
@@ -157,26 +156,24 @@ const categoryOf = (tagKey: string) =>
   tagKey.startsWith('codex') ? 'codex' : tagKey.startsWith('claude') ? 'claude' : null
 
 describe('useIntake：载入、空结果与错误', () => {
-  it('无令牌时只提示需要令牌，不发任何请求', () => {
+  it('autoLoad 关闭时保持 idle，不发任何请求', () => {
     const api = apiWithDefaults()
-    const intake = useIntake({ api: asApi(api) })
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
 
-    expect(intake.hasToken.value).toBe(false)
-    expect(intake.rules.value.phase).toBe('needs_token')
+    expect(intake.rules.value.phase).toBe('idle')
     expect(api.fetchRules).not.toHaveBeenCalled()
     expect(api.fetchJobs).not.toHaveBeenCalled()
   })
 
-  it('载入令牌后同时取规则与队列，令牌去掉首尾空白', async () => {
+  it('创建后同时取规则与队列；请求只带取消信号，不带任何令牌参数', async () => {
     const api = apiWithDefaults()
     const intake = useIntake({ api: asApi(api) })
-
-    intake.setToken(`  ${TOKEN}  `)
     await flushPromises()
 
-    expect(intake.token.value).toBe(TOKEN)
-    expect(api.fetchRules).toHaveBeenCalledWith(TOKEN, expect.anything())
+    expect(api.fetchRules).toHaveBeenCalledTimes(1)
+    expect(api.fetchRules.mock.calls[0]).toHaveLength(1)
     expect(api.fetchJobs).toHaveBeenCalledTimes(1)
+    expect(api.fetchJobs.mock.calls[0]).toHaveLength(2)
     expect(intake.rules.value.phase).toBe('ready')
     expect(intake.jobs.value.phase).toBe('ready')
   })
@@ -185,8 +182,8 @@ describe('useIntake：载入、空结果与错误', () => {
     const api = apiWithDefaults()
     api.fetchRules.mockResolvedValue({ items: [] })
     api.fetchJobs.mockResolvedValue(page<IntakeJob>([]))
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     expect(intake.rules.value.phase).toBe('ready')
@@ -200,8 +197,8 @@ describe('useIntake：载入、空结果与错误', () => {
     const api = apiWithDefaults()
     api.fetchRules.mockRejectedValue(new IntakeApiError('unauthorized', 401))
     api.fetchJobs.mockRejectedValue(new IntakeApiError('network'))
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     expect(intake.rules.value.phase).toBe('error')
@@ -210,20 +207,23 @@ describe('useIntake：载入、空结果与错误', () => {
     expect(intake.jobs.value.items).toEqual([])
   })
 
-  it('清除令牌后回到需要令牌状态，并丢弃缓存的任务详情', async () => {
+  it('stop 之后不再发起读取，晚到的响应不写入状态', async () => {
     const api = apiWithDefaults()
+    let resolveRules!: (value: unknown) => void
+    api.fetchRules.mockReturnValue(new Promise((r) => {
+      resolveRules = r
+    }))
     const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
     await flushPromises()
-    await intake.loadJob('j1')
+    expect(intake.rules.value.phase).toBe('loading')
+
+    intake.stop()
+    resolveRules({ items: [rule({ id: 'stale' })] })
     await flushPromises()
-    expect(intake.jobDetail.value.j1).toBeDefined()
+    expect(intake.rules.value.items).toEqual([])
 
-    intake.clearToken()
-
-    expect(intake.hasToken.value).toBe(false)
-    expect(intake.rules.value.phase).toBe('needs_token')
-    expect(intake.jobDetail.value).toEqual({})
+    await intake.reload()
+    expect(api.fetchRules).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -279,14 +279,14 @@ describe('useIntake：规则分组、匹配方式与原因说明', () => {
 describe('useIntake：预览只读与队列筛选', () => {
   it('预览只调用 previewRule，不发写请求', async () => {
     const api = apiWithDefaults()
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     await intake.openPreview('r1')
     await flushPromises()
 
-    expect(api.previewRule).toHaveBeenCalledWith('r1', TOKEN, { page: 1, limit: 25 }, expect.anything())
+    expect(api.previewRule).toHaveBeenCalledWith('r1', { page: 1, limit: 25 }, expect.anything())
     expect(api.updateRule).not.toHaveBeenCalled()
     expect(api.enqueueRule).not.toHaveBeenCalled()
     expect(intake.preview.value.phase).toBe('ready')
@@ -294,8 +294,8 @@ describe('useIntake：预览只读与队列筛选', () => {
 
   it('队列筛选（规则/站点/状态/来源）逐项交给服务端，页码重置为 1', async () => {
     const api = apiWithDefaults()
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     intake.setRuleFilter('r1')
@@ -327,8 +327,8 @@ describe('useIntake：预览只读与队列筛选', () => {
 
   it('用途筛选不触发任何网络请求', async () => {
     const api = apiWithDefaults()
-    const intake = useIntake({ api: asApi(api), categoryOf })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, categoryOf })
+    void intake.reload()
     await flushPromises()
     const calls = api.fetchRules.mock.calls.length + api.fetchJobs.mock.calls.length
 
@@ -340,8 +340,8 @@ describe('useIntake：预览只读与队列筛选', () => {
 
   it('展开单模型任务不重新载入队列；再次展开复用已载入详情', async () => {
     const api = apiWithDefaults()
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
     const listCalls = api.fetchJobs.mock.calls.length
 
@@ -358,8 +358,8 @@ describe('useIntake：预览只读与队列筛选', () => {
   it('单个任务详情失败不影响队列，记录错误供展开行重试', async () => {
     const api = apiWithDefaults()
     api.fetchJob.mockRejectedValue(new IntakeApiError('timeout'))
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     await intake.loadJob('j1')
@@ -373,8 +373,8 @@ describe('useIntake：预览只读与队列筛选', () => {
 describe('useIntake：写操作与版本冲突', () => {
   it('新建规则不传 enabled，成功提示说明默认停用', async () => {
     const api = apiWithDefaults()
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     const result = await intake.createRule({
@@ -394,8 +394,8 @@ describe('useIntake：写操作与版本冲突', () => {
 
   it('保存规则携带 expected_version 与完整规则体', async () => {
     const api = apiWithDefaults()
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     await intake.saveRule('r1', 4, {
@@ -420,8 +420,8 @@ describe('useIntake：写操作与版本冲突', () => {
   it('409 提示规则版本已变化，不当作成功', async () => {
     const api = apiWithDefaults()
     api.updateRule.mockRejectedValue(new IntakeApiError('conflict', 409))
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     const result = await intake.toggleRule(rule())
@@ -433,8 +433,8 @@ describe('useIntake：写操作与版本冲突', () => {
 
   it('启停只改变 enabled，其余匹配条件原样回传', async () => {
     const api = apiWithDefaults()
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     await intake.toggleRule(rule({ enabled: true }))
@@ -493,8 +493,8 @@ describe('useIntake：写操作与版本冲突', () => {
     api.enqueueRule.mockResolvedValue({ execution: execution('e1'), replayed: false })
     api.fetchExecution.mockResolvedValue(execution('e1', { status: 'completed', processed: 10 }))
     api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+    void intake.reload()
     await flushPromises()
 
     const result = await intake.sendEnqueue(rule())
@@ -502,7 +502,7 @@ describe('useIntake：写操作与版本冲突', () => {
 
     expect(result.ok).toBe(true)
     const key = (api.enqueueRule.mock.calls[0] as unknown[])[2]
-    expect(api.enqueueRule).toHaveBeenCalledWith('r1', 4, key, TOKEN)
+    expect(api.enqueueRule).toHaveBeenCalledWith('r1', 4, key)
     expect(intake.enqueueAttempt.value).toMatchObject({ phase: 'accepted', requestKey: key })
     expect(intake.execution.value?.execution.id).toBe('e1')
     expect(intake.notice.value?.text).toContain('不代表模型通过')
@@ -516,8 +516,8 @@ describe('useIntake：写操作与版本冲突', () => {
       .mockRejectedValueOnce(new IntakeApiError('network'))
       .mockResolvedValueOnce({ execution: execution('e1'), replayed: true })
     api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+    void intake.reload()
     await flushPromises()
 
     const first = await intake.sendEnqueue(rule())
@@ -542,8 +542,8 @@ describe('useIntake：写操作与版本冲突', () => {
   it('关闭后重开同一操作仍复用原请求键', async () => {
     const api = apiWithDefaults()
     api.enqueueRule.mockRejectedValue(new IntakeApiError('timeout'))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+    void intake.reload()
     await flushPromises()
 
     await intake.sendEnqueue(rule())
@@ -563,8 +563,8 @@ describe('useIntake：写操作与版本冲突', () => {
       .mockRejectedValueOnce(new IntakeApiError('network'))
       .mockResolvedValueOnce({ execution: execution('e2'), replayed: false })
     api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+    void intake.reload()
     await flushPromises()
 
     await intake.sendEnqueue(rule())
@@ -586,8 +586,8 @@ describe('useIntake：写操作与版本冲突', () => {
     ]) {
       const api = apiWithDefaults()
       api.enqueueRule.mockRejectedValue(error)
-      const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-      intake.setToken(TOKEN)
+      const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+      void intake.reload()
       await flushPromises()
 
       await intake.sendEnqueue(rule())
@@ -607,8 +607,8 @@ describe('useIntake：写操作与版本冲突', () => {
       resolve = r
     }))
     api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+    void intake.reload()
     await flushPromises()
 
     const first = intake.sendEnqueue(rule())
@@ -629,8 +629,8 @@ describe('useIntake：写操作与版本冲突', () => {
       Promise.resolve(itemsPage((query as { page: number }).page, 'l1')),
     )
     api.fetchExecution.mockResolvedValue(execution('e1', { status: 'running' }))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+    void intake.reload()
     await flushPromises()
 
     await intake.sendEnqueue(rule())
@@ -657,8 +657,8 @@ describe('useIntake：写操作与版本冲突', () => {
     api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'first'))
     let resolvePage2!: (value: unknown) => void
     let resolvePage1!: (value: unknown) => void
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+    void intake.reload()
     await flushPromises()
     await intake.sendEnqueue(rule())
     await flushPromises()
@@ -689,8 +689,8 @@ describe('useIntake：写操作与版本冲突', () => {
       .mockResolvedValueOnce(itemsPage(1, 'l1'))
       .mockRejectedValueOnce(new IntakeApiError('network'))
       .mockResolvedValueOnce(itemsPage(1, 'l1'))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+    void intake.reload()
     await flushPromises()
     await intake.sendEnqueue(rule())
     await flushPromises()
@@ -715,8 +715,8 @@ describe('useIntake：写操作与版本冲突', () => {
     api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
     api.fetchExecutionItems.mockResolvedValue(itemsPage(2, 'l2'))
     api.fetchExecution.mockResolvedValue(execution('e1', { status: 'running' }))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 1 })
+    void intake.reload()
     await flushPromises()
     await intake.sendEnqueue(rule())
     await flushPromises()
@@ -745,8 +745,8 @@ describe('useIntake：写操作与版本冲突', () => {
     const api = apiWithDefaults()
     api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
     api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 5 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 5 })
+    void intake.reload()
     await flushPromises()
     await intake.sendEnqueue(rule())
 
@@ -759,49 +759,46 @@ describe('useIntake：写操作与版本冲突', () => {
     intake.stop()
   })
 
-  it('换令牌丢弃旧回执与执行，晚到的响应不能还原旧会话', async () => {
+  it('会话结束（stop）后，晚到的明细响应不能还原旧会话的执行', async () => {
     const api = apiWithDefaults()
     api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
     let resolveItems!: (value: unknown) => void
     api.fetchExecutionItems.mockReturnValue(new Promise((r) => {
       resolveItems = r
     }))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 60_000 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 60_000 })
+    void intake.reload()
     await flushPromises()
     await intake.sendEnqueue(rule())
     expect(intake.execution.value?.execution.id).toBe('e1')
 
-    intake.setToken('another-token')
-    await flushPromises()
-
-    expect(intake.execution.value).toBeNull()
-    expect(intake.enqueueAttempt.value).toBeNull()
-
+    intake.stop()
     resolveItems(itemsPage(1, 'stale'))
     await flushPromises()
-    expect(intake.execution.value).toBeNull()
-    intake.stop()
+
+    // 明细仍停在加载中：旧响应没有写入。
+    expect(intake.execution.value?.items.phase).toBe('loading')
+    expect(intake.execution.value?.items.items).toEqual([])
+    expect(intake.execution.value?.polling).toBe(false)
   })
 
-  it('入队请求在途时换令牌，晚到的 202 不写入旧会话', async () => {
+  it('入队请求在途时会话结束（stop），晚到的 202 不写入旧会话也不安排轮询', async () => {
     const api = apiWithDefaults()
     let resolve!: (value: unknown) => void
     api.enqueueRule.mockReturnValue(new Promise((r) => {
       resolve = r
     }))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 60_000 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 60_000 })
+    void intake.reload()
     await flushPromises()
 
     const pending = intake.sendEnqueue(rule())
-    intake.setToken('another-token')
+    intake.stop()
     resolve({ execution: execution('e1'), replayed: false })
     const result = await pending
 
     expect(result.ok).toBe(false)
     expect(intake.execution.value).toBeNull()
-    intake.stop()
   })
 
   it('卸载后明细请求不再写回状态', async () => {
@@ -811,8 +808,8 @@ describe('useIntake：写操作与版本冲突', () => {
     api.fetchExecutionItems.mockReturnValue(new Promise((r) => {
       resolveItems = r
     }))
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 60_000 })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false, pollIntervalMs: 60_000 })
+    void intake.reload()
     await flushPromises()
     await intake.sendEnqueue(rule())
 
@@ -833,13 +830,13 @@ describe('useIntake：手动选模共用资格口径', () => {
       reasons: ['site_uncollected'],
       effective_multiplier: null,
     })
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     const result = await intake.checkEligibility('l1', 'GPT-5', '0.30')
 
-    expect(api.fetchLineEligibility).toHaveBeenCalledWith('l1', '0.30', TOKEN, expect.anything())
+    expect(api.fetchLineEligibility).toHaveBeenCalledWith('l1', '0.30', expect.anything())
     expect(result.ok).toBe(true)
     if (!result.ok) throw new Error('资格结果应当返回')
     expect(result.value.eligible).toBe(false)
@@ -853,8 +850,8 @@ describe('useIntake：手动选模共用资格口径', () => {
       items: [{ job: job({ source: 'manual' }), created: true }],
       excluded: [],
     })
-    const intake = useIntake({ api: asApi(api) })
-    intake.setToken(TOKEN)
+    const intake = useIntake({ api: asApi(api), autoLoad: false })
+    void intake.reload()
     await flushPromises()
 
     await intake.createManualJobs(['l1'], '0.30', { ...plan(), checks: ['availability'] })
@@ -865,7 +862,6 @@ describe('useIntake：手动选模共用资格口径', () => {
         max_multiplier: '0.30',
         plan: expect.objectContaining({ key: 'm1_simulation', rounds: 3 }),
       },
-      TOKEN,
     )
     expect(intake.notice.value?.tone).toBe('success')
   })

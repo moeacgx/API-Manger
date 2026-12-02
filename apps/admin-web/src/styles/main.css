@@ -128,3 +128,17 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* 登录页的模型线路意象：只有一条线路带流动的虚线，减少动态效果时保持静止的实线。 */
+@media (prefers-reduced-motion: no-preference) {
+  .route-flow {
+    stroke-dasharray: 5 9;
+    animation: route-flow 2.8s linear infinite;
+  }
+}
+
+@keyframes route-flow {
+  to {
+    stroke-dashoffset: -28;
+  }
+}

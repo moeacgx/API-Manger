@@ -3,12 +3,15 @@
 // .tmp/m1-kickoff-2026-12-02/issue-03-contract.md。
 //
 // 约定：
-// - 所有请求都要求管理员访问令牌，以 Bearer 头发送；读取同样鉴权。
-//   令牌只存在于调用方内存，客户端不写入存储、不回显、不放进错误信息或日志。
+// - 身份来自同源 HttpOnly 会话 cookie，由浏览器自动携带；读取同样需要会话。
+//   客户端不读取、不存储、不回显任何凭据，请求不带 Authorization 头（传输层见 http.ts）。
+// - 401 会结束当前会话代际并取消在途请求；403 保留会话，由调用方显示权限不足。
 // - 不提供任何 mock 回退：请求失败就按错误返回，由界面显示真实状态。
 // - 请求与响应使用 snake_case；倍率是精确十进制字符串，这里只透传，不补 0。
 // - 写入规则必须带 expected_version：版本不一致返回 409，不覆盖服务端内容。
 // - 预览与入队由后端重新计算资格；界面展示的原因码来自服务端，不自行推断。
+
+import { readErrorMessage, sendProtected, TransportError } from './http'
 
 export const INTAKE_BASE = '/api/v1/intake'
 export const DEFAULT_INTAKE_TIMEOUT_MS = 8000
@@ -266,7 +269,6 @@ export class IntakeApiError extends Error {
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
   body?: unknown
-  token: string
   signal?: AbortSignal
   timeoutMs?: number
   fetchImpl?: typeof fetch
@@ -292,78 +294,36 @@ function kindForStatus(status: number): IntakeErrorKind {
   return 'failed'
 }
 
-async function readError(response: Response): Promise<string | undefined> {
+/** 发请求并校验状态；成功返回响应正文原文，由调用方解析。 */
+async function send(url: string, options: RequestOptions): Promise<{ status: number; text: string }> {
+  let response
   try {
-    const text = await response.text()
-    if (!text) return undefined
-    const data: unknown = JSON.parse(text)
-    if (typeof data === 'object' && data !== null && 'error' in data) {
-      const error = (data as { error: unknown }).error
-      if (typeof error === 'object' && error !== null && 'message' in error) {
-        const message = (error as { message: unknown }).message
-        if (typeof message === 'string' && message.trim()) return message
-      }
-    }
-  } catch {
-    // 错误体解析失败时只保留状态码，不把原文带进界面。
+    response = await sendProtected(url, {
+      method: options.method,
+      body: options.body,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs ?? DEFAULT_INTAKE_TIMEOUT_MS,
+      fetchImpl: options.fetchImpl,
+    })
+  } catch (error) {
+    if (error instanceof TransportError) throw new IntakeApiError(error.failure)
+    throw new IntakeApiError('network')
   }
-  return undefined
+  if (!response.ok) {
+    // 403 只给固定文案，不回显服务端正文。
+    const message = response.status === 403 ? undefined : readErrorMessage(response.text)
+    throw new IntakeApiError(kindForStatus(response.status), response.status, message)
+  }
+  return { status: response.status, text: response.text }
 }
 
 async function request<T>(path: string, options: RequestOptions): Promise<T> {
-  const { token, signal, timeoutMs = DEFAULT_INTAKE_TIMEOUT_MS } = options
-  const fetchImpl: typeof fetch =
-    options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
-
-  if (!token.trim()) throw new IntakeApiError('unauthorized')
-  if (signal?.aborted) throw new IntakeApiError('cancelled')
-
-  const controller = new AbortController()
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort()
-  }, timeoutMs)
-  const forwardAbort = () => controller.abort()
-  signal?.addEventListener('abort', forwardAbort, { once: true })
-
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    Authorization: `Bearer ${token.trim()}`,
-  }
-  if (options.body !== undefined) headers['Content-Type'] = 'application/json'
-
+  const { status, text } = await send(`${INTAKE_BASE}${path}`, options)
+  if (status === 204) return undefined as T
   try {
-    const response = await fetchImpl(`${INTAKE_BASE}${path}`, {
-      method: options.method ?? 'GET',
-      headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      cache: 'no-store',
-      credentials: 'same-origin',
-      signal: controller.signal,
-    })
-
-    if (!response.ok) {
-      const message = await readError(response)
-      throw new IntakeApiError(kindForStatus(response.status), response.status, message)
-    }
-
-    if (response.status === 204) return undefined as T
-
-    const text = await response.text()
-    try {
-      return JSON.parse(text) as T
-    } catch {
-      throw new IntakeApiError('invalid_response', response.status)
-    }
-  } catch (error) {
-    if (error instanceof IntakeApiError) throw error
-    if (timedOut) throw new IntakeApiError('timeout')
-    if (signal?.aborted) throw new IntakeApiError('cancelled')
-    throw new IntakeApiError('network')
-  } finally {
-    clearTimeout(timer)
-    signal?.removeEventListener('abort', forwardAbort)
+    return JSON.parse(text) as T
+  } catch {
+    throw new IntakeApiError('invalid_response', status)
   }
 }
 
@@ -374,30 +334,26 @@ export interface IntakeRequestOptions {
 }
 
 export function fetchRules(
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<{ items: IntakeRule[] }> {
-  return request<{ items: IntakeRule[] }>('/rules', { token, ...options })
+  return request<{ items: IntakeRule[] }>('/rules', { ...options })
 }
 
 export function fetchRule(
   id: string,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<IntakeRule> {
-  return request<IntakeRule>(`/rules/${encodeURIComponent(id)}`, { token, ...options })
+  return request<IntakeRule>(`/rules/${encodeURIComponent(id)}`, { ...options })
 }
 
 /** 新建返回 201；必须停用，传 enabled=true 会得到 422。 */
 export function createRule(
   input: CreateRuleInput,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<IntakeRule> {
   return request<IntakeRule>('/rules', {
     method: 'POST',
     body: { ...input, enabled: false },
-    token,
     ...options,
   })
 }
@@ -405,13 +361,11 @@ export function createRule(
 export function updateRule(
   id: string,
   input: UpdateRuleInput,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<IntakeRule> {
   return request<IntakeRule>(`/rules/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: input,
-    token,
     ...options,
   })
 }
@@ -420,13 +374,11 @@ export function updateRule(
 export function deleteRule(
   id: string,
   expectedVersion: number,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<void> {
   const suffix = buildQuery({ expected_version: expectedVersion })
   return request<void>(`/rules/${encodeURIComponent(id)}${suffix}`, {
     method: 'DELETE',
-    token,
     ...options,
   })
 }
@@ -437,7 +389,6 @@ export function deleteRule(
  */
 export function previewRule(
   id: string,
-  token: string,
   query: { page?: number; limit?: number } = {},
   options: IntakeRequestOptions = {},
 ): Promise<RulePreview> {
@@ -447,7 +398,6 @@ export function previewRule(
   })
   return request<RulePreview>(`/rules/${encodeURIComponent(id)}/preview${suffix}`, {
     method: 'POST',
-    token,
     ...options,
   })
 }
@@ -461,7 +411,6 @@ export function enqueueRule(
   id: string,
   expectedVersion: number,
   requestKey: string | null,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<EnqueueResult> {
   const body: Record<string, unknown> = { expected_version: expectedVersion }
@@ -469,23 +418,20 @@ export function enqueueRule(
   return request<EnqueueResult>(`/rules/${encodeURIComponent(id)}/enqueue`, {
     method: 'POST',
     body,
-    token,
     ...options,
   })
 }
 
 export function fetchExecution(
   id: string,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<Execution> {
-  return request<Execution>(`/executions/${encodeURIComponent(id)}`, { token, ...options })
+  return request<Execution>(`/executions/${encodeURIComponent(id)}`, { ...options })
 }
 
 export function fetchExecutionItems(
   id: string,
   query: { page?: number; limit?: number },
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<PageResult<ExecutionItem>> {
   const suffix = buildQuery({
@@ -494,26 +440,23 @@ export function fetchExecutionItems(
   })
   return request<PageResult<ExecutionItem>>(
     `/executions/${encodeURIComponent(id)}/items${suffix}`,
-    { token, ...options },
+    { ...options },
   )
 }
 
 export function createManualJobs(
   input: CreateManualJobsInput,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<ManualEnqueueResult> {
   return request<ManualEnqueueResult>('/jobs/manual', {
     method: 'POST',
     body: input,
-    token,
     ...options,
   })
 }
 
 export function fetchJobs(
   query: JobQuery,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<PageResult<IntakeJob>> {
   const suffix = buildQuery({
@@ -524,15 +467,14 @@ export function fetchJobs(
     page: query.page ?? 1,
     limit: query.limit ?? 25,
   })
-  return request<PageResult<IntakeJob>>(`/jobs${suffix}`, { token, ...options })
+  return request<PageResult<IntakeJob>>(`/jobs${suffix}`, { ...options })
 }
 
 export function fetchJob(
   id: string,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<IntakeJob> {
-  return request<IntakeJob>(`/jobs/${encodeURIComponent(id)}`, { token, ...options })
+  return request<IntakeJob>(`/jobs/${encodeURIComponent(id)}`, { ...options })
 }
 
 export const CATALOG_BASE = '/api/v1/catalog'
@@ -544,65 +486,27 @@ export const CATALOG_BASE = '/api/v1/catalog'
 export async function fetchLineEligibility(
   lineId: string,
   maxMultiplier: string | null,
-  token: string,
   options: IntakeRequestOptions = {},
 ): Promise<LineEligibility> {
   const suffix = buildQuery({ max_multiplier: maxMultiplier })
-  const { signal, timeoutMs = DEFAULT_INTAKE_TIMEOUT_MS } = options
-  const fetchImpl: typeof fetch =
-    options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
-
-  if (!token.trim()) throw new IntakeApiError('unauthorized')
-  if (signal?.aborted) throw new IntakeApiError('cancelled')
-
-  const controller = new AbortController()
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort()
-  }, timeoutMs)
-  const forwardAbort = () => controller.abort()
-  signal?.addEventListener('abort', forwardAbort, { once: true })
-
+  const { status, text } = await send(
+    `${CATALOG_BASE}/lines/${encodeURIComponent(lineId)}/eligibility${suffix}`,
+    options,
+  )
   try {
-    const response = await fetchImpl(
-      `${CATALOG_BASE}/lines/${encodeURIComponent(lineId)}/eligibility${suffix}`,
-      {
-        method: 'GET',
-        headers: { Accept: 'application/json', Authorization: `Bearer ${token.trim()}` },
-        cache: 'no-store',
-        credentials: 'same-origin',
-        signal: controller.signal,
-      },
-    )
-    if (!response.ok) {
-      const message = await readError(response)
-      throw new IntakeApiError(kindForStatus(response.status), response.status, message)
+    // Rust 目录契约将倍率放在 quote 内；只映射展示字段，资格仍由后端决定。
+    const result = JSON.parse(text) as {
+      eligible: boolean
+      reasons: string[]
+      quote: { effective_multiplier: string | null }
     }
-    const text = await response.text()
-    try {
-      // Rust 目录契约将倍率放在 quote 内；只映射展示字段，资格仍由后端决定。
-      const result = JSON.parse(text) as {
-        eligible: boolean
-        reasons: string[]
-        quote: { effective_multiplier: string | null }
-      }
-      return {
-        eligible: result.eligible,
-        reasons: result.reasons,
-        effective_multiplier: result.quote.effective_multiplier,
-      }
-    } catch {
-      throw new IntakeApiError('invalid_response', response.status)
+    return {
+      eligible: result.eligible,
+      reasons: result.reasons,
+      effective_multiplier: result.quote.effective_multiplier,
     }
-  } catch (error) {
-    if (error instanceof IntakeApiError) throw error
-    if (timedOut) throw new IntakeApiError('timeout')
-    if (signal?.aborted) throw new IntakeApiError('cancelled')
-    throw new IntakeApiError('network')
-  } finally {
-    clearTimeout(timer)
-    signal?.removeEventListener('abort', forwardAbort)
+  } catch {
+    throw new IntakeApiError('invalid_response', status)
   }
 }
 

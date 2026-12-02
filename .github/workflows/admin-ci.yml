@@ -9,6 +9,8 @@ on:
     branches: [main, 'feat/integration-m1-candidate']
     paths:
       - "apps/admin-web/**"
+      - "crates/intake/**"
+      - "Cargo.toml"
       - ".github/workflows/admin-ci.yml"
 
 permissions:

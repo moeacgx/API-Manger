@@ -345,7 +345,8 @@ pub fn revalidate(
         if candidate.group_version != job.candidate.group_version
             || candidate.confirmed_tags != job.candidate.confirmed_tags
             || (snapshot.spec.allow_suggested_tags
-                && candidate.suggested_tags != job.candidate.suggested_tags)
+                && (candidate.suggested_tags != job.candidate.suggested_tags
+                    || candidate.suggestion_evidence_ids != job.candidate.suggestion_evidence_ids))
         {
             reasons.push("tags_or_group_changed".into());
         }
@@ -408,6 +409,7 @@ mod tests {
             quote: api_manger_catalog::domain::QuoteInput::default(),
             confirmed_tags: vec!["codex_plus".into()],
             suggested_tags: vec![],
+            suggestion_evidence_ids: vec![],
         };
         let instant = DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z")
             .unwrap()

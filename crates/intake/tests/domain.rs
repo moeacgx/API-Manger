@@ -37,6 +37,7 @@ fn candidate() -> IntakeCandidate {
         },
         confirmed_tags: vec!["codex_plus".into()],
         suggested_tags: vec![],
+        suggestion_evidence_ids: vec![],
     }
 }
 fn rule() -> Rule {
@@ -470,4 +471,18 @@ async fn queued_model_job_advances_between_unfinished_rule_execution_batches() {
     assert_eq!(queue.execution_steps.load(Ordering::SeqCst), 1);
     assert!(queue.released.load(Ordering::SeqCst));
     assert!(queue.job_claimed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn replacing_suggestion_evidence_with_the_same_tag_blocks_a_queued_job() {
+    let mut r = rule();
+    r.spec.allow_suggested_tags = true;
+    let mut original = candidate();
+    original.suggested_tags = vec!["quality".into()];
+    original.suggestion_evidence_ids = vec!["old-policy-suggestion".into()];
+    let mut queued = job(&r, original.clone());
+    let mut current = original;
+    current.suggestion_evidence_ids = vec!["new-policy-suggestion".into()];
+    advance(&mut queued, &current, &[r], &Simulation).unwrap();
+    assert!(queued.reasons.contains(&"tags_or_group_changed".into()));
 }

@@ -1,0 +1,227 @@
+use std::{future::Future, net::IpAddr, time::Duration};
+
+use reqwest::{Client, StatusCode, header};
+use serde_json::{Value, json};
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::{EvidenceSource, ModelBinding, Reason, digest};
+
+/// 由已授权注册表与后续目的限定密钥端口实现；不能直接暴露为浏览器 DTO。
+/// 实现须先结束数据库事务，再返回这份短生命周期授权快照。
+pub trait AuthorizedTargetPort: Sync {
+    fn authorize(
+        &self,
+        binding: &ModelBinding,
+    ) -> impl Future<Output = Result<AuthorizedTarget, Reason>> + Send;
+}
+
+/// 故意不实现 Debug / Serialize / Clone，避免凭据进入日志和证据。
+pub struct AuthorizedTarget {
+    pub(crate) binding: ModelBinding,
+    endpoint: Url,
+    key: Zeroizing<String>,
+    pub(crate) text_capable: bool,
+    pub(crate) html_capable: bool,
+    pub(crate) image_capable: bool,
+    pub(crate) source: EvidenceSource,
+}
+
+impl AuthorizedTarget {
+    /// 仅供运营预登记的受信端口调用，参数不来自前端请求。
+    pub fn registered_https(
+        binding: ModelBinding,
+        base: &str,
+        key: String,
+        capabilities: Capabilities,
+    ) -> Result<Self, Reason> {
+        Self::new(binding, base, key, capabilities, false)
+    }
+
+    /// CI 回环协议夹具明确标记来源，不能产生实测入库资格。
+    pub fn protocol_fixture(
+        binding: ModelBinding,
+        base: &str,
+        key: String,
+        capabilities: Capabilities,
+    ) -> Result<Self, Reason> {
+        Self::new(binding, base, key, capabilities, true)
+    }
+
+    fn new(
+        binding: ModelBinding,
+        base: &str,
+        key: String,
+        capabilities: Capabilities,
+        fixture: bool,
+    ) -> Result<Self, Reason> {
+        let key = Zeroizing::new(key);
+        let mut endpoint = Url::parse(base).map_err(|_| Reason::AuthorizationDenied)?;
+        let loopback = endpoint
+            .host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+        if !binding.valid()
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint
+                .as_str()
+                .split('/')
+                .nth(2)
+                .is_some_and(|authority| authority.contains('@'))
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+            || (fixture && (!loopback || endpoint.scheme() != "http"))
+            || (!fixture && endpoint.scheme() != "https")
+            || key.is_empty()
+            || key.len() > 4096
+        {
+            return Err(Reason::AuthorizationDenied);
+        }
+        let path = format!("{}/chat/completions", endpoint.path().trim_end_matches('/'));
+        endpoint.set_path(&path);
+        Ok(Self {
+            binding,
+            endpoint,
+            key,
+            text_capable: capabilities.text,
+            html_capable: capabilities.html_drawing,
+            image_capable: capabilities.image_generation,
+            source: if fixture {
+                EvidenceSource::ProtocolFixture
+            } else {
+                EvidenceSource::AuthorizedTrial
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Capabilities {
+    pub text: bool,
+    pub html_drawing: bool,
+    pub image_generation: bool,
+}
+
+pub(crate) struct Reply {
+    pub text: Zeroizing<String>,
+    pub digest: String,
+    pub status: u16,
+    pub cached_tokens: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+}
+
+pub(crate) struct RequestFailure {
+    pub reason: Reason,
+    pub status: Option<u16>,
+}
+
+pub(crate) fn client() -> Result<Client, Reason> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|_| Reason::RequestError)
+}
+
+pub(crate) async fn request(
+    client: &Client,
+    target: &AuthorizedTarget,
+    prompt: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Reply, RequestFailure> {
+    // 禁止在此打印 reqwest 错误、URL、headers 或 body，错误只映射为封闭原因码。
+    let failure = |reason, status| RequestFailure { reason, status };
+    let authorization_text = Zeroizing::new(format!("Bearer {}", *target.key));
+    let mut authorization = header::HeaderValue::from_str(&authorization_text)
+        .map_err(|_| failure(Reason::CredentialUnavailable, None))?;
+    authorization.set_sensitive(true);
+    let operation = async {
+        let mut response = client
+            .post(target.endpoint.clone())
+            .header(header::AUTHORIZATION, authorization)
+            .json(&json!({
+                "model": target.binding.request_model,
+                "messages": [{"role":"user", "content":prompt}],
+                "temperature": 0,
+                "stream": false,
+                "max_tokens": 64
+            }))
+            .send()
+            .await
+            .map_err(|_| failure(Reason::RequestError, None))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(failure(
+                match status {
+                    StatusCode::UNAUTHORIZED => Reason::TokenRejected,
+                    StatusCode::FORBIDDEN => Reason::Forbidden,
+                    StatusCode::TOO_MANY_REQUESTS => Reason::RateLimited,
+                    StatusCode::NOT_FOUND => Reason::ModelMissing,
+                    StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+                        Reason::UnsupportedProtocol
+                    }
+                    _ => Reason::UpstreamError,
+                },
+                Some(status.as_u16()),
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > max_bytes as u64)
+        {
+            return Err(failure(Reason::ResponseTooLarge, Some(status.as_u16())));
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| failure(Reason::RequestError, Some(status.as_u16())))?
+        {
+            if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+                return Err(failure(Reason::ResponseTooLarge, Some(status.as_u16())));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let data: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| failure(Reason::UnsupportedProtocol, Some(status.as_u16())))?;
+        // 上游自报 model 字段从不参与身份映射或证据输出。
+        if !data["error"].is_null() {
+            let reason = match data["error"]["code"].as_str() {
+                Some("model_not_found") => Reason::ModelMissing,
+                Some("unsupported_model" | "unsupported_operation") => Reason::UnsupportedProtocol,
+                _ => Reason::UpstreamError,
+            };
+            return Err(failure(reason, Some(status.as_u16())));
+        }
+        let choices = data["choices"]
+            .as_array()
+            .filter(|choices| choices.len() == 1)
+            .ok_or_else(|| failure(Reason::IncompleteResponse, Some(status.as_u16())))?;
+        let choice = &choices[0];
+        let text = choice["message"]["content"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| failure(Reason::IncompleteResponse, Some(status.as_u16())))?;
+        if choice["finish_reason"] != "stop" || !choice["message"]["refusal"].is_null() {
+            return Err(failure(Reason::IncompleteResponse, Some(status.as_u16())));
+        }
+        let prompt_tokens = data["usage"]["prompt_tokens"].as_u64();
+        let cached_tokens = data["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .filter(|cached| prompt_tokens.is_some_and(|prompt| *cached <= prompt));
+        Ok(Reply {
+            text: Zeroizing::new(text.to_owned()),
+            digest: digest(&bytes),
+            status: status.as_u16(),
+            cached_tokens,
+            prompt_tokens,
+        })
+    };
+    tokio::time::timeout(timeout, operation)
+        .await
+        .map_err(|_| failure(Reason::Timeout, None))?
+}

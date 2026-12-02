@@ -45,6 +45,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "api-manger-migration-plan"
+version = "0.1.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
 name = "api-manger-runtime"
 version = "0.1.0"
 dependencies = [

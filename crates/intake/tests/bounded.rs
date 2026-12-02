@@ -324,8 +324,8 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
         .add_quote(&changed, 2, quote(Decimal::ONE))
         .await
         .unwrap();
-    // 正常关闭释放和崩溃租约恢复，都不丢失游标或重复计数。
-    intake.release(&claim).await.unwrap();
+    // Worker 已释放旧令牌；重复释放必须报告冲突，不能伪称仍持有租约。
+    assert_eq!(intake.release(&claim).await.unwrap_err(), Error::Conflict);
     assert_eq!(intake.step(&claim).await.unwrap_err(), Error::Conflict);
     let recovered = intake.claim(ClaimKind::Execution).await.unwrap().unwrap();
     assert_eq!(recovered.job_id, claim.job_id);

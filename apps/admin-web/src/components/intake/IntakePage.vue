@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import {
   ClipboardList,
   KeyRound,
@@ -75,10 +75,16 @@ const {
   createRule,
   saveRule,
   toggleRule,
-  enqueueRule,
+  enqueueAttempt,
+  sendEnqueue,
+  replayEnqueue,
+  startNewReview,
+  dismissEnqueueAttempt,
   execution,
   setExecutionPage,
+  retryExecutionItems,
   resumeExecutionPolling,
+  pauseExecutionPolling,
   closeExecution,
   dismissNotice,
 } = intake
@@ -89,9 +95,6 @@ const editorOpen = ref(false)
 const editingRule = ref<IntakeRule | null>(null)
 const editorError = ref<string | null>(null)
 const confirmRule = ref<IntakeRule | null>(null)
-/** 本次确认入队的请求键：网络失败重试复用同一个键，明确重新复核才换新键。 */
-const requestKey = ref<string | null>(null)
-const enqueueFailed = ref(false)
 /** 展开的任务；收起时保留已载入的证据，不重复请求。 */
 const expandedId = ref<string | null>(null)
 
@@ -146,36 +149,87 @@ async function submitToggle(rule: IntakeRule) {
   await toggleRule(rule)
 }
 
-function newRequestKey(): string {
-  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
-}
+/** 同一规则版本已有的回执；关闭对话框后重开也仍然可见。 */
+const confirmAttempt = computed(() => {
+  const rule = confirmRule.value
+  const attempt = enqueueAttempt.value
+  if (!rule || !attempt) return null
+  return attempt.ruleId === rule.id && attempt.ruleVersion === rule.version ? attempt : null
+})
+
+const confirmPhase = computed(() => confirmAttempt.value?.phase ?? 'idle')
+
+const confirmErrorCopy = computed(() => {
+  const error = confirmAttempt.value?.error
+  return error ? describeIntakeError(error) : null
+})
 
 function openConfirm(rule: IntakeRule) {
   confirmRule.value = rule
-  requestKey.value = newRequestKey()
-  enqueueFailed.value = false
+}
+
+const focusPending = ref(false)
+
+/**
+ * 可聚焦跳转：切到队列后等面板真正挂载（页签内容解除 hidden）再聚焦标题。
+ * 用 post flush 的 watch 而不是固定拍数，避免时序依赖。
+ */
+function tryFocusExecution() {
+  if (!focusPending.value || view.value.tab !== 'queue') return
+  const title = document.getElementById('execution-title')
+  if (!title) return
+  title.focus()
+  focusPending.value = false
+}
+
+watch(
+  [() => view.value.tab, () => execution.value?.execution.id, () => execution.value?.items.phase],
+  tryFocusExecution,
+  { flush: 'post' },
+)
+
+async function focusExecutionProgress() {
+  focusPending.value = true
+  setTab('queue')
+  confirmRule.value = null
+  await nextTick()
+  // 对话框关闭时 Reka 会把焦点还给触发按钮；放到宏任务后再聚焦，
+  // 避免被这次焦点还原覆盖。
+  setTimeout(tryFocusExecution, 0)
 }
 
 async function confirmEnqueue() {
   const rule = confirmRule.value
-  if (!rule) return
-  const result = await enqueueRule(rule, requestKey.value)
-  if (!result.ok) {
-    // 保留同一个请求键，网络重试不会创建第二个执行。
-    enqueueFailed.value = true
-    return
-  }
-  confirmRule.value = null
-  requestKey.value = null
-  enqueueFailed.value = false
+  if (!rule || mutating.value) return
+  const result = await sendEnqueue(rule)
+  if (result.ok) await focusExecutionProgress()
 }
 
-/** 管理员明确要求重新复核：换新键，让后端重新执行而不是重放。 */
-function refreshWithNewKey() {
+/** 丢失回执后的默认恢复：用原规则 ID/版本和同一请求键查询重放。 */
+async function replayReceipt() {
   const rule = confirmRule.value
-  requestKey.value = newRequestKey()
-  enqueueFailed.value = false
-  if (rule) void enqueueRule(rule, requestKey.value)
+  if (!rule || mutating.value) return
+  const result = await replayEnqueue(rule)
+  if (result.ok) await focusExecutionProgress()
+}
+
+/** 只有管理员明确要求重新复核时才换新键。 */
+async function startNewReviewNow() {
+  const rule = confirmRule.value
+  if (!rule || mutating.value) return
+  const result = await startNewReview(rule)
+  if (result.ok) await focusExecutionProgress()
+}
+
+function closeConfirm() {
+  const phase = confirmAttempt.value?.phase
+  // 明确拒绝或已受理时丢弃回执；结果暂不明时保留，重开仍是同一请求键。
+  if (phase === 'accepted' || phase === 'rejected') dismissEnqueueAttempt()
+  confirmRule.value = null
+}
+
+function goToExecution() {
+  void focusExecutionProgress()
 }
 
 function onToggleRow(id: string) {
@@ -295,7 +349,7 @@ function onRetryDetail(id: string) {
           @preview="openPreview"
           @edit="openEdit"
           @toggle="submitToggle"
-          @enqueue="openConfirm" 
+          @enqueue="openConfirm"
           @retry="reload()"
         />
       </TabsContent>
@@ -304,7 +358,8 @@ function onRetryDetail(id: string) {
         <IntakeExecutionPanel
           v-if="execution"
           :view="execution"
-          @retry="execution && setExecutionPage(execution.execution.id, execution.items.page)"
+          @retry="retryExecutionItems()"
+          @pause="pauseExecutionPolling()"
           @resume="resumeExecutionPolling"
           @close="closeExecution"
           @page="execution && setExecutionPage(execution.execution.id, $event)"
@@ -376,7 +431,7 @@ function onRetryDetail(id: string) {
     />
 
     <!-- 入队是写操作：先用产品内确认框复核规则版本与范围，不使用浏览器 confirm。 -->
-    <Dialog :open="confirmRule !== null" @update:open="!$event && (confirmRule = null)">
+    <Dialog :open="confirmRule !== null" @update:open="!$event && closeConfirm()">
       <DialogContent>
         <div class="grid gap-4 p-5">
           <header class="grid gap-1">
@@ -394,16 +449,81 @@ function onRetryDetail(id: string) {
               · 方案 {{ confirmRule.plan.key }} v{{ confirmRule.plan.version }}
             </p>
           </div>
-          <p v-if="enqueueFailed" class="text-xs text-danger">
-            提交失败，未创建执行。重试会复用同一个请求键，不会重复入队。
+
+          <p
+            v-if="confirmPhase === 'sending'"
+            role="status"
+            class="flex items-center gap-2 text-sm text-muted-foreground"
+          >
+            <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            正在提交，等待受理回执…
           </p>
+
+          <!-- 结果暂不明：不能断言未创建执行，默认恢复是同键查询重放。 -->
+          <div
+            v-else-if="confirmPhase === 'unknown'"
+            class="rounded-md border border-warning/40 bg-warning-soft p-3 text-sm"
+          >
+            <p class="font-medium">暂未收到回执</p>
+            <p class="mt-1 text-xs leading-relaxed">
+              执行可能已被受理。请先用同一请求键查询重放；不要直接换新键，否则可能产生第二次执行。
+            </p>
+            <p v-if="confirmErrorCopy" class="mt-1 text-xs text-muted-foreground">
+              {{ confirmErrorCopy.detail }}
+            </p>
+          </div>
+
+          <div
+            v-else-if="confirmPhase === 'rejected'"
+            class="rounded-md border border-danger/40 bg-danger-soft p-3 text-sm"
+          >
+            <p class="font-medium">{{ confirmErrorCopy?.title }}</p>
+            <p class="mt-1 text-xs leading-relaxed">{{ confirmErrorCopy?.detail }}</p>
+            <p class="mt-1 text-xs text-muted-foreground">这是服务端的确定拒绝，没有创建执行。</p>
+          </div>
+
+          <div
+            v-else-if="confirmPhase === 'accepted'"
+            class="rounded-md border border-success/40 bg-success-soft p-3 text-sm"
+          >
+            <p class="font-medium">已受理，执行进度可在试测队列查看</p>
+            <p class="mt-1 text-xs leading-relaxed">
+              执行完成只表示遍历完范围，不代表模型通过；达标仍是待管理员确认。
+            </p>
+          </div>
+
           <footer class="flex flex-wrap justify-end gap-2">
-            <Button variant="ghost" type="button" @click="confirmRule = null">取消</Button>
-            <Button v-if="enqueueFailed" variant="outline" type="button" :disabled="mutating" @click="refreshWithNewKey">
-              换新键重新复核
-            </Button>
-            <Button type="button" :disabled="mutating" @click="confirmEnqueue">
-              <LoaderCircle v-if="mutating" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            <Button variant="ghost" type="button" @click="closeConfirm">关闭</Button>
+
+            <template v-if="confirmPhase === 'unknown'">
+              <Button variant="ghost" type="button" :disabled="mutating" @click="startNewReviewNow">
+                发起新的复核
+              </Button>
+              <Button type="button" :disabled="mutating" @click="replayReceipt">
+                <LoaderCircle v-if="mutating" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                查询重放
+              </Button>
+            </template>
+
+            <template v-else-if="confirmPhase === 'rejected'">
+              <Button variant="outline" type="button" :disabled="mutating" @click="startNewReviewNow">
+                发起新的复核
+              </Button>
+            </template>
+
+            <template v-else-if="confirmPhase === 'accepted'">
+              <Button variant="ghost" type="button" :disabled="mutating" @click="startNewReviewNow">
+                发起新的复核
+              </Button>
+              <Button type="button" @click="goToExecution">查看执行进度</Button>
+            </template>
+
+            <Button
+              v-else-if="confirmPhase === 'idle'"
+              type="button"
+              :disabled="mutating"
+              @click="confirmEnqueue"
+            >
               确认入队
             </Button>
           </footer>

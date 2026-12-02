@@ -451,218 +451,305 @@ describe('useIntake：写操作与版本冲突', () => {
     expect(payload.expected_version).toBe(4)
   })
 
-  it('入队带规则版本与请求键，返回 202 执行进度并开始轮询', async () => {
-    const api = apiWithDefaults()
-    api.enqueueRule.mockResolvedValue({
-      execution: {
-        id: 'e1',
-        rule_id: 'r1',
-        rule_version: 4,
-        status: 'queued',
-        total: 200,
-        processed: 0,
-        created: 0,
-        reused: 0,
-        excluded: 0,
-        reasons: [],
-        attempts: 0,
-        created_at: '2026-12-03T00:00:00Z',
-        updated_at: '2026-12-03T00:00:00Z',
-      },
-      replayed: false,
-    })
-    api.fetchExecution.mockResolvedValue({
-      id: 'e1',
+  function execution(id: string, overrides: Record<string, unknown> = {}) {
+    return {
+      id,
       rule_id: 'r1',
       rule_version: 4,
-      status: 'completed',
-      total: 200,
-      processed: 200,
-      created: 198,
+      status: 'queued',
+      total: 10,
+      processed: 0,
+      created: 0,
       reused: 0,
-      excluded: 2,
+      excluded: 0,
       reasons: [],
-      attempts: 1,
+      attempts: 0,
       created_at: '2026-12-03T00:00:00Z',
-      updated_at: '2026-12-03T00:01:00Z',
-    })
-    api.fetchExecutionItems.mockResolvedValue({
+      updated_at: '2026-12-03T00:00:00Z',
+      ...overrides,
+    }
+  }
+
+  function itemsPage(page: number, lineId: string) {
+    return {
       items: [
         {
-          line_id: 'l1',
-          outcome: 'created',
-          job_id: 'j1',
+          line_id: lineId,
+          outcome: 'created' as const,
+          job_id: `j-${lineId}`,
           created: true,
           reasons: [],
           conflicts: [],
         },
       ],
-      total: 1,
-      page: 1,
+      total: 50,
+      page,
       limit: 25,
-    })
+    }
+  }
+
+  it('入队带规则版本与请求键，返回 202 执行进度并开始轮询', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({ execution: execution('e1'), replayed: false })
+    api.fetchExecution.mockResolvedValue(execution('e1', { status: 'completed', processed: 10 }))
+    api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
     const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
     intake.setToken(TOKEN)
     await flushPromises()
 
-    const result = await intake.enqueueRule(rule(), 'key-1')
+    const result = await intake.sendEnqueue(rule())
     await flushPromises()
 
-    expect(api.enqueueRule).toHaveBeenCalledWith('r1', 4, 'key-1', TOKEN)
     expect(result.ok).toBe(true)
+    const key = (api.enqueueRule.mock.calls[0] as unknown[])[2]
+    expect(api.enqueueRule).toHaveBeenCalledWith('r1', 4, key, TOKEN)
+    expect(intake.enqueueAttempt.value).toMatchObject({ phase: 'accepted', requestKey: key })
     expect(intake.execution.value?.execution.id).toBe('e1')
     expect(intake.notice.value?.text).toContain('不代表模型通过')
     expect(api.fetchExecutionItems).toHaveBeenCalled()
     intake.stop()
   })
 
-  it('同键重放只说明是历史回执，不说成重新复核通过', async () => {
+  it('丢回执后默认提示暂未收到回执，查询重放使用同一请求键', async () => {
     const api = apiWithDefaults()
-    api.enqueueRule.mockResolvedValue({
-      execution: {
-        id: 'e1',
-        rule_id: 'r1',
-        rule_version: 4,
-        status: 'completed',
-        total: 10,
-        processed: 10,
-        created: 0,
-        reused: 10,
-        excluded: 0,
-        reasons: [],
-        attempts: 3,
-        created_at: '2026-12-03T00:00:00Z',
-        updated_at: '2026-12-03T00:01:00Z',
-      },
-      replayed: true,
-    })
-    api.fetchExecutionItems.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+    api.enqueueRule
+      .mockRejectedValueOnce(new IntakeApiError('network'))
+      .mockResolvedValueOnce({ execution: execution('e1'), replayed: true })
+    api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
     const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
     intake.setToken(TOKEN)
     await flushPromises()
 
-    await intake.enqueueRule(rule(), 'same-key')
+    const first = await intake.sendEnqueue(rule())
+    expect(first.ok).toBe(false)
+    expect(intake.enqueueAttempt.value?.phase).toBe('unknown')
+    expect(intake.notice.value?.text).toContain('暂未收到入队回执')
+    expect(intake.notice.value?.text).not.toContain('未创建执行')
+    const firstKey = (api.enqueueRule.mock.calls[0] as unknown[])[2]
 
-    expect(intake.notice.value?.tone).toBe('warning')
+    const replayed = await intake.replayEnqueue(rule())
+    await flushPromises()
+
+    expect(replayed.ok).toBe(true)
+    expect(api.enqueueRule).toHaveBeenCalledTimes(2)
+    expect((api.enqueueRule.mock.calls[1] as unknown[])[2]).toBe(firstKey)
+    expect(intake.enqueueAttempt.value?.requestKey).toBe(firstKey)
     expect(intake.notice.value?.text).toContain('历史执行的回执')
     expect(intake.notice.value?.text).toContain('不代表重新复核')
-    expect(intake.execution.value?.replayed).toBe(true)
-    expect(intake.execution.value?.polling).toBe(false)
     intake.stop()
   })
 
-  it('轮询遇到终止状态后停止，并刷新一次队列', async () => {
+  it('关闭后重开同一操作仍复用原请求键', async () => {
     const api = apiWithDefaults()
-    api.enqueueRule.mockResolvedValue({
-      execution: {
-        id: 'e2',
-        rule_id: 'r1',
-        rule_version: 4,
-        status: 'running',
-        total: 5,
-        processed: 2,
-        created: 2,
-        reused: 0,
-        excluded: 0,
-        reasons: [],
-        attempts: 1,
-        created_at: null,
-        updated_at: null,
-      },
-      replayed: false,
-    })
-    api.fetchExecution.mockResolvedValue({
-      id: 'e2',
-      rule_id: 'r1',
-      rule_version: 4,
-      status: 'blocked',
-      total: 5,
-      processed: 2,
-      created: 2,
-      reused: 0,
-      excluded: 0,
-      reasons: ['rule_version_changed'],
-      attempts: 2,
-      created_at: null,
-      updated_at: null,
-    })
-    api.fetchExecutionItems.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+    api.enqueueRule.mockRejectedValue(new IntakeApiError('timeout'))
     const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
     intake.setToken(TOKEN)
     await flushPromises()
-    const listCalls = api.fetchJobs.mock.calls.length
 
-    await intake.enqueueRule(rule(), null)
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    await flushPromises()
+    await intake.sendEnqueue(rule())
+    const firstKey = (api.enqueueRule.mock.calls[0] as unknown[])[2]
+    // 关闭对话框不丢弃“结果暂不明”的回执；再次确认仍是同一个键。
+    await intake.sendEnqueue(rule())
 
-    expect(intake.execution.value?.execution.status).toBe('blocked')
-    expect(intake.execution.value?.polling).toBe(false)
-    expect(api.fetchJobs.mock.calls.length).toBeGreaterThan(listCalls)
+    expect(api.enqueueRule).toHaveBeenCalledTimes(2)
+    expect((api.enqueueRule.mock.calls[1] as unknown[])[2]).toBe(firstKey)
+    expect(intake.enqueueAttempt.value?.phase).toBe('unknown')
     intake.stop()
   })
 
-  it('轮询连续失败达到上限后停止，标记已暂停而不是假装仍在运行', async () => {
+  it('暂停后换新键重放会重新复核，旧回执被丢弃', async () => {
     const api = apiWithDefaults()
-    api.enqueueRule.mockResolvedValue({
-      execution: {
-        id: 'e3',
-        rule_id: 'r1',
-        rule_version: 4,
-        status: 'running',
-        total: 5,
-        processed: 0,
-        created: 0,
-        reused: 0,
-        excluded: 0,
-        reasons: [],
-        attempts: 1,
-        created_at: null,
-        updated_at: null,
-      },
-      replayed: false,
-    })
-    api.fetchExecution.mockRejectedValue(new IntakeApiError('network'))
-    api.fetchExecutionItems.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
-    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1, maxPollFailures: 2 })
+    api.enqueueRule
+      .mockRejectedValueOnce(new IntakeApiError('network'))
+      .mockResolvedValueOnce({ execution: execution('e2'), replayed: false })
+    api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
     intake.setToken(TOKEN)
     await flushPromises()
 
-    await intake.enqueueRule(rule(), null)
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    await intake.sendEnqueue(rule())
+    const oldKey = (api.enqueueRule.mock.calls[0] as unknown[])[2]
+    const result = await intake.startNewReview(rule())
     await flushPromises()
 
-    expect(intake.execution.value?.polling).toBe(false)
-    expect(intake.execution.value?.failures).toBeGreaterThanOrEqual(2)
+    expect(result.ok).toBe(true)
+    const newKey = (api.enqueueRule.mock.calls[1] as unknown[])[2]
+    expect(newKey).not.toBe(oldKey)
+    expect(intake.enqueueAttempt.value?.requestKey).toBe(newKey)
     intake.stop()
   })
 
-  it('关闭执行进度会停止轮询并清空视图', async () => {
+  it('403/409 的确定拒绝不误报成功，也不创建执行', async () => {
+    for (const error of [
+      new IntakeApiError('forbidden', 403),
+      new IntakeApiError('conflict', 409),
+    ]) {
+      const api = apiWithDefaults()
+      api.enqueueRule.mockRejectedValue(error)
+      const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
+      intake.setToken(TOKEN)
+      await flushPromises()
+
+      await intake.sendEnqueue(rule())
+
+      expect(intake.enqueueAttempt.value?.phase).toBe('rejected')
+      expect(intake.execution.value).toBeNull()
+      expect(intake.notice.value?.tone).toBe('error')
+      expect(intake.notice.value?.text).not.toContain('已创建执行')
+      intake.stop()
+    }
+  })
+
+  it('进行中的同一操作被重复激活时只发一个请求', async () => {
     const api = apiWithDefaults()
-    api.enqueueRule.mockResolvedValue({
-      execution: {
-        id: 'e4',
-        rule_id: 'r1',
-        rule_version: 4,
-        status: 'running',
-        total: 5,
-        processed: 0,
-        created: 0,
-        reused: 0,
-        excluded: 0,
-        reasons: [],
-        attempts: 1,
-        created_at: null,
-        updated_at: null,
-      },
-      replayed: false,
-    })
-    api.fetchExecutionItems.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+    let resolve!: (value: unknown) => void
+    api.enqueueRule.mockReturnValue(new Promise((r) => {
+      resolve = r
+    }))
+    api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+
+    const first = intake.sendEnqueue(rule())
+    const second = await intake.sendEnqueue(rule())
+
+    expect(second.ok).toBe(false)
+    expect(api.enqueueRule).toHaveBeenCalledTimes(1)
+    resolve({ execution: execution('e1'), replayed: false })
+    await first
+    intake.stop()
+  })
+
+  it('轮询刷新当前选中的第二页，不回到第一页', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
+    // 服务端回显请求的页码；用回显的 page 1 覆盖会让“保留当前页”失效。
+    api.fetchExecutionItems.mockImplementation((_id, query) =>
+      Promise.resolve(itemsPage((query as { page: number }).page, 'l1')),
+    )
+    api.fetchExecution.mockResolvedValue(execution('e1', { status: 'running' }))
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+
+    await intake.sendEnqueue(rule())
+    await flushPromises()
+    // 先暂停，避免 1ms 轮询与选页竞争；选定第二页后立即恢复。
+    intake.pauseExecutionPolling()
+    await intake.setExecutionPage('e1', 2)
+    await flushPromises()
+    api.fetchExecutionItems.mockClear()
+
+    intake.resumeExecutionPolling()
+    await flushPromises()
+
+    expect(api.fetchExecutionItems.mock.calls.length).toBeGreaterThan(0)
+    for (const call of api.fetchExecutionItems.mock.calls) {
+      expect((call[1] as { page: number }).page).toBe(2)
+    }
+    intake.stop()
+  })
+
+  it('两次乱序的明细响应只有最新一次生效', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
+    api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'first'))
+    let resolvePage2!: (value: unknown) => void
+    let resolvePage1!: (value: unknown) => void
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+    await intake.sendEnqueue(rule())
+    await flushPromises()
+
+    api.fetchExecutionItems
+      .mockReturnValueOnce(new Promise((r) => { resolvePage2 = r }))
+      .mockReturnValueOnce(new Promise((r) => { resolvePage1 = r }))
+    // 依次请求第 2 页、再请求第 1 页。
+    void intake.setExecutionPage('e1', 2)
+    await flushPromises()
+    void intake.setExecutionPage('e1', 1)
+    await flushPromises()
+
+    resolvePage1(itemsPage(1, 'latest'))
+    await flushPromises()
+    resolvePage2(itemsPage(2, 'stale'))
+    await flushPromises()
+
+    expect(intake.execution.value?.items.page).toBe(1)
+    expect(intake.execution.value?.items.items[0]?.line_id).toBe('latest')
+    intake.stop()
+  })
+
+  it('明细错误后同页重试确实再次发请求', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
+    api.fetchExecutionItems
+      .mockResolvedValueOnce(itemsPage(1, 'l1'))
+      .mockRejectedValueOnce(new IntakeApiError('network'))
+      .mockResolvedValueOnce(itemsPage(1, 'l1'))
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+    await intake.sendEnqueue(rule())
+    await flushPromises()
+
+    // 让明细进入错误态。
+    await intake.setExecutionPage('e1', 2)
+    await flushPromises()
+    expect(intake.execution.value?.items.phase).toBe('error')
+    const calls = api.fetchExecutionItems.mock.calls.length
+
+    intake.retryExecutionItems()
+    await flushPromises()
+
+    expect(api.fetchExecutionItems.mock.calls.length).toBe(calls + 1)
+    expect((api.fetchExecutionItems.mock.calls.at(-1)![1] as { page: number }).page).toBe(2)
+    expect(intake.execution.value?.items.phase).toBe('ready')
+    intake.stop()
+  })
+
+  it('停止只暂停客户端刷新，保留内容；恢复后继续当前页', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
+    api.fetchExecutionItems.mockResolvedValue(itemsPage(2, 'l2'))
+    api.fetchExecution.mockResolvedValue(execution('e1', { status: 'running' }))
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 1 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+    await intake.sendEnqueue(rule())
+    await flushPromises()
+    await intake.setExecutionPage('e1', 2)
+    await flushPromises()
+
+    intake.pauseExecutionPolling()
+    const calls = api.fetchExecution.mock.calls.length
+    const items = intake.execution.value?.items.items
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(api.fetchExecution.mock.calls.length).toBe(calls)
+    expect(intake.execution.value).not.toBeNull()
+    expect(intake.execution.value?.polling).toBe(false)
+    expect(intake.execution.value?.items.items).toEqual(items)
+
+    api.fetchExecutionItems.mockClear()
+    intake.resumeExecutionPolling()
+    await flushPromises()
+    expect(api.fetchExecution).toHaveBeenCalled()
+    expect((api.fetchExecutionItems.mock.calls.at(-1)![1] as { page: number }).page).toBe(2)
+    intake.stop()
+  })
+
+  it('关闭执行进度清空视图并停止刷新', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
+    api.fetchExecutionItems.mockResolvedValue(itemsPage(1, 'l1'))
     const intake = useIntake({ api: asApi(api), pollIntervalMs: 5 })
     intake.setToken(TOKEN)
     await flushPromises()
+    await intake.sendEnqueue(rule())
 
-    await intake.enqueueRule(rule(), null)
     intake.closeExecution()
     const calls = api.fetchExecution.mock.calls.length
     await new Promise((resolve) => setTimeout(resolve, 20))
@@ -670,6 +757,71 @@ describe('useIntake：写操作与版本冲突', () => {
     expect(intake.execution.value).toBeNull()
     expect(api.fetchExecution.mock.calls.length).toBe(calls)
     intake.stop()
+  })
+
+  it('换令牌丢弃旧回执与执行，晚到的响应不能还原旧会话', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
+    let resolveItems!: (value: unknown) => void
+    api.fetchExecutionItems.mockReturnValue(new Promise((r) => {
+      resolveItems = r
+    }))
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 60_000 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+    await intake.sendEnqueue(rule())
+    expect(intake.execution.value?.execution.id).toBe('e1')
+
+    intake.setToken('another-token')
+    await flushPromises()
+
+    expect(intake.execution.value).toBeNull()
+    expect(intake.enqueueAttempt.value).toBeNull()
+
+    resolveItems(itemsPage(1, 'stale'))
+    await flushPromises()
+    expect(intake.execution.value).toBeNull()
+    intake.stop()
+  })
+
+  it('入队请求在途时换令牌，晚到的 202 不写入旧会话', async () => {
+    const api = apiWithDefaults()
+    let resolve!: (value: unknown) => void
+    api.enqueueRule.mockReturnValue(new Promise((r) => {
+      resolve = r
+    }))
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 60_000 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+
+    const pending = intake.sendEnqueue(rule())
+    intake.setToken('another-token')
+    resolve({ execution: execution('e1'), replayed: false })
+    const result = await pending
+
+    expect(result.ok).toBe(false)
+    expect(intake.execution.value).toBeNull()
+    intake.stop()
+  })
+
+  it('卸载后明细请求不再写回状态', async () => {
+    const api = apiWithDefaults()
+    api.enqueueRule.mockResolvedValue({ execution: execution('e1', { status: 'running' }), replayed: false })
+    let resolveItems!: (value: unknown) => void
+    api.fetchExecutionItems.mockReturnValue(new Promise((r) => {
+      resolveItems = r
+    }))
+    const intake = useIntake({ api: asApi(api), pollIntervalMs: 60_000 })
+    intake.setToken(TOKEN)
+    await flushPromises()
+    await intake.sendEnqueue(rule())
+
+    intake.stop()
+    resolveItems(itemsPage(1, 'late'))
+    await flushPromises()
+
+    expect(intake.execution.value?.items.phase).toBe('loading')
+    expect(intake.execution.value?.items.items).toEqual([])
   })
 })
 

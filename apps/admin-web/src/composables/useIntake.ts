@@ -61,6 +61,24 @@ export interface ExecutionView {
   failures: number
 }
 
+/**
+ * 入队回执状态：
+ * - sending   请求在途；重复激活不再发第二个请求。
+ * - unknown   结果暂不明（网络、超时、5xx、响应不可解析）：执行可能已被受理。
+ * - rejected  服务端明确拒绝（401/403/404/409/422/400）。
+ * - accepted  收到有效 202。
+ */
+export interface EnqueueAttempt {
+  ruleId: string
+  ruleVersion: number
+  requestKey: string
+  phase: 'sending' | 'unknown' | 'rejected' | 'accepted'
+  error: unknown
+  replayed: boolean
+  /** 本次请求是否为“丢失回执后的查询重放”。 */
+  replaying: boolean
+}
+
 export type EligibilityState =
   | { phase: 'idle' }
   | { phase: 'loading'; lineId: string }
@@ -120,6 +138,8 @@ export function useIntake(options: UseIntakeOptions = {}) {
   const execution = shallowRef<ExecutionView | null>(null)
   const notice = shallowRef<Notice | null>(null)
   const mutating = shallowRef(false)
+  /** 同一规则版本的入队回执；关闭后重开也保留，避免丢回执后换键重发。 */
+  const enqueueAttempt = shallowRef<EnqueueAttempt | null>(null)
 
   let rulesController: AbortController | null = null
   let jobsController: AbortController | null = null
@@ -135,6 +155,8 @@ export function useIntake(options: UseIntakeOptions = {}) {
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let pollController: AbortController | null = null
   let pollSequence = 0
+  let itemsController: AbortController | null = null
+  let itemsSequence = 0
   let previewPage = 1
 
   const hasToken = computed(() => token.value.trim() !== '')
@@ -236,6 +258,16 @@ export function useIntake(options: UseIntakeOptions = {}) {
 
   function setToken(value: string) {
     const next = value.trim()
+    if (next !== token.value) {
+      // 换令牌等于换会话：停止刷新并丢弃旧回执与执行，
+      // 晚到的响应不能把旧会话的数据还原到界面。
+      pauseExecutionPolling()
+      itemsController?.abort()
+      itemsController = null
+      itemsSequence++
+      execution.value = null
+      enqueueAttempt.value = null
+    }
     token.value = next
     notice.value = null
     if (!next) {
@@ -434,7 +466,10 @@ export function useIntake(options: UseIntakeOptions = {}) {
     }
   }
 
-  function stopExecutionPolling() {
+  // ---- 执行进度 ----
+
+  /** 只暂停客户端请求：后台执行继续，已查到的内容保持可见。 */
+  function pauseExecutionPolling() {
     pollSequence++
     if (pollTimer !== null) {
       clearTimeout(pollTimer)
@@ -465,14 +500,13 @@ export function useIntake(options: UseIntakeOptions = {}) {
     try {
       const next = await api.fetchExecution(executionId, token.value, { signal: controller.signal })
       if (seq !== pollSequence) return
+      const latest = execution.value
+      if (!latest || latest.execution.id !== executionId) return
       const done = next.status === 'completed' || next.status === 'blocked'
-      execution.value = {
-        ...current,
-        execution: next,
-        polling: !done,
-        failures: 0,
-      }
-      void loadExecutionItems(executionId, 1)
+      // 自动刷新查询用户当前选中的页，不把明细拉回第一页。
+      const page = latest.items.page || 1
+      execution.value = { ...latest, execution: next, polling: !done, failures: 0 }
+      void loadExecutionItems(executionId, page)
       if (done) {
         await loadJobs()
         return
@@ -481,20 +515,26 @@ export function useIntake(options: UseIntakeOptions = {}) {
     } catch (error) {
       if (seq !== pollSequence) return
       if (error instanceof IntakeApiError && error.kind === 'cancelled') return
-      const failures = (current.failures ?? 0) + 1
+      const latest = execution.value
+      if (!latest || latest.execution.id !== executionId) return
+      const failures = latest.failures + 1
       const giveUp = failures >= maxPollFailures
-      execution.value = {
-        ...current,
-        polling: !giveUp,
-        failures,
-      }
+      execution.value = { ...latest, polling: !giveUp, failures }
       if (!giveUp) schedulePoll(executionId)
     }
   }
 
+  /**
+   * 明细查询有独立的取消与序号：切页、关闭、换令牌或卸载后，
+   * 晚到的旧响应不能覆盖当前页，也不能还原旧会话的数据。
+   */
   async function loadExecutionItems(executionId: string, page: number) {
     const current = execution.value
     if (!current || current.execution.id !== executionId) return
+    const controller = new AbortController()
+    itemsController?.abort()
+    itemsController = controller
+    const seq = ++itemsSequence
     const limitForItems = current.items.limit || limit
     execution.value = {
       ...current,
@@ -505,7 +545,9 @@ export function useIntake(options: UseIntakeOptions = {}) {
         executionId,
         { page, limit: limitForItems },
         token.value,
+        { signal: controller.signal },
       )
+      if (seq !== itemsSequence) return
       const latest = execution.value
       if (!latest || latest.execution.id !== executionId) return
       execution.value = {
@@ -520,13 +562,11 @@ export function useIntake(options: UseIntakeOptions = {}) {
         },
       }
     } catch (error) {
+      if (seq !== itemsSequence) return
       if (error instanceof IntakeApiError && error.kind === 'cancelled') return
       const latest = execution.value
       if (!latest || latest.execution.id !== executionId) return
-      execution.value = {
-        ...latest,
-        items: { ...latest.items, phase: 'error', error },
-      }
+      execution.value = { ...latest, items: { ...latest.items, phase: 'error', error } }
     }
   }
 
@@ -536,35 +576,110 @@ export function useIntake(options: UseIntakeOptions = {}) {
     void loadExecutionItems(executionId, page)
   }
 
-  /** 手动恢复轮询（例如断网后重试），不改变当前执行。 */
+  /** 同页重试：错误视图的「重试」必须真的发请求，不能被换页 guard 拦下。 */
+  function retryExecutionItems(executionId?: string) {
+    const current = execution.value
+    const id = executionId ?? current?.execution.id
+    if (!current || !id || current.execution.id !== id) return
+    void loadExecutionItems(id, current.items.page || 1)
+  }
+
+  /** 恢复在当前执行、当前页继续轮询。 */
   function resumeExecutionPolling() {
     const current = execution.value
     if (!current) return
+    const status = current.execution.status
+    if (status !== 'queued' && status !== 'running') return
     execution.value = { ...current, polling: true, failures: 0 }
     void pollExecution(current.execution.id)
   }
 
+  /** 关闭：取消刷新与明细，并清空这块执行数据。 */
   function closeExecution() {
-    stopExecutionPolling()
+    pauseExecutionPolling()
+    itemsController?.abort()
+    itemsController = null
+    itemsSequence++
     execution.value = null
   }
 
+  // ---- 入队回执 ----
+
+  function newRequestKey(): string {
+    return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  }
+
+  /** 服务端明确拒绝：同一请求键重试也不会变成成功。 */
+  function isDefinitiveRejection(error: unknown): boolean {
+    if (!(error instanceof IntakeApiError)) return false
+    return (
+      error.kind === 'unauthorized' ||
+      error.kind === 'forbidden' ||
+      error.kind === 'not_found' ||
+      error.kind === 'conflict' ||
+      error.kind === 'invalid' ||
+      error.kind === 'invalid_query'
+    )
+  }
+
+  function startExecution(exec: Execution, replayed: boolean) {
+    execution.value = {
+      execution: exec,
+      replayed,
+      items: { phase: 'loading', items: [], total: 0, page: 1, limit, error: null },
+      polling: exec.status === 'queued' || exec.status === 'running',
+      failures: 0,
+    }
+    void loadExecutionItems(exec.id, 1)
+    if (exec.status === 'queued' || exec.status === 'running') schedulePoll(exec.id)
+  }
+
   /**
-   * 入队：每次管理员确认入队生成新的 request_key。
-   * 网络重试由调用方复用同一个键；同键同版本只会得到原执行并标记 replayed。
+   * 提交入队。同一规则版本复用已有请求键：关闭后重开、重复激活、
+   * 丢失回执后的查询重放都不会换键，也不会重复创建执行。
    */
-  async function enqueueRule(rule: IntakeRule, requestKey: string | null) {
+  async function sendEnqueue(rule: IntakeRule, opts: { replay?: boolean } = {}) {
+    const existing = enqueueAttempt.value
+    const same =
+      existing !== null &&
+      existing.ruleId === rule.id &&
+      existing.ruleVersion === rule.version
+    // 重复激活保护：进行中的同一操作不再发第二个请求。
+    if (same && existing.phase === 'sending') {
+      return { ok: false as const, error: new IntakeApiError('cancelled') }
+    }
+    const base: EnqueueAttempt = same
+      ? existing
+      : {
+          ruleId: rule.id,
+          ruleVersion: rule.version,
+          requestKey: newRequestKey(),
+          phase: 'sending',
+          error: null,
+          replayed: false,
+          replaying: false,
+        }
+    const attempt: EnqueueAttempt = {
+      ...base,
+      phase: 'sending',
+      error: null,
+      replaying: opts.replay === true,
+    }
+    enqueueAttempt.value = attempt
     mutating.value = true
     try {
-      const value = await api.enqueueRule(rule.id, rule.version, requestKey, token.value)
-      const exec = value.execution
-      execution.value = {
-        execution: exec,
-        replayed: value.replayed,
-        items: { phase: 'needs_token', items: [], total: 0, page: 1, limit, error: null },
-        polling: exec.status === 'queued' || exec.status === 'running',
-        failures: 0,
+      const value = await api.enqueueRule(rule.id, rule.version, attempt.requestKey, token.value)
+      // 请求期间若换了令牌或丢弃了回执，晚到的响应不能还原旧会话的执行。
+      if (enqueueAttempt.value?.requestKey !== attempt.requestKey) {
+        return { ok: false as const, error: new IntakeApiError('cancelled') }
       }
+      enqueueAttempt.value = {
+        ...attempt,
+        phase: 'accepted',
+        replayed: value.replayed,
+        replaying: false,
+      }
+      startExecution(value.execution, value.replayed)
       notice.value = value.replayed
         ? {
             tone: 'warning',
@@ -572,18 +687,43 @@ export function useIntake(options: UseIntakeOptions = {}) {
           }
         : {
             tone: 'success',
-            text: `已创建执行，正在处理 ${exec.total} 条候选线路；执行完成只表示遍历完范围，不代表模型通过。`,
+            text: `已创建执行，正在处理 ${value.execution.total} 条候选线路；执行完成只表示遍历完范围，不代表模型通过。`,
           }
-      void loadExecutionItems(exec.id, 1)
-      if (exec.status === 'queued' || exec.status === 'running') schedulePoll(exec.id)
-      await loadJobs()
+      if (!value.replayed) await loadJobs()
       return { ok: true as const, value }
     } catch (error) {
-      notice.value = { tone: 'error', text: describeIntakeError(error).title }
+      if (enqueueAttempt.value?.requestKey !== attempt.requestKey) {
+        return { ok: false as const, error }
+      }
+      const phase: EnqueueAttempt['phase'] = isDefinitiveRejection(error) ? 'rejected' : 'unknown'
+      enqueueAttempt.value = { ...attempt, phase, error, replaying: false }
+      notice.value =
+        phase === 'rejected'
+          ? { tone: 'error', text: describeIntakeError(error).title }
+          : {
+              tone: 'warning',
+              text: '暂未收到入队回执：执行可能已被受理。请用同一请求键查询重放，不要换新键。',
+            }
       return { ok: false as const, error }
     } finally {
       mutating.value = false
     }
+  }
+
+  /** 丢失回执后的默认恢复：原规则 ID/版本与同一请求键重放查询。 */
+  function replayEnqueue(rule: IntakeRule) {
+    return sendEnqueue(rule, { replay: true })
+  }
+
+  /** 只有管理员明确要求重新复核时才换新键。 */
+  function startNewReview(rule: IntakeRule) {
+    enqueueAttempt.value = null
+    return sendEnqueue(rule)
+  }
+
+  function dismissEnqueueAttempt() {
+    if (enqueueAttempt.value?.phase === 'sending') return
+    enqueueAttempt.value = null
   }
 
   /** 目录手动入口：先走后端资格检查，再由管理员决定是否入队。 */
@@ -635,7 +775,10 @@ export function useIntake(options: UseIntakeOptions = {}) {
   }
 
   function stop() {
-    stopExecutionPolling()
+    pauseExecutionPolling()
+    itemsController?.abort()
+    itemsController = null
+    itemsSequence++
     rulesController?.abort()
     jobsController?.abort()
     previewController?.abort()
@@ -690,14 +833,20 @@ export function useIntake(options: UseIntakeOptions = {}) {
     createRule,
     saveRule,
     toggleRule,
-    enqueueRule,
+    enqueueAttempt,
+    sendEnqueue,
+    replayEnqueue,
+    startNewReview,
+    dismissEnqueueAttempt,
     checkEligibility,
     closeEligibility,
     createManualJobs,
     execution,
     setPreviewPage,
     setExecutionPage,
+    retryExecutionItems,
     resumeExecutionPolling,
+    pauseExecutionPolling,
     closeExecution,
     dismissNotice,
     stop,

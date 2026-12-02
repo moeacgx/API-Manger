@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { LoaderCircle, RefreshCw, TriangleAlert, X } from '@lucide/vue'
+import { LoaderCircle, Pause, RefreshCw, TriangleAlert, X } from '@lucide/vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import type { ExecutionView } from '@/composables/useIntake'
@@ -18,6 +18,7 @@ const props = defineProps<{ view: ExecutionView }>()
 
 const emit = defineEmits<{
   retry: []
+  pause: []
   resume: []
   close: []
   page: [page: number]
@@ -35,7 +36,11 @@ function errorCopy() {
   <section aria-labelledby="execution-title" class="rounded-lg border bg-card p-4">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div class="min-w-0">
-        <h3 id="execution-title" class="flex flex-wrap items-center gap-2 text-sm font-semibold">
+        <h3
+          id="execution-title"
+          tabindex="-1"
+          class="flex flex-wrap items-center gap-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
           规则执行
           <Badge :variant="executionStatusCopy(exec.status).tone">
             {{ executionStatusCopy(exec.status).text }}
@@ -51,8 +56,8 @@ function errorCopy() {
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
-        <Button v-if="view.polling" variant="ghost" size="sm" @click="emit('close')">
-          <X aria-hidden="true" />
+        <Button v-if="view.polling" variant="outline" size="sm" @click="emit('pause')">
+          <Pause aria-hidden="true" />
           停止刷新
         </Button>
         <Button

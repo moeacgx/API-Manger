@@ -616,3 +616,189 @@ describe('IntakeExecutionPanel：执行进度不外推为通过', () => {
     wrapper.unmount()
   })
 })
+
+/** 对话框渲染在 body 的 portal 里，按文字查找按钮。 */
+function bodyButton(text: string): HTMLButtonElement | undefined {
+  return [...document.querySelectorAll('button')].find(
+    (button) => button.textContent?.trim() === text,
+  ) as HTMLButtonElement | undefined
+}
+
+describe('IntakePage：入队回执丢失', () => {
+  it('网络失败不显示「未创建执行」，而是暂未收到回执并可同键查询重放', async () => {
+    const api = makeApi({ enqueueRule: vi.fn().mockRejectedValue(new IntakeApiError('network')) })
+    const wrapper = mount(IntakePage, {
+      props: { api: asApi(api), token: TOKEN },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    bodyButton('入队')!.click()
+    await flushPromises()
+    bodyButton('确认入队')!.click()
+    await flushPromises()
+
+    const text = document.body.textContent ?? ''
+    expect(text).not.toContain('未创建执行')
+    expect(text).toContain('暂未收到回执')
+    expect(api.enqueueRule).toHaveBeenCalledTimes(1)
+    const firstKey = (api.enqueueRule.mock.calls[0] as unknown[])[2]
+
+    bodyButton('查询重放')!.click()
+    await flushPromises()
+
+    expect(api.enqueueRule).toHaveBeenCalledTimes(2)
+    expect((api.enqueueRule.mock.calls[1] as unknown[])[2]).toBe(firstKey)
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('IntakePage：受理后跳转与确定拒绝', () => {
+  const EXECUTION = {
+    id: 'e1',
+    rule_id: 'r1',
+    rule_version: 4,
+    status: 'running' as const,
+    total: 10,
+    processed: 0,
+    created: 0,
+    reused: 0,
+    excluded: 0,
+    reasons: [],
+    attempts: 0,
+    created_at: '2026-12-03T00:00:00Z',
+    updated_at: '2026-12-03T00:00:00Z',
+  }
+
+  it('初次受理后切到试测队列，并把焦点放到执行进度标题', async () => {
+    const api = makeApi({
+      enqueueRule: vi.fn().mockResolvedValue({ execution: EXECUTION, replayed: false }),
+      fetchExecutionItems: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 }),
+    })
+    const wrapper = mount(IntakePage, {
+      props: { api: asApi(api), token: TOKEN },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    bodyButton('入队')!.click()
+    await flushPromises()
+    bodyButton('确认入队')!.click()
+    await flushPromises()
+    // 焦点跳转排在对话框关闭后的宏任务中。
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+
+    const active = document.querySelector('[data-slot="tabs-trigger"][data-state="active"]')
+    expect(active?.textContent).toContain('试测队列')
+    expect(document.activeElement?.id).toBe('execution-title')
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('403 的确定拒绝显示拒绝原因，不显示已受理，也不提供查询重放', async () => {
+    const api = makeApi({
+      enqueueRule: vi.fn().mockRejectedValue(new IntakeApiError('forbidden', 403)),
+    })
+    const wrapper = mount(IntakePage, {
+      props: { api: asApi(api), token: TOKEN },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    bodyButton('入队')!.click()
+    await flushPromises()
+    bodyButton('确认入队')!.click()
+    await flushPromises()
+
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('没有执行这个操作的权限')
+    expect(text).toContain('确定拒绝')
+    expect(text).not.toContain('已受理')
+    expect(bodyButton('查询重放')).toBeUndefined()
+    expect(bodyButton('发起新的复核')).toBeDefined()
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('暂未收到回执时关闭再打开仍是同一操作，查询重放沿用原请求键', async () => {
+    const api = makeApi({ enqueueRule: vi.fn().mockRejectedValue(new IntakeApiError('network')) })
+    const wrapper = mount(IntakePage, {
+      props: { api: asApi(api), token: TOKEN },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    bodyButton('入队')!.click()
+    await flushPromises()
+    bodyButton('确认入队')!.click()
+    await flushPromises()
+    const firstKey = (api.enqueueRule.mock.calls[0] as unknown[])[2]
+
+    bodyButton('关闭')!.click()
+    await flushPromises()
+    expect(document.body.textContent ?? '').not.toContain('暂未收到回执')
+
+    bodyButton('入队')!.click()
+    await flushPromises()
+    expect(document.body.textContent ?? '').toContain('暂未收到回执')
+
+    bodyButton('查询重放')!.click()
+    await flushPromises()
+
+    expect(api.enqueueRule).toHaveBeenCalledTimes(2)
+    expect((api.enqueueRule.mock.calls[1] as unknown[])[2]).toBe(firstKey)
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('IntakeExecutionPanel：停止、恢复与关闭分离', () => {
+  function view(polling: boolean): ExecutionView {
+    return {
+      execution: {
+        id: 'e1',
+        rule_id: 'r1',
+        rule_version: 4,
+        status: 'running',
+        total: 10,
+        processed: 3,
+        created: 2,
+        reused: 1,
+        excluded: 0,
+        reasons: [],
+        attempts: 1,
+        created_at: null,
+        updated_at: null,
+      },
+      replayed: false,
+      items: { phase: 'ready', items: [], total: 0, page: 2, limit: 25, error: null },
+      polling,
+      failures: 0,
+    }
+  }
+
+  it('停止刷新只发 pause，不触发 close，内容仍可见', async () => {
+    const wrapper = mount(IntakeExecutionPanel, { props: { view: view(true) } })
+
+    await wrapper.findAll('button').find((button) => button.text() === '停止刷新')!.trigger('click')
+
+    expect(wrapper.emitted('pause')).toHaveLength(1)
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(wrapper.text()).toContain('3 / 10')
+    wrapper.unmount()
+  })
+
+  it('暂停后可以恢复，关闭是独立入口', async () => {
+    const wrapper = mount(IntakeExecutionPanel, { props: { view: view(false) } })
+
+    await wrapper.findAll('button').find((button) => button.text() === '恢复刷新')!.trigger('click')
+    expect(wrapper.emitted('resume')).toHaveLength(1)
+    expect(wrapper.emitted('close')).toBeUndefined()
+
+    await wrapper.get('button[aria-label="关闭执行进度"]').trigger('click')
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+})

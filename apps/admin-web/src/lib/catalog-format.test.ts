@@ -14,6 +14,7 @@ import {
   lineRowKey,
   listingCounts,
   listingStatus,
+  latestSuggestions,
   positiveSuggestionKeys,
   quotePrimary,
   quoteStatus,
@@ -242,5 +243,26 @@ describe('来源地址防御', () => {
     expect(safeExternalUrl('https://user:secret@example.com/x')).toBeNull()
     expect(safeExternalUrl('https://user@example.com/x')).toBeNull()
     expect(safeExternalUrl('   ')).toBeNull()
+  })
+})
+
+describe('latestSuggestions', () => {
+  it('同一标签有多条历史建议时以先出现的最新一条为准，各标签互不影响', () => {
+    const make = (key: string, verdict: 'match' | 'no_match', createdAt: string) => ({
+      key,
+      verdict,
+      confidence: 80,
+      reason: 'r',
+      evidence: 'e',
+      created_at: createdAt,
+    })
+    const result = latestSuggestions([
+      make('a', 'no_match', '2026-12-02T00:00:00Z'),
+      make('a', 'match', '2026-12-01T00:00:00Z'),
+      make('b', 'match', '2026-12-01T00:00:00Z'),
+    ])
+    expect(result.get('a')?.verdict).toBe('no_match')
+    expect(result.get('b')?.verdict).toBe('match')
+    expect(result.has('c')).toBe(false)
   })
 })

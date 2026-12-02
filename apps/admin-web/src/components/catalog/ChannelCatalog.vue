@@ -28,6 +28,8 @@ const {
   mutating,
   collectingId,
   lastSavedGroupId,
+  detailRefresh,
+  classificationFailure,
   canReturnToSite,
   categories,
   activeTags,
@@ -50,6 +52,8 @@ const {
   addSite,
   createTag,
   saveClassification,
+  refreshDetail,
+  dismissClassificationFailure,
   reload,
   retryTags,
   dismissNotice,
@@ -96,12 +100,14 @@ async function submitTag(input: CreateTagInput) {
 
 async function onSaveClassification(payload: {
   groupId: string
-  categoryKey: string
+  categoryKey: string | null
   tagKeys: string[]
+  expectedVersion: number
 }) {
   await saveClassification(payload.groupId, {
     category_key: payload.categoryKey,
     tag_keys: payload.tagKeys,
+    expected_version: payload.expectedVersion,
   })
 }
 </script>
@@ -299,10 +305,14 @@ async function onSaveClassification(payload: {
       :saving="mutating"
       :can-return-to-site="canReturnToSite"
       :last-saved-group-id="lastSavedGroupId"
+      :refresh="detailRefresh"
+      :classification-failure="classificationFailure"
       @close="closeDetail"
       @show-model="showModel"
       @back-to-site="backToSite"
       @save-classification="onSaveClassification"
+      @reload-detail="refreshDetail"
+      @dismiss-failure="dismissClassificationFailure"
       @retry="openSite"
     />
 

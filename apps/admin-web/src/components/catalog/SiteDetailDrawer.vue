@@ -13,7 +13,11 @@ import type { GroupInfo, TagItem } from '@/api/catalog'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
-import type { DetailState } from '@/composables/useCatalog'
+import type {
+  ClassificationFailure,
+  DetailRefreshState,
+  DetailState,
+} from '@/composables/useCatalog'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import {
   authorizationStatus,
@@ -37,13 +41,24 @@ const props = defineProps<{
   saving?: boolean
   canReturnToSite?: boolean
   lastSavedGroupId?: string | null
+  refresh?: DetailRefreshState
+  classificationFailure?: ClassificationFailure | null
 }>()
 
 const emit = defineEmits<{
   close: []
   'show-model': [key: string]
   'back-to-site': []
-  'save-classification': [payload: { groupId: string; categoryKey: string; tagKeys: string[] }]
+  'save-classification': [
+    payload: {
+      groupId: string
+      categoryKey: string | null
+      tagKeys: string[]
+      expectedVersion: number
+    },
+  ]
+  'reload-detail': [id: string]
+  'dismiss-failure': []
   retry: [id: string]
 }>()
 
@@ -55,6 +70,9 @@ watch(
     editing.value = null
   },
 )
+
+// 关闭或切换编辑器时清掉上一次的失败说明，下次打开不会带着旧冲突。
+watch(editing, () => emit('dismiss-failure'))
 
 watch(
   () => props.lastSavedGroupId,
@@ -77,9 +95,26 @@ function toggleEditor(groupId: string) {
   editing.value = editing.value === groupId ? null : groupId
 }
 
-function onSave(groupId: string, payload: { categoryKey: string; tagKeys: string[] }) {
+function onSave(
+  groupId: string,
+  payload: { categoryKey: string | null; tagKeys: string[]; expectedVersion: number },
+) {
   emit('save-classification', { groupId, ...payload })
 }
+
+function onReload() {
+  if (props.state.phase === 'ready') emit('reload-detail', props.state.id)
+}
+
+function failureFor(groupId: string): unknown {
+  const failure = props.classificationFailure
+  return failure && failure.groupId === groupId ? failure.error : null
+}
+
+const refreshing = computed(() => props.refresh?.phase === 'loading')
+const refreshError = computed(() =>
+  props.refresh?.phase === 'error' ? props.refresh.error : null,
+)
 
 function onOpenChange(open: boolean) {
   if (!open) emit('close')
@@ -229,8 +264,12 @@ function errorCopy() {
                   :categories="categories"
                   :tags="tags"
                   :saving="saving"
+                  :error="failureFor(group.id)"
+                  :refreshing="refreshing"
+                  :refresh-error="refreshError"
                   @save="(payload) => onSave(group.id, payload)"
                   @cancel="editing = null"
+                  @reload="onReload"
                 />
 
                 <div class="mt-3">

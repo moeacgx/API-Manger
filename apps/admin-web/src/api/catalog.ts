@@ -69,6 +69,11 @@ export interface GroupInfo {
   category_key: string | null
   confirmed_tag_keys: string[]
   suggested_tag_keys: TagSuggestion[]
+  /**
+   * 分类乐观并发版本：正整数，编辑器打开时取快照，提交时作为 expected_version。
+   * 后端未返回时为 undefined/null——此时没有可用版本，不能保存。
+   */
+  version?: number | null
   lines: ModelLine[]
 }
 
@@ -143,8 +148,16 @@ export interface CreateTagInput {
 }
 
 export interface ClassificationInput {
-  category_key: string
+  /** 字符串为确认的用途；显式 null 表示“待判断”，此时 tag_keys 必须为空。 */
+  category_key: string | null
   tag_keys: string[]
+  /** 打开编辑器时的 group.version 快照，必须是正整数。 */
+  expected_version: number
+}
+
+/** 版本只接受正整数；缺失、0、小数、字符串都不是可用版本。 */
+export function isUsableVersion(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
 export type CatalogErrorKind =
@@ -358,6 +371,12 @@ export function saveClassification(
   token: string,
   options: CatalogRequestOptions = {},
 ): Promise<GroupInfo> {
+  // 缺少可用版本时不发写请求：没有版本就无法判断是否覆盖了别人的修改。
+  if (!isUsableVersion(input.expected_version)) {
+    return Promise.reject(
+      new CatalogApiError('invalid', undefined, '缺少可用的分组版本，已阻止保存；请重新读取后再试。'),
+    )
+  }
   return request<GroupInfo>(`/groups/${encodeURIComponent(groupId)}/classification`, {
     method: 'PUT',
     body: input,

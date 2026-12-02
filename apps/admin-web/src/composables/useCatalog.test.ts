@@ -80,6 +80,7 @@ function group(overrides: Partial<GroupInfo> = {}): GroupInfo {
     category_key: 'codex',
     confirmed_tag_keys: ['codex_plus'],
     suggested_tag_keys: [suggestion('codex_plus')],
+    version: 3,
     lines: [line('l1', '0.20')],
     ...overrides,
   }
@@ -363,8 +364,85 @@ describe('useCatalog', () => {
     expect(catalog.detail.value).toMatchObject({ id: 's9' })
   })
 
-  it('保存分类：按契约发 PUT，成功后刷新详情并标记已保存分组', async () => {
+  it('保存分类：按契约发 PUT，用服务端返回的分类与版本更新详情并标记已保存分组', async () => {
     const api = apiWithDefaults()
+    const saved = group({ category_key: 'codex', confirmed_tag_keys: ['codex_pro'], version: 4 })
+    api.saveClassification.mockResolvedValue(saved)
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+    catalog.openSite('s1')
+    await flushPromises()
+    const view = catalog.view.value
+    api.fetchSite.mockResolvedValue(detail({ groups: [saved] }))
+
+    const result = await catalog.saveClassification('g1', {
+      category_key: 'codex',
+      tag_keys: ['codex_pro'],
+      expected_version: 3,
+    })
+    await flushPromises()
+
+    expect(result.ok).toBe(true)
+    expect(api.saveClassification).toHaveBeenCalledWith(
+      'g1',
+      { category_key: 'codex', tag_keys: ['codex_pro'], expected_version: 3 },
+      TOKEN,
+    )
+    expect(catalog.lastSavedGroupId.value).toBe('g1')
+    expect(catalog.notice.value).toMatchObject({ tone: 'success' })
+    // 详情当场采用服务端返回的分类与版本，列表筛选与页码不变。
+    const ready = catalog.detail.value
+    expect(ready.phase).toBe('ready')
+    if (ready.phase === 'ready') {
+      expect(ready.detail.groups[0]).toMatchObject({
+        confirmed_tag_keys: ['codex_pro'],
+        version: 4,
+        name: 'Plus',
+        description: 'Codex Plus 分组',
+      })
+    }
+    expect(catalog.view.value).toEqual(view)
+  })
+
+  it('保存分类：待判断提交显式 null 与空标签', async () => {
+    const api = apiWithDefaults()
+    api.saveClassification.mockResolvedValue(
+      group({ category_key: null, confirmed_tag_keys: [], version: 4 }),
+    )
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+    catalog.openSite('s1')
+    await flushPromises()
+
+    await catalog.saveClassification('g1', { category_key: null, tag_keys: [], expected_version: 3 })
+
+    expect(api.saveClassification.mock.calls[0]![1]).toEqual({
+      category_key: null,
+      tag_keys: [],
+      expected_version: 3,
+    })
+  })
+
+  it('保存分类：缺少或非法版本不发写请求', async () => {
+    const api = apiWithDefaults()
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+
+    for (const bad of [undefined, null, 0, 2.5]) {
+      const result = await catalog.saveClassification('g1', {
+        category_key: 'codex',
+        tag_keys: [],
+        expected_version: bad as unknown as number,
+      })
+      expect(result.ok).toBe(false)
+    }
+    expect(api.saveClassification).not.toHaveBeenCalled()
+    expect(catalog.mutating.value).toBe(false)
+  })
+
+  it('保存分类遇到 409：记录在分组上，不自动重新读取、不重试、不弹全局错误', async () => {
+    const api = apiWithDefaults()
+    api.saveClassification.mockRejectedValue(new CatalogApiError('conflict', 409, '版本已变化'))
     const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
     await flushPromises()
     catalog.openSite('s1')
@@ -373,18 +451,43 @@ describe('useCatalog', () => {
 
     const result = await catalog.saveClassification('g1', {
       category_key: 'codex',
-      tag_keys: ['codex_plus'],
+      tag_keys: [],
+      expected_version: 3,
     })
     await flushPromises()
 
-    expect(result.ok).toBe(true)
-    expect(api.saveClassification).toHaveBeenCalledWith(
-      'g1',
-      { category_key: 'codex', tag_keys: ['codex_plus'] },
-      TOKEN,
-    )
-    expect(catalog.lastSavedGroupId.value).toBe('g1')
-    expect(api.fetchSite.mock.calls.length).toBe(detailCalls + 1)
+    expect(result.ok).toBe(false)
+    expect(api.saveClassification).toHaveBeenCalledTimes(1)
+    expect(api.fetchSite.mock.calls.length).toBe(detailCalls)
+    expect(catalog.lastSavedGroupId.value).toBeNull()
+    expect(catalog.classificationFailure.value).toMatchObject({ groupId: 'g1' })
+    expect((catalog.classificationFailure.value!.error as CatalogApiError).kind).toBe('conflict')
+    expect(catalog.notice.value).toBeNull()
+  })
+
+  it('refreshDetail：读取期间保留旧详情，成功后整体替换，失败时保留旧详情并给出原因', async () => {
+    const api = apiWithDefaults()
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    await flushPromises()
+    catalog.openSite('s1')
+    await flushPromises()
+
+    const pending = deferred<SiteDetail>()
+    api.fetchSite.mockReturnValueOnce(pending.promise)
+    const running = catalog.refreshDetail('s1')
+    expect(catalog.detail.value.phase).toBe('ready')
+    expect(catalog.detailRefresh.value).toMatchObject({ phase: 'loading', id: 's1' })
+
+    pending.resolve(detail({ groups: [group({ version: 9 })] }))
+    await running
+    const ready = catalog.detail.value
+    expect(ready.phase === 'ready' && ready.detail.groups[0]!.version).toBe(9)
+    expect(catalog.detailRefresh.value.phase).toBe('idle')
+
+    api.fetchSite.mockRejectedValueOnce(new CatalogApiError('network'))
+    await catalog.refreshDetail('s1')
+    expect(catalog.detail.value.phase).toBe('ready')
+    expect(catalog.detailRefresh.value).toMatchObject({ phase: 'error' })
   })
 
   it('401 与提交冲突都留在对应状态，不替换成成功或空目录', async () => {

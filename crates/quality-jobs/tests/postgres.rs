@@ -208,8 +208,8 @@ fn plan(lines: &[&str]) -> PlanSpec {
                     CheckSelection {
                         kind: CheckKind::CacheStability,
                         required: true,
-                        samples: 2,
-                        minimum_samples: 2,
+                        samples: 3,
+                        minimum_samples: 3,
                     },
                 ],
             })
@@ -401,7 +401,7 @@ async fn exercise() {
                     .all(|s| s["request_attempted"] == true))
         );
     }
-    assert_eq!(count.load(Ordering::SeqCst), 12);
+    assert_eq!(count.load(Ordering::SeqCst), 15);
     let op = f
         .admin
         .operation(initial["id"].as_str().unwrap())

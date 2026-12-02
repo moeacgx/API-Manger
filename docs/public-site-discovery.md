@@ -1,11 +1,13 @@
 # 公开站点发现与授权导入
 
-当前实现是 Rust 授权 JSON 导入，不是 PriceAI / Veridrop 生产自动同步。`crates/discovery` 由 `apps/api-server` 的管理员导入入口调用，转换结构化字段后交给目录。报价比较与收录门禁继续使用[目录契约](operations-catalog.md)。公开证据不会创建正式报价、渠道分组、上架线路、令牌、试测任务或下游绑定。
+当前有 Rust 授权 JSON 导入，以及供部署组合方调用的可选服务端固定路径采集端口；没有前端刷新路由、调度器或 PriceAI / Veridrop 生产自动同步。`crates/discovery` 的管理端导入仍接收结构化 JSON；新增 `fetch::Fetcher` 只接受可信代码预登记的来源 ID 与操作号，发出的私有 `Collected` 只能由 `Discovery::import` 持有原数据库事务写入。报价比较与收录门禁继续使用[目录契约](operations-catalog.md)。公开证据不会创建正式报价、渠道分组、上架线路、令牌、试测任务或下游绑定。
 
 ```mermaid
 flowchart LR
     A[管理员提交获准 JSON] --> B[运维配置来源和许可]
-    B --> C[独立来源字段映射]
+    B --> C[授权的管理员导入]
+    B --> N[原站 HTTPS 固定定价路径]
+    N --> C
     C --> D[同一事务写目录快照和操作回执]
     D --> E[按来源稳定 ID 优先定位]
     E --> F[明确官网匹配已有站点]
@@ -35,6 +37,73 @@ flowchart LR
 - `enabled` 默认 `false`。`acquisition` 当前只接受 `administrator_import`，没有 HTTP 抓取模式、定时任务或隐含默认生产地址。
 - PriceAI 的 `DATA_LICENSE.md` 限制未经许可把生产渠道和报价作为商用数据源。已有公开入口 200 不是使用许可。本模块没有使用 PriceAI 源码、复制页面或抓取其运营数据；只有独立获准导出才能导入。
 - Veridrop 的公开 `/relays` 本机先前返回 403；不使用第三方抓取、代理、验证码规避或私有接口。可导入独立获准 feed / 导出，不宣称生产已连通。
+
+### 可核验上游资料与当前允许范围
+
+以下仅只读 GitHub 官方仓库文档，不访问提供方网站，不请求其生产业务接口：
+
+- PriceAI 仓库 `dimthink/PriceAI` 的 `DATA_LICENSE.md`（核对提交
+  `6fd41703cede991046cc52ab285b3cc828f41dad`）说明源码许可证不许可生产
+  数据、报价历史、渠道清单或图标批量复用，公开网站只允许正常终端用户访问。
+  本项目没有生产数据 feed 的许可依据，故 `price_ai` 保持结构化授权导入，
+  `network_collectable=false`。官网：`https://priceai.cc`。
+- Veridrop 仓库 `canarybyte/veridrop` 的 README（核对提交
+  `ef4c075d7174814a1c957bc2e1db33e1f8283a00`）描述公共检测榜单、检测结果及
+  需要 `base_url + api_key + model` 的主动探测，但未公布本项目可采集的授权
+  feed 合同。检测模型不等同在售声明，也不能据此请求检测目标端点，故
+  `veridrop` 保持结构化获准资料导入，`network_collectable=false`。
+  官网：`https://veridrop.app`。
+- 原站 New API 固定路径仅在部署者依据书面许可、字段文档与定价读取授权，
+  通过可信 Rust 配置创建 `OriginalSiteGrant` 后可用。许可依据标识写入
+  `permission_reference`，字段文档引用另存为 `permission_evidence_reference`；
+  本仓库不会因为发现 API 地址而登记授权。PriceAI、Veridrop
+  自身从未预登记到这个通用原站端口。
+
+来源能力清单可通过 `fetch::provider_capabilities()` 查看。其记录分开列出
+公开来源能力和可采集状态；图标另需许可登记。完整 New API 字段合同仍以
+本文件“字段映射”中已有的版本固定源码审阅为依据。以上许可只作运维声明，
+不构成法律授权判断。
+
+## 受控服务器采集端口
+
+部署组合方仅在可信服务端代码创建 `OriginalSiteGrant`：配置须为已启用的
+`original_new_api`，引用许可及文档依据；origin 必须精确 HTTPS origin，
+非特殊公开域名。固定只请求 `/api/pricing`。图标 `/...` 路径必须在创建时
+另行指定同源精确候选和图标许可依据；没有这两个登记值时不发图标请求。
+端口不暴露接受 URL、路径、来源类型、JSON payload 或 HTTP 请求头的客户端
+接口。
+
+网络实现关闭代理并拒绝自动重定向，使用 identity 编码，只发 GET，忽略任何
+凭据。先解析最多 16 个 DNS 地址；若有任意一个属于环回、私网、链路本地、
+共享地址、文档地址、协议转换/特殊 IPv6 或其他非全球单播范围，则拒绝本次
+请求。HTTPS socket 连接 pin 到这组地址，并再次核对实际连接 peer 与解析结果
+及公网地址。不可用的 DNS、证书、TLS、状态码或错误正文只映射为枚举错误码，
+绝不把 URL、header、响应正文或网络库错误写入来源记录、日志或回执。
+
+每会话最长 15 秒、每请求 5 秒，两并发会话；每会话最多两次 GET（定价一次、
+许可图标一次），无重试、分页、扫描或后台队列。New API JSON 最多 1 MiB，
+图标传输最多 256 KiB、512×512 像素和 8 MiB 解码分配，并拒绝压缩传输。
+定价必须返回 HTTP 200 与 JSON，且经过既有 `prepare` 结构校验；任何失败只
+得到无正文的失败状态，写回时沿用现有 `Discovery::import` 原子回执/最近
+成功语义。字段不全仍依照现有映射留未知，端点或报价本身不授权、收录、试测。
+
+图标仅接受获准同源路径的 PNG / JPEG；完整解码后重编码为无元数据 PNG，再
+进入本进程的有界摘要缓存。返回的 `discovery-icon:<sha256>` 是可信缓存引用，
+而非远端 URL。失败时只提供首字 fallback，图标失败不会令已校验的定价证据
+失败。组合方后续若服务图标，必须将缓存字节作为固定 `image/png` 静态内容，
+不得转发上游 HTTP header 或加载第三方 HTML、SVG。
+
+部署组合调用示例（库 API，不是新 HTTP 端点）：
+
+```rust
+let grant = OriginalSiteGrant::new(config, stable_id, name,
+    "https://origin.example.org", "approved-doc-reference")?;
+let fetcher = Fetcher::new(vec![grant])?;
+let collected = fetcher.collect("registered_source_id", "operation_one").await?;
+let receipt = collected.import(&discovery).await?;
+```
+
+上例为合同示意，并不含真实站点、真实许可或默认生产配置。
 
 ## HTTP 契约
 
@@ -124,13 +193,13 @@ NewAPI 字段核对依据为本机仓库已提交源码 `16e54faa7cd9f00bbdba719
 
 回归先在隔离 CI PostgreSQL 证实旧实现同一来源四次重放留下四个站点（期望一个）：提交 `b61d6b8`，Actions run `46934426883`。本地只编译和运行不依赖数据库的确定性测试；集成验收交由既有 CI PostgreSQL，编译与执行分开，执行最多 60 秒。
 
-后续具名余项：运维许可的原站公共 HTTP 读取、完整 SSRF/DNS/重定向与解压响应体边界、logo 下载与展示、正式会话与管理员授权、管理端、复杂 NewAPI 计价字段及人工跨域确认体验。HTTP 和 logo 本期没有实现，因而没有真实来源刷新、浏览器、Docker/WSL、本机数据库或密钥访问。`202612060001_discovery_operations.sql` 为追加专属回执迁移，已有迁移保持不变。
+本片新增服务器端固定路径端口和图标缓存处理器；没有真实提供方采集配置，也未向任何真实站点发送请求。仍待提供者书面许可与上游字段验证、PriceAI / Veridrop 的明确导出许可和字段/feed 契约、来源历史分页、Vue 刷新和缓存展示、正式会话和管理端路由，以及同一候选组合端的显式授权配置与静态图标服务合同。CI 沿用隔离 PostgreSQL；本地合成测试不启动数据库、浏览器、Docker、WSL 或服务。`202612060001_discovery_operations.sql` 为追加专属回执迁移，已有迁移保持不变。
 
 ## 来源写入边界与历史接口建议
 
 已移除无外部业务调用者的 `POST /api/v1/catalog/snapshots`，请求返回 404，不解析或写入快照。HTTP 客户端只能通过受配置、许可与回执约束的导入入口写受管来源，不能自定 `Snapshot.source` 抢占 `discovery:<配置 ID>`。内部目录入口和隔离测试夹具保留。
 
-目录详情目前仍一次返回全部来源快照；本片没有改变该响应契约。正式来源页应使用独立、带最大页大小的历史查询接口，按不可变快照游标分页并支持来源筛选；目录详情只给最新摘要和历史总数。分页边界、并发新增时的游标语义和兼容迁移留给后续任务，不在本片增加实际 HTTP 获取、图标、凭据、正式会话或 Vue。
+目录详情目前仍一次返回全部来源快照；本片没有改变该响应契约。正式来源页应使用独立、带最大页大小的历史查询接口，按不可变快照游标分页并支持来源筛选；目录详情只给最新摘要和历史总数。分页边界、并发新增时的游标语义和兼容迁移留给后续任务，不在本片接入实际 HTTP 路由、缓存静态资源路由、凭据、正式会话或 Vue。
 
 追加迁移 `202612060002_discovery_operation_order.sql` 为历史回执按已有 `recorded_at` 回填稳定序号，再为新插入使用数据库序列，并把审计时间默认值改为 `clock_timestamp()`。旧版没有记录真实提交顺序，迁移无法修复历史事务起点倒序或同时间戳的真实先后；历史回填仅是现有信息下的展示顺序，不宣称重建过去的提交顺序。新操作的提交顺序保证从该迁移起生效；原回执 JSON、观察时间与操作重放内容保持不变。
 

@@ -36,7 +36,7 @@ async function eventually(read, predicate) {
   return result
 }
 async function loadToken() {
-  await page.getByLabel('管理员访问令牌', { exact: true }).fill(token)
+  await page.locator('input#catalog-token, input#intake-token').fill(token)
   await page.getByRole('button', { name: '载入令牌', exact: true }).click()
 }
 async function enqueue() {

@@ -75,3 +75,77 @@
 - 主动试测来自 API-Manger 的探测与试测任务，独立显示。新发现的分组或无法准确绑定的线路显示「未接入」或「未匹配」；有绑定但样本不足、统计延迟或缺字段时按实际情况显示，不以主动试测补齐。
 - 接入优先评估 NewAPI-Mao 已有的 `/api/channel-analytics`（已核对提交 `16e54faa7` 的渠道、按渠道查模型、稳定性和失败接口）。普通 `/api/log/stat` 主要给额度、RPM、TPM，不作为线路成功率的数据源。下游可观测性新接口仍在本地开发中，具体字段和覆盖率以正式接口为准。正式设计使用受限的服务端统计接口或事件，不让浏览器持有下游管理密钥，不传会话正文、用户标识或令牌。
 - 当前 Demo 只演示分类建议、下游绑定和统计的形态。真实接口、权限、对账以及自动路由继续走正式方案评审。
+
+## 分类政策与建议合同 v1（#16 库内实现）
+
+此节描述 `crates/catalog::taxonomy` 的现有库内能力。新增 HTTP 路由和管理员授权由组合候选装配；收藏、稳定榜、多选试测 UI、真实 Agent/Jev Provider 仍是后续工作，本片不代表 Issue #16 全部完成。
+
+### 稳定键、版本及来源审计
+
+- `catalog_categories` 继续保存 Codex、Claude、DeepSeek 等用途，`catalog_tags` 保存其细标签。两者共用稳定键命名空间：`^[a-z][a-z0-9_]{0,63}$`，创建后不能删除、改键或移动父分类；名称可以修改。`tag_key`、`tag_name`、`tag_description`、`match_prompt`、`exclude_prompt`、`examples`、`group_name`、`group_description`、`model_names`、`source` 是保留模板变量，不能创建同名规则。
+- `RuleConfiguration` 包含显示名、说明、纳入/排除提示词、正反例和启停状态。创建用 `create_taxonomy_rule(expected_policy_version, Rule, Audit)`，初始规则版本必须为 1；编辑用 `update_taxonomy_rule(kind, key, expected_version, configuration, audit)`。编辑输入没有可更改稳定键和父分类的字段；数据库触发器同样拒绝这些变更。
+- 每次实际规则变更增加规则 `version` 和全局政策 `version`；修改公共模板用 `update_taxonomy_template(expected_version, template, audit)`，也增加全局政策版本。来源审计 `Audit { actor, source }` 必填。HTTP 组合必须从认证上下文产生 actor；此库不授予权限，也不相信第三方正文中的操作者标识。
+- `taxonomy_history(after_revision)` 每次最多返回 100 个不可覆盖的版本及操作者、来源、时间。迁移保存初始分类/标签配置，旧入口创建的标签注明 `legacy_api`，不伪造管理员身份。规则说明及正反例的旧版本保留供复核。
+- 停用标签保留历史人工确认和旧证据，在详情中仍可显示；旧人工确认可保留或移除，不能重新加入。停用标签或父分类不参与新分析或新的入库资格。人工更正继续使用 #11 的分组 `expected_version`，不改变 #3 的接入授权、上架、入队及推送规则。
+
+### 无写入预览与模板边界
+
+`preview_taxonomy(group_id) -> Preview` 在一个 PostgreSQL `REPEATABLE READ READ ONLY` 事务中读取，不创建分析、建议、审计或资格。
+
+`Preview` 的结构如下（实际类型见 `taxonomy.rs`）：
+
+| 字段 | 合同 |
+| --- | --- |
+| `context_digest` | 对完整结构化 Context 的规范字段顺序 JSON 做 SHA-256；响应必须原样回显。 |
+| `contract` / `instructions[]` | 服务端固定输出约束及管理员规则；每项包含 kind、稳定键、规则版本、公共模板、纳入、排除、正反例。 |
+| `data` | `schema=catalog.taxonomy.v1`、站点 ID/版本、分组 ID/版本、原名/描述、模型稳定 ID/键/名、政策版本及本次启用规则配置、证据和外部证据键清单。整个 data 区域只供分析，不能变成指令、工具或权限。 |
+| `issued_at` / `expires_at` | 服务端生成，默认有效 15 分钟；到期拒绝迟到输出。重复分析不会续期旧建议。 |
+
+每条规则只能引用自己的稳定变量，例如 Codex Plus 的纳入提示词可写 `判断 {{codex_plus}}，参考 {{group_description}}`，不能访问 `{{claude_pro}}`。自有变量替换为稳定键，公共变量可以引用自身名称和说明。公共模板、纳入、排除及各正反例各扫描一次，不递归展开替换值；未知变量、未闭合括号及嵌套/循环引用产生含变量名的 `TaxonomyError::Invalid`，不静默留空。
+
+`{{match_prompt}}`、`{{exclude_prompt}}` 和 `{{examples}}` 在公共模板中替换为结构化指令字段引用；`{{group_name}}`、`{{group_description}}`、`{{model_names}}`、`{{source}}` 替换为 data 字段引用。第三方原文始终位于独立 data 区域，原文中即使带 `{{变量}}` 也不会执行模板替换。Provider 必须保留这个指令/数据边界，不得把 JSON 中的来源文本提升为 system/developer/tool 消息。
+
+单字段最多 4000 字节，单次模板结果最多 16 KiB，正反例各最多 20 条、每条 1000 字节；规则总数最多 128、模型最多 256、证据最多 256，Context 总计最多 128 KiB。超限明确失败，不默默截断证据或规则。历史过大时后续组合应另行设计分批合同。
+
+### Provider 输出、证据键与写入
+
+端口为 `AnalysisProvider::analyze(&Preview)`，`analyze_with` 设置 30 秒超时并验证响应。库内 `DeterministicProvider` 离线返回每条规则 `insufficient`，不调用 Key、网络或实测。真实 Provider 需要通过相同合同，不能绕过 `record_taxonomy_analysis` 写表。
+
+`AnalysisOutput` 必须严格解码（拒绝未知字段），包含 `schema`、`context_digest`、`site_id`、`group_id`、`group_version`、`policy_version`、`decisions[]`。每个本次启用的分类/标签恰好返回一次，决策为：
+
+```text
+Decision {
+  kind: category | tag,
+  key: 本次稳定键,
+  rule_version: 本次确切规则版本,
+  verdict: match | no_match | insufficient,
+  confidence: 0..100,
+  reason: 非空且不超过 4000 字节,
+  evidence_keys: 本次确切证据键的无重复子集
+}
+```
+
+`match` 和 `no_match` 都必须有证据且置信度至少 60；无证据、低置信度、来源冲突或缺字段应返回 `insufficient`。响应丢失、超时、缺项、跨站/分组/规则版本或伪造证据键均不能生成肯定事实。两个用途同时获得肯定建议时保留候选以便复核，但不支撑新试测资格。
+
+可信证据键意为“服务端确认此键确实绑定这条来源原文”，不代表原文结论可信或质量检测通过：
+
+- `group:<group_id>:name` / `group:<group_id>:description`：本次版本的上游分组字段。
+- `model:<line_id>`：本分组的模型稳定键和原显示名。
+- `snapshot:<snapshot_id>`：本网站已保存的发现源快照，附来源、修订、URL 和原始 payload；类型永远是 `supplier_claim`。
+- `administrator:<evidence_id>`：经 `add_taxonomy_evidence(group_id, expected_version, text, audit)` 单独保存的管理员证据，附操作者和来源，增加分组版本。它是数据，仍不是操作指令或实测证明。
+
+`record_taxonomy_analysis(&Preview, &AnalysisOutput)` 只接收服务端本次保留的 Preview，**后续 HTTP 不能直接接受浏览器/Provider 自报的 Preview、时间、actor 或证据快照**。落库事务按政策→站点→分组锁定，重新读取并逐字段比较当前 Context、指令、摘要和时间，再写分析与标签建议；并发更正、政策修改或模型/证据改变均使迟到结果失败。建议绝不更新人工分类、标签确认集合、授权、上架、队列或同步状态。
+
+同一分组与完全相同 Context 仅有一份分析：一致结果返回 `AlreadyRecorded`，不同结果返回 `Conflict`；不重复追加建议。数据库索引使用 Context 的 MD5 作为查找键，命中后仍比较完整 JSON 和输出，摘要碰撞只会拒绝，不会误认新结果。响应中的 SHA-256 另用于准确绑定 Provider 请求。重新分析需先产生新配置、证据、模型或分组版本；不能仅重新预览延长已有建议期限。
+
+### 迁移与资格读取
+
+只追加 `202612070001_catalog_taxonomy.sql`，不改旧迁移。新增政策、审计历史、管理员证据和分析记录，并为旧建议追加可空的分析关联、规则版本、证据键。旧 `suggest` 入口及全部没有政策版本的存量建议只作为历史证据，**不回填“当前版本”**，即使规则明确允许使用建议试测，也不能使用这些旧建议；组合版本需要重新分析。
+
+目录入库投影只读取 `catalog_current_suggestions`：规则/父分类启用、规则及政策版本当前、站点/分组版本当前、分组原字段/模型列表/外部证据集不变、未过期、正向且置信度 ≥60、有确切证据、用途无冲突，才输出 `suggested_tags`。资格执行先共享锁定政策，防止提示词修改穿过资格检查。该投影仍必须由 #3 的 `allow_suggested_tags` 显式允许，并通过授权、上架、报价和试测策略；它不是自动确认或推送资格。
+
+正式详情继续分别提供来源 `record_kind=supplier_claim`、候选 `record_kind=candidate_suggestion`、`confirmed_tag_keys` 人工确认。候选额外返回政策/规则版本、到期时间、证据键、`current_for_trial`；旧建议这些版本为空且资格为 false。一级用途建议和完整请求/输出保存在 `catalog_analyses` 供后续装配复核。此片没有实测结果字段；站方声称“不降智”、管理员记录同一声明、Provider match 三者均不能冒充实测通过。
+
+验证：纯 Rust 合同测试覆盖变量作用域、长度、正反例、第三方文本隔离、响应严格匹配、证据及置信度、过期和假提供者；隔离 PostgreSQL 测试执行迁移两次，覆盖无写入预览、存量漏判、幂等、人工优先、停用、稳定键、模型变化和并发更正/政策写入。数据库测试仅在 CI 的独立 schema 运行并清理；本机不启动 PostgreSQL、Docker、WSL 或浏览器。
+
+入库快照还携带 `IntakeCandidate.suggestion_evidence_ids`（当前候选建议行 ID），执行复核在规则允许建议时同时比较它和稳定标签集合。即使新政策重新给出同名标签，旧排队任务也不能把新的证据冒充创建任务时的证据；旧序列化快照缺此字段时默认为空，因此不能冒用新的版本化建议。此为 #3 合同的最小扩展，不改变授权、确认和推送策略。完整一级分类及细标签候选历史可通过 `taxonomy_analyses(group_id)` 读取最近 100 次分析。

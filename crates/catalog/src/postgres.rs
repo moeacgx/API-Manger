@@ -13,7 +13,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Catalog {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
 }
 
 #[derive(Debug, Serialize)]
@@ -556,6 +556,7 @@ impl Catalog {
         Ok(())
     }
 
+    /// 旧入口仅保存历史证据；没有请求政策版本，不能支撑新试测资格。
     pub async fn suggest(
         &self,
         id: &str,
@@ -646,6 +647,9 @@ impl Catalog {
         connection: &mut sqlx::PgConnection,
         id: &str,
     ) -> Result<(), Error> {
+        sqlx::query("SELECT version FROM catalog_taxonomy_policy WHERE singleton FOR SHARE")
+            .fetch_one(&mut *connection)
+            .await?;
         sqlx::query("SELECT s.id FROM catalog_sites s JOIN catalog_groups g ON g.site_id=s.id JOIN catalog_lines l ON l.group_id=g.id WHERE l.id=$1 FOR SHARE OF s")
             .bind(id).fetch_optional(&mut *connection).await?;
         sqlx::query("SELECT g.id FROM catalog_groups g JOIN catalog_lines l ON l.group_id=g.id WHERE l.id=$1 FOR SHARE OF g")
@@ -807,11 +811,11 @@ impl Catalog {
             .bind(&gid)
             .fetch_all(&self.pool)
             .await?;
-            let suggestions=sqlx::query("SELECT tag_key,verdict,confidence,reason,evidence,created_at FROM catalog_suggestions WHERE group_id=$1 ORDER BY created_at DESC,id DESC").bind(&gid).fetch_all(&self.pool).await?;
-            data.push(json!({"id":gid,"version":group.try_get::<i64,_>("version")?,"name":group.try_get::<String,_>("name")?,"description":group.try_get::<String,_>("description")?,"listed":group.try_get::<bool,_>("listed")?,"category_key":group.try_get::<Option<String>,_>("category_key")?,"confirmed_tag_keys":tags,"suggested_tag_keys":suggestions.iter().map(|r|json!({"key":r.get::<String,_>("tag_key"),"verdict":r.get::<String,_>("verdict"),"confidence":r.get::<i16,_>("confidence"),"reason":r.get::<String,_>("reason"),"evidence":r.get::<String,_>("evidence"),"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>(),"lines":lines.iter().map(|r|line(r,Utc::now())).collect::<Result<Vec<_>,_>>()?}));
+            let suggestions=sqlx::query("SELECT sg.*,a.policy_version,a.expires_at,EXISTS(SELECT 1 FROM catalog_current_suggestions cs WHERE cs.id=sg.id) current_for_trial FROM catalog_suggestions sg LEFT JOIN catalog_analyses a ON a.id=sg.analysis_id WHERE sg.group_id=$1 ORDER BY sg.created_at DESC,sg.id DESC").bind(&gid).fetch_all(&self.pool).await?;
+            data.push(json!({"id":gid,"version":group.try_get::<i64,_>("version")?,"name":group.try_get::<String,_>("name")?,"description":group.try_get::<String,_>("description")?,"listed":group.try_get::<bool,_>("listed")?,"category_key":group.try_get::<Option<String>,_>("category_key")?,"confirmed_tag_keys":tags,"suggested_tag_keys":suggestions.iter().map(|r|json!({"key":r.get::<String,_>("tag_key"),"record_kind":"candidate_suggestion","policy_version":r.get::<Option<i64>,_>("policy_version"),"rule_version":r.get::<Option<i64>,_>("rule_version"),"current_for_trial":r.get::<bool,_>("current_for_trial"),"expires_at":r.get::<Option<DateTime<Utc>>,_>("expires_at"),"evidence_keys":r.get::<Option<Value>,_>("evidence_keys"),"verdict":r.get::<String,_>("verdict"),"confidence":r.get::<i16,_>("confidence"),"reason":r.get::<String,_>("reason"),"evidence":r.get::<String,_>("evidence"),"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>(),"lines":lines.iter().map(|r|line(r,Utc::now())).collect::<Result<Vec<_>,_>>()?}));
         }
         let sources=sqlx::query("SELECT c.source,c.stable_id,s.url,s.captured_at,s.payload,s.review_required FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1 ORDER BY s.captured_at DESC,s.id DESC").bind(id).fetch_all(&self.pool).await?;
-        let source_data=sources.iter().map(|r|json!({"name":r.get::<String,_>("source"),"url":r.get::<String,_>("url"),"captured_at":r.get::<DateTime<Utc>,_>("captured_at"),"stable_id":r.get::<String,_>("stable_id"),"review_required":r.get::<bool,_>("review_required"),"raw_snapshot":r.get::<Value,_>("payload")})).collect::<Vec<_>>();
+        let source_data=sources.iter().map(|r|json!({"record_kind":"supplier_claim","name":r.get::<String,_>("source"),"url":r.get::<String,_>("url"),"captured_at":r.get::<DateTime<Utc>,_>("captured_at"),"stable_id":r.get::<String,_>("stable_id"),"review_required":r.get::<bool,_>("review_required"),"raw_snapshot":r.get::<Value,_>("payload")})).collect::<Vec<_>>();
         Ok(json!({"site":site,"groups":data,"sources":source_data}))
     }
 
@@ -826,7 +830,7 @@ impl Catalog {
 }
 
 fn intake_select() -> String {
-    LINE_SELECT.replace("SELECT l.id,", "SELECT l.current_quote_id,s.version site_version,g.version group_version,l.version line_version, ARRAY(SELECT t.key FROM catalog_group_tags gt JOIN catalog_tags t ON t.key=gt.tag_key WHERE gt.group_id=g.id AND t.active ORDER BY t.key) active_confirmed_tags, ARRAY(SELECT latest.tag_key FROM (SELECT DISTINCT ON (tag_key) tag_key,verdict,evidence FROM catalog_suggestions WHERE group_id=g.id ORDER BY tag_key,created_at DESC,id DESC) latest JOIN catalog_tags t ON t.key=latest.tag_key WHERE t.active AND latest.verdict='match' AND length(trim(latest.evidence))>0 ORDER BY latest.tag_key) evidence_suggested_tags, l.id,")
+    LINE_SELECT.replace("SELECT l.id,", "SELECT l.current_quote_id,s.version site_version,g.version group_version,l.version line_version, ARRAY(SELECT t.key FROM catalog_group_tags gt JOIN catalog_tags t ON t.key=gt.tag_key JOIN catalog_categories c ON c.key=t.category_key WHERE gt.group_id=g.id AND t.active AND c.active ORDER BY t.key) active_confirmed_tags, ARRAY(SELECT DISTINCT tag_key FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY tag_key) evidence_suggested_tags, ARRAY(SELECT id FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY id) suggestion_evidence_ids, l.id,")
 }
 fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error> {
     Ok(crate::domain::IntakeCandidate {
@@ -847,5 +851,15 @@ fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error
         quote: quote_input(row)?,
         confirmed_tags: row.try_get("active_confirmed_tags")?,
         suggested_tags: row.try_get("evidence_suggested_tags")?,
+        suggestion_evidence_ids: row.try_get("suggestion_evidence_ids")?,
     })
+}
+
+#[cfg(test)]
+mod taxonomy_regression {
+    #[test]
+    fn legacy_unversioned_suggestions_cannot_qualify_for_intake() {
+        // 旧实现仅检查非空证据，会让缺政策版本、低置信度和过期建议进入试测资格。
+        assert!(super::intake_select().contains("catalog_current_suggestions"));
+    }
 }

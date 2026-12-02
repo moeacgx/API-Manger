@@ -223,6 +223,7 @@ async fn isolated_postgres_full_intake_contract() {
             .eligible_models,
         2
     );
+    // 无政策版本的旧建议仅保留历史，显式允许建议试测也不能恢复其资格。
     rule.spec.allow_suggested_tags = true;
     rule = intake
         .update(
@@ -239,7 +240,7 @@ async fn isolated_postgres_full_intake_contract() {
             .await
             .unwrap()
             .eligible_models,
-        3
+        2
     );
     catalog
         .suggest(&g2, &tag2, "no_match", 90, "新描述否定", "新证据")

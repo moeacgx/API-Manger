@@ -432,6 +432,25 @@ pub fn reconcile(input: &Input) -> Result<Report, Error> {
         input.attempts.iter().map(|r| (&r.evidence, r)),
         &mut calc.issues,
     );
+    // 稳定请求键索引避免对每个请求扫描整个尝试表。
+    let mut attempts_by_request: BTreeMap<Evidence, BTreeSet<Evidence>> = BTreeMap::new();
+    for attempt in &input.attempts {
+        attempts_by_request
+            .entry(attempt.request.clone())
+            .or_default()
+            .insert(attempt.evidence.clone());
+    }
+    let coverage_records = unique(
+        input.attempt_coverage.iter().map(|r| (&r.evidence, r)),
+        &mut calc.issues,
+    );
+    let mut coverage_by_request: BTreeMap<Evidence, BTreeSet<Evidence>> = BTreeMap::new();
+    for coverage in &input.attempt_coverage {
+        coverage_by_request
+            .entry(coverage.request.clone())
+            .or_default()
+            .insert(coverage.evidence.clone());
+    }
     let bills = latest_bills(input, &mut calc.issues);
     let mut results = Vec::new();
     let mut actual_values = Vec::new();
@@ -502,24 +521,125 @@ pub fn reconcile(input: &Input) -> Result<Report, Error> {
         let mut actual_components = BTreeMap::new();
         let mut estimated_components = BTreeMap::new();
         let mut bill_evidence = Vec::new();
-        for (attempt_key, attempt) in &attempts {
-            let Some(attempt) = attempt else {
-                // 冲突副本的每一个可能关联请求都保持待核对，不选其中一条。
-                if input
-                    .attempts
-                    .iter()
-                    .any(|a| &a.evidence == attempt_key && &a.request == key)
+        let observed_keys = attempts_by_request.get(key).cloned().unwrap_or_default();
+        let selected_coverage = coverage_by_request.get(key);
+        let mut expected_keys = BTreeSet::new();
+        let mut expected_attempts = None;
+        let mut coverage_status = CoverageStatus::Unknown;
+        let mut coverage_valid = false;
+        if let Some(coverage_keys) = selected_coverage {
+            if coverage_keys.len() != 1 {
+                coverage_status = CoverageStatus::Conflict;
+                issue(&mut calc.issues, key, "multiple_attempt_coverage_records");
+            } else if let Some(Some(attestation)) =
+                coverage_records.get(coverage_keys.first().expect("one coverage key"))
+            {
+                if !attestation.authorized
+                    || attestation.request != *key
+                    || attestation.scope != request.scope
+                    || !valid_evidence(&attestation.evidence, &request.scope, Side::Downstream)
                 {
-                    linked_attempts.insert(attempt_key.clone());
-                    actual.push(None);
-                    estimated.push(None);
-                    reconciled.push(None);
+                    coverage_status = CoverageStatus::Conflict;
+                    issue(
+                        &mut calc.issues,
+                        &attestation.evidence,
+                        "unauthorized_or_mismatched_attempt_coverage",
+                    );
+                } else {
+                    let (listed, terminal_status, is_complete) = match &attestation.state {
+                        CoverageState::Complete { attempt_ids } => {
+                            expected_attempts = Some(attempt_ids.len());
+                            (attempt_ids.as_slice(), CoverageStatus::Complete, true)
+                        }
+                        CoverageState::NoBillableAttempts => {
+                            expected_attempts = Some(0);
+                            (&[][..], CoverageStatus::NoBillableAttempts, true)
+                        }
+                        CoverageState::Incomplete { known_attempt_ids } => (
+                            known_attempt_ids.as_slice(),
+                            CoverageStatus::Incomplete,
+                            false,
+                        ),
+                    };
+                    let mut valid_ids = true;
+                    for attempt_id in listed {
+                        if !valid_evidence(attempt_id, &request.scope, Side::Downstream)
+                            || !expected_keys.insert(attempt_id.clone())
+                        {
+                            valid_ids = false;
+                        }
+                    }
+                    let terminal_matches = match &attestation.state {
+                        CoverageState::Complete { .. } => {
+                            !expected_keys.is_empty() && expected_keys == observed_keys
+                        }
+                        CoverageState::NoBillableAttempts => observed_keys.is_empty(),
+                        CoverageState::Incomplete { .. } => expected_keys == observed_keys,
+                    };
+                    if !valid_ids {
+                        coverage_status = CoverageStatus::Conflict;
+                        issue(
+                            &mut calc.issues,
+                            &attestation.evidence,
+                            "invalid_attempt_coverage_keys",
+                        );
+                    } else if is_complete && !terminal_matches {
+                        coverage_status = CoverageStatus::Incomplete;
+                        issue(
+                            &mut calc.issues,
+                            &attestation.evidence,
+                            "attempt_coverage_mismatch",
+                        );
+                    } else if !is_complete && !terminal_matches {
+                        coverage_status = CoverageStatus::Conflict;
+                        issue(
+                            &mut calc.issues,
+                            &attestation.evidence,
+                            "attempt_coverage_mismatch",
+                        );
+                    } else {
+                        coverage_status = terminal_status;
+                        coverage_valid = is_complete && terminal_matches;
+                        if !coverage_valid {
+                            issue(
+                                &mut calc.issues,
+                                &attestation.evidence,
+                                "attempt_coverage_incomplete",
+                            );
+                        }
+                    }
                 }
+            } else {
+                coverage_status = CoverageStatus::Conflict;
+                issue(&mut calc.issues, key, "conflicting_attempt_coverage_replay");
+            }
+        } else {
+            issue(&mut calc.issues, key, "missing_attempt_coverage");
+        }
+        let coverage_ratio = match coverage_status {
+            CoverageStatus::Complete | CoverageStatus::NoBillableAttempts => Some(Decimal::ONE),
+            CoverageStatus::Incomplete
+                if expected_attempts.is_some_and(|count| count > 0)
+                    && expected_keys.len() == expected_attempts.unwrap_or_default() =>
+            {
+                let matched = expected_keys.intersection(&observed_keys).count();
+                Some(div(
+                    Decimal::from(matched as u64),
+                    Decimal::from(expected_attempts.unwrap_or_default() as u64),
+                )?)
+            }
+            _ => None,
+        };
+
+        for attempt_key in &observed_keys {
+            let attempt = attempts.get(attempt_key).copied().flatten();
+            let Some(attempt) = attempt else {
+                linked_attempts.insert(attempt_key.clone());
+                actual.push(None);
+                estimated.push(None);
+                reconciled.push(None);
                 continue;
             };
-            if &attempt.request != key {
-                continue;
-            }
             linked_attempts.insert(attempt_key.clone());
             if attempt.scope != request.scope
                 || attempt.rule != request.rule
@@ -588,8 +708,18 @@ pub fn reconcile(input: &Input) -> Result<Report, Error> {
                 issue(&mut calc.issues, &bill.evidence, "paid_not_reconciled");
             }
         }
+        if coverage_valid && coverage_status == CoverageStatus::NoBillableAttempts {
+            actual.push(Some(Decimal::ZERO));
+            estimated.push(Some(Decimal::ZERO));
+            reconciled.push(Some(Decimal::ZERO));
+        }
+        if !coverage_valid {
+            actual.push(None);
+            estimated.push(None);
+            reconciled.push(None);
+        }
         if actual.is_empty() {
-            issue(&mut calc.issues, key, "missing_attempts");
+            issue(&mut calc.issues, key, "missing_attempt_coverage");
             actual.push(None);
             estimated.push(None);
             reconciled.push(None);
@@ -597,6 +727,8 @@ pub fn reconcile(input: &Input) -> Result<Report, Error> {
         let actual_cost = complete_sum(&actual)?;
         let estimated_cost = complete_sum(&estimated)?;
         let reconciled_cost = complete_sum(&reconciled)?;
+        let actual_known_cost = sum(actual.iter().flatten().copied())?;
+        let reconciled_known_cost = sum(reconciled.iter().flatten().copied())?;
         actual_values.extend(actual);
         estimated_values.extend(estimated);
         reconciled_values.extend(reconciled);
@@ -632,11 +764,12 @@ pub fn reconcile(input: &Input) -> Result<Report, Error> {
             evidence: key.clone(),
             scope: request.scope.clone(),
             rule: request.rule.clone(),
-            attempts: attempts
-                .values()
-                .flatten()
-                .filter(|a| &a.request == key)
-                .count(),
+            attempts: observed_keys.len(),
+            expected_attempts,
+            coverage: coverage_status,
+            coverage_ratio,
+            actual_known_cost,
+            reconciled_known_cost,
             revenue,
             actual_cost,
             estimated_cost,
@@ -647,7 +780,39 @@ pub fn reconcile(input: &Input) -> Result<Report, Error> {
             bill_evidence,
             gross_profit,
             gross_margin,
+            basis: ResultBasis {
+                report_currency: input.currency.clone(),
+                benchmark_version: request.rule.clone(),
+                group_id: request.scope.group_id.clone(),
+                model: request.scope.model.clone(),
+                purpose: request.scope.purpose.clone(),
+                unit: request.scope.unit.clone(),
+                provenance: input.provenance.clone(),
+                eligible_group_requests: 0,
+            },
         });
+    }
+    let mut group_populations: BTreeMap<(Version, String, String, String, Unit), usize> =
+        BTreeMap::new();
+    for row in &results {
+        *group_populations
+            .entry((
+                row.basis.benchmark_version.clone(),
+                row.basis.group_id.clone(),
+                row.basis.model.clone(),
+                row.basis.purpose.clone(),
+                row.basis.unit.clone(),
+            ))
+            .or_default() += 1;
+    }
+    for row in &mut results {
+        row.basis.eligible_group_requests = group_populations[&(
+            row.basis.benchmark_version.clone(),
+            row.basis.group_id.clone(),
+            row.basis.model.clone(),
+            row.basis.purpose.clone(),
+            row.basis.unit.clone(),
+        )];
     }
     for key in attempts
         .keys()
@@ -677,12 +842,7 @@ pub fn reconcile(input: &Input) -> Result<Report, Error> {
     let estimated_cost = total(&estimated_values)?;
     let reconciled_cost = total(&reconciled_values)?;
     let (gross_profit, gross_margin) = profit(revenue.total, actual_cost.total)?;
-    let multiplier = weighted_multiplier(
-        &results,
-        input.minimum_samples,
-        input.window.clone(),
-        input.provenance.clone(),
-    )?;
+    let multiplier = weighted_multiplier(&results, input.minimum_samples, input.window.clone())?;
     Ok(Report {
         provenance: input.provenance.clone(),
         currency: input.currency.clone(),
@@ -708,21 +868,24 @@ pub fn weighted_multiplier(
     rows: &[RequestResult],
     minimum_samples: usize,
     window: Window,
-    provenance: Provenance,
 ) -> Result<Multiplier, Error> {
-    if minimum_samples == 0 || !valid_window(&window) {
+    if minimum_samples == 0 || !valid_window(&window) || rows.is_empty() {
         return Err(Error::Invalid("multiplier_policy"));
     }
-    if let Some(first) = rows.first()
-        && rows.iter().any(|r| {
-            r.scope.group_id != first.scope.group_id
-                || r.scope.model != first.scope.model
-                || r.scope.purpose != first.scope.purpose
-                || r.scope.unit != first.scope.unit
-                || !contains(&window, &r.scope.window)
-        })
-    {
-        return Err(Error::Invalid("mixed_multiplier_scope"));
+    let basis = &rows[0].basis;
+    if rows.iter().any(|r| {
+        r.basis != *basis
+            || r.scope.group_id != basis.group_id
+            || r.scope.model != basis.model
+            || r.scope.purpose != basis.purpose
+            || r.scope.unit != basis.unit
+            || r.rule != basis.benchmark_version
+            || !contains(&window, &r.scope.window)
+    }) {
+        return Err(Error::Invalid("mixed_multiplier_basis"));
+    }
+    if rows.len() > basis.eligible_group_requests {
+        return Err(Error::Invalid("multiplier_population_overflow"));
     }
     let mut numerator = Decimal::ZERO;
     let mut denominator = Decimal::ZERO;
@@ -732,37 +895,67 @@ pub fn weighted_multiplier(
         if !seen.insert(&row.evidence) {
             return Err(Error::Invalid("duplicate_multiplier_request"));
         }
-        if let Some((actual, reference)) = row
-            .reconciled_cost
-            .zip(row.reference_cost)
-            .filter(|(a, r)| *a >= Decimal::ZERO && *r > Decimal::ZERO)
+        if matches!(
+            row.coverage,
+            CoverageStatus::Complete | CoverageStatus::NoBillableAttempts
+        ) && row.coverage_ratio == Some(Decimal::ONE)
+            && let Some((actual, reference)) = row
+                .reconciled_cost
+                .zip(row.reference_cost)
+                .filter(|(a, r)| *a >= Decimal::ZERO && *r > Decimal::ZERO)
         {
             numerator = add(numerator, actual)?;
             denominator = add(denominator, reference)?;
             included_requests += 1;
         }
     }
-    let coverage = if rows.is_empty() {
-        None
+    let eligible_requests = basis.eligible_group_requests;
+    let coverage = Some(div(
+        Decimal::from(included_requests as u64),
+        Decimal::from(eligible_requests as u64),
+    )?);
+    let fully_reconciled = rows
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.coverage,
+                CoverageStatus::Complete | CoverageStatus::NoBillableAttempts
+            ) && r.coverage_ratio == Some(Decimal::ONE)
+                && r.reconciled_cost.is_some()
+        })
+        .count();
+    let state = if rows.len() < eligible_requests || fully_reconciled < eligible_requests {
+        MultiplierState::PartialCoverage
+    } else if included_requests == 0 {
+        MultiplierState::NoComparableSamples
+    } else if included_requests < minimum_samples {
+        MultiplierState::InsufficientSamples
     } else {
-        Some(div(
-            Decimal::from(included_requests as u64),
-            Decimal::from(rows.len() as u64),
-        )?)
+        MultiplierState::Complete
+    };
+    let value = if state == MultiplierState::Complete && denominator > Decimal::ZERO {
+        Some(div(numerator, denominator)?)
+    } else {
+        None
     };
     Ok(Multiplier {
         numerator,
         denominator,
         included_requests,
-        eligible_requests: rows.len(),
+        eligible_requests,
         minimum_samples,
-        value: if included_requests >= minimum_samples && denominator > Decimal::ZERO {
-            Some(div(numerator, denominator)?)
-        } else {
-            None
-        },
+        value,
+        state,
+        coverage,
+        currency: basis.report_currency.clone(),
+        benchmark_version: basis.benchmark_version.clone(),
+        group_id: basis.group_id.clone(),
+        model: basis.model.clone(),
+        purpose: basis.purpose.clone(),
+        unit: basis.unit.clone(),
+        provenance: basis.provenance.clone(),
         window,
-        real_coverage: if provenance == Provenance::Observed {
+        real_coverage: if basis.provenance == Provenance::Observed {
             coverage
         } else {
             None

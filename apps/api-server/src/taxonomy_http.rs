@@ -4,7 +4,7 @@ use api_manger_catalog::taxonomy::*;
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -217,9 +217,19 @@ async fn analyses(
 async fn analyze(
     Extension(s): Extension<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(i): Json<Analyze>,
 ) -> Result<Json<Value>, TaxonomyHttpError> {
     let preview = s.catalog.preview_taxonomy(&id).await?;
+    // 请求键由客户端稳定重用以重放，由显式新分析生成新键。
+    let request_id = headers
+        .get("idempotency-key")
+        .ok_or_else(|| {
+            TaxonomyError::Invalid("需要 Idempotency-Key；新分析须使用新键，重试须复用原键".into())
+        })?
+        .to_str()
+        .map_err(|_| TaxonomyError::Invalid("Idempotency-Key 格式无效".into()))?
+        .to_owned();
     if preview.data.group_version != i.expected_group_version
         || preview.data.policy.version != i.expected_policy_version
     {
@@ -229,14 +239,14 @@ async fn analyze(
     let output = analyze_with(&DeterministicProvider, &preview).await?;
     let outcome = s
         .catalog
-        .record_taxonomy_analysis(&preview, &output)
+        .record_taxonomy_analysis_request(&preview, &output, &request_id)
         .await?;
     let receipt = s
         .catalog
-        .taxonomy_analysis_receipt(&id, &preview.context_digest)
+        .taxonomy_analysis_request_receipt(&id, &request_id)
         .await?;
     Ok(Json(
-        json!({"outcome":outcome,"provider":"deterministic_fixture","measured":false,"response":output,"receipt":receipt}),
+        json!({"outcome":outcome,"request_id":request_id,"provider":"deterministic_fixture","measured":false,"response":output,"receipt":receipt}),
     ))
 }
 async fn evidence(

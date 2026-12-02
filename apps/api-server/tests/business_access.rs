@@ -2,7 +2,12 @@
 //! 只使用 CI 隔离 PostgreSQL；通过正式 Cookie 路由和实际角色验证业务权限。
 use api_manger_access::{Access, Secret, authorization::RequestIdentity, postgres::PostgresStore};
 use api_manger_catalog::{Catalog, Classification, CreateSite, domain::QuoteInput};
-use api_manger_intake::{Intake, domain::RuleSpec, postgres::UpdateRule};
+use api_manger_intake::{
+    Intake,
+    application::{ClaimKind, Queue},
+    domain::RuleSpec,
+    postgres::UpdateRule,
+};
 use api_manger_runtime::DatabaseConfig;
 use axum::{
     Router,
@@ -639,10 +644,44 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let manual_id = manual_receipt["items"][0]["job"]["id"].as_str().unwrap();
-    // 固定一条完整模拟证据的规则任务，验证审批、持久队列、绑定模拟器和审计。
-    sqlx::query("UPDATE intake_jobs SET source='rule',rule_id=$2,rule_version=2,status='passed_pending_confirmation',payload=payload || jsonb_build_object('source','rule','rule_id',$2::text,'rule_version',2,'rule_snapshot',jsonb_build_object('id',$2::text,'version',2,'deleted',false,'spec',(SELECT spec FROM intake_rule_versions WHERE rule_id=$2 AND version=2)),'status','passed_pending_confirmation','completed_rounds',1,'evidence',jsonb_build_array(jsonb_build_object('round',1,'check','availability','status','passed_pending_confirmation','reason','simulation_check_passed','simulated',true,'executor','deterministic_simulation','plan_version',1,'recorded_at',clock_timestamp())),'reasons',jsonb_build_array(),'conflicts',jsonb_build_array()) WHERE id=$1")
-        .bind(manual_id).bind(&a).execute(&pool).await.unwrap();
+    let manual_sentinel = manual_receipt["items"][0]["job"]["id"].as_str().unwrap();
+    // 经正式规则执行队列和确定性模拟 Worker 产生审批任务；手动任务保持原样。
+    let worker = Intake::new(pool.clone());
+    for _ in 0..16 {
+        let Some(claim) = worker.claim(ClaimKind::Execution).await.unwrap() else {
+            break;
+        };
+        let mut done = false;
+        for _ in 0..16 {
+            done = worker.step(&claim).await.unwrap();
+            if done {
+                break;
+            }
+        }
+        if !done {
+            worker.release(&claim).await.unwrap();
+        }
+    }
+    for _ in 0..16 {
+        let Some(claim) = worker.claim(ClaimKind::Job).await.unwrap() else {
+            break;
+        };
+        assert!(worker.step(&claim).await.unwrap());
+    }
+    let manual_id: String = sqlx::query_scalar(
+        "SELECT id FROM intake_jobs WHERE source='rule' AND rule_id=$1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&a)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let manual_after_worker: String =
+        sqlx::query_scalar("SELECT status FROM intake_jobs WHERE id=$1")
+            .bind(manual_sentinel)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(manual_after_worker, "queued");
     let approval_path = format!("/api/v1/intake/jobs/{manual_id}/approval");
     let before_approval = fingerprint(&pool).await;
     let (reader_approval_status, reader_approval_body) = call(
@@ -823,7 +862,7 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     assert_eq!(changed["task"]["status"], "review");
     for (id, rule) in [("scoped-a", &a), ("scoped-b", &b)] {
         sqlx::query("INSERT INTO intake_jobs(id,dedupe_key,source,rule_id,rule_version,site_id,line_id,status,payload) SELECT $1,$1,'rule',$2,2,site_id,line_id,'queued',payload || jsonb_build_object('id',$1::text,'source','rule','rule_id',$2::text,'rule_version',2) FROM intake_jobs WHERE id=$3")
-            .bind(id).bind(rule).bind(manual_id).execute(&pool).await.unwrap();
+            .bind(id).bind(rule).bind(&manual_id).execute(&pool).await.unwrap();
     }
     let (_, jobs) = call(
         &app,

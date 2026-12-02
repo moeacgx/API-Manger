@@ -1,13 +1,18 @@
 name: M2 fixed candidate isolated path
 on:
   workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: 固定正式组合候选提交SHA
+        required: true
+        type: string
   pull_request:
     paths: ['.github/workflows/m2-path-ci.yml']
 permissions:
   contents: read
 jobs:
   isolated-path:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/integration-m2-candidate' && inputs.candidate_sha == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -29,6 +34,8 @@ jobs:
       AUTH_INSECURE_LOOPBACK: '1'
       ADMIN_WEB_ROOT: apps/admin-web/dist
     steps:
+      - name: 验证工作流绑定候选SHA
+        run: test "${{ inputs.candidate_sha }}" = "${GITHUB_SHA}" && test "${GITHUB_REF}" = "refs/heads/feat/integration-m2-candidate"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

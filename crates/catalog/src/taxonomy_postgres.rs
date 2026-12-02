@@ -54,7 +54,7 @@ async fn policy(connection: &mut PgConnection) -> Result<Policy, TaxonomyError> 
     })
 }
 async fn context(connection: &mut PgConnection, group_id: &str) -> Result<Context, TaxonomyError> {
-    let row=sqlx::query("SELECT g.site_id,s.version site_version,g.version group_version,g.name,g.description,g.category_key,ARRAY(SELECT tag_key FROM catalog_group_tags WHERE group_id=g.id ORDER BY tag_key) confirmed_tag_keys FROM catalog_groups g JOIN catalog_sites s ON s.id=g.site_id WHERE g.id=$1")
+    let row=sqlx::query("SELECT g.site_id,g.upstream_key,s.version site_version,g.version group_version,g.name,g.description,g.category_key,ARRAY(SELECT tag_key FROM catalog_group_tags WHERE group_id=g.id ORDER BY tag_key) confirmed_tag_keys FROM catalog_groups g JOIN catalog_sites s ON s.id=g.site_id WHERE g.id=$1")
         .bind(group_id).fetch_one(&mut *connection).await?;
     let site_id: String = row.try_get("site_id")?;
     let group_name: String = row.try_get("name")?;
@@ -90,13 +90,44 @@ async fn context(connection: &mut PgConnection, group_id: &str) -> Result<Contex
             provenance: "catalog_model_list".into(),
         });
     }
-    let rows=sqlx::query("SELECT s.id,s.payload FROM catalog_snapshots s JOIN catalog_sources c ON c.id=s.source_id WHERE c.site_id=$1 ORDER BY s.id LIMIT 257")
+    // 只检查每个来源的最新版本；历史正文继续由来源历史分页接口提供。
+    let rows=sqlx::query("WITH latest AS (SELECT DISTINCT ON(c.id) c.source,c.stable_id,s.id,s.payload FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1 ORDER BY c.id,s.snapshot_order DESC) SELECT * FROM latest ORDER BY id DESC LIMIT 64")
         .bind(&site_id).fetch_all(&mut *connection).await?;
     let mut external_evidence_ids = Vec::new();
     for row in rows {
         let id: String = row.try_get("id")?;
         let key = format!("snapshot:{id}");
         let payload: Value = row.try_get("payload")?;
+        let projection = safe_catalog_source(&payload);
+        let group_key = row.try_get::<String, _>("upstream_key")?;
+        let model_names = models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>();
+        let group_match = projection["fields"]["groups"]["value"]
+            .as_array()
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["key"].as_str() == Some(group_key.as_str()))
+            });
+        let model_match = projection["fields"]["declared_models"]["value"]
+            .as_array()
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["name"]
+                        .as_str()
+                        .is_some_and(|name| model_names.contains(&name))
+                })
+            });
+        let detected_match = projection["fields"]["detected_models"]["value"]
+            .as_array()
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.as_str()
+                        .is_some_and(|name| model_names.contains(&name))
+                })
+            });
+        if !(group_match || model_match || detected_match) {
+            continue;
+        }
         external_evidence_ids.push(key.clone());
         evidence.push(Evidence {
             key,
@@ -105,7 +136,7 @@ async fn context(connection: &mut PgConnection, group_id: &str) -> Result<Contex
             provenance: "catalog_snapshot_projection_v1".into(),
         });
     }
-    let rows=sqlx::query("SELECT id,text,actor,source FROM catalog_admin_evidence WHERE group_id=$1 ORDER BY id LIMIT 257").bind(group_id).fetch_all(&mut *connection).await?;
+    let rows=sqlx::query("SELECT id,text,actor,source FROM catalog_admin_evidence WHERE group_id=$1 ORDER BY created_at DESC,id DESC LIMIT 64").bind(group_id).fetch_all(&mut *connection).await?;
     for row in rows {
         let key = format!("administrator:{}", row.try_get::<String, _>("id")?);
         external_evidence_ids.push(key.clone());
@@ -370,6 +401,24 @@ impl Catalog {
         preview: &Preview,
         response: &AnalysisOutput,
     ) -> Result<RecordOutcome, TaxonomyError> {
+        let request_id = format!("context_{}", preview.context_digest);
+        self.record_taxonomy_analysis_request(preview, response, &request_id)
+            .await
+    }
+    pub async fn record_taxonomy_analysis_request(
+        &self,
+        preview: &Preview,
+        response: &AnalysisOutput,
+        request_id: &str,
+    ) -> Result<RecordOutcome, TaxonomyError> {
+        if request_id.is_empty()
+            || request_id.len() > 128
+            || !request_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        {
+            return Err(invalid("分析请求键格式无效"));
+        }
         response.validate(preview, Utc::now())?;
         let mut tx = self.pool.begin().await?;
         self.authorize_taxonomy(&mut tx, true, fixture_audit())
@@ -386,6 +435,10 @@ impl Catalog {
             .bind(&preview.data.group_id)
             .fetch_one(&mut *tx)
             .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,707016))")
+            .bind(format!("{}:{}", preview.data.group_id, request_id))
+            .execute(&mut *tx)
+            .await?;
         let current = context(&mut tx, &preview.data.group_id).await?;
         if current != preview.data || current.clone().preview(preview.issued_at)? != *preview {
             return Err(TaxonomyError::Stale);
@@ -393,8 +446,8 @@ impl Catalog {
         response.validate(preview, Utc::now())?;
         let data = serde_json::to_value(&current).map_err(|_| TaxonomyError::Unavailable)?;
         let output = serde_json::to_value(response).map_err(|_| TaxonomyError::Unavailable)?;
-        let prior=sqlx::query("SELECT context,response FROM catalog_analyses WHERE group_id=$1 AND context_key=md5($2::jsonb::text)")
-            .bind(&current.group_id).bind(&data).fetch_optional(&mut *tx).await?;
+        let prior=sqlx::query("SELECT context,response FROM catalog_analyses WHERE group_id=$1 AND request_id=$2 FOR UPDATE")
+            .bind(&current.group_id).bind(request_id).fetch_optional(&mut *tx).await?;
         if let Some(prior) = prior {
             if prior.try_get::<Value, _>("context")? != data
                 || prior.try_get::<Value, _>("response")? != output
@@ -403,8 +456,8 @@ impl Catalog {
             }
             return Ok(RecordOutcome::AlreadyRecorded);
         }
-        let analysis_id:String=sqlx::query_scalar("INSERT INTO catalog_analyses(group_id,site_id,group_version,site_version,policy_version,context,response,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id")
-            .bind(&current.group_id).bind(&current.site_id).bind(current.group_version).bind(current.site_version).bind(current.policy.version).bind(data).bind(output).bind(preview.expires_at).fetch_one(&mut *tx).await?;
+        let analysis_id:String=sqlx::query_scalar("INSERT INTO catalog_analyses(group_id,site_id,group_version,site_version,policy_version,context,response,expires_at,request_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id")
+            .bind(&current.group_id).bind(&current.site_id).bind(current.group_version).bind(current.site_version).bind(current.policy.version).bind(data).bind(output).bind(preview.expires_at).bind(request_id).fetch_one(&mut *tx).await?;
         for decision in response
             .decisions
             .iter()
@@ -714,6 +767,25 @@ impl Catalog {
         self.authorize_taxonomy(&mut tx, false, fixture_audit())
             .await?;
         let row=sqlx::query("SELECT id,expires_at FROM catalog_analyses WHERE group_id=$1 AND response->>'context_digest'=$2 ORDER BY created_at DESC,id DESC LIMIT 1").bind(group_id).bind(context_digest).fetch_one(&mut *tx).await?;
+        Ok(
+            serde_json::json!({"id":row.try_get::<String,_>("id")?,"expires_at":row.try_get::<chrono::DateTime<Utc>,_>("expires_at")?}),
+        )
+    }
+    pub async fn taxonomy_analysis_request_receipt(
+        &self,
+        group_id: &str,
+        request_id: &str,
+    ) -> Result<Value, TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        self.authorize_taxonomy(&mut tx, false, fixture_audit())
+            .await?;
+        let row = sqlx::query(
+            "SELECT id,expires_at FROM catalog_analyses WHERE group_id=$1 AND request_id=$2",
+        )
+        .bind(group_id)
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
         Ok(
             serde_json::json!({"id":row.try_get::<String,_>("id")?,"expires_at":row.try_get::<chrono::DateTime<Utc>,_>("expires_at")?}),
         )

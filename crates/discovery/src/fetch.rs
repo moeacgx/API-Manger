@@ -337,6 +337,51 @@ impl Network for Https {
         })
     }
 }
+
+/// CI-only transport: deterministic JSON and a fixed PNG, with no DNS or sockets.
+#[cfg(feature = "postgres-integration")]
+struct FixtureNetwork;
+#[cfg(feature = "postgres-integration")]
+impl Network for FixtureNetwork {
+    fn resolve<'a>(&'a self, _host: &'a str) -> IoFuture<'a, Vec<SocketAddr>> {
+        Box::pin(async {
+            Ok(vec![
+                "93.184.216.34:443".parse().expect("fixture public address"),
+            ])
+        })
+    }
+    fn get<'a>(
+        &'a self,
+        url: &'a Url,
+        addresses: &'a [SocketAddr],
+        _max: usize,
+    ) -> IoFuture<'a, WireResponse> {
+        Box::pin(async move {
+            let peer = *addresses.first().ok_or(Failure::Destination)?;
+            let (content_type, body) = if url.path() == "/api/pricing" {
+                ("application/json",br#"{"success":true,"data":[{"model_name":"fixture-model","quota_type":0,"model_price":1}],"group_ratio":{"codex":2},"group_names":{"codex":"Codex"}}"#.to_vec())
+            } else {
+                (
+                    "image/png",
+                    vec![
+                        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+                        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+                        0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x02, 0x00,
+                        0x00, 0x05, 0x00, 0x01, 0xa5, 0xf6, 0x45, 0x40, 0x00, 0x00, 0x00, 0x00,
+                        0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+                    ],
+                )
+            };
+            Ok(WireResponse {
+                peer,
+                status: 200,
+                content_type: content_type.into(),
+                body,
+            })
+        })
+    }
+}
 fn check_status(status: u16) -> Result<(), Failure> {
     match status {
         200 => Ok(()),
@@ -431,7 +476,7 @@ pub fn icon_digest(bytes: &[u8]) -> String {
 /// 一实例最多 32 来源、两并发会话、单会话两请求与一条发现；没有自动重试或排队。
 pub struct Fetcher {
     grants: BTreeMap<String, OriginalSiteGrant>,
-    network: Https,
+    network: Arc<dyn Network>,
     sessions: Semaphore,
     cache: IconCache,
 }
@@ -448,10 +493,16 @@ impl Fetcher {
         }
         Ok(Self {
             grants: registered,
-            network: Https,
+            network: Arc::new(Https),
             sessions: Semaphore::new(2),
             cache: IconCache::default(),
         })
+    }
+    #[cfg(feature = "postgres-integration")]
+    pub fn isolated_fixture(grants: Vec<OriginalSiteGrant>) -> Result<Self, Failure> {
+        let mut fetcher = Self::new(grants)?;
+        fetcher.network = Arc::new(FixtureNetwork);
+        Ok(fetcher)
     }
     pub fn icon_cache(&self) -> IconCache {
         self.cache.clone()
@@ -484,7 +535,7 @@ impl Fetcher {
             return Err(Failure::Configuration);
         }
         let _permit = self.sessions.try_acquire().map_err(|_| Failure::Busy)?;
-        Ok(collect(grant, operation_id, &self.network, &self.cache).await)
+        Ok(collect(grant, operation_id, self.network.as_ref(), &self.cache).await)
     }
 }
 
@@ -516,7 +567,11 @@ impl Collected {
     }
 }
 
-async fn request<N: Network>(network: &N, url: &Url, max: usize) -> Result<WireResponse, Failure> {
+async fn request<N: Network + ?Sized>(
+    network: &N,
+    url: &Url,
+    max: usize,
+) -> Result<WireResponse, Failure> {
     tokio::time::timeout(REQUEST_TIME, async {
         let host = url.host_str().ok_or(Failure::Destination)?;
         let addresses = network.resolve(host).await?;
@@ -542,7 +597,7 @@ async fn request<N: Network>(network: &N, url: &Url, max: usize) -> Result<WireR
     .map_err(|_| Failure::Timeout)?
 }
 
-async fn collect<N: Network>(
+async fn collect<N: Network + ?Sized>(
     grant: &OriginalSiteGrant,
     operation_id: &str,
     network: &N,

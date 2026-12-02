@@ -149,6 +149,23 @@ pub fn router_with_sources(
     )
 }
 
+#[cfg(feature = "postgres-integration")]
+pub fn router_with_fixture_fetcher(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    sources: Vec<api_manger_discovery::SourceConfig>,
+    fetcher: api_manger_discovery::fetch::Fetcher,
+) -> Router {
+    router_configured(
+        pool,
+        config,
+        sources,
+        Arc::new(fetcher),
+        #[cfg(test)]
+        None,
+    )
+}
+
 #[cfg(test)]
 fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
     router_with_discovery(pool, admin_token, Vec::new())
@@ -444,11 +461,13 @@ async fn refresh_discovery(
     )
     .await
     .map_err(|_| HttpError(Error::Unavailable))??;
+    let mut did_start = false;
     if reservation.should_execute() {
         let start = state
             .discovery
             .start_fetch(config, &input.operation_id, &config_version)
             .await?;
+        did_start = start;
         if start {
             let fetched = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
@@ -499,12 +518,17 @@ async fn refresh_discovery(
             }
         }
     }
-    Ok(Json(
+    let receipt = state
+        .discovery
+        .fetch_operation(&id, &input.operation_id)
+        .await?;
+    if did_start {
         state
-            .discovery
-            .fetch_operation(&id, &input.operation_id)
-            .await?,
-    ))
+            .catalog
+            .audit_discovery_fetch(&id, &input.operation_id, receipt.version)
+            .await?;
+    }
+    Ok(Json(receipt))
 }
 
 async fn discovery_fetch_operation(

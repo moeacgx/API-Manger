@@ -370,6 +370,7 @@ mod tests {
                 quote: Default::default(),
                 confirmed_tags: vec!["tag".into()],
                 suggested_tags: vec![],
+                suggestion_evidence_ids: vec![],
             },
             max_multiplier: rust_decimal::Decimal::new(25, 2),
             effective_multiplier: Some("0.2".into()),

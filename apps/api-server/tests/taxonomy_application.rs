@@ -25,6 +25,9 @@ async fn call(
         .header("content-type", "application/json")
         .header("authorization", "Bearer never-a-session")
         .header("x-role", "administrator");
+    if method == "POST" && path.ends_with("/taxonomy/analyses") {
+        req = req.header("idempotency-key", "taxonomy-fixture-request");
+    }
     if let Some(c) = cookie {
         req = req.header("cookie", c);
     }
@@ -41,6 +44,36 @@ async fn call(
         .unwrap();
     let status = r.status();
     let bytes = to_bytes(r.into_body(), 500_000).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+async fn call_with_key(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    origin: &str,
+    body: Value,
+    key: &str,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("origin", origin)
+                .header("cookie", cookie)
+                .header("idempotency-key", key)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 500_000).await.unwrap();
     (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
@@ -324,6 +357,14 @@ async fn exercise(pool: PgPool) {
         .insert_group(&other.id, "same", "同名分组", "Claude", true)
         .await
         .unwrap();
+    let neighbor = catalog
+        .insert_group(&site.id, "neighbor", "邻接分组", "仅邻组", true)
+        .await
+        .unwrap();
+    catalog
+        .insert_line(&neighbor, "neighbor-model", "Neighbor model", true)
+        .await
+        .unwrap();
     let line = catalog
         .insert_line(&group, "codex", "Codex", true)
         .await
@@ -331,6 +372,9 @@ async fn exercise(pool: PgPool) {
     let raw_secret = "do-not-expose-snapshot-credential";
     catalog.record_snapshot(Snapshot {source:"fixture".into(),stable_id:"snapshot".into(),revision_key:"1".into(),name:site.name.clone(),entry_url:site.entry_url.clone(),source_url:"https://source.invalid".into(),captured_at:chrono::Utc::now(),ambiguous:false,
         payload:json!({"token":raw_secret,"tools":[{"command":"delete"}],"category":{"state":"reported","value":"Codex"},"declared_models":{"state":"reported","value":[{"name":"Codex","secret":raw_secret}]}})}).await.unwrap();
+    for n in 0..260 {
+        catalog.record_snapshot(Snapshot{source:"taxonomy_bulk".into(),stable_id:format!("bulk_{n}"),revision_key:"v1".into(),name:site.name.clone(),entry_url:site.entry_url.clone(),source_url:"https://source.invalid/bulk".into(),captured_at:chrono::Utc::now()+chrono::Duration::microseconds(n),ambiguous:false,payload:json!({"claimed_entry_url":site.entry_url,"fields":{"declared_models":{"state":"reported","value":[{"name":"Codex"}]}}})}).await.unwrap();
+    }
     let preview_path = format!("/api/v1/catalog/groups/{group}/taxonomy/preview");
     let analyses_path = format!("/api/v1/catalog/groups/{group}/taxonomy/analyses");
     let before = counts(&pool).await;
@@ -346,6 +390,41 @@ async fn exercise(pool: PgPool) {
             .iter()
             .any(|e| e["kind"] == "supplier_claim")
     );
+    assert!(
+        v["preview"]["data"]["evidence"].as_array().unwrap().len() <= 128,
+        "长期积累的来源历史必须通过最新有界证据投影"
+    );
+    let (_, neighbor_preview) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/catalog/groups/{neighbor}/taxonomy/preview"),
+        Some(&one),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        !neighbor_preview["preview"]["data"]["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "supplier_claim"),
+        "邻组来源不能充当当前组分析证据"
+    );
+    let (_, history_page) = call(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/catalog/sites/{}/sources?source_id=taxonomy_bulk&limit=10",
+            site.id
+        ),
+        Some(&one),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(history_page["total"], 260);
+    assert_eq!(history_page["items"].as_array().unwrap().len(), 10);
     let preview: Preview = serde_json::from_value(v["preview"].clone()).unwrap();
     let input = json!({"expected_group_version":preview.data.group_version,"expected_policy_version":preview.data.policy.version});
     assert_eq!(
@@ -394,6 +473,52 @@ async fn exercise(pool: PgPool) {
         "already_recorded"
     );
     assert_eq!(counts(&pool).await, recorded);
+    // 同请求键重放原回执；过期后新的有权请求使用新键，保留旧分析并追加新建议/审计。
+    let first_request = result["request_id"]
+        .as_str()
+        .unwrap_or(&format!("context_{}", preview.context_digest))
+        .to_owned();
+    sqlx::query("UPDATE catalog_analyses SET expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1").bind(&first_request).execute(&pool).await.unwrap();
+    let before_new = counts(&pool).await;
+    let (new_status, new_result) = call_with_key(
+        &app,
+        &analyses_path,
+        &admin,
+        "https://localhost",
+        input.clone(),
+        "fresh-analysis-001",
+    )
+    .await;
+    assert_eq!(new_status, StatusCode::OK);
+    assert_eq!(new_result["outcome"], "recorded");
+    assert_eq!(new_result["request_id"], "fresh-analysis-001");
+    assert_ne!(counts(&pool).await, before_new);
+    let after_new = counts(&pool).await;
+    let (replay_status, replay) = call_with_key(
+        &app,
+        &analyses_path,
+        &admin,
+        "https://localhost",
+        input.clone(),
+        "fresh-analysis-001",
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::OK);
+    assert_eq!(replay["outcome"], "already_recorded");
+    assert_eq!(counts(&pool).await, after_new);
+    assert_eq!(
+        call_with_key(
+            &app,
+            &analyses_path,
+            &admin,
+            "https://localhost",
+            input.clone(),
+            "fresh-analysis-002"
+        )
+        .await
+        .1["outcome"],
+        "recorded"
+    );
     let mut forged = input.clone();
     forged["response"] = result["response"].clone();
     assert_eq!(
@@ -580,6 +705,12 @@ async fn exercise(pool: PgPool) {
             StatusCode::NO_CONTENT
         );
     }
+    let taxonomy_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='taxonomy_write' AND resource_ref='installation:taxonomy' AND result_code='committed' AND resource_version>0").fetch_one(&pool).await.unwrap();
+    let favorite_add_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='favorite_add' AND resource_ref=$1 AND result_code='committed'").bind(&site.id).fetch_one(&pool).await.unwrap();
+    let favorite_remove_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='favorite_remove' AND resource_ref=$1 AND result_code='committed'").bind(&site.id).fetch_one(&pool).await.unwrap();
+    assert!(taxonomy_audit > 0);
+    assert_eq!(favorite_add_audit, 1);
+    assert_eq!(favorite_remove_audit, 1);
     assert_eq!(
         call(
             &app,

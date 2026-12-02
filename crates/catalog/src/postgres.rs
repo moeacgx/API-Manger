@@ -6,7 +6,9 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 
 use crate::{
     Error,
-    domain::{Eligibility, Quote, QuoteInput, normalize_entry, valid_key, valid_name},
+    domain::{
+        Eligibility, Quote, QuoteInput, normalize_entry, valid_key, valid_name, validate_source_url,
+    },
 };
 
 #[derive(Clone)]
@@ -352,11 +354,11 @@ impl Catalog {
             || input.stable_id.len() > 500
             || input.revision_key.is_empty()
             || input.revision_key.len() > 200
-            || input.source_url.len() > 2048
             || !valid_name(&input.name)
         {
             return Err(Error::Invalid);
         }
+        let source_url = validate_source_url(&input.source_url)?;
         let entry = normalize_entry(&input.entry_url)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(20002)")
@@ -394,7 +396,7 @@ impl Catalog {
         // 同一来源稳定 ID 永远属于首次匹配的站点；后续变更转入复核，不重挂来源。
         let source_site: String = source_row.try_get("site_id")?;
         let snapshot_id: String=sqlx::query_scalar("INSERT INTO catalog_snapshots(source_id,revision_key,url,captured_at,payload,review_required) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(source_id,revision_key) DO UPDATE SET revision_key=EXCLUDED.revision_key RETURNING id")
-            .bind(source_id).bind(input.revision_key).bind(input.source_url).bind(input.captured_at).bind(input.payload).bind(review || source_site != site_id)
+            .bind(source_id).bind(input.revision_key).bind(source_url).bind(input.captured_at).bind(input.payload).bind(review || source_site != site_id)
             .fetch_one(&mut *tx).await?;
         tx.commit().await?;
         Ok(SnapshotReceipt {

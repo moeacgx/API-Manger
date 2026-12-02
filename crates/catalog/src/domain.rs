@@ -5,6 +5,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
+/// 校验可作为管理端外链展示的公开来源 URL，同时保留调用方原始文本。
+pub fn validate_source_url(value: &str) -> Result<String, Error> {
+    if value.len() > 2048 {
+        return Err(Error::Invalid);
+    }
+    let (scheme, remainder) = value.split_once("://").ok_or(Error::Invalid)?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err(Error::Invalid);
+    }
+    let authority = remainder
+        .split(['/', '?', '#'])
+        .next()
+        .ok_or(Error::Invalid)?;
+    if authority.is_empty()
+        || authority.chars().any(char::is_whitespace)
+        || authority.contains('\\')
+        || authority.contains('@')
+    {
+        return Err(Error::Invalid);
+    }
+    let url = url::Url::parse(value).map_err(|_| Error::Invalid)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(value.to_owned())
+}
+
 pub fn normalize_entry(value: &str) -> Result<String, Error> {
     let mut url = url::Url::parse(value).map_err(|_| Error::Invalid)?;
     if !matches!(url.scheme(), "http" | "https")
@@ -138,6 +169,35 @@ pub struct Eligibility {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_source_url_requires_safe_absolute_http_url_and_preserves_valid_text() {
+        let valid = "https://source.example/path?q=1&view=full#price";
+        assert_eq!(validate_source_url(valid).unwrap(), valid);
+        for invalid in [
+            "javascript:alert(1)",
+            "data:text/html,<script>",
+            "//source.example/path",
+            "https://user@source.example/path",
+            "https://user:password@source.example/path",
+            "https://@source.example/path",
+            "https:///missing-host",
+            "not a url",
+        ] {
+            assert_eq!(
+                validate_source_url(invalid),
+                Err(Error::Invalid),
+                "{invalid}"
+            );
+        }
+        let prefix = "https://a.test/";
+        let max_length = format!("{prefix}{}", "x".repeat(2048 - prefix.len()));
+        assert_eq!(max_length.len(), 2048);
+        assert_eq!(validate_source_url(&max_length).unwrap(), max_length);
+        assert_eq!(
+            validate_source_url(&format!("{max_length}x")),
+            Err(Error::Invalid)
+        );
+    }
     #[test]
     fn identity_preserves_paths_and_subdomains() {
         assert_eq!(

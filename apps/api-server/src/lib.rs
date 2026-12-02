@@ -473,6 +473,58 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn api_rejects_unsafe_source_url_before_database_access() {
+        let pool = DatabaseConfig::parse("postgres://dev:secret_marker@127.0.0.1/dev")
+            .unwrap()
+            .pool();
+        pool.close().await;
+        let app = router_with_admin(pool, Some(Arc::from("source-test-token")));
+        for source_url in [
+            "javascript:alert(1)",
+            "data:text/html,<script>",
+            "//source.example.test/item",
+            "https://user@source.example.test/item",
+            "https://user:password@source.example.test/item",
+            "https://@source.example.test/item",
+            "https:///missing-host",
+            "not a url",
+        ] {
+            let body = serde_json::json!({
+                "source": "fixture",
+                "stable_id": "unsafe-url-test",
+                "revision_key": "1",
+                "name": "仅测试",
+                "entry_url": "https://site.example.test",
+                "source_url": source_url,
+                "captured_at": chrono::Utc::now(),
+                "ambiguous": false,
+                "payload": {}
+            });
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/catalog/snapshots")
+                        .header("authorization", "Bearer source-test-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{source_url}"
+            );
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["error"]["code"], "invalid_input");
+        }
+    }
+
     #[cfg(feature = "postgres-integration")]
     #[tokio::test]
     async fn site_collection_filter_preserves_totals_order_and_pagination() {
@@ -723,7 +775,8 @@ mod tests {
                 revision_key: "r1".into(),
                 name: "夹具站点".into(),
                 entry_url: "https://fixture.example.test/api".into(),
-                source_url: "https://source.example.test/item".into(),
+                source_url: "https://source.example.test/item?source=fixture&view=full#price"
+                    .into(),
                 captured_at: now,
                 ambiguous: false,
                 payload: json!({"source":"fixture"}),
@@ -745,7 +798,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.snapshot_id, again.snapshot_id);
+        let detail = catalog.site_detail(&site.id).await.unwrap();
+        assert_eq!(
+            detail["sources"][0]["url"],
+            "https://source.example.test/item?source=fixture&view=full#price"
+        );
         assert_eq!(catalog.site(&site.id).await.unwrap().name, "夹具站点");
+        for (index, source_url) in [
+            "javascript:alert(1)",
+            "data:text/html,<script>",
+            "//source.example.test/item",
+            "https://user@source.example.test/item",
+            "https://user:password@source.example.test/item",
+            "https:///missing-host",
+            "not a url",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let result = catalog
+                .record_snapshot(Snapshot {
+                    source: "unsafe-url-fixture".into(),
+                    stable_id: format!("unsafe-{index}"),
+                    revision_key: "1".into(),
+                    name: format!("拒绝-{index}"),
+                    entry_url: format!("https://rejected-{index}.example.test"),
+                    source_url: source_url.into(),
+                    captured_at: now,
+                    ambiguous: false,
+                    payload: json!({}),
+                })
+                .await;
+            assert!(matches!(result, Err(api_manger_catalog::Error::Invalid)));
+        }
+        let rejected_snapshots: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM catalog_snapshots s JOIN catalog_sources c ON c.id=s.source_id WHERE c.source='unsafe-url-fixture'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rejected_snapshots, 0);
         catalog
             .add_alias(&site.id, "https://alias.example.test")
             .await

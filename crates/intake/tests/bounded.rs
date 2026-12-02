@@ -262,9 +262,18 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
         intake.claim(ClaimKind::Execution)
     );
     let mut claims = [first_claim.unwrap(), competing.unwrap()];
-    let claim = claims.iter_mut().find_map(Option::take).unwrap();
-    assert_eq!(claim.kind, ClaimKind::Execution);
-    assert!(claims.into_iter().all(|c| c.is_none()));
+    let execution_slot = claims
+        .iter_mut()
+        .find(|claim| {
+            claim
+                .as_ref()
+                .is_some_and(|claim| claim.kind == ClaimKind::Execution)
+        })
+        .unwrap();
+    let claim = execution_slot.take().unwrap();
+    let queued_job_claim = claims.into_iter().flatten().next().unwrap();
+    assert_eq!(queued_job_claim.kind, ClaimKind::Job);
+    intake.release(&queued_job_claim).await.unwrap();
     assert!(!intake.step(&claim).await.unwrap());
     let progress = intake.execution(&a.execution.id).await.unwrap();
     assert_eq!(progress.processed, 25);

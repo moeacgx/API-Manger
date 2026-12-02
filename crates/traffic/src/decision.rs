@@ -69,6 +69,7 @@ pub struct Readback {
     pub state: ModelState,
     /// 必须是精确模型操作；权重设为零不能证明停止调度。
     pub exact_model_operations: bool,
+    pub concurrency_limit: Option<u32>,
 }
 
 /// 成本是已核验的同口径单位价格；未知时传 None，本库不排序。
@@ -105,6 +106,7 @@ pub enum Action {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proposal {
+    pub sequence: u64,
     pub key: ModelKey,
     pub source: Id,
     pub window: Window,
@@ -128,13 +130,14 @@ struct Track {
     last_probe: Option<Evidence>,
     failure_streak: u16,
     healthy_streak: u16,
-    paused_at: Option<u64>,
-    resume_proposed: bool,
+    current: Option<Readback>,
+    pending: Option<PendingProposal>,
+    sequence: u64,
+    continue_after: u64,
     recovery_runs: Vec<u64>,
     recovery_ends: Vec<u64>,
     latest_probe_run: u64,
     latest_probe_end: u64,
-    proposal_version: u64,
     recovery_epoch: Option<(u64, u64)>,
 }
 
@@ -237,7 +240,15 @@ impl Engine {
                 return result;
             }
         };
-        result.rates = Some(rates);
+
+        if let Some(current) = self.tracks.get(&key).and_then(|t| t.current.as_ref())
+            && (rb.version < current.version
+                || rb.observed_at < current.observed_at
+                || (rb.version == current.version && !same_configuration(rb, current)))
+        {
+            result.reason = Reason::OldReadback;
+            return result;
+        }
 
         let is_probe = matches!(evidence.kind, TrafficKind::ActiveProbe { .. });
         if let Some(previous) = self.tracks.get(&key).and_then(|track| {
@@ -266,6 +277,7 @@ impl Engine {
                     Reason::Conflict
                 };
                 if result.reason == Reason::ComparableReplacement {
+                    result.rates = Some(rates);
                     self.tracks.get_mut(&key).expect("已存在的跟踪键").last = Some(evidence);
                 }
                 return result;
@@ -307,7 +319,13 @@ impl Engine {
             return result;
         }
 
+        let sequence = self.tracks.get(&key).map_or(0, |t| t.sequence);
+        let Some(next_sequence) = sequence.checked_add(1) else {
+            result.reason = Reason::CapacityExceeded;
+            return result;
+        };
         let record = || Proposal {
+            sequence: next_sequence,
             key: key.clone(),
             source: evidence.source.clone(),
             window: evidence.window,
@@ -321,21 +339,53 @@ impl Engine {
             last_probe: None,
             failure_streak: 0,
             healthy_streak: 0,
-            paused_at: None,
-            resume_proposed: false,
+            current: None,
+            pending: None,
+            sequence: 0,
+            continue_after: 0,
             recovery_runs: Vec::new(),
             recovery_ends: Vec::new(),
             latest_probe_run: 0,
             latest_probe_end: 0,
-            proposal_version: 0,
             recovery_epoch: None,
         });
+
+        if track
+            .current
+            .as_ref()
+            .is_some_and(|current| rb.version > current.version)
+        {
+            track.reset_streaks();
+        }
+        track.current = Some(rb.clone());
+        if let Some(pending) = &track.pending
+            && rb.version > pending.proposal.based_on_readback_version
+            && rb.manager == pending.manager
+            && rb.observed_at >= pending.created_at
+            && confirms_action(rb, &pending.proposal)
+        {
+            track.pending = None;
+            track.reset_streaks();
+            track.continue_after = context.now;
+        }
+        if track.pending.is_some() || evidence.window.start < track.continue_after {
+            result.rates = Some(rates);
+            if is_probe {
+                track.last_probe = Some(evidence);
+            } else {
+                track.last = Some(evidence);
+            }
+            result.reason = Reason::AwaitingReadback;
+            return result;
+        }
 
         // 累计快照包含旧样本，只替换展示证据，绝不增加独立窗口计数。
         if evidence.stats_basis == StatsBasis::CumulativeSnapshot {
             if is_probe {
+                result.rates = None;
                 result.reason = Reason::ProbeNotIndependent;
             } else {
+                result.rates = Some(rates);
                 track.last = Some(evidence);
                 track.failure_streak = 0;
                 track.healthy_streak = 0;
@@ -345,17 +395,6 @@ impl Engine {
         }
 
         if matches!(rb.state, ModelState::ManagedPaused { .. }) {
-            if track.proposal_version > 0
-                && !track.resume_proposed
-                && rb.version <= track.proposal_version
-            {
-                result.reason = Reason::OldReadback;
-                return result;
-            }
-            if track.resume_proposed {
-                result.reason = Reason::AwaitingReadback;
-                return result;
-            }
             let paused_at = match rb.state {
                 ModelState::ManagedPaused { paused_at } => paused_at,
                 _ => 0,
@@ -366,7 +405,6 @@ impl Engine {
                 track.recovery_ends.clear();
                 track.recovery_epoch = Some(epoch);
             }
-            track.paused_at = Some(paused_at);
             if context.now < paused_at.saturating_add(self.policy.cooldown_seconds)
                 || evidence.window.start < paused_at.saturating_add(self.policy.cooldown_seconds)
             {
@@ -385,6 +423,7 @@ impl Engine {
                 || run <= track.latest_probe_run
                 || evidence.window.end <= track.latest_probe_end
             {
+                result.rates = None;
                 result.reason = Reason::ProbeNotIndependent;
                 return result;
             }
@@ -398,6 +437,7 @@ impl Engine {
                 track.recovery_runs.clear();
                 track.recovery_ends.clear();
             }
+            result.rates = Some(rates);
             track.last_probe = Some(evidence.clone());
             let passed = rates
                 .quality_success
@@ -425,8 +465,7 @@ impl Engine {
                 let mut proposal = record();
                 proposal.action = Action::ResumeModel;
                 proposal.reason = Reason::RestoredByRetests;
-                track.resume_proposed = true;
-                track.proposal_version = rb.version;
+                track.propose(&proposal, rb, context.now);
                 result.reason = Reason::RestoredByRetests;
                 result.proposal = Some(proposal);
             } else {
@@ -435,24 +474,8 @@ impl Engine {
             return result;
         }
 
-        if track.paused_at.is_some() {
-            if track.resume_proposed
-                && rb.version > track.proposal_version
-                && rb.observed_at >= track.latest_probe_end
-            {
-                track.paused_at = None;
-                track.resume_proposed = false;
-                track.recovery_runs.clear();
-                track.recovery_ends.clear();
-                track.failure_streak = 0;
-                track.healthy_streak = 0;
-            } else {
-                result.reason = Reason::AwaitingReadback;
-                return result;
-            }
-        }
-
         if matches!(evidence.kind, TrafficKind::ActiveProbe { .. }) {
+            result.rates = Some(rates);
             track.last_probe = Some(evidence);
             result.reason = Reason::NoChange;
             return result;
@@ -465,6 +488,7 @@ impl Engine {
             track.failure_streak = 0;
             track.healthy_streak = 0;
         }
+        result.rates = Some(rates);
         track.last = Some(evidence.clone());
         let verified_capacity = context
             .capacity
@@ -482,6 +506,7 @@ impl Engine {
             };
             if let Some(capacity) = context.capacity.filter(|c| {
                 valid_capacity(c, &evidence, context.now, self.policy.max_age)
+                    && rb.concurrency_limit == Some(c.concurrency_limit)
                     && c.concurrency_limit > 1
             }) {
                 let to = (capacity.concurrency_limit / 2)
@@ -494,6 +519,7 @@ impl Engine {
                         to,
                     };
                     proposal.reason = result.reason;
+                    track.propose(&proposal, rb, context.now);
                     result.proposal = Some(proposal);
                     return result;
                 }
@@ -524,8 +550,7 @@ impl Engine {
             let mut proposal = record();
             proposal.action = Action::PauseModel;
             proposal.reason = Reason::SustainedModelFailure;
-            track.paused_at = Some(context.now);
-            track.proposal_version = rb.version;
+            track.propose(&proposal, rb, context.now);
             result.reason = Reason::SustainedModelFailure;
             result.proposal = Some(proposal);
             return result;
@@ -550,6 +575,7 @@ impl Engine {
             }
             if let Some(capacity) = context.capacity.filter(|c| {
                 valid_capacity(c, &evidence, context.now, self.policy.max_age)
+                    && rb.concurrency_limit == Some(c.concurrency_limit)
                     && c.concurrency_limit > 0
                     && c.in_flight < c.concurrency_limit
             }) {
@@ -569,6 +595,7 @@ impl Engine {
                     };
                     proposal.reason = Reason::StableLowCost;
                     result.reason = Reason::StableLowCost;
+                    track.propose(&proposal, rb, context.now);
                     result.proposal = Some(proposal);
                     return result;
                 }
@@ -604,4 +631,151 @@ fn valid_capacity(capacity: &CapacitySample, evidence: &Evidence, now: u64, max_
             .is_ok()
         && capacity.in_flight <= capacity.concurrency_limit
         && capacity.concurrency_limit > 0
+}
+
+/// 仅允许可信执行账本实现，不得直接转发客户端提交的布尔值。
+pub trait ReceiptVerifier {
+    fn verify(&self, proposal: &Proposal, receipt: &ExecutionReceipt) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionOutcome {
+    RejectedBeforeApply,
+    CancelledBeforeSubmit,
+    DefinitelyNotSubmitted,
+    SubmissionUnknown,
+}
+
+/// 这是可信账本的内部输入契约，没有 HTTP/反序列化入口。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionReceipt {
+    pub proposal: Proposal,
+    pub manager: Id,
+    pub outcome: ExecutionOutcome,
+    pub observed_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingProposal {
+    pub proposal: Proposal,
+    pub manager: Id,
+    pub created_at: u64,
+    pub unknown: bool,
+}
+
+impl Track {
+    fn reset_streaks(&mut self) {
+        self.failure_streak = 0;
+        self.healthy_streak = 0;
+        self.recovery_runs.clear();
+        self.recovery_ends.clear();
+    }
+
+    fn propose(&mut self, proposal: &Proposal, readback: &Readback, now: u64) {
+        self.sequence = proposal.sequence;
+        self.pending = Some(PendingProposal {
+            proposal: proposal.clone(),
+            manager: readback.manager.clone(),
+            created_at: now,
+            unknown: false,
+        });
+    }
+}
+
+fn same_configuration(a: &Readback, b: &Readback) -> bool {
+    a.key == b.key
+        && a.state == b.state
+        && a.concurrency_limit == b.concurrency_limit
+        && a.owner == b.owner
+        && a.manager == b.manager
+        && a.exact_model_operations == b.exact_model_operations
+}
+
+fn confirms_action(readback: &Readback, proposal: &Proposal) -> bool {
+    match proposal.action {
+        Action::PauseModel => matches!(readback.state, ModelState::ManagedPaused { paused_at }
+            if paused_at >= proposal.server_observed_at && paused_at <= readback.observed_at),
+        Action::ResumeModel => readback.state == ModelState::Enabled,
+        Action::IncreaseConcurrency { to, .. } | Action::TightenConcurrency { to, .. } => {
+            readback.state == ModelState::Enabled && readback.concurrency_limit == Some(to)
+        }
+        Action::ConsiderSamePriorityDiversion => false,
+    }
+}
+
+impl Engine {
+    /// 只读状态与本次拒绝样本分开；调用方仍须按时间判断展示新鲜度。
+    pub fn accepted_evidence(&self, key: &ModelKey, probe: bool) -> Option<&Evidence> {
+        self.tracks.get(key).and_then(|t| {
+            if probe {
+                t.last_probe.as_ref()
+            } else {
+                t.last.as_ref()
+            }
+        })
+    }
+
+    pub fn pending(&self, key: &ModelKey) -> Option<&PendingProposal> {
+        self.tracks.get(key).and_then(|t| t.pending.as_ref())
+    }
+
+    pub fn current_readback(&self, key: &ModelKey) -> Option<&Readback> {
+        self.tracks.get(key).and_then(|t| t.current.as_ref())
+    }
+
+    /// 必须由当前许可下的可信账本核验端口调用；不提供自动超时解锁。
+    pub fn receive_receipt(
+        &mut self,
+        receipt: &ExecutionReceipt,
+        context: Context<'_>,
+        verifier: &impl ReceiptVerifier,
+    ) -> Result<(), Reason> {
+        let key = &receipt.proposal.key;
+        let rb = context.readback;
+        let permit = context.permit;
+        let track = self.tracks.get_mut(key).ok_or(Reason::ReceiptMismatch)?;
+        let pending = track.pending.as_mut().ok_or(Reason::ReceiptMismatch)?;
+        if receipt.proposal != pending.proposal
+            || receipt.manager != pending.manager
+            || &receipt.manager != context.expected_manager
+            || &rb.key != key
+            || &permit.key != key
+            || permit.source != receipt.proposal.source
+            || context.now >= permit.expires_at
+            || (matches!(receipt.proposal.action, Action::ResumeModel) && !permit.probes_allowed)
+            || (!matches!(receipt.proposal.action, Action::ResumeModel)
+                && !permit.production_allowed)
+            || rb.owner != Ownership::VerifiedManaged
+            || rb.manager != receipt.manager
+            || rb.state == ModelState::HumanDisabled
+            || !rb.exact_model_operations
+            || rb.version != receipt.proposal.based_on_readback_version
+            || rb.version != context.expected_version
+            || rb.observed_at > context.now
+            || context.now.saturating_sub(rb.observed_at) > self.policy.max_age
+            || receipt.observed_at < pending.created_at
+            || receipt.observed_at > context.now
+            || context.now.saturating_sub(receipt.observed_at) > self.policy.max_age
+            || track.current.as_ref().is_none_or(|current| {
+                rb.version != current.version
+                    || rb.observed_at < current.observed_at
+                    || !same_configuration(rb, current)
+            })
+            || !verifier.verify(&pending.proposal, receipt)
+        {
+            return Err(Reason::ReceiptMismatch);
+        }
+        if receipt.outcome == ExecutionOutcome::SubmissionUnknown {
+            pending.unknown = true;
+            return Ok(());
+        }
+        // 一旦提交结果不明，迟到的取消/未提交不能覆盖；需新版本回读或人工账本处置。
+        if pending.unknown {
+            return Err(Reason::AwaitingReadback);
+        }
+        track.pending = None;
+        track.reset_streaks();
+        track.continue_after = context.now;
+        Ok(())
+    }
 }

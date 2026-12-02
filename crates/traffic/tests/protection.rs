@@ -62,6 +62,7 @@ fn readback(k: &ModelKey) -> Readback {
         observed_at: 100,
         state: ModelState::Enabled,
         exact_model_operations: true,
+        concurrency_limit: Some(8),
     }
 }
 fn capacity(e: &Evidence) -> CapacitySample {
@@ -266,7 +267,8 @@ fn restoration_requires_cooldown_and_distinct_probe_runs() {
     let _ = evaluate(&mut engine, evidence("a", 110, 50), &rb);
     let mut paused = readback(&k);
     paused.version = 10;
-    paused.state = ModelState::ManagedPaused { paused_at: 100 };
+    paused.state = ModelState::ManagedPaused { paused_at: 120 };
+    paused.observed_at = 130;
     let mut probe = evidence("a", 120, 100);
     probe.kind = TrafficKind::ActiveProbe { run: 1 };
     let p = permit(&k);
@@ -284,7 +286,7 @@ fn restoration_requires_cooldown_and_distinct_probe_runs() {
             now: 130,
         },
     );
-    assert_eq!(result.reason, Reason::CoolingDown);
+    assert_eq!(result.reason, Reason::AwaitingReadback);
     for run in 1..=3 {
         paused.observed_at = 1000 + run * 10;
         let mut sample = evidence("a", 900 + (run - 1) * 10, 100);
@@ -684,5 +686,344 @@ fn probe_does_not_supply_or_break_production_window_streak() {
             .unwrap()
             .action,
         Action::PauseModel
+    );
+}
+
+#[test]
+fn review_rejected_evidence_has_no_publishable_rates() {
+    let mut engine = Engine::new(2, Policy::default()).unwrap();
+    let rb = readback(&key("a"));
+    evaluate(&mut engine, evidence("a", 100, 10), &rb);
+    for start in [100, 90, 105] {
+        let result = evaluate(&mut engine, evidence("a", start, 100), &rb);
+        assert!(
+            result.rates.is_none(),
+            "拒绝样本不得提供健康率: {:?}",
+            result.reason
+        );
+    }
+}
+
+#[test]
+fn review_concurrency_proposals_do_not_accumulate() {
+    let mut engine = Engine::new(2, Policy::default()).unwrap();
+    let rb = readback(&key("a"));
+    for start in [100, 110] {
+        let mut e = evidence("a", start, 10);
+        e.counts.upstream_429 = 10;
+        let r = evaluate(&mut engine, e, &rb);
+        assert_eq!(r.proposal.is_some(), start == 100);
+    }
+}
+
+struct TrustedLedger;
+impl ReceiptVerifier for TrustedLedger {
+    fn verify(&self, _proposal: &Proposal, _receipt: &ExecutionReceipt) -> bool {
+        true
+    }
+}
+struct UntrustedClient;
+impl ReceiptVerifier for UntrustedClient {
+    fn verify(&self, _proposal: &Proposal, _receipt: &ExecutionReceipt) -> bool {
+        false
+    }
+}
+fn receipt(
+    engine: &mut Engine,
+    proposal: &Proposal,
+    outcome: ExecutionOutcome,
+    now: u64,
+    rb: &Readback,
+    verifier: &impl ReceiptVerifier,
+) -> Result<(), Reason> {
+    let p = permit(&proposal.key);
+    let manager = id("manager-a");
+    engine.receive_receipt(
+        &ExecutionReceipt {
+            proposal: proposal.clone(),
+            manager: manager.clone(),
+            outcome,
+            observed_at: now,
+        },
+        Context {
+            permit: &p,
+            readback: rb,
+            expected_manager: &manager,
+            expected_version: rb.version,
+            capacity: None,
+            cost: None,
+            now,
+        },
+        verifier,
+    )
+}
+fn paused_proposal(engine: &mut Engine, rb: &Readback) -> Proposal {
+    evaluate(engine, evidence("a", 100, 10), rb);
+    evaluate(engine, evidence("a", 110, 10), rb)
+        .proposal
+        .unwrap()
+}
+
+#[test]
+fn review_not_submitted_pause_resumes_new_window_policy_without_fake_pause() {
+    for outcome in [
+        ExecutionOutcome::DefinitelyNotSubmitted,
+        ExecutionOutcome::RejectedBeforeApply,
+        ExecutionOutcome::CancelledBeforeSubmit,
+    ] {
+        let mut engine = Engine::new(2, Policy::default()).unwrap();
+        let rb = readback(&key("a"));
+        let proposal = paused_proposal(&mut engine, &rb);
+        assert_eq!(
+            engine.current_readback(&key("a")).unwrap().state,
+            ModelState::Enabled
+        );
+        assert_eq!(
+            evaluate(&mut engine, evidence("a", 120, 10), &rb).reason,
+            Reason::AwaitingReadback
+        );
+        assert_eq!(
+            receipt(&mut engine, &proposal, outcome, 130, &rb, &TrustedLedger),
+            Ok(())
+        );
+        assert!(engine.pending(&key("a")).is_none());
+        assert!(
+            evaluate(&mut engine, evidence("a", 130, 10), &rb)
+                .proposal
+                .is_none()
+        );
+        let next = evaluate(&mut engine, evidence("a", 140, 10), &rb)
+            .proposal
+            .unwrap();
+        assert_eq!(next.action, Action::PauseModel);
+        assert!(next.sequence > proposal.sequence);
+        assert_eq!(
+            receipt(&mut engine, &proposal, outcome, 150, &rb, &TrustedLedger),
+            Err(Reason::ReceiptMismatch)
+        );
+        assert_eq!(engine.pending(&key("a")).unwrap().proposal, next);
+    }
+}
+
+#[test]
+fn review_unknown_and_invalid_receipts_never_unlock() {
+    let mut engine = Engine::new(2, Policy::default()).unwrap();
+    let rb = readback(&key("a"));
+    let proposal = paused_proposal(&mut engine, &rb);
+    assert_eq!(
+        receipt(
+            &mut engine,
+            &proposal,
+            ExecutionOutcome::DefinitelyNotSubmitted,
+            120,
+            &rb,
+            &UntrustedClient
+        ),
+        Err(Reason::ReceiptMismatch)
+    );
+    for mode in 0..4 {
+        let mut bad = proposal.clone();
+        match mode {
+            0 => bad.key.instance = id("other"),
+            1 => bad.based_on_readback_version = 8,
+            2 => bad.key.binding_generation = 3,
+            _ => bad.action = Action::ResumeModel,
+        }
+        assert_eq!(
+            receipt(
+                &mut engine,
+                &bad,
+                ExecutionOutcome::DefinitelyNotSubmitted,
+                120,
+                &rb,
+                &TrustedLedger
+            ),
+            Err(Reason::ReceiptMismatch)
+        );
+    }
+    assert_eq!(
+        receipt(
+            &mut engine,
+            &proposal,
+            ExecutionOutcome::SubmissionUnknown,
+            120,
+            &rb,
+            &TrustedLedger
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        receipt(
+            &mut engine,
+            &proposal,
+            ExecutionOutcome::DefinitelyNotSubmitted,
+            130,
+            &rb,
+            &TrustedLedger
+        ),
+        Err(Reason::AwaitingReadback)
+    );
+    let mut fresh = rb.clone();
+    fresh.observed_at = 500;
+    assert_eq!(
+        evaluate(&mut engine, evidence("a", 500, 10), &fresh).reason,
+        Reason::AwaitingReadback
+    );
+    assert!(engine.pending(&key("a")).unwrap().unknown);
+}
+
+#[test]
+fn review_rejected_resume_requires_new_independent_retests() {
+    let mut engine = Engine::new(2, Policy::default()).unwrap();
+    let mut rb = readback(&key("a"));
+    rb.state = ModelState::ManagedPaused { paused_at: 1 };
+    let mut proposal = None;
+    for run in 1..=3 {
+        let mut e = evidence("a", 90 + run * 10, 100);
+        e.kind = TrafficKind::ActiveProbe { run };
+        proposal = evaluate(&mut engine, e, &rb).proposal;
+    }
+    let proposal = proposal.unwrap();
+    assert_eq!(proposal.action, Action::ResumeModel);
+    receipt(
+        &mut engine,
+        &proposal,
+        ExecutionOutcome::RejectedBeforeApply,
+        130,
+        &rb,
+        &TrustedLedger,
+    )
+    .unwrap();
+    assert_eq!(engine.current_readback(&key("a")).unwrap().state, rb.state);
+    for run in 4..=6 {
+        let mut e = evidence("a", 90 + run * 10, 100);
+        e.kind = TrafficKind::ActiveProbe { run };
+        let r = evaluate(&mut engine, e, &rb);
+        assert_eq!(r.proposal.is_some(), run == 6);
+        if let Some(next) = r.proposal {
+            assert!(next.sequence > proposal.sequence);
+        }
+    }
+}
+
+#[test]
+fn review_only_new_matching_readback_resolves_concurrency_pending() {
+    let mut engine = Engine::new(2, Policy::default()).unwrap();
+    let mut rb = readback(&key("a"));
+    let mut e = evidence("a", 100, 10);
+    e.counts.upstream_429 = 10;
+    let proposal = evaluate(&mut engine, e, &rb).proposal.unwrap();
+    assert_eq!(
+        proposal.action,
+        Action::TightenConcurrency { from: 8, to: 4 }
+    );
+    rb.concurrency_limit = Some(4);
+    rb.observed_at = 120;
+    assert_eq!(
+        evaluate(&mut engine, evidence("a", 110, 100), &rb).reason,
+        Reason::OldReadback
+    );
+    assert!(engine.pending(&key("a")).is_some());
+    rb.version = 10;
+    let p = permit(&key("a"));
+    let manager = id("manager-a");
+    let result = engine.evaluate(
+        evidence("a", 110, 100),
+        Context {
+            permit: &p,
+            readback: &rb,
+            expected_manager: &manager,
+            expected_version: 10,
+            capacity: None,
+            cost: None,
+            now: 120,
+        },
+    );
+    assert!(result.proposal.is_none());
+    assert!(engine.pending(&key("a")).is_none());
+    assert_eq!(
+        engine
+            .current_readback(&key("a"))
+            .unwrap()
+            .concurrency_limit,
+        Some(4)
+    );
+}
+
+#[test]
+fn review_receipt_permission_time_and_binding_are_revalidated() {
+    let mut engine = Engine::new(2, Policy::default()).unwrap();
+    let rb = readback(&key("a"));
+    let proposal = paused_proposal(&mut engine, &rb);
+    let manager = id("manager-a");
+    for mode in 0..5 {
+        let mut p = permit(&key("a"));
+        let mut observed_at = 120;
+        let mut now = 120;
+        match mode {
+            0 => p.production_allowed = false,
+            1 => p.expires_at = 120,
+            2 => p.key.binding_generation = 3,
+            3 => observed_at = 119,
+            _ => now = 300,
+        }
+        let mut fresh = rb.clone();
+        fresh.observed_at = now;
+        let r = engine.receive_receipt(
+            &ExecutionReceipt {
+                proposal: proposal.clone(),
+                manager: manager.clone(),
+                outcome: ExecutionOutcome::DefinitelyNotSubmitted,
+                observed_at,
+            },
+            Context {
+                permit: &p,
+                readback: &fresh,
+                expected_manager: &manager,
+                expected_version: 9,
+                capacity: None,
+                cost: None,
+                now,
+            },
+            &TrustedLedger,
+        );
+        assert_eq!(r, Err(Reason::ReceiptMismatch));
+        assert!(engine.pending(&key("a")).is_some());
+    }
+}
+
+#[test]
+fn review_growth_is_single_pending_and_rejected_rates_preserve_accepted_snapshot() {
+    let mut engine = Engine::new(2, Policy::default()).unwrap();
+    let rb = readback(&key("a"));
+    let p = permit(&key("a"));
+    let manager = id("manager-a");
+    for start in [100, 110, 120] {
+        let e = evidence("a", start, 100);
+        let c = capacity(&e);
+        let r = engine.evaluate(
+            e,
+            Context {
+                permit: &p,
+                readback: &rb,
+                expected_manager: &manager,
+                expected_version: 9,
+                capacity: Some(&c),
+                cost: Some(UnitCost {
+                    micro_usd_per_million_tokens: 1,
+                }),
+                now: start + 10,
+            },
+        );
+        assert_eq!(r.proposal.is_some(), start == 110);
+        assert!(r.rates.is_some());
+    }
+    let accepted = engine.accepted_evidence(&key("a"), false).unwrap().clone();
+    let rejected = evaluate(&mut engine, evidence("a", 120, 0), &rb);
+    assert_eq!(rejected.reason, Reason::Conflict);
+    assert!(rejected.rates.is_none());
+    assert_eq!(
+        engine.accepted_evidence(&key("a"), false).unwrap(),
+        &accepted
     );
 }

@@ -91,6 +91,7 @@ pub enum Reason {
     AlreadyPaused,
     ResidualOutsideBinding,
     AwaitingReadback,
+    ReceiptMismatch,
 }
 
 /// 时间使用调用方提供的单调业务时钟对应的 Unix 秒；库内不读取系统时钟。

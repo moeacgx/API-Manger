@@ -152,6 +152,16 @@ async fn one_empty_readback_after_possible_submit_stays_unknown_and_never_retrie
 }
 
 #[tokio::test]
+async fn definite_pre_submit_timeout_does_not_read_or_guess_remote_state() {
+    let store = MemoryStore::new();
+    let adapter = DeterministicAdapter::new(Scenario::TimeoutBeforeSubmit);
+    let result = bind(&store, &adapter, &request()).await.unwrap();
+    assert_eq!(result.state, BindingState::RetryableNotSubmitted);
+    assert_eq!(adapter.calls().creates, 1);
+    assert_eq!(adapter.calls().point_reads, 0);
+}
+
+#[tokio::test]
 async fn multiple_remote_candidates_are_an_explicit_conflict() {
     let store = MemoryStore::new();
     let adapter = DeterministicAdapter::new(Scenario::MultipleCandidates);

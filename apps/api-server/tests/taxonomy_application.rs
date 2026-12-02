@@ -373,7 +373,7 @@ async fn exercise(pool: PgPool) {
     catalog.record_snapshot(Snapshot {source:"fixture".into(),stable_id:"snapshot".into(),revision_key:"1".into(),name:site.name.clone(),entry_url:site.entry_url.clone(),source_url:"https://source.invalid".into(),captured_at:chrono::Utc::now(),ambiguous:false,
         payload:json!({"token":raw_secret,"tools":[{"command":"delete"}],"category":{"state":"reported","value":"Codex"},"declared_models":{"state":"reported","value":[{"name":"Codex","secret":raw_secret}]}})}).await.unwrap();
     for n in 0..260 {
-        catalog.record_snapshot(Snapshot{source:"taxonomy_bulk".into(),stable_id:format!("bulk_{n}"),revision_key:"v1".into(),name:site.name.clone(),entry_url:site.entry_url.clone(),source_url:"https://source.invalid/bulk".into(),captured_at:chrono::Utc::now()+chrono::Duration::microseconds(n),ambiguous:false,payload:json!({"claimed_entry_url":site.entry_url,"fields":{"declared_models":{"state":"reported","value":[{"name":"Codex"}]}}})}).await.unwrap();
+        catalog.record_snapshot(Snapshot{source:"taxonomy_bulk".into(),stable_id:format!("bulk_{n}"),revision_key:"v1".into(),name:site.name.clone(),entry_url:site.entry_url.clone(),source_url:"https://source.invalid/bulk".into(),captured_at:chrono::Utc::now()+chrono::Duration::microseconds(n),ambiguous:false,payload:json!({"website_url":{"state":"reported","value":site.entry_url,"source_url":"https://source.invalid/bulk"},"declared_models":{"state":"reported","value":[{"name":"Codex"}]}})}).await.unwrap();
     }
     let preview_path = format!("/api/v1/catalog/groups/{group}/taxonomy/preview");
     let analyses_path = format!("/api/v1/catalog/groups/{group}/taxonomy/analyses");

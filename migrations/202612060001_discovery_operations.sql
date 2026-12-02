@@ -1,4 +1,4 @@
-﻿-- 仅保存许可配置摘要、结构化回执和摘要指纹，不保存请求/响应原文。
+-- 仅保存许可配置摘要、结构化回执和摘要指纹，不保存请求/响应原文。
 CREATE TABLE discovery_operations (
     source_id text NOT NULL,
     operation_id text NOT NULL,

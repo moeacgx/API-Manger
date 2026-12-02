@@ -95,6 +95,7 @@ async fn installation_sessions_and_instance_boundaries() {
             .await
             .is_ok()
     );
+    credential_rotation::exercise(pool.clone(), token.as_str(), actor.id, instance_a).await;
     sqlx::query("UPDATE access_users SET role='reader' WHERE id=$1")
         .bind(actor.id)
         .execute(&pool)
@@ -357,4 +358,184 @@ async fn installation_sessions_and_instance_boundaries() {
         Err(Error::AlreadyInitialized)
     ));
     pool.close().await;
+}
+/// 凭据轮换只用合成密钥与合成候选，沿用本测试的隔离 PostgreSQL 会话。
+mod credential_rotation {
+    use api_manger_access::{
+        Secret,
+        credentials::{
+            CredentialStore, Credentials, KeyRing, Purpose, Reason, Scope, Validator, Verdict,
+        },
+        postgres::PostgresStore,
+    };
+    use std::time::Duration;
+
+    struct FixedValidator(Verdict);
+    impl Validator for FixedValidator {
+        async fn validate(&self, _scope: Scope, _purpose: Purpose, _candidate: &Secret) -> Verdict {
+            self.0
+        }
+    }
+
+    struct SlowValidator;
+    impl Validator for SlowValidator {
+        async fn validate(&self, _scope: Scope, _purpose: Purpose, _candidate: &Secret) -> Verdict {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Verdict::Approved
+        }
+    }
+
+    pub async fn exercise(pool: sqlx::PgPool, token: &str, actor_id: i64, instance_id: i64) {
+        let target = PostgresStore::new(pool.clone())
+            .register_upstream_target(token, instance_id)
+            .await
+            .unwrap();
+        let scope = Scope {
+            instance_id,
+            upstream_target_id: Some(target),
+        };
+        let keys =
+            || KeyRing::from_test_config(Secret::new(format!("1;1:{}", "02".repeat(32)))).unwrap();
+        let credentials = Credentials::new(
+            PostgresStore::new(pool.clone()),
+            keys(),
+            FixedValidator(Verdict::Approved),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let denied = credentials
+            .create(
+                token,
+                scope,
+                Purpose::ModelTest,
+                Secret::new("synthetic-unauthorized-candidate".into()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied.reason, Reason::Forbidden);
+        let stored_before_grant: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM access_credentials")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_before_grant, 0);
+        credentials
+            .set_grant(token, actor_id, scope, Purpose::ModelTest, true)
+            .await
+            .unwrap();
+        let first = credentials
+            .create(
+                token,
+                scope,
+                Purpose::ModelTest,
+                Secret::new("synthetic-first-candidate".into()),
+            )
+            .await
+            .unwrap();
+        let rejected = Credentials::new(
+            PostgresStore::new(pool.clone()),
+            keys(),
+            FixedValidator(Verdict::Rejected),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let error = rejected
+            .rotate(
+                token,
+                first.reference,
+                Secret::new("synthetic-rejected-candidate".into()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason, Reason::Rejected);
+        assert!(error.operation_id.is_some());
+        assert_eq!(
+            credentials
+                .read_for_command(token, first.reference, scope, Purpose::ModelTest)
+                .await
+                .unwrap()
+                .as_str(),
+            "synthetic-first-candidate"
+        );
+        assert!(matches!(
+            credentials
+                .read_for_command(token, first.reference, scope, Purpose::UpstreamAdmin)
+                .await,
+            Err(Reason::Forbidden)
+        ));
+        assert!(matches!(
+            credentials
+                .read_for_command(
+                    token,
+                    first.reference,
+                    Scope {
+                        instance_id: instance_id + 1,
+                        ..scope
+                    },
+                    Purpose::ModelTest
+                )
+                .await,
+            Err(Reason::Forbidden)
+        ));
+        let ciphertext: Vec<u8> =
+            sqlx::query_scalar("SELECT ciphertext FROM access_credentials WHERE id=$1")
+                .bind(first.reference.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            !ciphertext
+                .windows(b"synthetic-first-candidate".len())
+                .any(|window| window == b"synthetic-first-candidate")
+        );
+        let audit: String = sqlx::query_scalar("SELECT json_agg(row_to_json(op))::text FROM access_credential_operations op WHERE credential_id=$1").bind(first.reference.id).fetch_one(&pool).await.unwrap();
+        assert!(!audit.contains("synthetic-first-candidate"));
+        let rejected_row: String =
+            sqlx::query_scalar("SELECT result FROM access_credential_operations WHERE id=$1")
+                .bind(error.operation_id.unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rejected_row, "rejected");
+
+        let slow = Credentials::new(
+            PostgresStore::new(pool.clone()),
+            keys(),
+            SlowValidator,
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        let timeout = slow
+            .rotate(
+                token,
+                first.reference,
+                Secret::new("synthetic-timeout-candidate".into()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(timeout.reason, Reason::TimedOut);
+        assert_eq!(
+            credentials
+                .read_for_command(token, first.reference, scope, Purpose::ModelTest,)
+                .await
+                .unwrap()
+                .as_str(),
+            "synthetic-first-candidate"
+        );
+
+        let race_a = credentials.rotate(
+            token,
+            first.reference,
+            Secret::new("synthetic-race-a".into()),
+        );
+        let race_b = credentials.rotate(
+            token,
+            first.reference,
+            Secret::new("synthetic-race-b".into()),
+        );
+        let (race_a, race_b) = tokio::join!(race_a, race_b);
+        assert_eq!(usize::from(race_a.is_ok()) + usize::from(race_b.is_ok()), 1);
+        let loser = race_a.err().or(race_b.err()).unwrap();
+        assert_eq!(loser.reason, Reason::StaleVersion);
+    }
 }

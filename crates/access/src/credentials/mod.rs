@@ -1,0 +1,313 @@
+//! 服务端凭据应用边界。Secret、密钥和信封均不实现 Debug/Serialize。
+mod crypto;
+mod postgres;
+
+use crate::{Secret, token_digest};
+pub use crypto::KeyRing;
+use std::{future::Future, time::Duration};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    UpstreamAdmin,
+    ModelTest,
+    DownstreamAdmin,
+}
+impl Purpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UpstreamAdmin => "upstream_admin",
+            Self::ModelTest => "model_test",
+            Self::DownstreamAdmin => "downstream_admin",
+        }
+    }
+}
+
+/// 实例和上游内部 ID；URL 与显示名称不属于身份。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scope {
+    pub instance_id: i64,
+    pub upstream_target_id: Option<i64>,
+}
+impl Scope {
+    fn valid(self, purpose: Purpose) -> bool {
+        self.instance_id > 0
+            && self.upstream_target_id.is_none_or(|id| id > 0)
+            && (purpose == Purpose::DownstreamAdmin) == self.upstream_target_id.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub id: i64,
+    pub purpose: Purpose,
+    pub scope: Scope,
+    pub version: i64,
+}
+impl Reference {
+    fn valid(self) -> bool {
+        self.id > 0 && self.version >= 0 && self.scope.valid(self.purpose)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Unauthenticated,
+    Forbidden,
+    StaleVersion,
+    Rejected,
+    TimedOut,
+    Unproven,
+    Unavailable,
+    InvalidInput,
+    CryptoFailed,
+}
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unauthenticated => "unauthenticated",
+            Self::Forbidden => "forbidden",
+            Self::StaleVersion => "stale_version",
+            Self::Rejected => "rejected",
+            Self::TimedOut => "timed_out",
+            Self::Unproven => "unproven",
+            Self::Unavailable => "unavailable",
+            Self::InvalidInput => "invalid_input",
+            Self::CryptoFailed => "crypto_failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub operation_id: Option<i64>,
+    pub reason: Reason,
+}
+impl From<Reason> for Failure {
+    fn from(reason: Reason) -> Self {
+        Self {
+            operation_id: None,
+            reason,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Receipt {
+    pub operation_id: i64,
+    pub reference: Reference,
+}
+
+/// 验证器由受信服务端装配，只返回固定结论；禁止返回原始响应或错误文本。
+#[derive(Clone, Copy, Debug)]
+pub enum Verdict {
+    Approved,
+    Rejected,
+    Unproven,
+}
+pub trait Validator: Send + Sync {
+    fn validate(
+        &self,
+        scope: Scope,
+        purpose: Purpose,
+        candidate: &Secret,
+    ) -> impl Future<Output = Verdict> + Send;
+}
+
+/// 存储端口的信封只能由 KeyRing 构造，不暴露密文或密钥。
+pub struct Envelope {
+    key_version: i32,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+#[derive(Clone, Copy)]
+pub struct Pending {
+    id: i64,
+    actor_id: i64,
+    reference: Reference,
+}
+
+/// 仅供受信适配器实现；必须使用真实 access 会话及授权行，不能信任 Actor 快照。
+pub trait CredentialStore: Clone + Send + Sync {
+    fn begin(
+        &self,
+        digest: Option<&str>,
+        reference: Reference,
+        create: bool,
+    ) -> impl Future<Output = Result<Pending, Failure>> + Send;
+    fn finish(
+        &self,
+        digest: &str,
+        pending: Pending,
+        outcome: Result<Envelope, Reason>,
+    ) -> impl Future<Output = Result<Receipt, Failure>> + Send;
+    fn load(
+        &self,
+        digest: &str,
+        reference: Reference,
+    ) -> impl Future<Output = Result<Envelope, Reason>> + Send;
+    fn register_upstream_target(
+        &self,
+        digest: &str,
+        instance_id: i64,
+    ) -> impl Future<Output = Result<i64, Reason>> + Send;
+    fn set_grant(
+        &self,
+        digest: &str,
+        grantee_id: i64,
+        scope: Scope,
+        purpose: Purpose,
+        granted: bool,
+    ) -> impl Future<Output = Result<(), Reason>> + Send;
+}
+
+pub struct Credentials<S: CredentialStore, V: Validator> {
+    store: S,
+    keys: KeyRing,
+    validator: V,
+    validation_timeout: Duration,
+}
+impl<S: CredentialStore, V: Validator> Credentials<S, V> {
+    pub fn new(
+        store: S,
+        keys: KeyRing,
+        validator: V,
+        validation_timeout: Duration,
+    ) -> Result<Self, Reason> {
+        if validation_timeout.is_zero() || validation_timeout > Duration::from_secs(30) {
+            return Err(Reason::InvalidInput);
+        }
+        Ok(Self {
+            store,
+            keys,
+            validator,
+            validation_timeout,
+        })
+    }
+
+    /// 内部目标登记，不写渠道目录或外部系统；后续目录需保存返回的内部 ID。
+    pub async fn register_upstream_target(
+        &self,
+        token: &str,
+        instance_id: i64,
+    ) -> Result<i64, Reason> {
+        if instance_id <= 0 {
+            return Err(Reason::InvalidInput);
+        }
+        self.store
+            .register_upstream_target(&digest(token)?, instance_id)
+            .await
+    }
+
+    /// 仅实例已授权的管理员可管理本模块的用途/对象授权，不修改 access 基础角色或授权。
+    pub async fn set_grant(
+        &self,
+        token: &str,
+        grantee_id: i64,
+        scope: Scope,
+        purpose: Purpose,
+        granted: bool,
+    ) -> Result<(), Reason> {
+        if grantee_id <= 0 || !scope.valid(purpose) {
+            return Err(Reason::InvalidInput);
+        }
+        self.store
+            .set_grant(&digest(token)?, grantee_id, scope, purpose, granted)
+            .await
+    }
+
+    pub async fn create(
+        &self,
+        token: &str,
+        scope: Scope,
+        purpose: Purpose,
+        candidate: Secret,
+    ) -> Result<Receipt, Failure> {
+        self.replace(
+            token,
+            Reference {
+                id: 1,
+                purpose,
+                scope,
+                version: 0,
+            },
+            true,
+            candidate,
+        )
+        .await
+    }
+
+    pub async fn rotate(
+        &self,
+        token: &str,
+        reference: Reference,
+        candidate: Secret,
+    ) -> Result<Receipt, Failure> {
+        if reference.version == 0 {
+            return Err(Reason::InvalidInput.into());
+        }
+        self.replace(token, reference, false, candidate).await
+    }
+
+    async fn replace(
+        &self,
+        token: &str,
+        reference: Reference,
+        create: bool,
+        candidate: Secret,
+    ) -> Result<Receipt, Failure> {
+        if !reference.valid() {
+            return Err(Reason::InvalidInput.into());
+        }
+        let token_digest = digest(token).ok();
+        // 先提交不含正文的操作号；任何网络验证均在此事务结束后进行。
+        let pending = self
+            .store
+            .begin(token_digest.as_deref(), reference, create)
+            .await?;
+        let outcome = if candidate.is_empty() || candidate.len() > 16384 {
+            Err(Reason::InvalidInput)
+        } else {
+            match tokio::time::timeout(
+                self.validation_timeout,
+                self.validator
+                    .validate(reference.scope, reference.purpose, &candidate),
+            )
+            .await
+            {
+                Ok(Verdict::Approved) => self.keys.encrypt(pending.reference, &candidate),
+                Ok(Verdict::Rejected) => Err(Reason::Rejected),
+                Ok(Verdict::Unproven) => Err(Reason::Unproven),
+                Err(_) => Err(Reason::TimedOut),
+            }
+        };
+        self.store
+            .finish(
+                token_digest.as_deref().ok_or(Reason::Unauthenticated)?,
+                pending,
+                outcome,
+            )
+            .await
+    }
+
+    /// 仅在后续业务命令内部调用，实际用途和作用域由该命令确定，不采用客户端引用自证。
+    /// 返回的正文只能交给受信适配器；HTTP、Agent、日志与证据不得序列化正文。
+    pub async fn read_for_command(
+        &self,
+        token: &str,
+        reference: Reference,
+        actual_scope: Scope,
+        actual_purpose: Purpose,
+    ) -> Result<Secret, Reason> {
+        if !reference.valid() || reference.version == 0 {
+            return Err(Reason::InvalidInput);
+        }
+        if reference.scope != actual_scope || reference.purpose != actual_purpose {
+            return Err(Reason::Forbidden);
+        }
+        let envelope = self.store.load(&digest(token)?, reference).await?;
+        self.keys.decrypt(reference, &envelope)
+    }
+}
+fn digest(token: &str) -> Result<String, Reason> {
+    token_digest(token).map_err(|_| Reason::Unauthenticated)
+}

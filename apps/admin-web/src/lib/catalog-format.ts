@@ -4,6 +4,8 @@ import type {
   LineItem,
   Quote,
   QuoteState,
+  TagSuggestion,
+  TagVerdict,
 } from '@/api/catalog'
 
 // 目录展示规则：倍率优先，其次单价与口径；缺项显示“待核对”，
@@ -133,21 +135,66 @@ export function rankLines<T extends { quote: Quote }>(items: readonly T[]): T[] 
 }
 
 export interface ClassificationDiff {
-  /** 建议里有、确认里没有的标签。 */
+  /** 建议匹配、但尚未确认的标签。 */
   suggestedOnly: string[]
-  /** 已确认但没有出现在建议里的标签。 */
+  /** 已确认、但没有出现在最新建议匹配里的标签。 */
   confirmedOnly: string[]
   differs: boolean
+}
+
+/**
+ * 建议是对象数组，只有 verdict=match 才算正向候选。
+ * 同一标签可能有多条历史建议：后端按 created_at 倒序返回，这里以最新一条为准，
+ * 旧记录不会覆盖新结论。确认值原样保留，不由建议改写。
+ */
+export function positiveSuggestionKeys(suggestions: readonly TagSuggestion[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const suggestion of suggestions) {
+    if (seen.has(suggestion.key)) continue
+    seen.add(suggestion.key)
+    if (suggestion.verdict === 'match') result.push(suggestion.key)
+  }
+  return result
+}
+
+export function groupSuggestionsByVerdict(
+  suggestions: readonly TagSuggestion[],
+): Record<TagVerdict, TagSuggestion[]> {
+  return {
+    match: suggestions.filter((suggestion) => suggestion.verdict === 'match'),
+    no_match: suggestions.filter((suggestion) => suggestion.verdict === 'no_match'),
+    insufficient: suggestions.filter((suggestion) => suggestion.verdict === 'insufficient'),
+  }
+}
+
+export function verdictStatus(verdict: TagVerdict): StatusCopy {
+  switch (verdict) {
+    case 'match':
+      return { text: '建议匹配', tone: 'success' }
+    case 'no_match':
+      return { text: '建议不匹配', tone: 'neutral' }
+    case 'insufficient':
+      return { text: '证据不足', tone: 'warning' }
+  }
+}
+
+/** 后端 confidence 是 0–100 的整数（Rust u8）；缺值不猜成 0。 */
+export function formatConfidence(confidence: number): string {
+  if (!Number.isFinite(confidence)) return '未提供'
+  const clamped = Math.min(100, Math.max(0, Math.round(confidence)))
+  return `${clamped}%`
 }
 
 /** 建议与确认分开保存：这里只做可读的差异，不合并、不改写确认值。 */
 export function classificationDiff(
   confirmed: readonly string[],
-  suggested: readonly string[],
+  suggestions: readonly TagSuggestion[],
 ): ClassificationDiff {
+  const positive = positiveSuggestionKeys(suggestions)
   const confirmedSet = new Set(confirmed)
-  const suggestedSet = new Set(suggested)
-  const suggestedOnly = suggested.filter((key) => !confirmedSet.has(key))
+  const suggestedSet = new Set(positive)
+  const suggestedOnly = positive.filter((key) => !confirmedSet.has(key))
   const confirmedOnly = confirmed.filter((key) => !suggestedSet.has(key))
   return {
     suggestedOnly,
@@ -181,6 +228,24 @@ export function listingCounts(lines: readonly { listed: boolean }[]): {
   total: number
 } {
   return { listed: lines.filter((line) => line.listed).length, total: lines.length }
+}
+
+/**
+ * 来源地址防御：只有绝对 http/https 且不含账号密码时才允许作为外链。
+ * javascript:、data:、相对路径和带 userinfo 的地址都只按文本显示，不生成 href。
+ */
+export function safeExternalUrl(value: string): string | null {
+  const text = value.trim()
+  if (!text) return null
+  let url: URL
+  try {
+    url = new URL(text)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (url.username || url.password) return null
+  return url.href
 }
 
 /** 模型线路表中的主行标识：同名模型来自不同站点或分组时保持独立。 */

@@ -134,6 +134,74 @@ describe('目录接口客户端', () => {
     expect(tags.calls[0]!.input).toBe(`${CATALOG_BASE}/tags`)
   })
 
+  it('站点详情：suggested_tag_keys 是后端原样的对象数组，不压平成字符串', async () => {
+    const { fetchImpl } = recordingFetch(
+      jsonResponse({
+        site: {
+          id: 's1',
+          name: 'DragonAPI',
+          entry_url: 'https://dragon.example',
+          collection_state: 'collected',
+          authorization_state: 'unconfigured',
+          group_count: 1,
+        },
+        groups: [
+          {
+            id: 'g1',
+            name: 'Plus',
+            description: 'Plus 分组',
+            category_key: null,
+            confirmed_tag_keys: ['codex_plus'],
+            suggested_tag_keys: [
+              {
+                key: 'codex_plus',
+                verdict: 'match',
+                confidence: 92,
+                reason: '描述含 Plus',
+                evidence: '{"group_name":"Plus"}',
+                created_at: '2026-12-01T08:00:00Z',
+              },
+              {
+                key: 'codex_pro',
+                verdict: 'no_match',
+                confidence: 81,
+                reason: '没有 Pro 证据',
+                evidence: '{"group_name":"Plus"}',
+                created_at: '2026-12-01T07:00:00Z',
+              },
+              {
+                key: 'codex_max',
+                verdict: 'insufficient',
+                confidence: 55,
+                reason: '证据不足',
+                evidence: '{}',
+                created_at: '2026-12-01T06:00:00Z',
+              },
+            ],
+            lines: [],
+          },
+        ],
+        sources: [],
+      }),
+    )
+
+    const detail = await fetchSite('s1', TOKEN, { fetchImpl })
+    const suggestions = detail.groups[0]!.suggested_tag_keys
+
+    expect(suggestions).toHaveLength(3)
+    expect(suggestions[0]).toMatchObject({
+      key: 'codex_plus',
+      verdict: 'match',
+      confidence: 92,
+      reason: '描述含 Plus',
+      evidence: '{"group_name":"Plus"}',
+    })
+    expect(suggestions[1]!.verdict).toBe('no_match')
+    expect(suggestions[2]!.verdict).toBe('insufficient')
+    expect(typeof suggestions[1]!.confidence).toBe('number')
+    expect(detail.groups[0]!.category_key).toBeNull()
+  })
+
   it.each([
     [401, 'unauthorized'],
     [404, 'not_found'],

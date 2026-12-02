@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue'
 import {
   ArrowLeft,
-  ExternalLink,
   LoaderCircle,
   PackageCheck,
   PackageX,
@@ -18,7 +17,6 @@ import type { DetailState } from '@/composables/useCatalog'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import {
   authorizationStatus,
-  classificationDiff,
   collectionStatus,
   formatRawValue,
   formatTimestamp,
@@ -27,7 +25,9 @@ import {
   quoteStatus,
 } from '@/lib/catalog-format'
 import ClassificationEditor from './ClassificationEditor.vue'
+import GroupClassificationSummary from './GroupClassificationSummary.vue'
 import QuoteDisplay from './QuoteDisplay.vue'
+import SourceLink from './SourceLink.vue'
 import StatusBadge from './StatusBadge.vue'
 
 const props = defineProps<{
@@ -72,20 +72,6 @@ const listing = computed(() =>
   listingCounts(groups.value.flatMap((group) => group.lines)),
 )
 const title = computed(() => site.value?.name ?? '站点详情')
-
-const tagNames = computed(() => new Map(props.tags.map((tag) => [tag.key, tag.name])))
-
-function tagLabel(key: string): string {
-  return tagNames.value.get(key) ?? key
-}
-
-function namesFor(keys: readonly string[]): string {
-  return keys.map((key) => tagLabel(key)).join('、')
-}
-
-function diffOf(group: GroupInfo) {
-  return classificationDiff(group.confirmed_tag_keys, group.suggested_tag_keys)
-}
 
 function toggleEditor(groupId: string) {
   editing.value = editing.value === groupId ? null : groupId
@@ -192,16 +178,7 @@ function errorCopy() {
                 :key="`${source.url}-${index}`"
                 class="rounded-md border bg-background p-3"
               >
-                <a
-                  :href="source.url"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="inline-flex items-center gap-1.5 text-sm font-medium text-foreground underline underline-offset-4"
-                >
-                  {{ source.name }}
-                  <ExternalLink class="size-3.5" aria-hidden="true" />
-                  <span class="sr-only">（在新窗口打开）</span>
-                </a>
+                <SourceLink :name="source.name" :url="source.url" />
                 <p class="mt-1 text-xs text-muted-foreground">
                   采集于 {{ formatTimestamp(source.captured_at) }}
                 </p>
@@ -239,49 +216,7 @@ function errorCopy() {
                   </StatusBadge>
                 </div>
 
-                <div class="mt-3 grid gap-3 sm:grid-cols-2">
-                  <div>
-                    <p class="text-xs font-medium text-muted-foreground">已确认</p>
-                    <div v-if="group.confirmed_tag_keys.length" class="mt-1 flex flex-wrap gap-1">
-                      <span
-                        v-for="key in group.confirmed_tag_keys"
-                        :key="key"
-                        class="rounded border border-border bg-muted px-1.5 py-0.5 text-xs"
-                      >
-                        {{ tagLabel(key) }}
-                      </span>
-                    </div>
-                    <p v-else class="mt-1 text-xs text-muted-foreground">尚未确认分类或标签</p>
-                    <p v-if="group.category_key" class="mt-1 text-xs text-muted-foreground">
-                      分类：<code>{{ group.category_key }}</code>
-                    </p>
-                  </div>
-                  <div>
-                    <p class="text-xs font-medium text-muted-foreground">建议</p>
-                    <div v-if="group.suggested_tag_keys.length" class="mt-1 flex flex-wrap gap-1">
-                      <span
-                        v-for="key in group.suggested_tag_keys"
-                        :key="key"
-                        class="rounded border border-dashed border-border bg-card px-1.5 py-0.5 text-xs"
-                      >
-                        {{ tagLabel(key) }}
-                      </span>
-                    </div>
-                    <p v-else class="mt-1 text-xs text-muted-foreground">暂无建议</p>
-                    <p v-if="diffOf(group).differs" class="mt-1 text-xs text-warning">
-                      建议与确认不同：
-                      <template v-if="diffOf(group).suggestedOnly.length">
-                        建议新增 {{ namesFor(diffOf(group).suggestedOnly) }}
-                      </template>
-                      <template v-if="diffOf(group).suggestedOnly.length && diffOf(group).confirmedOnly.length">
-                        ；
-                      </template>
-                      <template v-if="diffOf(group).confirmedOnly.length">
-                        确认独有 {{ namesFor(diffOf(group).confirmedOnly) }}
-                      </template>
-                    </p>
-                  </div>
-                </div>
+                <GroupClassificationSummary :group="group" :tags="tags" />
 
                 <Button variant="outline" size="sm" class="mt-3" @click="toggleEditor(group.id)">
                   <SquarePen aria-hidden="true" />

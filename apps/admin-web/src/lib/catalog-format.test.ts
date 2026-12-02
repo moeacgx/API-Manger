@@ -1,20 +1,25 @@
 import { describe, expect, it } from 'vitest'
-import type { Quote } from '@/api/catalog'
+import type { Quote, TagSuggestion, TagVerdict } from '@/api/catalog'
 import {
   authorizationStatus,
   classificationDiff,
   collectionStatus,
+  formatConfidence,
   formatMultiplier,
   formatNominal,
   formatPriceBasis,
   formatRawValue,
   formatTimestamp,
+  groupSuggestionsByVerdict,
   lineRowKey,
   listingCounts,
   listingStatus,
+  positiveSuggestionKeys,
   quotePrimary,
   quoteStatus,
   rankLines,
+  safeExternalUrl,
+  verdictStatus,
 } from './catalog-format'
 
 function quote(overrides: Partial<Quote> = {}): Quote {
@@ -128,18 +133,83 @@ describe('排序与计数', () => {
   })
 })
 
+function suggestion(
+  key: string,
+  verdict: TagVerdict,
+  confidence = 90,
+): TagSuggestion {
+  return {
+    key,
+    verdict,
+    confidence,
+    reason: `${key} 的判定理由`,
+    evidence: JSON.stringify({ tag_key: key, group_name: 'Plus' }),
+    created_at: '2026-12-01T08:00:00Z',
+  }
+}
+
 describe('分类与原始字段', () => {
-  it('建议与确认分开比较，不合并', () => {
-    expect(classificationDiff(['codex_plus'], ['codex_plus'])).toEqual({
+  it('只有 verdict=match 参与建议差异，且建议不改写确认值', () => {
+    const suggestions = [
+      suggestion('codex_plus', 'match'),
+      suggestion('codex_pro', 'no_match'),
+      suggestion('codex_max', 'insufficient'),
+    ]
+    expect(classificationDiff(['codex_plus'], suggestions)).toEqual({
       suggestedOnly: [],
       confirmedOnly: [],
       differs: false,
     })
-    expect(classificationDiff(['a'], ['b', 'c'])).toEqual({
-      suggestedOnly: ['b', 'c'],
-      confirmedOnly: ['a'],
+    expect(classificationDiff(['legacy'], suggestions)).toEqual({
+      suggestedOnly: ['codex_plus'],
+      confirmedOnly: ['legacy'],
       differs: true,
     })
+  })
+
+  it('同一标签以最新建议为准，旧记录不覆盖新结论', () => {
+    const suggestions = [
+      suggestion('codex_plus', 'match', 90),
+      suggestion('codex_plus', 'no_match', 70),
+      suggestion('codex_pro', 'no_match'),
+    ]
+    expect(positiveSuggestionKeys(suggestions)).toEqual(['codex_plus'])
+  })
+
+  it('no_match 与 insufficient 不计入正向建议', () => {
+    expect(
+      positiveSuggestionKeys([
+        suggestion('a', 'no_match'),
+        suggestion('b', 'insufficient'),
+        suggestion('c', 'match'),
+      ]),
+    ).toEqual(['c'])
+  })
+
+  it('建议按 verdict 分组，保留置信度与证据', () => {
+    const suggestions = [
+      suggestion('a', 'match', 91),
+      suggestion('b', 'no_match', 77),
+      suggestion('c', 'insufficient', 55),
+    ]
+    const grouped = groupSuggestionsByVerdict(suggestions)
+    expect(grouped.match.map((item) => item.key)).toEqual(['a'])
+    expect(grouped.no_match.map((item) => item.key)).toEqual(['b'])
+    expect(grouped.insufficient.map((item) => item.key)).toEqual(['c'])
+    expect(grouped.match[0]!.evidence).toContain('"tag_key":"a"')
+  })
+
+  it('结论文案同时可读', () => {
+    expect(verdictStatus('match')).toEqual({ text: '建议匹配', tone: 'success' })
+    expect(verdictStatus('no_match')).toEqual({ text: '建议不匹配', tone: 'neutral' })
+    expect(verdictStatus('insufficient')).toEqual({ text: '证据不足', tone: 'warning' })
+  })
+
+  it('置信度是 0–100 的整数，缺值不猜成 0', () => {
+    expect(formatConfidence(0)).toBe('0%')
+    expect(formatConfidence(100)).toBe('100%')
+    expect(formatConfidence(55.6)).toBe('56%')
+    expect(formatConfidence(Number.NaN)).toBe('未提供')
   })
 
   it('原始字段空值显示未提供，真实 0 仍是 0', () => {
@@ -156,5 +226,21 @@ describe('分类与原始字段', () => {
     expect(formatTimestamp(null)).toBe('未记录')
     expect(formatTimestamp('not-a-date')).toBe('未记录')
     expect(formatTimestamp('2026-12-01T08:00:00Z')).not.toBe('未记录')
+  })
+})
+
+describe('来源地址防御', () => {
+  it('只把绝对 http/https 且无凭据的地址作为外链', () => {
+    expect(safeExternalUrl('https://priceai.cc/x')).toBe('https://priceai.cc/x')
+    expect(safeExternalUrl('http://example.com/a?b=1')).toBe('http://example.com/a?b=1')
+  })
+
+  it('拒绝 javascript:、data:、相对路径与带 userinfo 的地址', () => {
+    expect(safeExternalUrl('javascript:alert(1)')).toBeNull()
+    expect(safeExternalUrl('data:text/html,<script>alert(1)</script>')).toBeNull()
+    expect(safeExternalUrl('/relative/path')).toBeNull()
+    expect(safeExternalUrl('https://user:secret@example.com/x')).toBeNull()
+    expect(safeExternalUrl('https://user@example.com/x')).toBeNull()
+    expect(safeExternalUrl('   ')).toBeNull()
   })
 })

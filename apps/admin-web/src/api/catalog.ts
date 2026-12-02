@@ -45,6 +45,22 @@ export interface SiteSummary {
   [key: string]: unknown
 }
 
+export type TagVerdict = 'match' | 'no_match' | 'insufficient'
+
+/**
+ * 后端 catalog_suggestions 的一行，原样出现在 SiteDetail.groups[].suggested_tag_keys。
+ * verdict 只有 match / no_match / insufficient；confidence 为 0–100 的整数（Rust u8）；
+ * evidence 是原始证据字符串，不做解析或改写。
+ */
+export interface TagSuggestion {
+  key: string
+  verdict: TagVerdict
+  confidence: number
+  reason: string
+  evidence: string
+  created_at: string
+}
+
 export interface GroupInfo {
   id: string
   name: string
@@ -52,7 +68,7 @@ export interface GroupInfo {
   /** 与 Rust 的 Option<String> 对齐：未分类的分组为 null。 */
   category_key: string | null
   confirmed_tag_keys: string[]
-  suggested_tag_keys: string[]
+  suggested_tag_keys: TagSuggestion[]
   lines: ModelLine[]
 }
 

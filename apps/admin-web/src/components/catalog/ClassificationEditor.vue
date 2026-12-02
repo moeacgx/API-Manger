@@ -4,6 +4,7 @@ import { LoaderCircle, Save } from '@lucide/vue'
 import type { GroupInfo, TagItem } from '@/api/catalog'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { positiveSuggestionKeys } from '@/lib/catalog-format'
 
 const props = defineProps<{
   group: GroupInfo
@@ -40,13 +41,19 @@ function setCategory(key: string) {
   selected.value = selected.value.filter((tagKey) => allowed.has(tagKey))
 }
 
+// 建议是对象数组，只有 verdict=match 才能作为候选；
+// 不匹配（no_match）和证据不足（insufficient）只作参考，不能当成标签。
+// 已确认的标签保留历史，即使当前建议不再匹配也仍然显示。
+const positiveKeys = computed(() => new Set(positiveSuggestionKeys(props.group.suggested_tag_keys)))
+
 const tagOptions = computed(() => {
   const confirmed = new Set(props.group.confirmed_tag_keys)
-  return props.tags.filter(
-    (tag) =>
-      tag.category_key === draftCategory.value &&
-      (tag.active || confirmed.has(tag.key) || selected.value.includes(tag.key)),
-  )
+  return props.tags.filter((tag) => {
+    if (tag.category_key !== draftCategory.value) return false
+    if (confirmed.has(tag.key)) return true
+    if (!tag.active) return false
+    return positiveKeys.value.has(tag.key)
+  })
 })
 
 function isSelected(key: string): boolean {
@@ -98,7 +105,7 @@ function save() {
     <fieldset>
       <legend class="text-sm font-medium text-foreground">细标签</legend>
       <p class="mt-0.5 text-xs text-muted-foreground">
-        同一个分组可以命中多个标签；已停用的标签保留历史，但不再参与新分析。
+        只有匹配（match）的建议和已确认标签可以作为候选；不匹配与证据不足只作参考。
       </p>
       <div v-if="tagOptions.length" class="mt-2 grid gap-2 sm:grid-cols-2">
         <label
@@ -119,7 +126,9 @@ function save() {
           </span>
         </label>
       </div>
-      <p v-else class="mt-2 text-sm text-muted-foreground">该用途下还没有可用标签。</p>
+      <p v-else class="mt-2 text-sm text-muted-foreground">
+        当前分类没有可确认的匹配建议；未匹配或证据不足的建议不能作为标签。
+      </p>
     </fieldset>
 
     <p class="text-xs text-muted-foreground">

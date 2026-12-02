@@ -15,6 +15,8 @@ import {
   type SiteQuery,
   type SiteSummary,
   type TagItem,
+  type TagSuggestion,
+  type TagVerdict,
 } from '@/api/catalog'
 import { useCatalog } from './useCatalog'
 
@@ -55,6 +57,21 @@ function line(id: string, value: string | null, listed = true): LineItem {
   }
 }
 
+function suggestion(
+  key: string,
+  verdict: TagVerdict = 'match',
+  confidence = 92,
+): TagSuggestion {
+  return {
+    key,
+    verdict,
+    confidence,
+    reason: `${key} 的判定理由`,
+    evidence: JSON.stringify({ tag_key: key, group_name: 'Plus' }),
+    created_at: '2026-12-01T08:00:00Z',
+  }
+}
+
 function group(overrides: Partial<GroupInfo> = {}): GroupInfo {
   return {
     id: 'g1',
@@ -62,7 +79,7 @@ function group(overrides: Partial<GroupInfo> = {}): GroupInfo {
     description: 'Codex Plus 分组',
     category_key: 'codex',
     confirmed_tag_keys: ['codex_plus'],
-    suggested_tag_keys: ['codex_plus'],
+    suggested_tag_keys: [suggestion('codex_plus')],
     lines: [line('l1', '0.20')],
     ...overrides,
   }

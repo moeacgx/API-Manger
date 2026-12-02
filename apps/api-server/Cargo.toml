@@ -13,6 +13,7 @@ api-manger-runtime.workspace = true
 api-manger-catalog.workspace = true
 api-manger-intake.workspace = true
 api-manger-access.workspace = true
+api-manger-discovery.workspace = true
 axum.workspace = true
 tokio.workspace = true
 sqlx.workspace = true

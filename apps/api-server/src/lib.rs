@@ -6,7 +6,7 @@ use api_manger_catalog::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -25,6 +25,8 @@ struct AppState {
     pool: PgPool,
     catalog: Catalog,
     intake: api_manger_intake::Intake,
+    discovery: api_manger_discovery::Discovery,
+    discovery_sources: Arc<Vec<api_manger_discovery::SourceConfig>>,
     admin_token: Option<Arc<str>>,
     allow_authorization_fixture: bool,
 }
@@ -86,19 +88,54 @@ pub fn router(pool: PgPool) -> Router {
         .ok()
         .filter(|v| !v.is_empty())
         .map(Arc::from);
-    router_with_admin(pool, admin_token)
+    let sources = std::env::var("API_MANGER_DISCOVERY_SOURCES_JSON")
+        .ok()
+        .filter(|text| text.len() <= 32768)
+        .and_then(|text| {
+            serde_json::from_str::<Vec<api_manger_discovery::SourceConfig>>(&text).ok()
+        })
+        .filter(|sources| {
+            let mut ids = std::collections::BTreeSet::new();
+            sources.len() <= 32
+                && sources
+                    .iter()
+                    .all(|s| s.validate().is_ok() && ids.insert(&s.id))
+        })
+        .unwrap_or_default();
+    router_with_discovery(pool, admin_token, sources)
 }
 
+#[cfg(test)]
 fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
+    router_with_discovery(pool, admin_token, Vec::new())
+}
+fn router_with_discovery(
+    pool: PgPool,
+    admin_token: Option<Arc<str>>,
+    sources: Vec<api_manger_discovery::SourceConfig>,
+) -> Router {
     let state = AppState {
         catalog: Catalog::new(pool.clone()),
         intake: api_manger_intake::Intake::new(pool.clone()),
+        discovery: api_manger_discovery::Discovery::new(pool.clone()),
+        discovery_sources: Arc::new(sources),
         pool,
         admin_token,
         allow_authorization_fixture: std::env::var("API_MANGER_ENABLE_AUTH_FIXTURE").as_deref()
             == Ok("true"),
     };
+    let discovery = Router::new()
+        .route(
+            "/api/v1/discovery/sources/{id}/imports",
+            post(import_discovery),
+        )
+        .route(
+            "/api/v1/discovery/sources/{id}/receipts",
+            get(discovery_receipts),
+        )
+        .layer(DefaultBodyLimit::max(1_048_576));
     let admin = Router::new()
+        .merge(discovery)
         .route("/api/v1/catalog/sites", get(sites).post(create_site))
         .route("/api/v1/catalog/sites/{id}", get(site_detail))
         .route("/api/v1/catalog/sites/{id}/collect", post(collect_site))
@@ -107,7 +144,6 @@ fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
             put(set_authorization),
         )
         .route("/api/v1/catalog/sites/{id}/groups", post(create_group))
-        .route("/api/v1/catalog/snapshots", post(record_snapshot))
         .route("/api/v1/catalog/aliases", post(add_alias))
         .route(
             "/api/v1/catalog/ambiguities/{id}/resolve",
@@ -127,6 +163,34 @@ fn router_with_admin(pool: PgPool, admin_token: Option<Arc<str>>) -> Router {
         .route("/api/v1/health/ready", get(ready))
         .merge(admin)
         .with_state(state)
+}
+
+async fn import_discovery(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<api_manger_discovery::ImportRequest>,
+) -> Result<impl IntoResponse, HttpError> {
+    let config = state
+        .discovery_sources
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or(Error::NotFound)?;
+    let receipt = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        state.discovery.import(config, request),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)??;
+    Ok(Json(receipt))
+}
+async fn discovery_receipts(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, HttpError> {
+    if !state.discovery_sources.iter().any(|s| s.id == id) {
+        return Err(Error::NotFound.into());
+    }
+    Ok(Json(state.discovery.receipts(&id).await?))
 }
 
 async fn require_admin(
@@ -256,16 +320,6 @@ async fn create_group(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
-}
-
-async fn record_snapshot(
-    State(state): State<AppState>,
-    Json(input): Json<api_manger_catalog::Snapshot>,
-) -> Result<impl IntoResponse, HttpError> {
-    Ok((
-        StatusCode::CREATED,
-        Json(state.catalog.record_snapshot(input).await?),
-    ))
 }
 
 #[derive(Deserialize)]
@@ -456,6 +510,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_http_is_admin_only_bounded_and_requires_configured_source() {
+        let pool = DatabaseConfig::parse("postgres://dev:fixture@127.0.0.1/dev")
+            .unwrap()
+            .pool();
+        pool.close().await;
+        let app = router_with_admin(pool, Some(Arc::from("discovery-fixture")));
+        let req = |token: &str, body: String| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/discovery/sources/missing/imports")
+                .header("authorization", token)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let body = serde_json::json!({"operation_id":"one","captured_at":"2026-12-01T00:00:00Z","status":"forbidden"}).to_string();
+        assert_eq!(
+            app.clone()
+                .oneshot(req("Bearer wrong", body.clone()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(req("Bearer discovery-fixture", body))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            app.oneshot(req("Bearer discovery-fixture", "x".repeat(1_048_577)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[tokio::test]
     async fn health_stays_public_and_catalog_requires_configured_admin() {
         let pool = DatabaseConfig::parse("postgres://dev:secret_marker@127.0.0.1/dev")
             .unwrap()
@@ -486,7 +582,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_rejects_unsafe_source_url_before_database_access() {
+    async fn retired_snapshot_route_has_no_database_access() {
         let pool = DatabaseConfig::parse("postgres://dev:secret_marker@127.0.0.1/dev")
             .unwrap()
             .pool();
@@ -503,7 +599,7 @@ mod tests {
             "not a url",
         ] {
             let body = serde_json::json!({
-                "source": "fixture",
+                "source": "discovery:configured_source",
                 "stable_id": "unsafe-url-test",
                 "revision_key": "1",
                 "name": "仅测试",
@@ -526,15 +622,105 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "{source_url}"
-            );
-            let body = to_bytes(response.into_body(), 1024).await.unwrap();
-            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(error["error"]["code"], "invalid_input");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{source_url}");
         }
+    }
+
+    #[cfg(feature = "postgres-integration")]
+    #[tokio::test]
+    async fn managed_source_writes_require_import_permission_and_receipt() {
+        let pool = DatabaseConfig::from_env()
+            .expect("CI 必须提供隔离 PostgreSQL")
+            .pool();
+        let config: api_manger_discovery::SourceConfig = serde_json::from_value(json!({
+            "id":"http_boundary_fixture","kind":"administrator","enabled":true,
+            "permission":"administrator_owned","permission_reference":"fixture-owned-data",
+            "acquisition":"administrator_import"
+        }))
+        .unwrap();
+        let app = router_with_discovery(
+            pool.clone(),
+            Some(Arc::from("http-boundary-fixture")),
+            vec![config.clone()],
+        );
+        let request = |path: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", "Bearer http-boundary-fixture")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        for phase in 0..2_i64 {
+            let forged = json!({"source":"discovery:http_boundary_fixture","stable_id":"stable",
+                "revision_key":format!("forged_{phase}"),"name":"伪造受管来源站点",
+                "entry_url":"https://forged-boundary.example.test","source_url":"https://forged-feed.example.test/item",
+                "captured_at":"2026-12-01T00:00:00Z","payload":{"unapproved":true}});
+            let response = app
+                .clone()
+                .oneshot(request("/api/v1/catalog/snapshots", forged))
+                .await
+                .unwrap();
+            let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM catalog_sites WHERE entry_url='https://forged-boundary.example.test'), (SELECT count(*) FROM catalog_sources WHERE source='discovery:http_boundary_fixture'), (SELECT count(*) FROM catalog_snapshots s JOIN catalog_sources c ON c.id=s.source_id WHERE c.source='discovery:http_boundary_fixture')")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(
+                counts,
+                (0, phase, phase),
+                "通用入口不能预占身份或追加无回执证据"
+            );
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            if phase == 0 {
+                let input = json!({"operation_id":"allowed","captured_at":"2026-12-01T00:00:00Z","status":"success","items":[{
+                    "stable_id":"stable","detail_url":"https://owned.example.test/evidence",
+                    "record":{"kind":"administrator","name":"获准受管来源站点","website_url":"https://owned-boundary.example.test"}
+                }]});
+                let mut disabled = config.clone();
+                disabled.enabled = false;
+                let disabled_app = router_with_discovery(
+                    pool.clone(),
+                    Some(Arc::from("http-boundary-fixture")),
+                    vec![disabled],
+                );
+                let mut denied_input = input.clone();
+                denied_input["operation_id"] = json!("disabled");
+                let denied = disabled_app
+                    .oneshot(request(
+                        "/api/v1/discovery/sources/http_boundary_fixture/imports",
+                        denied_input,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(denied.status(), StatusCode::OK);
+                let denied: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(denied.into_body(), 8192).await.unwrap())
+                        .unwrap();
+                assert_eq!(denied["status"], "disabled");
+                assert_eq!(denied["snapshots"], json!([]));
+                let imported = app
+                    .clone()
+                    .oneshot(request(
+                        "/api/v1/discovery/sources/http_boundary_fixture/imports",
+                        input,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(imported.status(), StatusCode::OK);
+                let receipt: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(imported.into_body(), 8192).await.unwrap())
+                        .unwrap();
+                assert_eq!(receipt["status"], "success");
+                assert_eq!(receipt["permission"], "administrator_owned");
+                assert_eq!(receipt["permission_reference"], "fixture-owned-data");
+                let stored: serde_json::Value = sqlx::query_scalar("SELECT receipt FROM discovery_operations WHERE source_id='http_boundary_fixture' AND operation_id='allowed'").fetch_one(&pool).await.unwrap();
+                assert_eq!(stored, receipt);
+                let site_id = receipt["snapshots"][0]["site_id"].as_str().unwrap();
+                let site = Catalog::new(pool.clone()).site(site_id).await.unwrap();
+                assert_eq!(site.entry_url, "https://owned-boundary.example.test");
+                assert_eq!(site.authorization_state, "unconfigured");
+            }
+        }
+        pool.close().await;
     }
 
     #[cfg(feature = "postgres-integration")]

@@ -42,7 +42,7 @@ pub struct Window {
     pub end: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct EvidenceRef {
     pub id: Id,
     pub version: u64,
@@ -180,6 +180,86 @@ pub fn assess(snapshot: &Snapshot, now: u64, policy: Policy) -> Result<Assessmen
     Ok(Assessment {
         evidence: snapshot.evidence.clone(),
         flags,
+    })
+}
+
+/// 只返回新鲜、覆盖充分且不冲突的证据；其他来源仍保留用于解释。
+pub(crate) fn qualifies_for_lesson(
+    item: &Evidence,
+    all: &[Evidence],
+    lesson: crate::knowledge::Lesson,
+    now: u64,
+    policy: Policy,
+) -> bool {
+    let expected = match lesson {
+        crate::knowledge::Lesson::TrialDoesNotProveProfit
+        | crate::knowledge::Lesson::ReviewQuality => Source::ModelTrial,
+        crate::knowledge::Lesson::CheckTraffic => Source::NewApiMaoTraffic,
+        crate::knowledge::Lesson::ReconcileCost => Source::ReconciledCost,
+        crate::knowledge::Lesson::Unknown => return false,
+    };
+    item.source == expected && qualifies(item, all, now, policy)
+}
+
+pub(crate) fn qualifies_for_action(
+    item: &Evidence,
+    all: &[Evidence],
+    action: crate::preview::Action,
+    now: u64,
+    policy: Policy,
+) -> bool {
+    let expected = match action {
+        crate::preview::Action::ReviewRouting => Source::NewApiMaoTraffic,
+        crate::preview::Action::ReviewIntake => Source::ModelTrial,
+        crate::preview::Action::ReviewCleanup => Source::ReconciledCost,
+    };
+    item.source == expected && qualifies(item, all, now, policy)
+}
+
+fn qualifies(item: &Evidence, all: &[Evidence], now: u64, policy: Policy) -> bool {
+    if matches!(item.source, Source::Estimate | Source::ManualRecord)
+        || item.summary == Summary::Unknown
+        || item
+            .coverage
+            .is_none_or(|count| count < policy.min_coverage)
+    {
+        return false;
+    }
+    let Some(Window { start, end }) = item.window else {
+        return false;
+    };
+    let Some(observed) = item.observed_at else {
+        return false;
+    };
+    if start > end
+        || end > observed
+        || observed > now
+        || now - end > policy.max_age_seconds
+        || now - observed > policy.max_age_seconds
+    {
+        return false;
+    }
+    if !matches!(
+        (item.source, item.summary),
+        (
+            Source::ModelTrial,
+            Summary::Available | Summary::Unavailable
+        ) | (
+            Source::NewApiMaoTraffic,
+            Summary::Available | Summary::Unavailable
+        ) | (
+            Source::ReconciledCost,
+            Summary::CostReconciled | Summary::Profitable | Summary::LossMaking
+        )
+    ) {
+        return false;
+    }
+    !all.iter().any(|other| {
+        other.reference.id != item.reference.id
+            && other.source == item.source
+            && other.resource == item.resource
+            && other.window == item.window
+            && item.summary.contradicts(other.summary)
     })
 }
 

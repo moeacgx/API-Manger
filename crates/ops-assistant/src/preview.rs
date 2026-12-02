@@ -1,10 +1,13 @@
 //! 可替换提供者只能消费结构化脱敏输入并提出预定义动作，不拥有工具和业务写端口。
 use crate::{
     Access, Actor, AssistantRole, CommandAuthorizer, Error, Permission, Target,
-    evidence::{Assessment, EvidenceRead, EvidenceRef, Flag},
+    evidence::{Assessment, EvidenceRead, EvidenceRef},
 };
 use serde::{Deserialize, Serialize};
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,8 +37,11 @@ pub struct Budget {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProviderInput {
     pub target: Target,
+    pub action: Action,
     pub business_version: u64,
     pub assessment: Assessment,
+    /// 全量证据数组的规范排序索引；输入中的证据不会被提供方筛选。
+    pub eligible_indices: Vec<usize>,
     pub max_tokens: u32,
 }
 
@@ -68,10 +74,15 @@ pub struct Preview {
     target: Target,
     business_version: u64,
     evidence: Vec<EvidenceRef>,
+    eligible_evidence: Vec<EvidenceRef>,
     assessment: Assessment,
     action: Action,
     expires_at: u64,
     required_permission: Permission,
+    #[serde(skip)]
+    issued: Instant,
+    #[serde(skip)]
+    ttl: Duration,
 }
 
 impl Preview {
@@ -100,7 +111,7 @@ impl Preview {
         &self,
         access: &Access<'_, R, A>,
     ) -> Result<(), Error> {
-        if access.now >= self.expires_at {
+        if access.now >= self.expires_at || self.issued.elapsed() >= self.ttl {
             return Err(Error::Expired);
         }
         access.require(Permission::ExplainOperations, &self.target)?;
@@ -112,26 +123,14 @@ impl Preview {
         if snapshot.business_version != self.business_version {
             return Err(Error::Conflict);
         }
-        let assessment = crate::evidence::assess(&snapshot, access.now, access.policy)?;
-        if assessment
+        let mut assessment = crate::evidence::assess(&snapshot, access.now, access.policy)?;
+        assessment
             .evidence
-            .iter()
-            .map(|e| &e.reference)
-            .ne(self.evidence.iter())
-        {
+            .sort_by(|a, b| a.reference.cmp(&b.reference));
+        if refs(&assessment) != self.evidence {
             return Err(Error::Conflict);
         }
-        if assessment.flags.iter().any(|flag| {
-            matches!(
-                flag,
-                Flag::Missing
-                    | Flag::Unknown
-                    | Flag::TimeUnknown
-                    | Flag::Stale
-                    | Flag::LowCoverage
-                    | Flag::Contradictory
-            )
-        }) {
+        if eligible(&assessment, self.action, access.now, access.policy) != self.eligible_evidence {
             return Err(Error::EvidenceInsufficient);
         }
         Ok(())
@@ -140,12 +139,13 @@ impl Preview {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Outcome {
-    Preview(Preview),
+    Preview(Box<Preview>),
     ManualTakeover(ProviderFailure),
 }
 
 pub struct PreviewRequest {
     pub target: Target,
+    pub action: Action,
     pub expected_business_version: u64,
     pub ttl_seconds: u64,
     pub enabled: bool,
@@ -173,6 +173,7 @@ pub async fn preview<R: EvidenceRead, A: CommandAuthorizer>(
         return Err(Error::Forbidden);
     }
     access.require(Permission::ExplainOperations, &request.target)?;
+    access.require(request.action.permission(), &request.target)?;
     let snapshot = access.reader.read(&request.target)?;
     if snapshot.target != request.target {
         return Err(Error::Forbidden);
@@ -180,13 +181,29 @@ pub async fn preview<R: EvidenceRead, A: CommandAuthorizer>(
     if snapshot.business_version != request.expected_business_version {
         return Err(Error::Conflict);
     }
-    let assessment = crate::evidence::assess(&snapshot, access.now, access.policy)?;
-    let permission = Action::ReviewRouting.permission();
+    let mut assessment = crate::evidence::assess(&snapshot, access.now, access.policy)?;
+    assessment
+        .evidence
+        .sort_by(|a, b| a.reference.cmp(&b.reference));
+    let eligible_evidence = eligible(&assessment, request.action, access.now, access.policy);
+    if eligible_evidence.is_empty() {
+        return Err(Error::EvidenceInsufficient);
+    }
+    let eligible_indices = assessment
+        .evidence
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| eligible_evidence.contains(&item.reference).then_some(i))
+        .collect();
+    let permission = request.action.permission();
+    let issued = Instant::now();
     access.require(permission, &request.target)?;
     let input = ProviderInput {
         target: request.target.clone(),
+        action: request.action,
         business_version: snapshot.business_version,
         assessment: assessment.clone(),
+        eligible_indices,
         max_tokens: request.budget.max_tokens,
     };
     let bytes = match tokio::time::timeout(request.budget.timeout, provider.propose(input)).await {
@@ -199,7 +216,8 @@ pub async fn preview<R: EvidenceRead, A: CommandAuthorizer>(
     };
     let output: ProviderOutput = match serde_json::from_slice::<ProviderOutput>(&bytes) {
         Ok(output)
-            if output.used_tokens <= request.budget.max_tokens
+            if output.action == request.action
+                && output.used_tokens <= request.budget.max_tokens
                 && !output.evidence_indices.is_empty()
                 && output.evidence_indices.len() <= snapshot.evidence.len()
                 && output
@@ -222,29 +240,81 @@ pub async fn preview<R: EvidenceRead, A: CommandAuthorizer>(
     {
         return Ok(Outcome::ManualTakeover(ProviderFailure::InvalidOutput));
     }
-    if !assessment.evidence.is_empty() && output.evidence_indices.len() != assessment.evidence.len()
-    {
+    if output.evidence_indices != (0..assessment.evidence.len()).collect::<Vec<_>>() {
         return Ok(Outcome::ManualTakeover(ProviderFailure::InvalidOutput));
     }
-    if !assessment.flags.is_empty() {
-        return Ok(Outcome::ManualTakeover(ProviderFailure::InvalidOutput));
+    if issued.elapsed() >= Duration::from_secs(request.ttl_seconds) {
+        return Ok(Outcome::ManualTakeover(ProviderFailure::TimedOut));
     }
-    let permission = output.action.permission();
+    access.require(Permission::ExplainOperations, &request.target)?;
     access.require(permission, &request.target)?;
-    Ok(Outcome::Preview(Preview {
+    let current = access.reader.read(&request.target)?;
+    if current.target != request.target {
+        return Err(Error::Forbidden);
+    }
+    if current.business_version != snapshot.business_version {
+        return Err(Error::Conflict);
+    }
+    let mut current_assessment = crate::evidence::assess(&current, access.now, access.policy)?;
+    current_assessment
+        .evidence
+        .sort_by(|a, b| a.reference.cmp(&b.reference));
+    if refs(&current_assessment) != refs(&assessment) {
+        return Err(Error::Conflict);
+    }
+    if eligible(
+        &current_assessment,
+        request.action,
+        access.now,
+        access.policy,
+    ) != eligible_evidence
+    {
+        return Err(Error::EvidenceInsufficient);
+    }
+    if issued.elapsed() >= Duration::from_secs(request.ttl_seconds) {
+        return Ok(Outcome::ManualTakeover(ProviderFailure::TimedOut));
+    }
+    Ok(Outcome::Preview(Box::new(Preview {
         target: request.target,
         business_version: snapshot.business_version,
-        evidence: assessment
-            .evidence
-            .iter()
-            .map(|e| e.reference.clone())
-            .collect(),
-        assessment,
-        action: output.action,
+        evidence: refs(&assessment),
+        eligible_evidence,
+        assessment: current_assessment,
+        action: request.action,
         expires_at: access
             .now
             .checked_add(request.ttl_seconds)
             .ok_or(Error::Invalid)?,
         required_permission: permission,
-    }))
+        issued,
+        ttl: Duration::from_secs(request.ttl_seconds),
+    })))
+}
+
+fn refs(assessment: &Assessment) -> Vec<EvidenceRef> {
+    let mut result: Vec<_> = assessment
+        .evidence
+        .iter()
+        .map(|e| e.reference.clone())
+        .collect();
+    result.sort();
+    result
+}
+
+fn eligible(
+    assessment: &Assessment,
+    action: Action,
+    now: u64,
+    policy: crate::evidence::Policy,
+) -> Vec<EvidenceRef> {
+    let mut result: Vec<_> = assessment
+        .evidence
+        .iter()
+        .filter(|item| {
+            crate::evidence::qualifies_for_action(item, &assessment.evidence, action, now, policy)
+        })
+        .map(|item| item.reference.clone())
+        .collect();
+    result.sort();
+    result
 }

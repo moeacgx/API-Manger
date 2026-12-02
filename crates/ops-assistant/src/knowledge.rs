@@ -89,69 +89,90 @@ impl Knowledge {
         if self.revisions.len() as u64 != expected {
             return Err(Error::Conflict);
         }
-        if matches!(change.status, Status::Reviewed | Status::Invalidated)
-            != matches!(
-                change.reason,
-                Reason::UserConfirmation | Reason::EvidenceExpired
-            )
-        {
+        if change.reason == Reason::Rollback {
             return Err(Error::Forbidden);
         }
-        if change.status == Status::Invalidated && change.reason != Reason::EvidenceExpired {
+        if matches!(access.actor, Actor::Agent(_)) && change.status != Status::Hypothesis {
             return Err(Error::Forbidden);
         }
-        if change.status == Status::NeedsCheck && change.reason == Reason::UserConfirmation {
+        if (change.reason == Reason::AgentSuggestion) != matches!(access.actor, Actor::Agent(_)) {
             return Err(Error::Forbidden);
         }
-        access.require(
-            if change.reason == Reason::UserConfirmation {
-                crate::Permission::ConfirmKnowledge
-            } else {
-                crate::Permission::EditKnowledge
-            },
-            &self.target,
-        )?;
+        let permission = match change.status {
+            Status::Hypothesis => crate::Permission::SuggestKnowledge,
+            Status::ObservedSupport => crate::Permission::EditKnowledge,
+            Status::Reviewed => crate::Permission::ConfirmKnowledge,
+            Status::Invalidated => crate::Permission::InvalidateKnowledge,
+            Status::NeedsCheck => crate::Permission::ConfirmKnowledge,
+        };
+        access.require(permission, &self.target)?;
         let snapshot = access.snapshot(&self.target)?;
         let assessment = crate::evidence::assess(&snapshot, access.now, access.policy)?;
-        let uncertain = assessment.flags.iter().any(|flag| {
-            matches!(
-                flag,
-                crate::evidence::Flag::Missing
-                    | crate::evidence::Flag::Unknown
-                    | crate::evidence::Flag::TimeUnknown
-                    | crate::evidence::Flag::Stale
-                    | crate::evidence::Flag::LowCoverage
-                    | crate::evidence::Flag::Contradictory
-                    | crate::evidence::Flag::UnverifiedSource
-            )
-        });
-        if change.status == Status::Reviewed
-            && (change.reason != Reason::UserConfirmation
-                || matches!(access.actor, Actor::Agent(_)))
-        {
-            return Err(Error::Forbidden);
-        }
-        if change.status == Status::ObservedSupport && matches!(access.actor, Actor::Agent(_)) {
-            return Err(Error::Forbidden);
-        }
-        if change.status == Status::ObservedSupport
-            && (change.reason != Reason::EvidenceUpdate || uncertain)
-        {
-            return Err(Error::EvidenceInsufficient);
-        }
-        if change.status == Status::Hypothesis && change.reason != Reason::AgentSuggestion {
-            return Err(Error::Forbidden);
-        }
-        if uncertain && !matches!(change.status, Status::NeedsCheck | Status::Hypothesis) {
-            return Err(Error::EvidenceInsufficient);
-        }
-        if change.status == Status::NeedsCheck
-            && !matches!(change.reason, Reason::EvidenceUpdate | Reason::Rollback)
-        {
-            return Err(Error::Forbidden);
-        }
-        if matches!(change.status, Status::Invalidated | Status::Reviewed) && uncertain {
-            return Err(Error::EvidenceInsufficient);
+        let qualified: Vec<_> = assessment
+            .evidence
+            .iter()
+            .filter(|item| {
+                crate::evidence::qualifies_for_lesson(
+                    item,
+                    &assessment.evidence,
+                    change.lesson,
+                    access.now,
+                    access.policy,
+                )
+            })
+            .collect();
+        match change.status {
+            Status::Hypothesis if change.reason == Reason::AgentSuggestion => {}
+            Status::Hypothesis => return Err(Error::Forbidden),
+            Status::ObservedSupport
+                if change.reason == Reason::EvidenceUpdate && !qualified.is_empty() => {}
+            Status::ObservedSupport => return Err(Error::EvidenceInsufficient),
+            Status::Reviewed
+                if change.reason == Reason::UserConfirmation && !qualified.is_empty() => {}
+            Status::Reviewed => return Err(Error::EvidenceInsufficient),
+            Status::NeedsCheck if change.reason == Reason::EvidenceUpdate => {}
+            Status::NeedsCheck => return Err(Error::Forbidden),
+            Status::Invalidated if change.reason == Reason::EvidenceExpired => {
+                let supported = self
+                    .revisions
+                    .last()
+                    .filter(|r| {
+                        matches!(r.change.status, Status::ObservedSupport | Status::Reviewed)
+                    })
+                    .ok_or(Error::Conflict)?;
+                let old: Vec<_> = supported
+                    .evidence
+                    .evidence
+                    .iter()
+                    .filter(|item| {
+                        crate::evidence::qualifies_for_lesson(
+                            item,
+                            &supported.evidence.evidence,
+                            supported.change.lesson,
+                            supported.created_at,
+                            access.policy,
+                        )
+                    })
+                    .collect();
+                if old.is_empty() {
+                    return Err(Error::Conflict);
+                }
+                if old.iter().all(|prior| {
+                    assessment.evidence.iter().any(|current| {
+                        current.reference == prior.reference
+                            && crate::evidence::qualifies_for_lesson(
+                                current,
+                                &assessment.evidence,
+                                supported.change.lesson,
+                                access.now,
+                                access.policy,
+                            )
+                    })
+                }) {
+                    return Err(Error::EvidenceInsufficient);
+                }
+            }
+            Status::Invalidated => return Err(Error::Forbidden),
         }
         let revision = Revision {
             number: expected + 1,

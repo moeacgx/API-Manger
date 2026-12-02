@@ -65,6 +65,7 @@ pub enum Permission {
     EditKnowledge,
     ConfirmKnowledge,
     RollbackKnowledge,
+    InvalidateKnowledge,
 }
 
 /// 应用命令与助手预览共用的范围授权端口；实际认证、审批、事务仍由后续适配器实现。

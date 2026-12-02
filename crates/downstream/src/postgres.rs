@@ -153,10 +153,10 @@ impl BindingStore for PostgresBindingStore {
         let claim = sqlx::query(
             "UPDATE downstream_binding_intents SET state=CASE WHEN $2='submit' THEN 'submitting' ELSE 'outcome_unknown' END,\
                 claim_mode=$2,claim_token=gen_random_uuid()::text,current_operation_id=gen_random_uuid()::text,\
-                claim_until=now()+($3 * interval '1 second'),result=CASE WHEN $2='submit' THEN NULL ELSE result END,updated_at=now()\
+                claim_until=now()+($3 * interval '1 second'),result=CASE WHEN $2='submit' THEN NULL ELSE result END,updated_at=now() \
              WHERE id=$1 RETURNING claim_token,current_operation_id,state,remote_channel_id",
         )
-        .bind(&id).bind(mode).bind(CLAIM_LEASE_SECONDS).fetch_one(&mut *tx).await.map_err(|_| BindingError::Unavailable)?;
+        .bind(&id).bind(mode).bind(CLAIM_LEASE_SECONDS).fetch_one(&mut *tx).await.map_err(|_| BindingError::StorageStage("recovery_claim"))?;
         let token: String = claim
             .try_get("claim_token")
             .map_err(|_| BindingError::Unavailable)?;

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use api_manger_catalog::{Catalog, CreateSite, CreateTag, Error, Search, domain::QuoteInput};
+use api_manger_catalog::{
+    Catalog, CreateSite, CreateTag, Error, LineSearch, SiteSearch, domain::QuoteInput,
+};
 use axum::{
     Json, Router,
     body::Body,
@@ -175,7 +177,7 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
 
 async fn sites(
     State(state): State<AppState>,
-    Query(q): Query<Search>,
+    Query(q): Query<SiteSearch>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.sites(&q).await?))
 }
@@ -357,7 +359,7 @@ async fn suggest(
 
 async fn lines(
     State(state): State<AppState>,
-    Query(q): Query<Search>,
+    Query(q): Query<LineSearch>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.lines(&q).await?))
 }
@@ -414,16 +416,16 @@ async fn insert_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres-integration")]
     use api_manger_catalog::{Classification, Snapshot};
     use api_manger_runtime::DatabaseConfig;
     use axum::{
         body::{Body, to_bytes},
         http::Request,
     };
-    use chrono::Utc;
-    use rust_decimal::Decimal;
-    use serde_json::json;
     use tower::ServiceExt;
+    #[cfg(feature = "postgres-integration")]
+    use {chrono::Utc, rust_decimal::Decimal, serde_json::json};
 
     async fn response(app: Router, path: &str, authorization: Option<&str>, status: StatusCode) {
         let mut builder = Request::builder().uri(path);
@@ -468,6 +470,132 @@ mod tests {
             Some("Bearer wrong-secret"),
             StatusCode::UNAUTHORIZED,
         )
+        .await;
+    }
+
+    #[cfg(feature = "postgres-integration")]
+    #[tokio::test]
+    async fn site_collection_filter_preserves_totals_order_and_pagination() {
+        let pool = DatabaseConfig::from_env()
+            .expect("CI 必须提供隔离 PostgreSQL")
+            .pool();
+        let catalog = Catalog::new(pool.clone());
+        let marker = format!("sitefilter{}", Utc::now().timestamp_nanos_opt().unwrap());
+        let mut collected = Vec::new();
+        let mut uncollected = Vec::new();
+        // 故意逆序插入且交错状态，验证先筛选再排序、分页。
+        for index in (0..4).rev() {
+            let snapshot = catalog
+                .record_snapshot(Snapshot {
+                    source: marker.clone(),
+                    stable_id: index.to_string(),
+                    revision_key: "1".into(),
+                    name: format!("{marker}-{index}"),
+                    entry_url: format!("https://{marker}-{index}.example.test"),
+                    source_url: "https://source.example.test/catalog".into(),
+                    captured_at: Utc::now(),
+                    ambiguous: false,
+                    payload: json!({"fixture": true}),
+                })
+                .await
+                .unwrap();
+            catalog
+                .insert_group(
+                    &snapshot.site_id,
+                    "group",
+                    &format!("group-only-{marker}"),
+                    "",
+                    false,
+                )
+                .await
+                .unwrap();
+            if index % 2 == 0 {
+                catalog.collect_site(&snapshot.site_id).await.unwrap();
+                collected.push(snapshot.site_id);
+            } else {
+                uncollected.push(snapshot.site_id);
+            }
+        }
+        collected.reverse();
+        uncollected.reverse();
+        let app = router_with_admin(pool.clone(), Some(Arc::from("filter-test-token")));
+        for (state, expected) in [("collected", collected), ("uncollected", uncollected)] {
+            for query in [&marker, &format!("group-only-{marker}")] {
+                for page in 1..=3 {
+                    let path = format!(
+                        "/api/v1/catalog/sites?q={query}&collection_state={state}&page={page}&limit=1"
+                    );
+                    let result = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(path)
+                                .header("authorization", "Bearer filter-test-token")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(result.status(), StatusCode::OK);
+                    let body = to_bytes(result.into_body(), 16384).await.unwrap();
+                    let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(data["total"], 2);
+                    assert_eq!(data["page"], page);
+                    assert_eq!(data["limit"], 1);
+                    if page <= 2 {
+                        assert_eq!(data["items"].as_array().unwrap().len(), 1);
+                        assert_eq!(data["items"][0]["id"], expected[page as usize - 1]);
+                        assert_eq!(data["items"][0]["collection_state"], state);
+                    } else {
+                        assert!(data["items"].as_array().unwrap().is_empty());
+                    }
+                }
+            }
+        }
+        let all = catalog
+            .sites(&SiteSearch {
+                q: Some(marker),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.total, 4);
+        assert_eq!(all.items.len(), 4);
+        assert_strict_catalog_queries(app).await;
+        api_manger_runtime::close_pool(&pool).await.unwrap();
+    }
+
+    async fn assert_strict_catalog_queries(app: Router) {
+        for path in [
+            "/api/v1/catalog/sites?collection_state=invalid",
+            "/api/v1/catalog/sites?collection_state=",
+            "/api/v1/catalog/sites?collection_state=Collected",
+            "/api/v1/catalog/sites?collection_state=true",
+            "/api/v1/catalog/sites?model_key=gpt-5",
+            "/api/v1/catalog/lines?collection_state=collected",
+            "/api/v1/catalog/lines?collection_state=uncollected",
+            "/api/v1/catalog/lines?unknown=1",
+        ] {
+            response(
+                app.clone(),
+                path,
+                Some("Bearer filter-test-token"),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_query_rejection_does_not_need_database_access() {
+        let pool = DatabaseConfig::parse("postgres://dev:secret_marker@127.0.0.1/dev")
+            .unwrap()
+            .pool();
+        pool.close().await;
+        assert_strict_catalog_queries(router_with_admin(
+            pool,
+            Some(Arc::from("filter-test-token")),
+        ))
         .await;
     }
 

@@ -35,7 +35,7 @@ pub struct CreateSite {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Search {
+pub struct LineSearch {
     pub q: Option<String>,
     pub page: Option<u32>,
     pub limit: Option<u32>,
@@ -45,7 +45,7 @@ pub struct Search {
     pub sort: Option<String>,
 }
 
-impl Search {
+impl LineSearch {
     fn pagination(&self) -> Result<(i64, i64, i64), Error> {
         let page = i64::from(self.page.unwrap_or(1));
         let limit = i64::from(self.limit.unwrap_or(25));
@@ -56,6 +56,34 @@ impl Search {
                 .sort
                 .as_deref()
                 .is_some_and(|s| !matches!(s, "multiplier" | "name"))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok((page, limit, (page - 1) * limit))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionState {
+    Collected,
+    Uncollected,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteSearch {
+    pub q: Option<String>,
+    pub page: Option<u32>,
+    pub limit: Option<u32>,
+    pub collection_state: Option<CollectionState>,
+}
+
+impl SiteSearch {
+    fn pagination(&self) -> Result<(i64, i64, i64), Error> {
+        let page = i64::from(self.page.unwrap_or(1));
+        let limit = i64::from(self.limit.unwrap_or(25));
+        if page < 1 || !(1..=100).contains(&limit) || self.q.as_ref().is_some_and(|q| q.len() > 200)
         {
             return Err(Error::Invalid);
         }
@@ -220,17 +248,23 @@ impl Catalog {
         )
     }
 
-    pub async fn sites(&self, search: &Search) -> Result<Page<Site>, Error> {
+    pub async fn sites(&self, search: &SiteSearch) -> Result<Page<Site>, Error> {
         let (page, limit, offset) = search.pagination()?;
-        let filter = " WHERE $1::text IS NULL OR strpos(lower(s.name || ' ' || s.entry_url),lower($1))>0 OR EXISTS(SELECT 1 FROM catalog_groups g WHERE g.site_id=s.id AND strpos(lower(g.name),lower($1))>0)";
+        let collected = search
+            .collection_state
+            .map(|state| matches!(state, CollectionState::Collected));
+        // 总数和分页共用完整谓词，分组名命中也必须满足收录状态。
+        let filter = " WHERE ($2::boolean IS NULL OR s.collected=$2) AND ($1::text IS NULL OR strpos(lower(s.name || ' ' || s.entry_url),lower($1))>0 OR EXISTS(SELECT 1 FROM catalog_groups g WHERE g.site_id=s.id AND strpos(lower(g.name),lower($1))>0))";
         let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_sites s{filter}"))
             .bind(&search.q)
+            .bind(collected)
             .fetch_one(&self.pool)
             .await?;
         let rows = sqlx::query(&format!(
-            "{SITE_SELECT}{filter} ORDER BY s.name,s.id LIMIT $2 OFFSET $3"
+            "{SITE_SELECT}{filter} ORDER BY s.name,s.id LIMIT $3 OFFSET $4"
         ))
         .bind(&search.q)
+        .bind(collected)
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -512,7 +546,7 @@ impl Catalog {
             .bind(id).bind(tag_key).bind(verdict).bind(i16::from(confidence)).bind(reason).bind(evidence).execute(&self.pool).await.map_err(Into::into).and_then(|r|if r.rows_affected()==1{Ok(())}else{Err(Error::NotFound)})
     }
 
-    pub async fn lines(&self, search: &Search) -> Result<Page<Line>, Error> {
+    pub async fn lines(&self, search: &LineSearch) -> Result<Page<Line>, Error> {
         let (page, limit, offset) = search.pagination()?;
         let rows=sqlx::query(&format!("{LINE_SELECT} WHERE ($1::text IS NULL OR l.model_key=$1) AND ($2::text IS NULL OR g.category_key=$2) AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM catalog_group_tags t WHERE t.group_id=g.id AND t.tag_key=$3)) AND ($4::text IS NULL OR strpos(lower(l.model_name || ' ' || g.name || ' ' || s.name),lower($4))>0)"))
             .bind(&search.model_key).bind(&search.category_key).bind(&search.tag_key).bind(&search.q).fetch_all(&self.pool).await?;

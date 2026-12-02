@@ -478,7 +478,12 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         valid_until: Some(chrono::Utc::now() + chrono::Duration::days(1)),
         ..Default::default()
     };
-    catalog.add_quote(&line, 1, quote).await.unwrap();
+    catalog.add_quote(&line, 1, quote.clone()).await.unwrap();
+    let failed_line = catalog
+        .insert_line(&group, "simulation/fail", "同组失败模型", true)
+        .await
+        .unwrap();
+    catalog.add_quote(&failed_line, 1, quote).await.unwrap();
     let classification_path = format!("/api/v1/catalog/groups/{group}/classification");
     let classification =
         json!({"category_key":"codex","tag_keys":["codex_plus"],"expected_version":2});
@@ -616,7 +621,55 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!body.to_string().contains(exec));
     }
-    // 建立两个已归属版本的合成任务，验证列表与总数相同过滤条件。
+    // 两个实例的同标签规则应冲突；仅通过正式命令停用冲突方，再推进审批场景。
+    let (status, conflicting) = call(
+        &app,
+        "POST",
+        &format!("{path_a}/preview"),
+        Some(&config_a),
+        origin,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(conflicting.to_string().contains("target_conflict"));
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &path_b,
+            Some(&config_b),
+            origin,
+            json!({"expected_version":2,"rule":spec("upstream-b")})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    // 经正式规则执行队列和确定性模拟 Worker 产生逐模型任务。
+    // 通用领取会在执行队列为空时转向任务队列；手动哨兵在本轮推进结束后创建。
+    let worker = Intake::new(pool.clone());
+    for _ in 0..16 {
+        let Some(claim) = worker.claim(ClaimKind::Execution).await.unwrap() else {
+            break;
+        };
+        let mut done = false;
+        for _ in 0..16 {
+            done = worker.step(&claim).await.unwrap();
+            if done {
+                break;
+            }
+        }
+        if !done {
+            worker.release(&claim).await.unwrap();
+        }
+    }
+    for _ in 0..16 {
+        let Some(claim) = worker.claim(ClaimKind::Job).await.unwrap() else {
+            break;
+        };
+        assert!(worker.step(&claim).await.unwrap());
+    }
     let manual =
         json!({"line_ids":[line],"max_multiplier":"0.25","plan":spec("upstream-a")["plan"]});
     let before = fingerprint(&pool).await;
@@ -645,36 +698,29 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let manual_sentinel = manual_receipt["items"][0]["job"]["id"].as_str().unwrap();
-    // 经正式规则执行队列和确定性模拟 Worker 产生审批任务；手动任务保持原样。
-    let worker = Intake::new(pool.clone());
-    for _ in 0..16 {
-        let Some(claim) = worker.claim(ClaimKind::Execution).await.unwrap() else {
-            break;
-        };
-        let mut done = false;
-        for _ in 0..16 {
-            done = worker.step(&claim).await.unwrap();
-            if done {
-                break;
-            }
-        }
-        if !done {
-            worker.release(&claim).await.unwrap();
-        }
-    }
-    for _ in 0..16 {
-        let Some(claim) = worker.claim(ClaimKind::Job).await.unwrap() else {
-            break;
-        };
-        assert!(worker.step(&claim).await.unwrap());
-    }
-    let manual_id: String = sqlx::query_scalar(
-        "SELECT id FROM intake_jobs WHERE source='rule' AND rule_id=$1 ORDER BY created_at DESC LIMIT 1",
+    let passed_job_id: String = sqlx::query_scalar(
+        "SELECT id FROM intake_jobs WHERE source='rule' AND rule_id=$1 AND line_id=$2",
     )
     .bind(&a)
+    .bind(&line)
     .fetch_one(&pool)
     .await
     .unwrap();
+    let passed_status: String = sqlx::query_scalar("SELECT status FROM intake_jobs WHERE id=$1")
+        .bind(&passed_job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(passed_status, "passed_pending_confirmation");
+    let (failed_job_id, failed_status): (String, String) = sqlx::query_as(
+        "SELECT id,status FROM intake_jobs WHERE source='rule' AND rule_id=$1 AND line_id=$2",
+    )
+    .bind(&a)
+    .bind(&failed_line)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failed_status, "failed");
     let manual_after_worker: String =
         sqlx::query_scalar("SELECT status FROM intake_jobs WHERE id=$1")
             .bind(manual_sentinel)
@@ -682,7 +728,24 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
             .await
             .unwrap();
     assert_eq!(manual_after_worker, "queued");
-    let approval_path = format!("/api/v1/intake/jobs/{manual_id}/approval");
+    let before_rejected_approval = fingerprint(&pool).await;
+    for job in [&failed_job_id, manual_sentinel] {
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/v1/intake/jobs/{job}/approval"),
+                Some(&approver),
+                origin,
+                json!({"expected_version":0,"decision":"approve"})
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(fingerprint(&pool).await, before_rejected_approval);
+    let approval_path = format!("/api/v1/intake/jobs/{passed_job_id}/approval");
     let before_approval = fingerprint(&pool).await;
     let (reader_approval_status, reader_approval_body) = call(
         &app,
@@ -726,7 +789,7 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     assert_eq!(approved["task"]["status"], "queued");
     let queue = api_manger_intake::binding_worker::BindingQueue::new(pool.clone());
     let claim = queue.claim().await.unwrap().expect("审批绑定任务");
-    assert_eq!(claim.job_id, manual_id);
+    assert_eq!(claim.job_id, passed_job_id);
     queue
         .process(
             &claim,
@@ -827,7 +890,7 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     catalog
         .add_quote(
             &line,
-            1,
+            2,
             QuoteInput {
                 nominal_multiplier: Some("0.2".parse().unwrap()),
                 already_effective: true,
@@ -860,14 +923,21 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     )
     .await;
     assert_eq!(changed["task"]["status"], "review");
+    let untouched: bool = sqlx::query_scalar("SELECT (SELECT status='failed' FROM intake_jobs WHERE id=$1) AND (SELECT status='queued' FROM intake_jobs WHERE id=$2) AND NOT EXISTS(SELECT 1 FROM intake_approval_versions WHERE job_id IN ($1,$2))")
+        .bind(&failed_job_id).bind(manual_sentinel).fetch_one(&pool).await.unwrap();
+    assert!(
+        untouched,
+        "同组失败模型与手动哨兵不能进入审批或受到兄弟模型绑定影响"
+    );
     for (id, rule) in [("scoped-a", &a), ("scoped-b", &b)] {
         sqlx::query("INSERT INTO intake_jobs(id,dedupe_key,source,rule_id,rule_version,site_id,line_id,status,payload) SELECT $1,$1,'rule',$2,2,site_id,line_id,'queued',payload || jsonb_build_object('id',$1::text,'source','rule','rule_id',$2::text,'rule_version',2) FROM intake_jobs WHERE id=$3")
-            .bind(id).bind(rule).bind(&manual_id).execute(&pool).await.unwrap();
+            .bind(id).bind(rule).bind(&passed_job_id).execute(&pool).await.unwrap();
     }
+    // 分页使用两个仍在排队的作用域夹具；已完成试测任务不属于本页筛选条件。
     let (_, jobs) = call(
         &app,
         "GET",
-        "/api/v1/intake/jobs?source=rule&limit=1",
+        "/api/v1/intake/jobs?source=rule&status=queued&limit=1",
         Some(&reader),
         None,
         Value::Null,

@@ -23,10 +23,17 @@ async fn run() -> Result<(), &'static str> {
     let config = DatabaseConfig::from_env()?;
     if migrate {
         let pool = config.pool();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            sqlx::migrate!("../../migrations").run(&pool),
-        )
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            sqlx::migrate!("../../migrations")
+                .run(&pool)
+                .await
+                .map_err(|_| ())?;
+            api_manger_catalog::Catalog::new(pool.clone())
+                .backfill_quote_rank_keys()
+                .await
+                .map_err(|_| ())?;
+            Ok::<(), ()>(())
+        })
         .await;
         close_pool(&pool).await?;
         return match result {

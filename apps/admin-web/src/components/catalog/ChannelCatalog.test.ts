@@ -1,0 +1,126 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import ChannelCatalog from './ChannelCatalog.vue'
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function makeLine(id: string, value: string | null) {
+  return {
+    id,
+    model_key: `k-${id}`,
+    model_name: `M-${id}`,
+    listed: true,
+    quote: {
+      state: value === null ? 'unverified' : 'comparable',
+      nominal_multiplier: '2.00',
+      effective_multiplier: value,
+      currency: 'CNY',
+      billing_unit: '1M tokens',
+      checked_at: '2026-12-01T08:00:00Z',
+    },
+    site_id: 's1',
+    site_name: 'DragonAPI',
+    group_id: 'g1',
+    group_name: 'Plus',
+    category_key: 'codex',
+    confirmed_tag_keys: [],
+  }
+}
+
+function stubFetch(handler: (url: string) => Response) {
+  const spy = vi.fn(async (input: RequestInfo | URL) => handler(String(input)))
+  vi.stubGlobal('fetch', spy)
+  return spy
+}
+
+async function loadToken(wrapper: ReturnType<typeof mount>) {
+  await wrapper.find('#catalog-token').setValue('tok-for-test')
+  const submit = wrapper.findAll('button').find((button) => button.text() === '载入令牌')
+  await submit!.trigger('click')
+  await flushPromises()
+}
+
+describe('ChannelCatalog 页面', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    document.body.innerHTML = ''
+  })
+
+  it('未载入令牌：只提示需要令牌，不发任何目录请求', async () => {
+    const spy = stubFetch(() => json({}))
+    const wrapper = mount(ChannelCatalog, { attachTo: document.body })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('载入管理员访问令牌')
+    expect(spy).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('载入令牌后以 Bearer 请求真实接口，并把待核对线路排在可比线路之后', async () => {
+    const spy = stubFetch((url) =>
+      url.includes('/tags')
+        ? json({ items: [] })
+        : json({
+            items: [makeLine('unknown', null), makeLine('high', '0.60'), makeLine('low', '0.20')],
+            total: 3,
+            page: 1,
+            limit: 25,
+          }),
+    )
+    const wrapper = mount(ChannelCatalog, { attachTo: document.body })
+    await loadToken(wrapper)
+
+    const lineCall = spy.mock.calls.find((call) => String(call[0]).includes('/lines'))
+    expect(lineCall).toBeTruthy()
+    const rows = wrapper.findAll('tbody tr')
+    const order = rows.map((row) => /^M-(\w+)$/.exec(row.find('td p').text().trim())?.[1])
+    expect(order).toEqual(['low', 'high', 'unknown'])
+    expect(wrapper.text()).toContain('报价待核对')
+    expect(wrapper.text()).toContain('0.20×')
+    wrapper.unmount()
+  })
+
+  it('401：显示令牌无效说明，不提供重试按钮，也不显示空目录', async () => {
+    stubFetch(() => json({ error: { code: 'unauthorized', message: 'nope' } }, 401))
+    const wrapper = mount(ChannelCatalog, { attachTo: document.body })
+    await loadToken(wrapper)
+
+    expect(wrapper.find('[role=alert]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('需要有效的管理员访问令牌')
+    expect(wrapper.text()).not.toContain('没有符合条件的模型线路')
+    expect(wrapper.findAll('button').some((button) => button.text() === '重试')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('后端失败：显示错误并提供重试，不回退到任何模拟数据', async () => {
+    stubFetch((url) =>
+      url.includes('/tags') ? json({ items: [] }) : json({ error: { code: 'x', message: 'boom' } }, 500),
+    )
+    const wrapper = mount(ChannelCatalog, { attachTo: document.body })
+    await loadToken(wrapper)
+
+    expect(wrapper.text()).toContain('后端返回了错误')
+    expect(wrapper.text()).toContain('HTTP 500')
+    expect(wrapper.findAll('button').some((button) => button.text() === '重试')).toBe(true)
+    expect(wrapper.findAll('tbody tr')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('空目录：显示空态说明', async () => {
+    stubFetch((url) =>
+      url.includes('/tags')
+        ? json({ items: [] })
+        : json({ items: [], total: 0, page: 1, limit: 25 }),
+    )
+    const wrapper = mount(ChannelCatalog, { attachTo: document.body })
+    await loadToken(wrapper)
+
+    expect(wrapper.text()).toContain('没有符合条件的模型线路')
+    wrapper.unmount()
+  })
+})

@@ -1,0 +1,264 @@
+{
+  "version": 1,
+  "sanitized": true,
+  "sources": [
+    {
+      "instance": "legacy_a",
+      "code_revision": "d48bb323d70a0d3a25480d10c682bbeb9b6aeb06",
+      "channels": [
+        {
+          "id": 1,
+          "parent_channel_id": null,
+          "account_label": null,
+          "name": "同名站",
+          "official_url": "https://alpha.invalid",
+          "balance_scale": "100"
+        },
+        {
+          "id": 2,
+          "parent_channel_id": null,
+          "account_label": null,
+          "name": "同名站",
+          "official_url": "https://beta.invalid",
+          "balance_scale": null
+        },
+        {
+          "id": 3,
+          "parent_channel_id": 1,
+          "account_label": "账号2",
+          "name": "子账户2",
+          "official_url": "https://alpha.invalid",
+          "balance_scale": null
+        },
+        {
+          "id": 4,
+          "parent_channel_id": 1,
+          "account_label": "账号3",
+          "name": "子账户3",
+          "official_url": "https://alpha.invalid",
+          "balance_scale": null
+        }
+      ],
+      "group_rates": [
+        {
+          "id": 10,
+          "channel_id": 1,
+          "upstream_id": "g_standard",
+          "code": "standard",
+          "name": "标准组",
+          "rate": "2"
+        },
+        {
+          "id": 11,
+          "channel_id": 1,
+          "upstream_id": "g_standard",
+          "code": "standard",
+          "name": "标准组",
+          "rate": "2"
+        },
+        {
+          "id": 12,
+          "channel_id": 3,
+          "upstream_id": "g_standard",
+          "code": "standard",
+          "name": "标准组",
+          "rate": "3"
+        },
+        {
+          "id": 13,
+          "channel_id": 2,
+          "upstream_id": null,
+          "code": null,
+          "name": "标准组",
+          "rate": null
+        }
+      ],
+      "tokens": [
+        {
+          "id": 20,
+          "channel_id": 1,
+          "group_rate_ids": [
+            10,
+            10
+          ],
+          "cached_models": [
+            "model_a",
+            "model_b",
+            "scanned_only"
+          ],
+          "selected_models": [
+            "model_a",
+            "model_b"
+          ],
+          "model_mappings": {
+            "model_a": "vendor_a"
+          },
+          "is_manual": false
+        },
+        {
+          "id": 21,
+          "channel_id": 1,
+          "group_rate_ids": [
+            11
+          ],
+          "cached_models": [],
+          "selected_models": [
+            "model_a"
+          ],
+          "model_mappings": {},
+          "is_manual": true
+        }
+      ],
+      "model_prices": [
+        {
+          "id": 30,
+          "channel_id": 1,
+          "model": "model_a",
+          "platform_model": null,
+          "input_price": "2",
+          "output_price": null,
+          "cache_write_price": null,
+          "cache_read_price": null,
+          "image_price": null
+        }
+      ],
+      "tags": [
+        {
+          "id": 40,
+          "name": "标签0"
+        },
+        {
+          "id": 41,
+          "name": "标签1"
+        }
+      ],
+      "channel_tags": [
+        {
+          "object_id": 1,
+          "tag_id": 40
+        }
+      ],
+      "token_tags": [
+        {
+          "object_id": 20,
+          "tag_id": 40
+        },
+        {
+          "object_id": 21,
+          "tag_id": 41
+        },
+        {
+          "object_id": 21,
+          "tag_id": 999
+        }
+      ],
+      "targets": [
+        {
+          "id": 50,
+          "name": "同名下游",
+          "official_url": "https://downstream-a.invalid"
+        },
+        {
+          "id": 51,
+          "name": "同名下游",
+          "official_url": "https://downstream-b.invalid"
+        }
+      ],
+      "rules": [
+        {
+          "id": 60,
+          "name": "旧 regex 规则",
+          "enabled": true,
+          "match_kind": "regex"
+        }
+      ],
+      "destinations": [
+        {
+          "rule_id": 60,
+          "target_id": 50,
+          "group": "standard"
+        },
+        {
+          "rule_id": 60,
+          "target_id": 51,
+          "group": "premium"
+        }
+      ],
+      "sub2_bindings": [
+        {
+          "id": 70,
+          "token_id": 20,
+          "target_id": 50,
+          "rule_id": 60,
+          "group": "standard",
+          "remote_id": "123",
+          "schedulable": true,
+          "manual": true,
+          "manually_disabled": true
+        }
+      ],
+      "gateway_bindings": [
+        {
+          "id": 80,
+          "rule_id": 60,
+          "enabled": true
+        }
+      ]
+    }
+  ],
+  "review": {
+    "tag_mappings": [
+      {
+        "instance": "legacy_a",
+        "tag_id": 40,
+        "stable_tag": "codex"
+      },
+      {
+        "instance": "legacy_a",
+        "tag_id": 41,
+        "stable_tag": "claude"
+      }
+    ],
+    "prices": [
+      {
+        "instance": "legacy_a",
+        "group_rate_id": 10,
+        "model": "model_a",
+        "evidence_ref": "synthetic_receipt_a",
+        "verified": true,
+        "currency": "CNY",
+        "unit": "token_reference",
+        "paid_cny": "1",
+        "credited_usd": "10"
+      }
+    ],
+    "rule_tags": [
+      {
+        "instance": "legacy_a",
+        "rule_id": 60,
+        "stable_tags": [
+          "codex"
+        ]
+      }
+    ],
+    "target_mappings": [
+      {
+        "instance": "legacy_a",
+        "target_id": 50,
+        "candidate_id": "candidate_a"
+      }
+    ],
+    "candidates": [
+      {
+        "id": "candidate_a",
+        "official_url": "https://downstream-a.invalid",
+        "groups": [
+          "standard"
+        ],
+        "version": 7,
+        "manual": true,
+        "manually_disabled": true
+      }
+    ]
+  }
+}

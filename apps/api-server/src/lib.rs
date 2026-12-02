@@ -15,6 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 mod intake_http;
+pub mod auth;
 
 #[cfg(test)]
 mod classification_tests;
@@ -73,6 +74,10 @@ impl IntoResponse for HttpError {
         )
             .into_response()
     }
+}
+
+pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
+    router(pool.clone()).merge(auth::router(pool, config))
 }
 
 pub fn router(pool: PgPool) -> Router {

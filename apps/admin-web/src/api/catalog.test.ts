@@ -32,10 +32,8 @@ function queryOf(url: string): URLSearchParams {
   return new URL(url, 'http://localhost').searchParams
 }
 
-const TOKEN = 'admin-token-for-tests'
-
 describe('目录接口客户端', () => {
-  it('模型线路：GET 同源接口，带 Bearer、排序、分页与 snake_case 筛选', async () => {
+  it('模型线路：GET 同源接口，不带 Bearer 也不带令牌、排序、分页与 snake_case 筛选', async () => {
     const { fetchImpl, calls } = recordingFetch(
       jsonResponse({ items: [], total: 0, page: 2, limit: 10 }),
     )
@@ -49,7 +47,6 @@ describe('目录接口客户端', () => {
         page: 2,
         limit: 10,
       },
-      TOKEN,
       { fetchImpl },
     )
 
@@ -66,7 +63,7 @@ describe('目录接口客户端', () => {
     expect(params.get('q')).toBe('plus')
 
     const headers = call.init.headers as Record<string, string>
-    expect(headers.Authorization).toBe(`Bearer ${TOKEN}`)
+    expect(Object.keys(headers).map((key) => key.toLowerCase())).not.toContain('authorization')
     expect(headers.Accept).toBe('application/json')
     expect(call.init.cache).toBe('no-store')
     expect(call.init.credentials).toBe('same-origin')
@@ -77,7 +74,7 @@ describe('目录接口客户端', () => {
       jsonResponse({ items: [], total: 0, page: 1, limit: 25 }),
     )
 
-    await fetchSites({ collection_state: 'uncollected' }, TOKEN, { fetchImpl })
+    await fetchSites({ collection_state: 'uncollected' }, { fetchImpl })
     const params = queryOf(calls[0]!.input)
     expect(params.get('collection_state')).toBe('uncollected')
     expect(params.has('q')).toBe(false)
@@ -88,17 +85,15 @@ describe('目录接口客户端', () => {
   it('写操作：POST/PUT 使用契约里的 snake_case 请求体', async () => {
     const { fetchImpl, calls } = recordingFetch(jsonResponse({ id: 's1' }))
 
-    await createSite({ name: 'DragonAPI', entry_url: 'https://example.com' }, TOKEN, { fetchImpl })
-    await collectSite('s1', TOKEN, { fetchImpl })
+    await createSite({ name: 'DragonAPI', entry_url: 'https://example.com' }, { fetchImpl })
+    await collectSite('s1', { fetchImpl })
     await createTag(
       { key: 'codex_plus', name: 'Codex Plus', category_key: 'codex', match_prompt: 'Plus' },
-      TOKEN,
       { fetchImpl },
     )
     await saveClassification(
       'g1',
       { category_key: 'codex', tag_keys: ['codex_plus'], expected_version: 3 },
-      TOKEN,
       { fetchImpl },
     )
 
@@ -131,7 +126,6 @@ describe('目录接口客户端', () => {
     await saveClassification(
       'g1',
       { category_key: null, tag_keys: [], expected_version: 7 },
-      TOKEN,
       { fetchImpl },
     )
     expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
@@ -145,7 +139,6 @@ describe('目录接口客户端', () => {
         saveClassification(
           'g1',
           { category_key: 'codex', tag_keys: [], expected_version: bad as unknown as number },
-          TOKEN,
           { fetchImpl },
         ),
       ).rejects.toMatchObject({ kind: 'invalid' })
@@ -155,11 +148,11 @@ describe('目录接口客户端', () => {
 
   it('详情与标签：路径编码稳定 ID', async () => {
     const { fetchImpl, calls } = recordingFetch(jsonResponse({ site: {}, groups: [], sources: [] }))
-    await fetchSite('site/with space', TOKEN, { fetchImpl })
+    await fetchSite('site/with space', { fetchImpl })
     expect(calls[0]!.input).toBe(`${CATALOG_BASE}/sites/site%2Fwith%20space`)
 
     const tags = recordingFetch(jsonResponse({ items: [] }))
-    await fetchTags(TOKEN, { fetchImpl: tags.fetchImpl })
+    await fetchTags({ fetchImpl: tags.fetchImpl })
     expect(tags.calls[0]!.input).toBe(`${CATALOG_BASE}/tags`)
   })
 
@@ -214,7 +207,7 @@ describe('目录接口客户端', () => {
       }),
     )
 
-    const detail = await fetchSite('s1', TOKEN, { fetchImpl })
+    const detail = await fetchSite('s1', { fetchImpl })
     const suggestions = detail.groups[0]!.suggested_tag_keys
 
     expect(suggestions).toHaveLength(3)
@@ -242,25 +235,32 @@ describe('目录接口客户端', () => {
       jsonResponse({ error: { code: 'x', message: '契约说明' } }, status),
     )
 
-    await expect(fetchLines({}, TOKEN, { fetchImpl })).rejects.toMatchObject({
+    await expect(fetchLines({}, { fetchImpl })).rejects.toMatchObject({
       kind,
       status,
       message: '契约说明',
     })
   })
 
-  it('无令牌时不发请求，也不把令牌写进任何错误信息', async () => {
-    const fetchImpl = vi.fn() as unknown as typeof fetch
-    await expect(fetchLines({}, '', { fetchImpl })).rejects.toMatchObject({ kind: 'unauthorized' })
-    expect(fetchImpl).not.toHaveBeenCalled()
+  it('403 保留为 forbidden，且不回显服务端正文', async () => {
+    const { fetchImpl } = recordingFetch(
+      jsonResponse({ error: { code: 'forbidden', message: '内部角色细节' } }, 403),
+    )
+    await expect(fetchLines({}, { fetchImpl })).rejects.toMatchObject({
+      kind: 'forbidden',
+      status: 403,
+      message: 'forbidden',
+    })
+  })
 
-    const denied = recordingFetch(jsonResponse({ error: { code: 'x', message: '令牌无效' } }, 401))
+  it('401 不把响应正文写进错误信息', async () => {
+    const denied = recordingFetch(jsonResponse({ error: { code: 'x', message: '会话无效' } }, 401))
     try {
-      await fetchLines({}, TOKEN, { fetchImpl: denied.fetchImpl })
+      await fetchLines({}, { fetchImpl: denied.fetchImpl })
       throw new Error('应当抛出错误')
     } catch (error) {
       expect(error).toBeInstanceOf(CatalogApiError)
-      expect((error as Error).message).not.toContain(TOKEN)
+      expect((error as CatalogApiError).kind).toBe('unauthorized')
     }
   })
 
@@ -268,7 +268,7 @@ describe('目录接口客户端', () => {
     const network = vi.fn(async () => {
       throw new TypeError('failed to fetch')
     }) as unknown as typeof fetch
-    await expect(fetchLines({}, TOKEN, { fetchImpl: network })).rejects.toMatchObject({
+    await expect(fetchLines({}, { fetchImpl: network })).rejects.toMatchObject({
       kind: 'network',
     })
 
@@ -280,14 +280,14 @@ describe('目录接口客户端', () => {
           )
         }),
     ) as unknown as typeof fetch
-    await expect(fetchLines({}, TOKEN, { fetchImpl: hanging, timeoutMs: 5 })).rejects.toMatchObject({
+    await expect(fetchLines({}, { fetchImpl: hanging, timeoutMs: 5 })).rejects.toMatchObject({
       kind: 'timeout',
     })
 
     const controller = new AbortController()
     controller.abort()
     await expect(
-      fetchLines({}, TOKEN, { fetchImpl: network, signal: controller.signal }),
+      fetchLines({}, { fetchImpl: network, signal: controller.signal }),
     ).rejects.toMatchObject({ kind: 'cancelled' })
   })
 
@@ -295,7 +295,7 @@ describe('目录接口客户端', () => {
     const fetchImpl = vi.fn(
       async () => new Response('<html>not json</html>', { status: 200 }),
     ) as unknown as typeof fetch
-    await expect(fetchLines({}, TOKEN, { fetchImpl })).rejects.toMatchObject({
+    await expect(fetchLines({}, { fetchImpl })).rejects.toMatchObject({
       kind: 'invalid_response',
       status: 200,
     })

@@ -33,20 +33,17 @@ function makeLine(id: string, value: string | null) {
 }
 
 function stubFetch(handler: (url: string) => Response) {
-  const spy = vi.fn(async (input: RequestInfo | URL) => handler(String(input)))
+  const spy = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => handler(String(input)))
   vi.stubGlobal('fetch', spy)
   return spy
 }
 
-async function loadToken(wrapper: ReturnType<typeof mount>) {
-  await wrapper.find('#catalog-token').setValue('tok-for-test')
-  const submit = wrapper.findAll('button').find((button) => button.text() === '载入令牌')
-  await submit!.trigger('click')
+async function settle() {
   await flushPromises()
 }
 
 describe('ChannelCatalog 页面', () => {
-  it('先载入令牌再打开手动试测，使用当前令牌与后端嵌套报价', async () => {
+  it('挂载即用会话 cookie 取数；打开手动试测时请求不带令牌，并使用后端嵌套报价', async () => {
     const calls: RequestInit[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -58,11 +55,12 @@ describe('ChannelCatalog 页面', () => {
       return json({ items: [makeLine('pass', '0.2')], total: 1, page: 1, limit: 25 })
     }))
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
-    await loadToken(wrapper)
+    await settle()
     await wrapper.get('[aria-label="把 M-pass 手动加入试测"]').trigger('click')
     await flushPromises()
     expect(calls).toHaveLength(1)
-    expect(new Headers(calls[0]!.headers).get('Authorization')).toBe('Bearer tok-for-test')
+    expect(new Headers(calls[0]!.headers).has('Authorization')).toBe(false)
+    expect(calls[0]!.credentials).toBe('same-origin')
     expect(document.body.textContent).toContain('当前折算倍率 0.2×')
     wrapper.unmount()
   })
@@ -71,17 +69,24 @@ describe('ChannelCatalog 页面', () => {
     document.body.innerHTML = ''
   })
 
-  it('未载入令牌：只提示需要令牌，不发任何目录请求', async () => {
-    const spy = stubFetch(() => json({}))
+  it('挂载即用会话 cookie 取数：同源、cache no-store，不带 Authorization', async () => {
+    const spy = stubFetch((url) =>
+      url.includes('/tags') ? json({ items: [] }) : json({ items: [], total: 0, page: 1, limit: 25 }),
+    )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('载入管理员访问令牌')
-    expect(spy).not.toHaveBeenCalled()
+    expect(spy).toHaveBeenCalled()
+    for (const [, init] of spy.mock.calls) {
+      expect(new Headers((init as RequestInit).headers).has('Authorization')).toBe(false)
+      expect((init as RequestInit).credentials).toBe('same-origin')
+    }
+    expect(wrapper.text()).not.toContain('访问令牌')
+    expect(wrapper.find('input[type=password]').exists()).toBe(false)
     wrapper.unmount()
   })
 
-  it('载入令牌后以 Bearer 请求真实接口，并把待核对线路排在可比线路之后', async () => {
+  it('挂载后请求真实接口，并把待核对线路排在可比线路之后', async () => {
     const spy = stubFetch((url) =>
       url.includes('/tags')
         ? json({ items: [] })
@@ -93,7 +98,7 @@ describe('ChannelCatalog 页面', () => {
           }),
     )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
-    await loadToken(wrapper)
+    await settle()
 
     const lineCall = spy.mock.calls.find((call) => String(call[0]).includes('/lines'))
     expect(lineCall).toBeTruthy()
@@ -105,13 +110,17 @@ describe('ChannelCatalog 页面', () => {
     wrapper.unmount()
   })
 
-  it('401：显示令牌无效说明，不提供重试按钮，也不显示空目录', async () => {
-    stubFetch(() => json({ error: { code: 'unauthorized', message: 'nope' } }, 401))
+  it('401：显示登录已失效说明，不提供重试按钮，也不显示空目录', async () => {
+    stubFetch((url) =>
+      url.includes('/tags')
+        ? json({ items: [] })
+        : json({ error: { code: 'unauthorized', message: 'nope' } }, 401),
+    )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
-    await loadToken(wrapper)
+    await settle()
 
     expect(wrapper.find('[role=alert]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('需要有效的管理员访问令牌')
+    expect(wrapper.text()).toContain('登录已失效')
     expect(wrapper.text()).not.toContain('没有符合条件的模型线路')
     expect(wrapper.findAll('button').some((button) => button.text() === '重试')).toBe(false)
     wrapper.unmount()
@@ -122,7 +131,7 @@ describe('ChannelCatalog 页面', () => {
       url.includes('/tags') ? json({ items: [] }) : json({ error: { code: 'x', message: 'boom' } }, 500),
     )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
-    await loadToken(wrapper)
+    await settle()
 
     expect(wrapper.text()).toContain('后端返回了错误')
     expect(wrapper.text()).toContain('HTTP 500')
@@ -138,7 +147,7 @@ describe('ChannelCatalog 页面', () => {
         : json({ items: [], total: 0, page: 1, limit: 25 }),
     )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
-    await loadToken(wrapper)
+    await settle()
 
     expect(wrapper.text()).toContain('没有符合条件的模型线路')
     wrapper.unmount()

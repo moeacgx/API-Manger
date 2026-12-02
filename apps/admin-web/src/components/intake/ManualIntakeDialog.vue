@@ -23,7 +23,6 @@ import { describeIntakeError } from '@/lib/intake-error'
 // 通过后才选择测试方案入队；界面不自行判断资格。
 const props = defineProps<{
   open: boolean
-  token: string
   lineId: string
   modelName: string
   modelKey: string
@@ -42,7 +41,6 @@ const client = computed(() => props.api ?? intakeApi)
 
 const { eligibility, mutating, checkEligibility, closeEligibility, createManualJobs, notice } = useIntake({
   api: props.api,
-  initialToken: props.token,
   autoLoad: false,
 })
 

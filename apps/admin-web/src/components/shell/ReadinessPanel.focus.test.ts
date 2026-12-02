@@ -31,7 +31,18 @@ function controlledFetch() {
     pending.push(call)
     return promise
   })
-  vi.stubGlobal('fetch', calls)
+  // 身份校验先于受保护外壳：会话查询立即返回已登录，健康检查仍由用例逐个应答。
+  const routed = vi.fn<typeof fetch>((input, init) =>
+    String(input) === '/api/v1/auth/session'
+      ? Promise.resolve(
+          new Response(JSON.stringify({ id: 1, login: 'admin', role: 'administrator' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+      : calls(input, init),
+  )
+  vi.stubGlobal('fetch', routed)
   return { calls, pending }
 }
 

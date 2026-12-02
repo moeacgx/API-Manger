@@ -27,9 +27,9 @@ import IntakeRulesPanel from './IntakeRulesPanel.vue'
 import RuleEditorDialog from './RuleEditorDialog.vue'
 import RulePreviewDialog from './RulePreviewDialog.vue'
 
-// 入库页自带令牌输入：与目录页一样只保存在本页内存，两个页面互不共享。
+// 身份来自同源会话 cookie：本页只在已通过会话校验的工作台里挂载，不自带任何凭据输入。
 // api 仅供组件测试注入；生产里始终使用同源客户端。
-const props = defineProps<{ api?: IntakeApi; token?: string }>()
+const props = defineProps<{ api?: IntakeApi }>()
 
 // 规则需要稳定标签与用途分类，复用目录的只读查询。
 const catalog = useCatalog({ autoLoad: false })
@@ -37,15 +37,16 @@ const catalog = useCatalog({ autoLoad: false })
 const categoryOf = (tagKey: string) =>
   catalog.tags.value.items.find((tag) => tag.key === tagKey)?.category_key ?? null
 
+// 规则表单需要标签目录：随页面一起读取（失败时规则页仍可用，标签下拉为空）。
+void catalog.retryTags()
+
 const intake = useIntake({
   api: props.api,
-  initialToken: props.token,
   categoryOf,
 })
 
 const {
   view,
-  hasToken,
   rules,
   jobs,
   preview,
@@ -57,8 +58,6 @@ const {
   rulesByPurpose,
   queueSites,
   hasQueueFilters,
-  setToken,
-  clearToken,
   setTab,
   setPurpose,
   setRuleFilter,
@@ -89,8 +88,6 @@ const {
   dismissNotice,
 } = intake
 
-const tokenDraft = ref('')
-const editingToken = ref(false)
 const editorOpen = ref(false)
 const editingRule = ref<IntakeRule | null>(null)
 const editorError = ref<string | null>(null)
@@ -101,15 +98,6 @@ const expandedId = ref<string | null>(null)
 const tagOptions = computed(() =>
   catalog.tags.value.items.filter((tag) => tag.active).map((tag) => ({ key: tag.key, name: tag.name })),
 )
-
-function applyToken() {
-  const value = tokenDraft.value.trim()
-  if (!value) return
-  setToken(value)
-  catalog.setToken(value)
-  tokenDraft.value = ''
-  editingToken.value = false
-}
 
 function onTab(value: string | number) {
   if (typeof value === 'string') setTab(value as IntakeTab)
@@ -257,59 +245,16 @@ function onRetryDetail(id: string) {
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
-        <Button variant="outline" :disabled="!hasToken || mutating" @click="reload()">
+        <Button variant="outline" :disabled="mutating" @click="reload()">
           <LoaderCircle v-if="mutating" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
           刷新
         </Button>
-        <Button :disabled="!hasToken || mutating" @click="openCreate">
+        <Button :disabled="mutating" @click="openCreate">
           <Plus aria-hidden="true" />
           新建规则
         </Button>
       </div>
     </div>
-
-    <section aria-labelledby="intake-token-title" class="rounded-lg border bg-card p-4">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div class="min-w-0">
-          <h3 id="intake-token-title" class="text-sm font-semibold">管理员访问令牌</h3>
-          <p class="mt-0.5 text-xs text-muted-foreground">
-            入库接口的读取同样需要鉴权。令牌只保存在本页内存，同源以 Bearer 头发送；刷新后清空。
-          </p>
-        </div>
-        <Badge v-if="hasToken" variant="success">
-          <ShieldCheck aria-hidden="true" />
-          已载入
-        </Badge>
-        <Badge v-else variant="warning">
-          <KeyRound aria-hidden="true" />
-          未载入
-        </Badge>
-      </div>
-
-      <form
-        v-if="!hasToken || editingToken"
-        class="mt-3 flex flex-wrap items-end gap-2"
-        @submit.prevent="applyToken"
-      >
-        <div class="min-w-56 flex-1">
-          <label for="intake-token" class="sr-only">管理员访问令牌</label>
-          <Input
-            id="intake-token"
-            v-model="tokenDraft"
-            type="password"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="输入当前部署配置的管理员访问令牌"
-          />
-        </div>
-        <Button type="submit" :disabled="!tokenDraft.trim()">载入令牌</Button>
-        <Button v-if="hasToken" type="button" variant="ghost" @click="editingToken = false">取消</Button>
-      </form>
-      <div v-else class="mt-3 flex flex-wrap gap-2">
-        <Button variant="outline" size="sm" @click="editingToken = true">更换令牌</Button>
-        <Button variant="ghost" size="sm" @click="clearToken()">清除令牌</Button>
-      </div>
-    </section>
 
     <Alert v-if="notice" :variant="notice.tone === 'error' ? 'destructive' : 'default'">
       <TriangleAlert
@@ -371,8 +316,7 @@ function onRetryDetail(id: string) {
           :site-id="view.siteId"
           :status="view.status"
           :source="view.source"
-          :disabled="!hasToken"
-          @rule="setRuleFilter"
+                    @rule="setRuleFilter"
           @site="setSiteFilter"
           @status="setStatusFilter"
           @source="setSourceFilter"

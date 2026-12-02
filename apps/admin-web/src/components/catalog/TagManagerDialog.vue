@@ -124,7 +124,7 @@ function submit() {
             标签暂时无法载入；仍可尝试创建新标签。
           </p>
           <p v-else-if="state.phase === 'idle'" class="mt-2 text-sm text-muted-foreground">
-            载入管理员访问令牌后显示现有标签。
+            标签尚未读取。
           </p>
           <p v-else-if="grouped.length === 0" class="mt-2 text-sm text-muted-foreground">
             还没有标签。用下面的表单创建第一个稳定标签。

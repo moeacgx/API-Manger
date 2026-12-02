@@ -20,8 +20,6 @@ import {
 } from '@/api/catalog'
 import { useCatalog } from './useCatalog'
 
-const TOKEN = 'page-memory-token'
-
 function site(overrides: Partial<SiteSummary> = {}): SiteSummary {
   return {
     id: 's1',
@@ -136,38 +134,66 @@ function deferred<T>() {
 }
 
 describe('useCatalog', () => {
-  it('没有令牌时只显示需要令牌，不发任何请求', () => {
+  it('autoLoad 关闭时保持 idle，不发任何请求', () => {
     const api = apiWithDefaults()
-    const catalog = useCatalog({ api: api as unknown as CatalogApi })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, autoLoad: false })
 
-    expect(catalog.hasToken.value).toBe(false)
-    expect(catalog.lines.value.phase).toBe('needs_token')
+    expect(catalog.lines.value.phase).toBe('idle')
     expect(api.fetchLines).not.toHaveBeenCalled()
     expect(api.fetchTags).not.toHaveBeenCalled()
   })
 
-  it('载入令牌后同时取标签与模型线路，令牌去掉首尾空白', async () => {
+  it('创建后同时取标签与模型线路；请求只带查询与取消信号，不带任何令牌参数', async () => {
     const api = apiWithDefaults()
     api.fetchLines.mockResolvedValue({ items: [line('l1', '0.20')], total: 1, page: 1, limit: 25 })
     const catalog = useCatalog({ api: api as unknown as CatalogApi })
-
-    catalog.setToken(`  ${TOKEN}  `)
     await flushPromises()
 
-    expect(catalog.token.value).toBe(TOKEN)
-    expect(api.fetchTags).toHaveBeenCalledWith(TOKEN, expect.anything())
+    expect(api.fetchTags).toHaveBeenCalledTimes(1)
+    expect(api.fetchTags.mock.calls[0]).toHaveLength(1)
     expect(api.fetchLines).toHaveBeenCalledTimes(1)
-    const [query, token] = api.fetchLines.mock.calls[0]!
-    expect(query).toMatchObject({ sort: 'multiplier', page: 1, limit: 25 })
-    expect(query.model_key).toBeUndefined()
-    expect(token).toBe(TOKEN)
+    const call = api.fetchLines.mock.calls[0]!
+    expect(call).toHaveLength(2)
+    expect(call[0]).toMatchObject({ sort: 'multiplier', page: 1, limit: 25 })
+    expect(call[0].model_key).toBeUndefined()
     expect(catalog.lines.value.phase).toBe('ready')
     expect(catalog.lines.value.items).toHaveLength(1)
   })
 
+  it('stop 之后不再发起任何读取，旧会话的组合式函数不会在新会话里取数据', async () => {
+    const api = apiWithDefaults()
+    const catalog = useCatalog({ api: api as unknown as CatalogApi, autoLoad: false })
+    catalog.stop()
+
+    await catalog.reload()
+    await catalog.retryTags()
+    catalog.openSite('s1')
+    await flushPromises()
+
+    expect(api.fetchLines).not.toHaveBeenCalled()
+    expect(api.fetchTags).not.toHaveBeenCalled()
+    expect(api.fetchSite).not.toHaveBeenCalled()
+  })
+
+  it('stop 会取消在途读取，晚到的响应不写入状态', async () => {
+    const api = apiWithDefaults()
+    const pending = deferred<PageResult<LineItem>>()
+    api.fetchLines.mockReturnValue(pending.promise)
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
+    await flushPromises()
+    expect(catalog.lines.value.phase).toBe('loading')
+
+    catalog.stop()
+    pending.resolve({ items: [line('old', '0.10')], total: 1, page: 1, limit: 25 })
+    await flushPromises()
+
+    expect(catalog.lines.value.phase).toBe('loading')
+    expect(catalog.lines.value.items).toEqual([])
+  })
+
   it('搜索、分类、标签与分页都会重置页码并带进请求', async () => {
     const api = apiWithDefaults()
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     catalog.setCategory('codex')
@@ -208,7 +234,7 @@ describe('useCatalog', () => {
       page: 1,
       limit: 25,
     })
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     catalog.setTab('collected')
@@ -235,7 +261,7 @@ describe('useCatalog', () => {
       page: 1,
       limit: 25,
     })
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     catalog.setTab('uncollected')
@@ -268,7 +294,7 @@ describe('useCatalog', () => {
   it('未分类分组：category_key 为 null 时详情照常载入', async () => {
     const api = apiWithDefaults()
     api.fetchSite.mockResolvedValue(detail({ groups: [group({ category_key: null })] }))
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     catalog.openSite('s1')
@@ -281,7 +307,7 @@ describe('useCatalog', () => {
 
   it('打开站点详情与关闭详情都不改变当前筛选条件', async () => {
     const api = apiWithDefaults()
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     catalog.submitSearch('plus')
@@ -292,7 +318,7 @@ describe('useCatalog', () => {
     expect(catalog.detail.value.phase).toBe('loading')
     await flushPromises()
     expect(catalog.detail.value.phase).toBe('ready')
-    expect(api.fetchSite).toHaveBeenCalledWith('s1', TOKEN, expect.anything())
+    expect(api.fetchSite).toHaveBeenCalledWith('s1', expect.anything())
 
     catalog.closeDetail()
     expect(catalog.detail.value.phase).toBe('closed')
@@ -301,7 +327,7 @@ describe('useCatalog', () => {
 
   it('从分组跳到模型线路再返回站点：恢复原来的标签页与详情', async () => {
     const api = apiWithDefaults()
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     catalog.setTab('collected')
@@ -321,7 +347,7 @@ describe('useCatalog', () => {
     await flushPromises()
     expect(catalog.view.value.tab).toBe('collected')
     expect(catalog.view.value.modelKey).toBeNull()
-    expect(api.fetchSite).toHaveBeenLastCalledWith('s1', TOKEN, expect.anything())
+    expect(api.fetchSite).toHaveBeenLastCalledWith('s1', expect.anything())
     expect(catalog.detail.value.phase).toBe('ready')
   })
 
@@ -333,7 +359,7 @@ describe('useCatalog', () => {
       page: 1,
       limit: 25,
     })
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
     catalog.setTab('uncollected')
     await flushPromises()
@@ -342,14 +368,14 @@ describe('useCatalog', () => {
     const result = await catalog.collectSite('s2')
 
     expect(result.ok).toBe(true)
-    expect(api.collectSite).toHaveBeenCalledWith('s2', TOKEN)
+    expect(api.collectSite).toHaveBeenCalledWith('s2')
     expect(api.fetchSites.mock.calls.length).toBe(before + 1)
     expect(catalog.notice.value).toMatchObject({ tone: 'success' })
   })
 
   it('新增站点后切到已收录并打开新站点详情', async () => {
     const api = apiWithDefaults()
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     const result = await catalog.addSite({ name: 'New', entry_url: 'https://new.example' })
@@ -358,7 +384,6 @@ describe('useCatalog', () => {
     expect(result.ok).toBe(true)
     expect(api.createSite).toHaveBeenCalledWith(
       { name: 'New', entry_url: 'https://new.example' },
-      TOKEN,
     )
     expect(catalog.view.value.tab).toBe('collected')
     expect(catalog.detail.value).toMatchObject({ id: 's9' })
@@ -368,7 +393,7 @@ describe('useCatalog', () => {
     const api = apiWithDefaults()
     const saved = group({ category_key: 'codex', confirmed_tag_keys: ['codex_pro'], version: 4 })
     api.saveClassification.mockResolvedValue(saved)
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
     catalog.openSite('s1')
     await flushPromises()
@@ -386,7 +411,6 @@ describe('useCatalog', () => {
     expect(api.saveClassification).toHaveBeenCalledWith(
       'g1',
       { category_key: 'codex', tag_keys: ['codex_pro'], expected_version: 3 },
-      TOKEN,
     )
     expect(catalog.lastSavedGroupId.value).toBe('g1')
     expect(catalog.notice.value).toMatchObject({ tone: 'success' })
@@ -409,7 +433,7 @@ describe('useCatalog', () => {
     api.saveClassification.mockResolvedValue(
       group({ category_key: null, confirmed_tag_keys: [], version: 4 }),
     )
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
     catalog.openSite('s1')
     await flushPromises()
@@ -425,7 +449,7 @@ describe('useCatalog', () => {
 
   it('保存分类：缺少或非法版本不发写请求', async () => {
     const api = apiWithDefaults()
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     for (const bad of [undefined, null, 0, 2.5]) {
@@ -443,7 +467,7 @@ describe('useCatalog', () => {
   it('保存分类遇到 409：记录在分组上，不自动重新读取、不重试、不弹全局错误', async () => {
     const api = apiWithDefaults()
     api.saveClassification.mockRejectedValue(new CatalogApiError('conflict', 409, '版本已变化'))
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
     catalog.openSite('s1')
     await flushPromises()
@@ -467,7 +491,7 @@ describe('useCatalog', () => {
 
   it('refreshDetail：读取期间保留旧详情，成功后整体替换，失败时保留旧详情并给出原因', async () => {
     const api = apiWithDefaults()
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
     catalog.openSite('s1')
     await flushPromises()
@@ -493,7 +517,7 @@ describe('useCatalog', () => {
   it('401 与提交冲突都留在对应状态，不替换成成功或空目录', async () => {
     const api = apiWithDefaults()
     api.fetchLines.mockRejectedValue(new CatalogApiError('unauthorized', 401))
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     expect(catalog.lines.value.phase).toBe('error')
@@ -512,8 +536,7 @@ describe('useCatalog', () => {
     api.fetchLines.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
     const catalog = useCatalog({ api: api as unknown as CatalogApi, autoLoad: false })
 
-    catalog.setToken(TOKEN)
-    await flushPromises()
+    void catalog.reload()
     void catalog.reload()
 
     second.resolve({ items: [line('new', '0.30')], total: 1, page: 1, limit: 25 })
@@ -529,7 +552,7 @@ describe('useCatalog', () => {
     api.fetchTags.mockResolvedValue({
       items: [tag('codex_plus'), tag('codex_pro', false), tag('claude_max', true, 'claude')],
     })
-    const catalog = useCatalog({ api: api as unknown as CatalogApi, initialToken: TOKEN })
+    const catalog = useCatalog({ api: api as unknown as CatalogApi })
     await flushPromises()
 
     expect(catalog.categories.value).toEqual(['codex', 'claude'])

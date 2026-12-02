@@ -33,7 +33,8 @@ export interface IntakeView {
   page: number
 }
 
-export type LoadPhase = 'needs_token' | 'loading' | 'ready' | 'error'
+/** idle：尚未发起读取（仅 autoLoad 关闭时出现）。 */
+export type LoadPhase = 'idle' | 'loading' | 'ready' | 'error'
 
 export interface ListState<T> {
   phase: LoadPhase
@@ -95,7 +96,6 @@ export type ActionResult<T> = { ok: true; value: T } | { ok: false; error: unkno
 export interface UseIntakeOptions {
   api?: IntakeApi
   limit?: number
-  initialToken?: string
   autoLoad?: boolean
   /** 标签 → 用途分类；用途只用于展示分组。 */
   categoryOf?: (tagKey: string) => string | null
@@ -116,7 +116,7 @@ const DEFAULT_VIEW: IntakeView = {
 }
 
 function emptyList<T>(limit: number): ListState<T> {
-  return { phase: 'needs_token', items: [], total: 0, page: 1, limit, error: null }
+  return { phase: 'idle', items: [], total: 0, page: 1, limit, error: null }
 }
 
 export function useIntake(options: UseIntakeOptions = {}) {
@@ -127,7 +127,6 @@ export function useIntake(options: UseIntakeOptions = {}) {
   const maxPollFailures = options.maxPollFailures ?? 3
 
   const view = shallowRef<IntakeView>({ ...DEFAULT_VIEW })
-  const token = shallowRef('')
   const rules = shallowRef<ListState<IntakeRule>>(emptyList<IntakeRule>(limit))
   const jobs = shallowRef<ListState<IntakeJob>>(emptyList<IntakeJob>(limit))
   const preview = shallowRef<PreviewState>({ phase: 'closed' })
@@ -140,6 +139,10 @@ export function useIntake(options: UseIntakeOptions = {}) {
   const mutating = shallowRef(false)
   /** 同一规则版本的入队回执；关闭后重开也保留，避免丢回执后换键重发。 */
   const enqueueAttempt = shallowRef<EnqueueAttempt | null>(null)
+
+  // 会话结束（页面卸载）后不再发起任何请求，也不再安排轮询：
+  // 旧会话的组合式函数不能在新会话里继续取数据。
+  let stopped = false
 
   let rulesController: AbortController | null = null
   let jobsController: AbortController | null = null
@@ -159,8 +162,6 @@ export function useIntake(options: UseIntakeOptions = {}) {
   let itemsSequence = 0
   let previewPage = 1
 
-  const hasToken = computed(() => token.value.trim() !== '')
-
   const rulesByPurpose = computed(() => groupRules(rules.value.items, categoryOf))
 
   const queueSites = computed(() => jobSiteOptions(jobs.value.items))
@@ -173,21 +174,8 @@ export function useIntake(options: UseIntakeOptions = {}) {
       view.value.source !== 'all',
   )
 
-  function setNeedsToken() {
-    rulesController?.abort()
-    jobsController?.abort()
-    detailController?.abort()
-    rulesSequence++
-    jobsSequence++
-    detailSequence++
-    rules.value = { ...emptyList<IntakeRule>(limit), page: 1 }
-    jobs.value = { ...emptyList<IntakeJob>(limit), page: view.value.page }
-    jobDetail.value = {}
-    preview.value = { phase: 'closed' }
-    eligibility.value = { phase: 'idle' }
-  }
-
   async function loadRules() {
+    if (stopped) return
     const controller = new AbortController()
     rulesController?.abort()
     rulesController = controller
@@ -195,7 +183,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
     rules.value = { ...rules.value, phase: 'loading', error: null }
 
     try {
-      const result = await api.fetchRules(token.value, { signal: controller.signal })
+      const result = await api.fetchRules({ signal: controller.signal })
       if (id !== rulesSequence) return
       rules.value = {
         phase: 'ready',
@@ -213,6 +201,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
   }
 
   async function loadJobs() {
+    if (stopped) return
     const controller = new AbortController()
     jobsController?.abort()
     jobsController = controller
@@ -229,7 +218,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
     }
 
     try {
-      const result = await api.fetchJobs(query, token.value, { signal: controller.signal })
+      const result = await api.fetchJobs(query, { signal: controller.signal })
       if (id !== jobsSequence) return
       // 过滤与分页由服务端执行：items 与 total 都是当前请求的事实，不再本地二次筛选，
       // 因此改变筛选不会影响规则或执行范围。
@@ -249,42 +238,13 @@ export function useIntake(options: UseIntakeOptions = {}) {
   }
 
   async function reload() {
-    if (!token.value.trim()) {
-      setNeedsToken()
-      return
-    }
     await Promise.all([loadRules(), loadJobs()])
-  }
-
-  function setToken(value: string) {
-    const next = value.trim()
-    if (next !== token.value) {
-      // 换令牌等于换会话：停止刷新并丢弃旧回执与执行，
-      // 晚到的响应不能把旧会话的数据还原到界面。
-      pauseExecutionPolling()
-      itemsController?.abort()
-      itemsController = null
-      itemsSequence++
-      execution.value = null
-      enqueueAttempt.value = null
-    }
-    token.value = next
-    notice.value = null
-    if (!next) {
-      setNeedsToken()
-      return
-    }
-    void reload()
-  }
-
-  function clearToken() {
-    setToken('')
   }
 
   function setTab(tab: IntakeTab) {
     if (view.value.tab === tab) return
     view.value = { ...view.value, tab }
-    if (tab === 'queue' && jobs.value.phase === 'needs_token' && hasToken.value) void loadJobs()
+    if (tab === 'queue' && jobs.value.phase === 'idle') void loadJobs()
   }
 
   /** 只影响规则列表的显示分组，不触发任何写请求。 */
@@ -329,6 +289,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
 
   /** 打开规则详情预览：只调用只读的 preview，不改变规则状态。 */
   async function loadPreview(ruleId: string, page: number) {
+    if (stopped) return
     const controller = new AbortController()
     previewController?.abort()
     previewController = controller
@@ -339,7 +300,6 @@ export function useIntake(options: UseIntakeOptions = {}) {
     try {
       const result = await api.previewRule(
         ruleId,
-        token.value,
         { page, limit },
         { signal: controller.signal },
       )
@@ -372,6 +332,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
 
   /** 载入单模型任务详情；展开/收起之间缓存，不重新拉整张队列。 */
   async function loadJob(id: string) {
+    if (stopped) return
     const controller = new AbortController()
     detailController?.abort()
     detailController = controller
@@ -380,7 +341,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
     detailError.value = null
 
     try {
-      const result = await api.fetchJob(id, token.value, { signal: controller.signal })
+      const result = await api.fetchJob(id, { signal: controller.signal })
       if (seq !== detailSequence) return
       jobDetail.value = { ...jobDetail.value, [id]: result }
     } catch (error) {
@@ -395,7 +356,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
   async function createRule(input: CreateRuleInput) {
     mutating.value = true
     try {
-      const value = await api.createRule(input, token.value)
+      const value = await api.createRule(input)
       notice.value = {
         tone: 'success',
         text: '已创建规则，默认停用；预览和保存都不会隐式启用。',
@@ -417,7 +378,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
   ) {
     mutating.value = true
     try {
-      const value = await api.updateRule(id, { expected_version: expectedVersion, rule: input }, token.value)
+      const value = await api.updateRule(id, { expected_version: expectedVersion, rule: input })
       notice.value = { tone: 'success', text: '已保存规则；版本号已更新。' }
       await loadRules()
       return { ok: true as const, value }
@@ -481,6 +442,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
   }
 
   function schedulePoll(executionId: string) {
+    if (stopped) return
     if (pollTimer !== null) clearTimeout(pollTimer)
     pollTimer = setTimeout(() => {
       pollTimer = null
@@ -490,6 +452,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
 
   /** 轮询执行状态；completed/blocked、连续失败达上限或组件销毁后停止。 */
   async function pollExecution(executionId: string) {
+    if (stopped) return
     const current = execution.value
     if (!current || current.execution.id !== executionId) return
     const seq = ++pollSequence
@@ -498,7 +461,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
     pollController = controller
 
     try {
-      const next = await api.fetchExecution(executionId, token.value, { signal: controller.signal })
+      const next = await api.fetchExecution(executionId, { signal: controller.signal })
       if (seq !== pollSequence) return
       const latest = execution.value
       if (!latest || latest.execution.id !== executionId) return
@@ -525,10 +488,11 @@ export function useIntake(options: UseIntakeOptions = {}) {
   }
 
   /**
-   * 明细查询有独立的取消与序号：切页、关闭、换令牌或卸载后，
+   * 明细查询有独立的取消与序号：切页、关闭、会话结束或卸载后，
    * 晚到的旧响应不能覆盖当前页，也不能还原旧会话的数据。
    */
   async function loadExecutionItems(executionId: string, page: number) {
+    if (stopped) return
     const current = execution.value
     if (!current || current.execution.id !== executionId) return
     const controller = new AbortController()
@@ -544,7 +508,6 @@ export function useIntake(options: UseIntakeOptions = {}) {
       const result = await api.fetchExecutionItems(
         executionId,
         { page, limit: limitForItems },
-        token.value,
         { signal: controller.signal },
       )
       if (seq !== itemsSequence) return
@@ -668,9 +631,9 @@ export function useIntake(options: UseIntakeOptions = {}) {
     enqueueAttempt.value = attempt
     mutating.value = true
     try {
-      const value = await api.enqueueRule(rule.id, rule.version, attempt.requestKey, token.value)
-      // 请求期间若换了令牌或丢弃了回执，晚到的响应不能还原旧会话的执行。
-      if (enqueueAttempt.value?.requestKey !== attempt.requestKey) {
+      const value = await api.enqueueRule(rule.id, rule.version, attempt.requestKey)
+      // 请求期间若会话结束或丢弃了回执，晚到的响应不能还原旧会话的执行。
+      if (stopped || enqueueAttempt.value?.requestKey !== attempt.requestKey) {
         return { ok: false as const, error: new IntakeApiError('cancelled') }
       }
       enqueueAttempt.value = {
@@ -732,6 +695,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
     modelName: string,
     maxMultiplier: string | null,
   ) {
+    if (stopped) return { ok: false as const, error: new IntakeApiError('cancelled') }
     const controller = new AbortController()
     eligibilityController?.abort()
     eligibilityController = controller
@@ -739,7 +703,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
     eligibility.value = { phase: 'loading', lineId }
 
     try {
-      const result = await api.fetchLineEligibility(lineId, maxMultiplier, token.value, {
+      const result = await api.fetchLineEligibility(lineId, maxMultiplier, {
         signal: controller.signal,
       })
       if (id !== eligibilitySequence) return { ok: false as const, error: new IntakeApiError('cancelled') }
@@ -762,7 +726,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
   async function createManualJobs(lineIds: string[], maxMultiplier: string, plan: IntakeJob['plan']) {
     mutating.value = true
     try {
-      const value = await api.createManualJobs({ line_ids: lineIds, max_multiplier: maxMultiplier, plan }, token.value)
+      const value = await api.createManualJobs({ line_ids: lineIds, max_multiplier: maxMultiplier, plan })
       notice.value = describeEnqueue(value)
       await loadJobs()
       return { ok: true as const, value }
@@ -775,6 +739,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
   }
 
   function stop() {
+    stopped = true
     pauseExecutionPolling()
     itemsController?.abort()
     itemsController = null
@@ -793,17 +758,10 @@ export function useIntake(options: UseIntakeOptions = {}) {
 
   if (getCurrentScope()) onScopeDispose(stop)
 
-  if (options.initialToken) token.value = options.initialToken.trim()
-
-  if (options.autoLoad !== false) {
-    if (options.initialToken?.trim()) void reload()
-    else setNeedsToken()
-  }
+  if (options.autoLoad !== false) void reload()
 
   return {
     view,
-    token,
-    hasToken,
     rules,
     jobs,
     preview,
@@ -816,8 +774,6 @@ export function useIntake(options: UseIntakeOptions = {}) {
     rulesByPurpose,
     queueSites,
     hasQueueFilters,
-    setToken,
-    clearToken,
     setTab,
     setPurpose,
     setRuleFilter,

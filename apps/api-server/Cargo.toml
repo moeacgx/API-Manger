@@ -10,10 +10,13 @@ postgres-integration = []
 
 [dependencies]
 api-manger-runtime.workspace = true
+api-manger-access.workspace = true
 axum.workspace = true
 tokio.workspace = true
 sqlx.workspace = true
 serde.workspace = true
+url.workspace = true
+rpassword = "=7.4.0"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

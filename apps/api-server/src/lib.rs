@@ -1,6 +1,7 @@
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use serde::Serialize;
 use sqlx::PgPool;
+pub mod auth;
 
 #[derive(Serialize)]
 struct Health {
@@ -8,10 +9,23 @@ struct Health {
 }
 
 pub fn router(pool: PgPool) -> Router {
+    router_with_auth(
+        pool,
+        auth::AuthConfig::parse(
+            "https://localhost",
+            false,
+            "127.0.0.1:8080".parse().expect("固定回环地址"),
+        )
+        .expect("固定安全 origin"),
+    )
+}
+
+pub fn router_with_auth(pool: PgPool, auth: auth::AuthConfig) -> Router {
     Router::new()
         .route("/api/v1/health/live", get(live))
         .route("/api/v1/health/ready", get(ready))
-        .with_state(pool)
+        .with_state(pool.clone())
+        .merge(auth::router(pool, auth))
 }
 
 async fn live() -> Json<Health> {

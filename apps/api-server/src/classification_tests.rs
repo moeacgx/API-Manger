@@ -118,6 +118,8 @@ mod postgres {
     }
 
     struct Fixture {
+        admin_pool: PgPool,
+        schema: String,
         pool: PgPool,
         catalog: Catalog,
         app: Router,
@@ -129,9 +131,31 @@ mod postgres {
 
     impl Fixture {
         async fn new() -> Self {
-            let pool = DatabaseConfig::from_env()
+            let admin_pool = DatabaseConfig::from_env()
                 .expect("CI 必须提供隔离 PostgreSQL")
                 .pool();
+            let schema = format!(
+                "classification_fixture_{}",
+                Utc::now().timestamp_nanos_opt().unwrap()
+            );
+            sqlx::query(&format!("CREATE SCHEMA {schema}"))
+                .execute(&admin_pool)
+                .await
+                .unwrap();
+            let path = schema.clone();
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(5)
+                .after_connect(move |connection, _| {
+                    let command = format!("SET search_path TO {path}");
+                    Box::pin(async move {
+                        sqlx::query(&command).execute(connection).await?;
+                        Ok(())
+                    })
+                })
+                .connect_with(admin_pool.connect_options().as_ref().clone())
+                .await
+                .unwrap();
+            sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
             let catalog = Catalog::new(pool.clone());
             let marker = format!(
                 "classification{}",
@@ -178,6 +202,8 @@ mod postgres {
             }
             let app = router_with_admin(pool.clone(), Some(Arc::from("classification-test-token")));
             Self {
+                admin_pool,
+                schema,
                 pool,
                 catalog,
                 app,
@@ -189,38 +215,18 @@ mod postgres {
         }
 
         async fn cleanup(self) {
-            // 只清除本夹具创建的数据；外部隔离数据库由 CI 服务负责销毁。
-            let mut tx = self.pool.begin().await.unwrap();
-            for query in [
-                "DELETE FROM catalog_suggestions WHERE group_id=$1",
-                "DELETE FROM catalog_group_tags WHERE group_id=$1",
-                "DELETE FROM catalog_groups WHERE id=$1",
-            ] {
-                sqlx::query(query)
-                    .bind(&self.group)
-                    .execute(&mut *tx)
-                    .await
-                    .unwrap();
-            }
-            sqlx::query("DELETE FROM catalog_tags WHERE key=ANY($1)")
-                .bind([&self.tag, &self.other_tag])
-                .execute(&mut *tx)
+            api_manger_runtime::close_pool(&self.pool).await.unwrap();
+            assert!(
+                self.schema.starts_with("classification_fixture_")
+                    && self.schema[23..].chars().all(|c| c.is_ascii_digit())
+            );
+            sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+                .execute(&self.admin_pool)
                 .await
                 .unwrap();
-            sqlx::query("DELETE FROM catalog_snapshots WHERE source_id IN (SELECT id FROM catalog_sources WHERE site_id=$1)").bind(&self.site).execute(&mut *tx).await.unwrap();
-            for query in [
-                "DELETE FROM catalog_sources WHERE site_id=$1",
-                "DELETE FROM catalog_identities WHERE site_id=$1",
-                "DELETE FROM catalog_sites WHERE id=$1",
-            ] {
-                sqlx::query(query)
-                    .bind(&self.site)
-                    .execute(&mut *tx)
-                    .await
-                    .unwrap();
-            }
-            tx.commit().await.unwrap();
-            api_manger_runtime::close_pool(&self.pool).await.unwrap();
+            api_manger_runtime::close_pool(&self.admin_pool)
+                .await
+                .unwrap();
         }
     }
 

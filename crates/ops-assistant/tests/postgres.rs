@@ -47,6 +47,19 @@ impl VerifiedEvidence for FixtureEvidence {
         assert_eq!(access.purpose(), EvidencePurpose::DiscloseHistory);
         source_permission(conn, target, access, refs, "disclose").await
     }
+    async fn lock_historical_use(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+        refs: &[EvidenceRef],
+    ) -> Result<bool, Error> {
+        assert_eq!(
+            access.purpose(),
+            EvidencePurpose::UseKnowledge(OperationKind::Rollback)
+        );
+        source_permission(conn, target, access, refs, "use").await
+    }
 }
 struct FixtureAgent;
 impl RegisteredAgent for FixtureAgent {
@@ -237,7 +250,7 @@ async fn contract(pool: &PgPool) {
             (user.to_string(), "human"),
             ("registered-fixture-agent".to_owned(), "agent"),
         ] {
-            for key in ["traffic-observation", "contrary", "recent"] {
+            for key in ["traffic-observation", "A", "B", "contrary", "recent"] {
                 for purpose in ["use", "disclose"] {
                     source_grant(pool, &target, &principal, kind, key, purpose).await;
                 }
@@ -706,6 +719,158 @@ async fn source_grant(
     sqlx::query("INSERT INTO fixture_ops_source_acl VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,true) ON CONFLICT DO NOTHING")
         .bind(principal).bind(kind).bind(target.instance.as_str()).bind(target.channel.as_str()).bind(target.group.as_str()).bind(target.model.as_str()).bind(key).bind(purpose).execute(pool).await.unwrap();
 }
+
+async fn rollback_lineage_regressions(
+    pool: &PgPool,
+    store: &KnowledgeStore<FixtureEvidence>,
+    owner: &RequestIdentity,
+    restricted: &RequestIdentity,
+    target: &Target,
+    restricted_id: i64,
+    owner_id: i64,
+) {
+    let mut source = evidence(target);
+    source.reference.id = id("A");
+    let mut current = evidence(target);
+    current.reference.id = id("B");
+    for (principal, key) in [(owner_id, "A"), (owner_id, "B")] {
+        source_grant(pool, target, &principal.to_string(), "human", key, "use").await;
+        source_grant(
+            pool,
+            target,
+            &principal.to_string(),
+            "human",
+            key,
+            "disclose",
+        )
+        .await;
+    }
+    payload(pool, target, vec![source]).await;
+    store
+        .write_human(
+            owner,
+            request(
+                target,
+                "rollback-lineage",
+                0,
+                Status::Reviewed,
+                Reason::UserConfirmation,
+            ),
+        )
+        .await
+        .unwrap();
+    for purpose in ["use", "disclose"] {
+        source_grant(
+            pool,
+            target,
+            &restricted_id.to_string(),
+            "human",
+            "B",
+            purpose,
+        )
+        .await;
+    }
+    payload(pool, target, vec![current]).await;
+    let mut rollback = request(
+        target,
+        "rollback-lineage",
+        1,
+        Status::NeedsCheck,
+        Reason::Rollback,
+    );
+    rollback.operation = Operation::Rollback { source: 1 };
+    assert!(
+        matches!(
+            store.write_human(restricted, rollback).await,
+            Err(Error::Forbidden)
+        ),
+        "旧修订来源 A 没有回退使用许可"
+    );
+    let mut rollback = request(
+        target,
+        "rollback-lineage",
+        1,
+        Status::NeedsCheck,
+        Reason::Rollback,
+    );
+    rollback.operation = Operation::Rollback { source: 1 };
+    assert_eq!(store.write_human(owner, rollback).await.unwrap().number, 2);
+    let owner_view = store
+        .history(owner, &id("rollback-lineage"), target, 1, None, 1)
+        .await
+        .unwrap();
+    let detail = owner_view.revisions[0].details.as_ref().unwrap();
+    assert_eq!(detail.revision.rollback_of, Some(1));
+    assert_eq!(detail.revision.change.lesson, Lesson::CheckTraffic);
+    let restricted_view = store
+        .history(restricted, &id("rollback-lineage"), target, 1, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(restricted_view.revisions[0].number, 2);
+    assert!(
+        restricted_view.revisions[0].details.is_none(),
+        "当前可读 B 不能披露源版本 A 派生课题"
+    );
+    sqlx::query("UPDATE fixture_ops_source_acl SET enabled=false WHERE principal=$1 AND evidence_id='A' AND purpose='disclose'").bind(owner_id.to_string()).execute(pool).await.unwrap();
+    for version in [1, 2] {
+        let view = store
+            .history(owner, &id("rollback-lineage"), target, version - 1, None, 1)
+            .await
+            .unwrap();
+        assert!(
+            view.revisions[0].details.is_none(),
+            "源修订与回退均依赖被撤销的 A"
+        );
+    }
+    sqlx::query("UPDATE fixture_ops_source_acl SET enabled=true WHERE principal=$1 AND evidence_id='A' AND purpose='disclose'").bind(owner_id.to_string()).execute(pool).await.unwrap();
+    let mut rollback = request(
+        target,
+        "rollback-lineage",
+        2,
+        Status::NeedsCheck,
+        Reason::Rollback,
+    );
+    rollback.operation = Operation::Rollback { source: 2 };
+    assert_eq!(store.write_human(owner, rollback).await.unwrap().number, 3);
+    let chained = store
+        .history(owner, &id("rollback-lineage"), target, 2, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        chained.revisions[0]
+            .details
+            .as_ref()
+            .unwrap()
+            .revision
+            .rollback_of,
+        Some(2)
+    );
+    for _ in 0..31 {
+        let head = store
+            .history(owner, &id("rollback-lineage"), target, 0, None, 100)
+            .await
+            .unwrap()
+            .head;
+        let mut rollback = request(
+            target,
+            "rollback-lineage",
+            head,
+            Status::NeedsCheck,
+            Reason::Rollback,
+        );
+        rollback.operation = Operation::Rollback { source: head };
+        store.write_human(owner, rollback).await.unwrap();
+    }
+    assert!(
+        matches!(
+            store
+                .history(owner, &id("rollback-lineage"), target, 0, None, 100)
+                .await,
+            Err(Error::Conflict)
+        ),
+        "超过固定历史深度必须拒绝详情"
+    );
+}
 struct ControlledClock {
     first: u64,
     final_time: u64,
@@ -787,6 +952,80 @@ async fn review_regressions(pool: &PgPool, identity: &RequestIdentity, target: &
     assert_eq!(
         serde_json::to_value(&receipt).unwrap(),
         serde_json::json!({"number":1,"business_version":1})
+    );
+    // Rollback needs both exact-purpose permissions in the same transaction.
+    source_grant(
+        pool,
+        target,
+        &second.to_string(),
+        "human",
+        "traffic-observation",
+        "use",
+    )
+    .await;
+    store
+        .write_human(
+            identity,
+            request(
+                target,
+                "rollback-only",
+                0,
+                Status::ObservedSupport,
+                Reason::EvidenceUpdate,
+            ),
+        )
+        .await
+        .unwrap();
+    for (allow_rollback, allow_edit) in [(true, false), (false, true)] {
+        for (action, enabled) in [("rollback", allow_rollback), ("edit", allow_edit)] {
+            sqlx::query(
+                "UPDATE ops_knowledge_grants SET enabled=$1 WHERE actor_id=$2 AND action=$3",
+            )
+            .bind(enabled)
+            .bind(second)
+            .bind(action)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let mut rollback = request(
+            target,
+            "rollback-only",
+            1,
+            Status::NeedsCheck,
+            Reason::Rollback,
+        );
+        rollback.operation = Operation::Rollback { source: 1 };
+        let before = counts(pool).await;
+        assert!(matches!(
+            store.write_human(&confirmer, rollback).await,
+            Err(Error::Forbidden)
+        ));
+        assert_eq!(counts(pool).await, before);
+    }
+    for action in ["rollback", "edit"] {
+        sqlx::query("UPDATE ops_knowledge_grants SET enabled=true WHERE actor_id=$1 AND action=$2")
+            .bind(second)
+            .bind(action)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let mut rollback = request(
+        target,
+        "rollback-only",
+        1,
+        Status::NeedsCheck,
+        Reason::Rollback,
+    );
+    rollback.operation = Operation::Rollback { source: 1 };
+    assert_eq!(
+        store
+            .write_human(&confirmer, rollback)
+            .await
+            .unwrap()
+            .number,
+        2
     );
     assert!(matches!(
         store
@@ -873,6 +1112,8 @@ async fn review_regressions(pool: &PgPool, identity: &RequestIdentity, target: &
         restored.revisions[0].details.as_ref().unwrap().revision,
         archived
     );
+    rollback_lineage_regressions(pool, &store, identity, &confirmer, target, second, user).await;
+    rollback_lineage_regressions(pool, &store, identity, &confirmer, target, second, user).await;
     for (key, all_expired) in [("partial-expiry", false), ("all-expired", true)] {
         let mut older = evidence(target);
         older.window = Some(Window {

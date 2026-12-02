@@ -5,6 +5,7 @@ import PublicHealthPage from '@/components/auth/PublicHealthPage.vue'
 import SessionStatusPage from '@/components/auth/SessionStatusPage.vue'
 import ChannelCatalog from '@/components/catalog/ChannelCatalog.vue'
 import IntakePage from '@/components/intake/IntakePage.vue'
+import QualityPage from '@/components/quality/QualityPage.vue'
 import AppShell from '@/components/shell/AppShell.vue'
 import ReadinessPanel from '@/components/shell/ReadinessPanel.vue'
 import { useReadiness } from '@/composables/useReadiness'
@@ -55,7 +56,8 @@ function openHealth() {
     <KeepAlive>
       <ReadinessPanel v-if="page === 'readiness'" :view="state" @retry="check" />
       <ChannelCatalog v-else-if="page === 'catalog'" />
-      <IntakePage v-else />
+      <IntakePage v-else-if="page === 'intake'" />
+      <QualityPage v-else />
     </KeepAlive>
   </AppShell>
 

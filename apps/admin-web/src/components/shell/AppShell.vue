@@ -10,9 +10,11 @@ const props = defineProps<{ page: AppPage; user: SessionUser }>()
 const emit = defineEmits<{ navigate: [page: AppPage]; logout: [] }>()
 
 const current = computed(() => APP_PAGES.find((item) => item.id === props.page) ?? APP_PAGES[0]!)
-// 目录与入库都是密集表格页，需要更宽的版心；运行状态页保持阅读宽度。
+// 目录、入库与模型测试都是密集表格页，需要更宽的版心；运行状态页保持阅读宽度。
 const mainWidth = computed(() =>
-  props.page === 'catalog' || props.page === 'intake' ? 'max-w-7xl' : 'max-w-4xl',
+  props.page === 'catalog' || props.page === 'intake' || props.page === 'quality'
+    ? 'max-w-7xl'
+    : 'max-w-4xl',
 )
 </script>
 

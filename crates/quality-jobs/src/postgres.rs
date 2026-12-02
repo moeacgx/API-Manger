@@ -4,11 +4,14 @@ use chrono::Utc;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct QualityJobs {
     pub(crate) pool: PgPool,
     identity: Option<RequestIdentity>,
+    // 仅轮转起点为进程内提示；队列、预算和栅栏仍全部以数据库为准。
+    pub(crate) claim_cursor: Arc<Mutex<String>>,
 }
 pub(crate) fn encode(v: &impl Serialize) -> Result<Value, Error> {
     serde_json::to_value(v).map_err(|_| Error::Invalid)
@@ -31,12 +34,14 @@ impl QualityJobs {
         Self {
             pool,
             identity: None,
+            claim_cursor: Arc::default(),
         }
     }
     pub fn authorized(pool: PgPool, identity: RequestIdentity) -> Self {
         Self {
             pool,
             identity: Some(identity),
+            claim_cursor: Arc::default(),
         }
     }
     async fn actor(&self, conn: &mut PgConnection, write: bool) -> Result<i64, Error> {
@@ -221,7 +226,7 @@ impl QualityJobs {
             false,
         )
         .await?;
-        let value = job_value(&row)?;
+        let value = job_value(&mut tx, &row).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -239,7 +244,7 @@ impl QualityJobs {
         lock_plan(&mut tx, &key).await?;
         let row=sqlx::query("UPDATE quality_jobs SET status='cancelled',reason='administrator_cancelled',fence=fence+1,lease_until=NULL WHERE id=$1 AND fence=$2 AND status IN ('queued','running') RETURNING *").bind(id).bind(input.expected_fence).fetch_optional(&mut *tx).await?.ok_or(Error::Conflict)?;
         audit(&mut tx, actor, &key, version, "cancel", id).await?;
-        let value = job_value(&row)?;
+        let value = job_value(&mut tx, &row).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -266,7 +271,28 @@ impl QualityJobs {
                 .await?;
             let id: i64 = row.try_get("id")?;
             next = Some(id);
-            items.push(json!({"id":id,"job_id":row.try_get::<String,_>("job_id")?,"line_id":row.try_get::<String,_>("line_id")?,"round":row.try_get::<i32,_>("round")?,"source":row.try_get::<String,_>("source")?,"outcome":row.try_get::<String,_>("outcome")?,"snapshot":row.try_get::<Value,_>("snapshot")?,"evidence":row.try_get::<Value,_>("evidence")?,"recorded_at":row.try_get::<chrono::DateTime<Utc>,_>("recorded_at")?}));
+            let snapshot = scoped_snapshot(
+                &mut tx,
+                key,
+                row.try_get("plan_version")?,
+                row.try_get("line_id")?,
+                Some(row.try_get("snapshot")?),
+            )
+            .await?;
+            let (snapshot, source, evidence) = match snapshot {
+                Some(snapshot) => (
+                    crate::presentation::snapshot(&snapshot),
+                    json!(snapshot.source),
+                    crate::presentation::evidence(&row.try_get::<Value, _>("evidence")?, &snapshot),
+                ),
+                None => (Value::Null, Value::Null, Value::Null),
+            };
+            let outcome = if snapshot.is_null() {
+                "insufficient_evidence"
+            } else {
+                row.try_get::<&str, _>("outcome")?
+            };
+            items.push(json!({"id":id,"job_id":row.try_get::<String,_>("job_id")?,"line_id":row.try_get::<String,_>("line_id")?,"round":row.try_get::<i32,_>("round")?,"source":source,"outcome":outcome,"snapshot":snapshot,"evidence":evidence,"recorded_at":row.try_get::<chrono::DateTime<Utc>,_>("recorded_at")?}));
         }
         tx.commit().await?;
         Ok(json!({"items":items,"next_after":next,"limit":query.limit.unwrap_or(50)}))
@@ -292,6 +318,15 @@ impl QualityJobs {
     }
     /// #4 的只读候选接口；返回待确认，不执行批准或同步。
     pub async fn candidate(&self, id: &str) -> Result<Value, Error> {
+        let mut result = self.candidate_for_approval(id).await?;
+        if !result["candidate"].is_null() {
+            let snapshot: TargetSnapshot = decode(result["candidate"]["snapshot"].clone())?;
+            result["candidate"]["snapshot"] = crate::presentation::snapshot(&snapshot);
+        }
+        Ok(result)
+    }
+    /// 仅服务端审批调用；内部版本引用不得直接映射到浏览器响应。
+    pub async fn candidate_for_approval(&self, id: &str) -> Result<Value, Error> {
         let mut tx = transaction(&self.pool).await?;
         self.actor(&mut tx, false).await?;
         let row = sqlx::query("SELECT * FROM quality_jobs WHERE id=$1")
@@ -302,10 +337,18 @@ impl QualityJobs {
         let key: String = row.try_get("plan_key")?;
         let version: i64 = row.try_get("plan_version")?;
         self.scope(&mut tx, &key, version, false).await?;
-        let snapshot: Option<TargetSnapshot> = row
-            .try_get::<Option<Value>, _>("snapshot")?
-            .map(decode)
-            .transpose()?;
+        let snapshot = scoped_snapshot(
+            &mut tx,
+            &key,
+            version,
+            row.try_get("line_id")?,
+            row.try_get("snapshot")?,
+        )
+        .await?;
+        if snapshot.is_none() && row.try_get::<Option<Value>, _>("snapshot")?.is_some() {
+            tx.commit().await?;
+            return Ok(json!({"status":"scope_changed","candidate":null,"automatic_sync":false}));
+        }
         let actor: i64 = sqlx::query_scalar("SELECT actor_id FROM quality_operations WHERE id=$1")
             .bind(row.try_get::<String, _>("operation_id")?)
             .fetch_one(&mut *tx)
@@ -399,9 +442,19 @@ pub(crate) async fn enqueue_on(
     let id:String=sqlx::query_scalar("INSERT INTO quality_operations(plan_key,plan_version,operation_key,actor_id,periodic) VALUES($1,$2,$3,$4,$5) RETURNING id")
         .bind(key).bind(version).bind(operation_key).bind(actor).bind(periodic).fetch_one(&mut *conn).await?;
     for selection in &spec.selections {
-        let unresolved:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_jobs WHERE plan_key=$1 AND line_id=$2 AND status='unknown')").bind(key).bind(&selection.line_id).fetch_one(&mut *conn).await?;
-        let snapshot = load_target(conn, &selection.line_id).await?;
-        let block = if unresolved {
+        let unresolved = unresolved_on(conn, key, &selection.line_id, "").await?;
+        let mut snapshot = load_target(conn, &selection.line_id).await?;
+        let scope_changed = if let Some(snapshot) = &snapshot {
+            !snapshot_in_scope(conn, key, version, &selection.line_id, snapshot).await?
+        } else {
+            false
+        };
+        if scope_changed {
+            snapshot = None;
+        }
+        let block = if scope_changed {
+            Some("scope_changed")
+        } else if unresolved {
             Some("prior_unknown")
         } else if !spec.enabled {
             Some("plan_disabled")
@@ -409,15 +462,6 @@ pub(crate) async fn enqueue_on(
             current_target(conn, snapshot, periodic).await?
         } else {
             Some("target_not_registered")
-        };
-        let bound:Option<i64>=sqlx::query_scalar("SELECT instance_id FROM quality_plan_scopes WHERE plan_key=$1 AND version=$2 AND line_id=$3").bind(key).bind(version).bind(&selection.line_id).fetch_one(&mut *conn).await?;
-        let block = if snapshot
-            .as_ref()
-            .is_some_and(|s| s.instance_id != bound || s.binding.group_id != selection.group_id)
-        {
-            Some("scope_changed")
-        } else {
-            block
         };
         sqlx::query("INSERT INTO quality_jobs(operation_id,plan_key,plan_version,line_id,target_version,snapshot,status,reason) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(&id).bind(key).bind(version).bind(&selection.line_id).bind(snapshot.as_ref().map(|s|s.registration_version)).bind(snapshot.as_ref().map(encode).transpose()?)
@@ -490,21 +534,79 @@ pub(crate) fn reserved(row: &sqlx::postgres::PgRow) -> Result<Budget, Error> {
         cost_micros_cny: row.try_get("cost_reserved")?,
     })
 }
-fn job_value(row: &sqlx::postgres::PgRow) -> Result<Value, Error> {
+async fn job_value(conn: &mut PgConnection, row: &sqlx::postgres::PgRow) -> Result<Value, Error> {
+    let snapshot = scoped_snapshot(
+        conn,
+        row.try_get("plan_key")?,
+        row.try_get("plan_version")?,
+        row.try_get("line_id")?,
+        row.try_get("snapshot")?,
+    )
+    .await?;
     Ok(
-        json!({"id":row.try_get::<String,_>("id")?,"plan_key":row.try_get::<String,_>("plan_key")?,"plan_version":row.try_get::<i64,_>("plan_version")?,"line_id":row.try_get::<String,_>("line_id")?,"round":row.try_get::<i32,_>("round")?,"status":row.try_get::<String,_>("status")?,"reason":row.try_get::<String,_>("reason")?,"fence":row.try_get::<i64,_>("fence")?,"snapshot":row.try_get::<Option<Value>,_>("snapshot")?,"reserved":reserved(row)?}),
+        json!({"id":row.try_get::<String,_>("id")?,"plan_key":row.try_get::<String,_>("plan_key")?,"plan_version":row.try_get::<i64,_>("plan_version")?,"line_id":row.try_get::<String,_>("line_id")?,"round":row.try_get::<i32,_>("round")?,"status":row.try_get::<String,_>("status")?,"reason":row.try_get::<String,_>("reason")?,"fence":row.try_get::<i64,_>("fence")?,"snapshot":snapshot.as_ref().map(crate::presentation::snapshot),"reserved":reserved(row)?}),
     )
 }
 async fn operation_on(conn: &mut PgConnection, id: &str) -> Result<Value, Error> {
-    let items =
+    let rows =
         sqlx::query("SELECT * FROM quality_jobs WHERE operation_id=$1 ORDER BY line_id LIMIT 32")
             .bind(id)
-            .fetch_all(conn)
-            .await?
-            .iter()
-            .map(job_value)
-            .collect::<Result<Vec<_>, _>>()?;
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        items.push(job_value(conn, &row).await?);
+    }
     Ok(json!({"id":id,"type":"formal_quality","items":items}))
+}
+
+pub(crate) async fn snapshot_in_scope(
+    conn: &mut PgConnection,
+    key: &str,
+    version: i64,
+    line: &str,
+    snapshot: &TargetSnapshot,
+) -> Result<bool, Error> {
+    let row=sqlx::query("SELECT s.instance_id,v.spec FROM quality_plan_scopes s JOIN quality_plan_versions v ON v.plan_key=s.plan_key AND v.version=s.version WHERE s.plan_key=$1 AND s.version=$2 AND s.line_id=$3")
+        .bind(key).bind(version).bind(line).fetch_optional(conn).await?;
+    let Some(row) = row else { return Ok(false) };
+    let spec: PlanSpec = decode(row.try_get("spec")?)?;
+    Ok(
+        snapshot.instance_id == row.try_get::<Option<i64>, _>("instance_id")?
+            && snapshot.binding.line_id == line
+            && spec
+                .selections
+                .iter()
+                .any(|s| s.line_id == line && s.group_id == snapshot.binding.group_id),
+    )
+}
+
+async fn scoped_snapshot(
+    conn: &mut PgConnection,
+    key: &str,
+    version: i64,
+    line: &str,
+    value: Option<Value>,
+) -> Result<Option<TargetSnapshot>, Error> {
+    let Some(value) = value else { return Ok(None) };
+    let snapshot: TargetSnapshot = decode(value)?;
+    if snapshot_in_scope(conn, key, version, line, &snapshot).await? {
+        Ok(Some(snapshot))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 调用方须持有稳定计划行锁，保证未知提交、请求意图和新发送的先后顺序。
+/// 终止/改版后无完整轮证据的请求意图仍未对账，不能靠换状态或版本消除。
+pub(crate) async fn unresolved_on(
+    conn: &mut PgConnection,
+    key: &str,
+    line: &str,
+    except: &str,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_jobs j WHERE j.plan_key=$1 AND j.line_id=$2 AND j.id<>$3 AND (j.status='unknown' OR (j.status NOT IN ('queued','running') AND EXISTS(SELECT 1 FROM quality_requests r WHERE r.job_id=j.id AND NOT EXISTS(SELECT 1 FROM quality_rounds e WHERE e.job_id=r.job_id AND e.round=r.round)))))")
+        .bind(key).bind(line).bind(except).fetch_one(conn).await?)
 }
 async fn audit(
     conn: &mut PgConnection,

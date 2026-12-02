@@ -2,6 +2,7 @@
 pub mod credentials;
 pub mod domain;
 pub mod postgres;
+mod presentation;
 pub mod worker;
 
 pub use postgres::QualityJobs;

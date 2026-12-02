@@ -386,6 +386,7 @@ async fn exercise() {
         )
         .await
         .unwrap();
+    assert_public_projection(&history);
     assert_eq!(history["items"].as_array().unwrap().len(), 3);
     for item in history["items"].as_array().unwrap() {
         assert_eq!(item["source"], "protocol_fixture");
@@ -615,6 +616,16 @@ async fn exercise() {
 
     // 发送后丢失租约，旧领取的迟到结果不能写回；不会因重启重复计费。
     let result = f.enqueue("restart", one(&["restart"])).await;
+    f.admin
+        .enqueue(
+            "restart",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "queued-before-restart".into(),
+            },
+        )
+        .await
+        .unwrap();
     let claim = f.worker.claim().await.unwrap().unwrap();
     let before = count.load(Ordering::SeqCst);
     let work = f.worker.clone();
@@ -793,6 +804,52 @@ async fn moved_scope_never_stores_or_exposes_the_new_instance_snapshot() {
         .fetch_one(&f.pool)
         .await
         .unwrap();
+    // 模拟修复前已保存的越权行，读取不能依赖新入队路径已经修正。
+    sqlx::query("UPDATE quality_jobs SET snapshot=$2,target_version=2 WHERE id=$1")
+        .bind(job_id(&receipt, 0))
+        .bind(json!(target))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO quality_rounds(job_id,round,fence,source,outcome,evidence,snapshot) VALUES($1,1,1,'protocol_fixture','passed',$2,$3)").bind(job_id(&receipt,0)).bind(json!({"outcome":"passed","debug":"never-expose","credential_id":991})).bind(json!(target)).execute(&f.pool).await.unwrap();
+    let legacy_job = f.admin.job(&job_id(&receipt, 0)).await.unwrap();
+    let legacy_operation = f
+        .admin
+        .operation(receipt["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    let legacy_history = f
+        .admin
+        .history("scope_move", History::default())
+        .await
+        .unwrap();
+    let legacy_candidate = f.admin.candidate(&job_id(&receipt, 0)).await.unwrap();
+    // 原先没有登记的线路首次登记到 B 后，也不能向安装范围的计划附送快照。
+    sqlx::query("INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) VALUES('unregistered','group','u','u',true)").execute(&f.pool).await.unwrap();
+    f.admin
+        .save(
+            "unregistered",
+            SavePlan {
+                expected_version: 0,
+                spec: one(&["unregistered"]),
+            },
+        )
+        .await
+        .unwrap();
+    target.binding.line_id = "unregistered".into();
+    target.registration_version = 1;
+    f.register(&target).await;
+    let unregistered = f
+        .admin
+        .enqueue(
+            "unregistered",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "register-to-b".into(),
+            },
+        )
+        .await
+        .unwrap();
     f.cleanup().await;
     assert_eq!(job["reason"], "scope_changed");
     assert!(
@@ -800,6 +857,15 @@ async fn moved_scope_never_stores_or_exposes_the_new_instance_snapshot() {
         "跨范围阻断不得持久化 B 快照，实际={saved:?}"
     );
     assert!(job["snapshot"].is_null(), "不能在 A 范围回执中返回 B 快照");
+    assert!(legacy_job["snapshot"].is_null());
+    assert!(legacy_operation["items"][0]["snapshot"].is_null());
+    assert!(legacy_history["items"][0]["snapshot"].is_null());
+    assert!(legacy_history["items"][0]["evidence"].is_null());
+    assert!(legacy_history["items"][0]["source"].is_null());
+    assert_eq!(legacy_candidate["status"], "scope_changed");
+    assert!(legacy_candidate["candidate"].is_null());
+    assert_eq!(unregistered["items"][0]["reason"], "scope_changed");
+    assert!(unregistered["items"][0]["snapshot"].is_null());
 }
 
 #[tokio::test]
@@ -841,6 +907,18 @@ async fn already_queued_operation_cannot_send_after_an_unknown_predecessor() {
             .await
             .unwrap(),
     ];
+    let replay = f
+        .admin
+        .enqueue(
+            "unknown_queue",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "already-queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["id"], second["id"]);
     server.abort();
     let _ = server.await;
     f.cleanup().await;
@@ -850,4 +928,244 @@ async fn already_queued_operation_cannot_send_after_an_unknown_predecessor() {
     );
     assert_eq!(budget["reserved"]["requests"], 1);
     assert_eq!(budget["reserved"]["tokens"], 4096);
+    assert!(
+        receipts
+            .iter()
+            .any(|r| r["items"][0]["reason"] == "prior_unknown")
+    );
+}
+
+fn assert_public_projection(value: &Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                assert!(
+                    ![
+                        "instance_id",
+                        "upstream_target_id",
+                        "credential_id",
+                        "credential_version",
+                        "authorization_version",
+                        "authorized",
+                        "billing_version",
+                        "request_token_ceiling",
+                        "request_cost_micros_cny",
+                        "validator_configured",
+                        "credential_ready",
+                        "periodic_allowed",
+                        "debug",
+                        "concurrency_wait_ms"
+                    ]
+                    .contains(&key.as_str()),
+                    "内部字段不能进入浏览器投影: {key}"
+                );
+                assert_public_projection(value);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                assert_public_projection(item)
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn interrupted_request_intents_survive_revision_and_periodic_reenqueue() {
+    let f = Fixture::new().await;
+    for line in ["restart", "sibling"] {
+        f.line(line).await;
+    }
+    let first = f.enqueue("interrupted", one(&["restart"])).await;
+    f.admin
+        .enqueue(
+            "interrupted",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "queued-before-interruption".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (port, count, server) = server().await;
+    let claim = f.worker.claim().await.unwrap().unwrap();
+    let jobs = f.worker.clone();
+    let p = port.clone();
+    let work = tokio::spawn(async move {
+        jobs.execute(&claim, &QualityExecutor::new(1).unwrap(), &p)
+            .await
+    });
+    until_count(&count, 1).await;
+    let mut revised = one(&["restart", "sibling"]);
+    revised.periodic_seconds = Some(60);
+    f.admin
+        .save(
+            "interrupted",
+            SavePlan {
+                expected_version: 1,
+                spec: revised,
+            },
+        )
+        .await
+        .unwrap();
+    let manual = f
+        .admin
+        .enqueue(
+            "interrupted",
+            Enqueue {
+                expected_version: 2,
+                operation_key: "new-version".into(),
+            },
+        )
+        .await
+        .unwrap();
+    f.worker.schedule().await.unwrap();
+    work.await.unwrap().unwrap();
+    let next = f.worker.claim().await.unwrap().unwrap();
+    assert_eq!(next.snapshot.binding.line_id, "sibling");
+    f.worker
+        .execute(&next, &QualityExecutor::new(1).unwrap(), &port)
+        .await
+        .unwrap();
+    let intents:i64=sqlx::query_scalar("SELECT count(*) FROM quality_requests r JOIN quality_jobs j ON j.id=r.job_id WHERE j.line_id='restart'").fetch_one(&f.pool).await.unwrap();
+    let blocked:i64=sqlx::query_scalar("SELECT count(*) FROM quality_jobs WHERE plan_version=2 AND line_id='restart' AND reason='prior_unknown'").fetch_one(&f.pool).await.unwrap();
+    let old = f
+        .admin
+        .operation(first["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_public_projection(&old);
+    assert_public_projection(&manual);
+    let sent = count.load(Ordering::SeqCst);
+    server.abort();
+    let _ = server.await;
+    f.cleanup().await;
+    assert_eq!(intents, 1);
+    assert_eq!(blocked, 2);
+    assert_eq!(sent, 2);
+}
+
+#[tokio::test]
+async fn final_gate_rechecks_unknown_and_no_intent_recovery_is_safe() {
+    let f = Fixture::new().await;
+    f.line("safe").await;
+    let receipt = f.enqueue("gate", one(&["safe"])).await;
+    let old = f.worker.claim().await.unwrap().unwrap();
+    sqlx::query(
+        "UPDATE quality_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(&old.id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let claim = f.worker.claim().await.unwrap().unwrap();
+    assert!(claim.fence > old.fence);
+    // 领取后由服务端提交先前请求的未知结论，最后门禁须独立于领取检查。
+    let predecessor = f
+        .admin
+        .enqueue(
+            "gate",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "late-unknown".into(),
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE quality_jobs SET status='unknown',reason='request_outcome_unknown' WHERE id=$1",
+    )
+    .bind(job_id(&predecessor, 0))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (port, count, server) = server().await;
+    let executor = QualityExecutor::new(1).unwrap();
+    f.worker.execute(&old, &executor, &port).await.unwrap();
+    f.worker.execute(&claim, &executor, &port).await.unwrap();
+    let job = f.admin.job(&job_id(&receipt, 0)).await.unwrap();
+    let sent = count.load(Ordering::SeqCst);
+    server.abort();
+    let _ = server.await;
+    f.cleanup().await;
+    assert_eq!(sent, 0);
+    assert_eq!(job["reason"], "prior_unknown");
+    assert_eq!(job["reserved"]["requests"], 0);
+}
+
+#[tokio::test]
+async fn saturated_and_line_contended_plans_do_not_starve_other_plans() {
+    let f = Fixture::new().await;
+    for line in ["busy", "waiting", "free"] {
+        f.line(line).await;
+    }
+    let mut limited = one(&["busy", "waiting"]);
+    limited.maximum_concurrency = 1;
+    f.enqueue("a_saturated", limited).await;
+    let active = f.worker.claim().await.unwrap().unwrap();
+    f.enqueue("b_same_line", one(&[&active.snapshot.binding.line_id]))
+        .await;
+    f.enqueue("z_free", one(&["free"])).await;
+    let next = f.worker.claim().await.unwrap();
+    let actual = next.as_ref().map(|c| c.key.clone());
+    f.cleanup().await;
+    assert_eq!(
+        actual.as_deref(),
+        Some("z_free"),
+        "满额及同线路互斥只应挡住相关任务"
+    );
+}
+
+#[tokio::test]
+async fn failing_periodic_schedule_does_not_skip_manual_claims() {
+    let f = Fixture::new().await;
+    f.line("scheduled").await;
+    f.line("manual").await;
+    let mut periodic = one(&["scheduled"]);
+    periodic.periodic_seconds = Some(60);
+    f.admin
+        .save(
+            "a_periodic",
+            SavePlan {
+                expected_version: 0,
+                spec: periodic,
+            },
+        )
+        .await
+        .unwrap();
+    let manual = f.enqueue("manual", one(&["manual"])).await;
+    sqlx::raw_sql("CREATE FUNCTION fixture_periodic_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.periodic THEN RAISE EXCEPTION 'fixture scheduler failure'; END IF; RETURN NEW; END; $$; CREATE TRIGGER fixture_periodic_failure BEFORE INSERT ON quality_operations FOR EACH ROW EXECUTE FUNCTION fixture_periodic_failure();").execute(&f.pool).await.unwrap();
+    assert!(f.worker.schedule().await.is_err());
+    api_manger_quality_jobs::worker::run(
+        f.worker.clone(),
+        tokio::time::sleep(Duration::from_millis(800)),
+    )
+    .await;
+    let job = f.admin.job(&job_id(&manual, 0)).await.unwrap();
+    f.cleanup().await;
+    assert_eq!(job["status"], "blocked");
+    assert_eq!(job["reason"], "not_configured");
+}
+
+#[tokio::test]
+async fn independent_worker_handles_share_the_global_eight_round_limit() {
+    let f = Fixture::new().await;
+    for index in 0..9 {
+        let name = format!("global_{index}");
+        f.line(&name).await;
+        f.enqueue(&name, one(&[&name])).await;
+    }
+    for _ in 0..8 {
+        let worker = QualityJobs::worker(f.pool.clone());
+        assert!(worker.claim().await.unwrap().is_some());
+    }
+    let ninth = QualityJobs::worker(f.pool.clone()).claim().await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM quality_jobs WHERE status='running'")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    f.cleanup().await;
+    assert!(ninth.is_none());
+    assert_eq!(count, 8);
 }

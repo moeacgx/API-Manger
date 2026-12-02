@@ -52,73 +52,64 @@ impl QualityJobs {
         Ok(())
     }
     pub async fn claim(&self) -> Result<Option<Claim>, Error> {
-        let mut tx = transaction(&self.pool).await?;
-        // 计划先锁、任务后锁；所有进程共享并发上限，不依赖单进程 semaphore。
-        let row=sqlx::query("SELECT p.key,p.current_version,v.spec FROM quality_plans p JOIN quality_plan_versions v ON v.plan_key=p.key AND v.version=p.current_version WHERE EXISTS(SELECT 1 FROM quality_jobs j WHERE j.plan_key=p.key AND ((j.status='queued' AND j.next_at<=clock_timestamp()) OR (j.status='running' AND j.lease_until<=clock_timestamp()))) ORDER BY p.key LIMIT 1 FOR UPDATE OF p SKIP LOCKED").fetch_optional(&mut *tx).await?;
-        let Some(row) = row else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        let key: String = row.try_get("key")?;
-        let version: i64 = row.try_get("current_version")?;
-        let spec: PlanSpec = decode(row.try_get("spec")?)?;
-        // 崩溃后有请求意图的一轮标为未知，不再次发送；无意图才可重新领取。
-        sqlx::query("UPDATE quality_jobs j SET status=CASE WHEN EXISTS(SELECT 1 FROM quality_requests r WHERE r.job_id=j.id AND r.round=j.round) THEN 'unknown' ELSE 'queued' END,reason=CASE WHEN EXISTS(SELECT 1 FROM quality_requests r WHERE r.job_id=j.id AND r.round=j.round) THEN 'restart_unknown' ELSE 'lease_recovered' END,fence=fence+1,lease_until=NULL WHERE plan_key=$1 AND status='running' AND lease_until<=clock_timestamp()")
-            .bind(&key).execute(&mut *tx).await?;
-        sqlx::query("UPDATE quality_jobs SET status='superseded',reason='plan_changed',fence=fence+1 WHERE plan_key=$1 AND status='queued' AND (plan_version<>$2 OR NOT $3)")
-            .bind(&key).bind(version).bind(spec.enabled).execute(&mut *tx).await?;
-        let active: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM quality_jobs WHERE plan_key=$1 AND status='running'",
-        )
-        .bind(&key)
-        .fetch_one(&mut *tx)
-        .await?;
-        if active >= i64::from(spec.maximum_concurrency) {
-            tx.commit().await?;
-            return Ok(None);
+        // 总扫描也有时限；任何数据库失败均不升级为外部调用。
+        tokio::time::timeout(Duration::from_secs(2), self.claim_scan())
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
+    async fn claim_scan(&self) -> Result<Option<Claim>, Error> {
+        let mut visited = Vec::<String>::new();
+        let mut failure = None;
+        for _ in 0..16 {
+            let cursor = self
+                .claim_cursor
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .clone();
+            let mut tx = transaction(&self.pool).await?;
+            // 全局领取锁只用于短事务，跨进程限制最多八个运行轮次；不阻塞等待。
+            let global: bool = sqlx::query_scalar(
+                "SELECT pg_try_advisory_xact_lock(hashtext(current_schema()),17017)",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if !global {
+                return Ok(None);
+            }
+            // 满额计划和被其它计划同线路占用的任务不参与普通候选；过期领取仍能恢复。
+            let row=sqlx::query("SELECT p.key,p.current_version,v.spec FROM quality_plans p JOIN quality_plan_versions v ON v.plan_key=p.key AND v.version=p.current_version WHERE p.key<>ALL($2) AND (EXISTS(SELECT 1 FROM quality_jobs j WHERE j.plan_key=p.key AND j.status='running' AND j.lease_until<=clock_timestamp()) OR ((SELECT count(*) FROM quality_jobs active WHERE active.plan_key=p.key AND active.status='running') < (v.spec->>'maximum_concurrency')::bigint AND EXISTS(SELECT 1 FROM quality_jobs j WHERE j.plan_key=p.key AND j.status='queued' AND j.next_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM quality_jobs other WHERE other.line_id=j.line_id AND other.status='running')))) ORDER BY (p.key<=$1),p.key LIMIT 1 FOR UPDATE OF p SKIP LOCKED")
+                .bind(&cursor).bind(&visited).fetch_optional(&mut *tx).await?;
+            let Some(row) = row else {
+                tx.commit().await?;
+                break;
+            };
+            let key: String = row.try_get("key")?;
+            *self.claim_cursor.lock().map_err(|_| Error::Unavailable)? = key.clone();
+            visited.push(key.clone());
+            match claim_on(
+                &mut tx,
+                key,
+                row.try_get("current_version")?,
+                decode(row.try_get("spec")?)?,
+            )
+            .await
+            {
+                Ok(claim) => {
+                    tx.commit().await?;
+                    if claim.is_some() {
+                        return Ok(claim);
+                    }
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    tx.rollback().await?;
+                }
+            }
         }
-        let row=sqlx::query("SELECT j.*,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.plan_key=$1 AND j.status='queued' AND j.next_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM quality_jobs other WHERE other.line_id=j.line_id AND other.status='running') ORDER BY j.next_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED")
-            .bind(&key).fetch_optional(&mut *tx).await?;
-        let Some(row) = row else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        let id: String = row.try_get("id")?;
-        let snapshot: TargetSnapshot = decode(row.try_get("snapshot")?)?;
-        // 跨计划同线路使用事务级 advisory 锁串行检查，避免两个计划同时领取。
-        let got: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,17017))")
-                .bind(&snapshot.binding.line_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !got {
-            tx.commit().await?;
-            return Ok(None);
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(None),
         }
-        let active: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM quality_jobs WHERE line_id=$1 AND status='running')",
-        )
-        .bind(&snapshot.binding.line_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if active {
-            tx.commit().await?;
-            return Ok(None);
-        }
-        let fence:i64=sqlx::query_scalar("UPDATE quality_jobs SET status='running',reason='claimed',fence=fence+1,lease_until=clock_timestamp()+interval '65 seconds' WHERE id=$1 RETURNING fence").bind(&id).fetch_one(&mut *tx).await?;
-        let claim = Claim {
-            id,
-            key,
-            version,
-            round: row.try_get::<i32, _>("round")? as u32,
-            fence,
-            actor: row.try_get("actor_id")?,
-            periodic: row.try_get("periodic")?,
-            spec,
-            snapshot,
-        };
-        tx.commit().await?;
-        Ok(Some(claim))
     }
     pub async fn execute(
         &self,
@@ -169,7 +160,26 @@ impl QualityJobs {
         {
             return Ok(false);
         }
-        let block = if !authority {
+        let block = if unresolved_on(
+            &mut tx,
+            &claim.key,
+            &claim.snapshot.binding.line_id,
+            &claim.id,
+        )
+        .await?
+        {
+            Some("prior_unknown")
+        } else if !snapshot_in_scope(
+            &mut tx,
+            &claim.key,
+            claim.version,
+            &claim.snapshot.binding.line_id,
+            &claim.snapshot,
+        )
+        .await?
+        {
+            Some("scope_changed")
+        } else if !authority {
             Some("scope_revoked")
         } else if version != claim.version || !spec.enabled {
             Some("plan_changed")
@@ -310,6 +320,77 @@ impl QualityJobs {
         Ok(())
     }
 }
+// 每次仅检查最多十六个任务；返回前释放事务，不持锁等待 HTTP。
+async fn claim_on(
+    conn: &mut PgConnection,
+    key: String,
+    version: i64,
+    spec: PlanSpec,
+) -> Result<Option<Claim>, Error> {
+    sqlx::query("UPDATE quality_jobs j SET status=CASE WHEN EXISTS(SELECT 1 FROM quality_requests r WHERE r.job_id=j.id AND r.round=j.round) THEN 'unknown' ELSE 'queued' END,reason=CASE WHEN EXISTS(SELECT 1 FROM quality_requests r WHERE r.job_id=j.id AND r.round=j.round) THEN 'restart_unknown' ELSE 'lease_recovered' END,fence=fence+1,lease_until=NULL WHERE plan_key=$1 AND status='running' AND lease_until<=clock_timestamp()")
+        .bind(&key).execute(&mut *conn).await?;
+    sqlx::query("UPDATE quality_jobs SET status='superseded',reason='plan_changed',fence=fence+1 WHERE plan_key=$1 AND status='queued' AND (plan_version<>$2 OR NOT $3)")
+        .bind(&key).bind(version).bind(spec.enabled).execute(&mut *conn).await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM quality_jobs WHERE plan_key=$1 AND status='running'",
+    )
+    .bind(&key)
+    .fetch_one(&mut *conn)
+    .await?;
+    let global: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM quality_jobs WHERE status='running'")
+            .fetch_one(&mut *conn)
+            .await?;
+    if active >= i64::from(spec.maximum_concurrency) || global >= 8 {
+        return Ok(None);
+    }
+    let rows=sqlx::query("SELECT j.*,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.plan_key=$1 AND j.status='queued' AND j.next_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM quality_jobs other WHERE other.line_id=j.line_id AND other.status='running') ORDER BY j.next_at,j.id LIMIT 16 FOR UPDATE OF j SKIP LOCKED")
+        .bind(&key).fetch_all(&mut *conn).await?;
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let line: String = row.try_get("line_id")?;
+        if unresolved_on(conn, &key, &line, &id).await? {
+            stop(conn, &id, "blocked", "prior_unknown").await?;
+            continue;
+        }
+        let snapshot: TargetSnapshot = decode(row.try_get("snapshot")?)?;
+        if !snapshot_in_scope(conn, &key, version, &line, &snapshot).await? {
+            stop(conn, &id, "blocked", "scope_changed").await?;
+            continue;
+        }
+        let got: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,17017))")
+                .bind(&line)
+                .fetch_one(&mut *conn)
+                .await?;
+        if !got {
+            continue;
+        }
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM quality_jobs WHERE line_id=$1 AND status='running')",
+        )
+        .bind(&line)
+        .fetch_one(&mut *conn)
+        .await?;
+        if active {
+            continue;
+        }
+        let fence:i64=sqlx::query_scalar("UPDATE quality_jobs SET status='running',reason='claimed',fence=fence+1,lease_until=clock_timestamp()+interval '65 seconds' WHERE id=$1 RETURNING fence").bind(&id).fetch_one(&mut *conn).await?;
+        return Ok(Some(Claim {
+            id,
+            key,
+            version,
+            round: row.try_get::<i32, _>("round")? as u32,
+            fence,
+            actor: row.try_get("actor_id")?,
+            periodic: row.try_get("periodic")?,
+            spec,
+            snapshot,
+        }));
+    }
+    Ok(None)
+}
+
 struct Guard<'a, P> {
     jobs: &'a QualityJobs,
     claim: &'a Claim,
@@ -440,7 +521,8 @@ pub async fn run(jobs: QualityJobs, shutdown: impl Future<Output = ()>) {
             _=&mut shutdown=>break,
             _=tasks.join_next(),if !tasks.is_empty()=>{},
             _=interval.tick()=>{
-                if jobs.schedule().await.is_err(){continue}
+                // 周期调度失败不吞掉本轮手动任务领取。
+                let _=jobs.schedule().await;
                 if tasks.len()<8 && let Ok(Some(claim))=jobs.claim().await {
                     let jobs=jobs.clone();let executor=executor.clone();
                     tasks.spawn(async move {let _=jobs.execute(&claim,&executor,&Unconfigured).await;});

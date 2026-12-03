@@ -21,6 +21,7 @@ mod intake_http;
 pub mod knowledge_http;
 #[cfg(feature = "migration-control-test")]
 mod migration_http;
+mod operations_home;
 mod quality_http;
 mod setup_http;
 pub mod static_assets;
@@ -442,6 +443,7 @@ fn router_configured(
     Router::new()
         .route("/api/v1/health/live", get(live))
         .route("/api/v1/health/ready", get(ready))
+        .route("/api/v1/operations/home", get(operations_home::home))
         .route("/api/v1/finance/home", get(finance_http::home))
         .route("/api/v1/finance/targets", get(finance_http::targets))
         .route(

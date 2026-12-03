@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""仅私有 CI 的一次安装/恢复路径；合成数据与秘密永不进入归档或证据。"""
+
+import argparse
+import hashlib
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.request
+
+from install import ERROR_CODES
+
+BASE = "d5d988acdbe61204d88a4709f2a8a85f7a5de63c"
+WORK = Path(__file__).resolve().parent.parent / ".tmp/install-package"
+PRIVATE = WORK / "private"
+ARTIFACTS = WORK / "artifacts"
+STATE = PRIVATE / "state.json"
+DATABASES = ("package_old", "package_upgrade", "package_restore", "package_empty")
+
+
+def demand(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(args, *, env=None, data=None, timeout=45, success=True):
+    result = subprocess.run(args, env=env, input=data, capture_output=True, timeout=timeout)
+    demand((result.returncode == 0) == success, "子命令结果与预期不符；输出已抑制：" + Path(args[0]).name)
+    return result.stdout
+
+
+def run_install(args, *, data=None, timeout=45, expected_error=None):
+    command = args[2] if len(args) > 2 else "unknown"
+    if command not in {"verify", "version", "check", "migrate", "init-admin", "api", "worker"}:
+        raise RuntimeError("INSTALL_SUBCOMMAND_FAILED:unknown:INSTALL_UNKNOWN_ERROR")
+    if expected_error is not None and expected_error not in ERROR_CODES:
+        raise RuntimeError(f"INSTALL_SUBCOMMAND_FAILED:{command}:INSTALL_UNKNOWN_ERROR")
+    try:
+        result = subprocess.run(args, input=data, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"INSTALL_SUBCOMMAND_FAILED:{command}:INSTALL_TIMEOUT") from None
+    except OSError:
+        raise RuntimeError(f"INSTALL_SUBCOMMAND_FAILED:{command}:INSTALL_UNKNOWN_ERROR") from None
+    if result.returncode == 0:
+        if expected_error is None:
+            return result.stdout
+        code = "INSTALL_UNEXPECTED_SUCCESS"
+    elif result.returncode < 0:
+        code = "INSTALL_EXIT_SIGNAL"
+    else:
+        # 整条 stderr 必须仅为白名单码及一个 LF；不 strip，不匹配子串或多行。
+        codes = {(value + "\n").encode("ascii"): value for value in ERROR_CODES}
+        code = codes.get(result.stderr, "INSTALL_UNKNOWN_ERROR") if not result.stdout else "INSTALL_UNKNOWN_ERROR"
+        if code == expected_error:
+            return b""
+    raise RuntimeError(f"INSTALL_SUBCOMMAND_FAILED:{command}:{code}")
+
+
+def db(command, database="postgres", data=None):
+    return run(["docker", "exec", "-i", os.environ["PG_CONTAINER"], command,
+                "-U", "postgres", "-d", database, *({"psql": ["-X", "-qAt", "-v", "ON_ERROR_STOP=1"],
+                 "pg_dump": ["-Fc", "--no-owner", "--no-acl"],
+                 "pg_restore": ["--exit-on-error", "--no-owner", "--no-acl", "--role=package_owner"]}[command])], data=data)
+
+
+def sql(statement, database="postgres"):
+    return db("psql", database, statement.encode()).decode().strip()
+
+
+def save(state):
+    STATE.write_text(json.dumps(state), encoding="utf-8")
+    STATE.chmod(0o600)
+
+
+def emit(name, details):
+    report = ARTIFACTS / "installation-evidence.json"
+    evidence = json.loads(report.read_text()) if report.exists() else {}
+    evidence[name] = details
+    report.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+    print(name + ": PASS")
+
+
+def extract(sha, location):
+    archives = list(ARTIFACTS.glob(f"api-manger-*-{sha}-linux-x86_64.tar.gz"))
+    demand(len(archives) == 1, "缺少确切 SHA 的唯一归档")
+    archive = archives[0]
+    expected = Path(str(archive) + ".sha256").read_text().split()[0]
+    actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+    demand(expected == actual, "归档校验失败")
+    with tarfile.open(archive) as tar:
+        for item in tar.getmembers():
+            path = Path(item.name)
+            demand(item.isfile() and not path.is_absolute() and ".." not in path.parts, "拒绝归档链接和越界路径")
+        tar.extractall(location, filter="data")
+    roots = list(location.iterdir())
+    demand(len(roots) == 1, "归档根目录不唯一")
+    run_install([sys.executable, str(roots[0] / "install.py"), "verify"])
+    return str(roots[0])
+
+
+def config(state, database, port):
+    folder = PRIVATE / database
+    folder.mkdir(mode=0o700, exist_ok=True)
+    file = PRIVATE / (database + ".json")
+    file.write_text(json.dumps({
+        "DATABASE_URL": f"postgres://package_owner:{state['db_secret']}@127.0.0.1:5432/{database}",
+        "dedicated_database": database, "HTTP_ADDR": f"127.0.0.1:{port}",
+        "AUTH_ORIGIN": f"http://127.0.0.1:{port}", "state_directory": str(folder),
+        "isolated_loopback": True,
+    }))
+    file.chmod(0o600)
+    return str(file)
+
+
+def installed(root, command, configuration):
+    return [sys.executable, str(Path(root) / "install.py"), command, "--config", configuration]
+
+
+def initialize(root, configuration, secret, success):
+    # PTY 是 CI 内核提供的真实终端。正式程序原有本机、回环、禁止管道边界不变。
+    import pty
+    import select
+    import termios
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, installed(root, "init-admin", configuration))
+    transcript = b""
+    stage = 0
+    status = None
+    deadline = time.monotonic() + 15
+    try:
+        while time.monotonic() < deadline:
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    transcript += os.read(fd, 4096)
+                except OSError:
+                    pass
+            if stage == 0 and "管理员登录名".encode() in transcript:
+                os.write(fd, b"package_admin\n")
+                stage = 1
+            elif stage == 1 and "管理员密码".encode() in transcript:
+                if termios.tcgetattr(fd)[3] & termios.ECHO:
+                    continue
+                os.write(fd, secret.encode() + b"\n")
+                stage = 2
+            elif stage == 2 and "再次输入密码".encode() in transcript:
+                if termios.tcgetattr(fd)[3] & termios.ECHO:
+                    continue
+                os.write(fd, secret.encode() + b"\n")
+                stage = 3
+            waited, code = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                status = os.waitstatus_to_exitcode(code)
+                break
+        demand(status is not None, "初始化终端超时")
+        demand(secret.encode() not in transcript, "终端发生秘密回显")
+        demand((status == 0) == success and stage == 3, "交互初始化结果不符合预期")
+        expected = "首个管理员初始化完成" if success else "禁止再次创建首个管理员"
+        demand(expected.encode() in transcript, "缺少真实初始化结果")
+    finally:
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(fd)
+
+
+class Server:
+    def __init__(self, root, configuration, port):
+        self.root, self.configuration = root, configuration
+        self.origin = f"http://127.0.0.1:{port}"
+        self.client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.processes = []
+
+    def __enter__(self):
+        try:
+            for role in ("api", "worker"):
+                self.processes.append(subprocess.Popen(installed(self.root, role, self.configuration),
+                                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            for _ in range(35):
+                try:
+                    if self.request("GET", "/api/v1/health/ready", expected=None)[0] == 200:
+                        return self
+                except (OSError, urllib.error.URLError):
+                    pass
+                time.sleep(0.1)
+            raise RuntimeError("包内服务未就绪")
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, *unused):
+        for process in self.processes:
+            if process.poll() is None:
+                process.terminate()
+        results = []
+        for process in self.processes:
+            try:
+                results.append(process.wait(timeout=7))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+                results.append(-1)
+        if unused[0] is None:
+            demand(all(result == 0 for result in results), "服务未正常停止")
+
+    def request(self, method, path, body=None, expected=200, origin=None):
+        headers = {"Origin": origin or self.origin, "Sec-Fetch-Site": "same-origin"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(self.origin + path, headers=headers, method=method,
+                                         data=None if body is None else json.dumps(body).encode())
+        try:
+            response = self.client.open(request, timeout=3)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            status, data = response.status, response.read()
+            if expected is not None:
+                demand(status == expected, f"请求 {method} {path} 状态 {status}，预期 {expected}")
+            if response.headers.get("Content-Type", "").startswith("application/json"):
+                data = json.loads(data)
+            return status, data
+
+    def login(self, secret, login="package_admin"):
+        self.request("POST", "/api/v1/auth/login", {"login": login, "password": secret})
+        self.request("GET", "/api/v1/auth/session")
+
+
+def snapshot(database, *, cross_version=False):
+    # 仅对白名单业务字段、授权和固定审计摘要求摘要；不输出用户散列或会话正文。
+    values = {}
+    queries = {
+        "catalog": "SELECT id,name,entry_url,version FROM catalog_sites ORDER BY id",
+        "users": "SELECT id,login,role,enabled,session_version FROM access_users ORDER BY id",
+        # 同 schema 恢复保留全列；仅跨版本比对使用基线已存在的公共字段。
+        "instances": ("SELECT id,display_name,enabled FROM access_instances ORDER BY id"
+                      if cross_version else "SELECT * FROM access_instances ORDER BY id"),
+        "targets": "SELECT * FROM access_instance_targets ORDER BY stable_key",
+        "grants": "SELECT * FROM access_grants ORDER BY actor_id,instance_id,permission",
+        "rules": "SELECT * FROM intake_rule_versions ORDER BY rule_id,version",
+        "scopes": "SELECT * FROM intake_rule_scopes ORDER BY rule_id,rule_version",
+        "auth_audit": "SELECT event,scope,schema_version,count(*) FROM access_audit GROUP BY 1,2,3 ORDER BY 1,2,3",
+        "business_audit": "SELECT operation,instance_id,schema_version,resource_ref,resource_version,result_code,count(*) FROM access_business_audit GROUP BY 1,2,3,4,5,6 ORDER BY 1,2,3,4,5,6",
+    }
+    for key, query in queries.items():
+        values[key] = hashlib.sha256(sql(f"SELECT coalesce(json_agg(t),'[]'::json) FROM ({query}) t;", database).encode()).hexdigest()
+    return values
+
+
+SETUP_MIGRATION = {
+    "name": "202612070112_installation_setup.sql",
+    "version": 202612070112,
+    "sha384": "c222705b1078c8d997ac005bb4fa4dcc01d7ebcb97d1fc4e8db1546eb57896d21dacea121d29ea81bb66abf4174ab684",
+}
+
+
+def seeded_identities(database):
+    """记录合成旧行的完整身份集合，不按候选中的现有行反推期望集合。"""
+    try:
+        users = json.loads(sql("SELECT coalesce(json_agg(t),'[]'::json) FROM "
+                               "(SELECT id,login FROM access_users ORDER BY id) t;", database))
+        instances = json.loads(sql("SELECT coalesce(json_agg(id ORDER BY id),'[]'::json) "
+                                   "FROM access_instances;", database))
+        demand(len(users) == 2 and {row['login'] for row in users} == {'package_admin', 'package_reader'},
+               "UPGRADE_SEED_IDENTITY")
+        user_ids = [row['id'] for row in users]
+        for ids in (user_ids, instances):
+            demand(len(ids) == 2 and all(type(value) is int and value > 0 for value in ids)
+                   and ids == sorted(set(ids)), "UPGRADE_SEED_IDENTITY")
+        return {"users": user_ids, "instances": instances}
+    except Exception:
+        raise RuntimeError("UPGRADE_SEED_IDENTITY") from None
+
+
+def verify_setup_versions(database, root, identities):
+    """候选契约和数据库账本必须共同确认迁移，再检查每一条旧行的新版本。"""
+    try:
+        metadata = json.loads((Path(root) / "MIGRATIONS.json").read_text(encoding="utf-8"))
+        entries = [row for row in metadata['migrations']
+                   if row.get('version') == SETUP_MIGRATION['version'] or row.get('name') == SETUP_MIGRATION['name']]
+        demand(len(entries) == 1 and all(entries[0].get(key) == value for key, value in SETUP_MIGRATION.items()),
+               "UPGRADE_SETUP_CONTRACT")
+        applied = json.loads(sql("SELECT coalesce(json_agg(t),'[]'::json) FROM "
+                                 "(SELECT version,success,encode(checksum,'hex') AS checksum "
+                                 "FROM _sqlx_migrations WHERE version=202612070112) t;", database))
+        demand(applied == [{"version": SETUP_MIGRATION['version'], "success": True,
+                            "checksum": SETUP_MIGRATION['sha384']}], "UPGRADE_SETUP_CONTRACT")
+    except Exception:
+        raise RuntimeError("UPGRADE_SETUP_CONTRACT") from None
+    try:
+        for key, table, column in (("instances", "access_instances", "version"),
+                                   ("users", "access_users", "management_version")):
+            ids = identities[key]
+            demand(len(ids) == 2 and all(type(value) is int and value > 0 for value in ids)
+                   and ids == sorted(set(ids)), "UPGRADE_SETUP_VERSION_ROWS")
+            # 不用 WHERE 过滤，以免额外行、缺行、重复行或空集合被漏过。
+            rows = json.loads(sql(f"SELECT coalesce(json_agg(t),'[]'::json) FROM "
+                                  f"(SELECT id,{column} AS initial_version FROM {table} ORDER BY id) t;", database))
+            demand(len(rows) == len(ids) and all(
+                set(row) == {'id', 'initial_version'} and type(row['id']) is int and row['id'] == identity
+                and type(row['initial_version']) is int and row['initial_version'] == 1
+                for row, identity in zip(rows, ids)), "UPGRADE_SETUP_VERSION_ROWS")
+    except Exception:
+        # 包括账本已登记但列缺失；绝不把 SQL 错误/空结果当成旧 schema 合法。
+        raise RuntimeError("UPGRADE_SETUP_VERSION_ROWS") from None
+
+
+def verify_business(server, state):
+    server.request("GET", "/api/v1/catalog/sites", expected=401)
+    server.login(state["admin_secret"])
+    _, sites = server.request("GET", "/api/v1/catalog/sites")
+    demand("package.invalid" in json.dumps(sites), "目录业务数据未恢复")
+    _, rules = server.request("GET", "/api/v1/intake/rules")
+    demand(len(rules["items"]) == 2, "管理员规则不完整")
+    server.request("POST", "/api/v1/auth/logout", {}, expected=204)
+    server.login(state["admin_secret"], "package_reader")
+    _, rules = server.request("GET", "/api/v1/intake/rules")
+    demand(len(rules["items"]) == 1 and rules["items"][0]["id"] == state["allowed_rule"], "读取作用域不一致")
+    server.request("GET", "/api/v1/intake/rules/" + state["denied_rule"], expected=403)
+    server.request("POST", "/api/v1/catalog/sites", {"name": "forbidden", "entry_url": "https://forbidden.invalid"}, expected=403)
+    server.request("POST", "/api/v1/auth/logout", {}, expected=204)
+
+
+def setup():
+    PRIVATE.mkdir(parents=True, mode=0o700, exist_ok=False)
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    state = {"db_secret": secrets.token_hex(32), "admin_secret": secrets.token_hex(24)}
+    # CI 独占容器；口令只经 stdin 传递给 psql，不出现在参数、日志和归档。
+    sql(f"CREATE ROLE package_owner LOGIN PASSWORD '{state['db_secret']}';")
+    for name in DATABASES:
+        sql(f"CREATE DATABASE {name} OWNER package_owner;")
+    tools = PRIVATE / "tools"
+    tools.mkdir()
+    wrapper = tools / "psql"
+    container = os.environ["PG_CONTAINER"]
+    import re
+    demand(re.fullmatch(r"[0-9a-f]{64}", container), "BRIDGE_REJECTED")
+    wrapper.write_text(Path(__file__).with_name("ci_bridge.py").read_text().replace("__CI_CONTAINER__", container))
+    wrapper.chmod(0o755)
+    with open(os.environ["GITHUB_PATH"], "a") as file:
+        file.write(str(tools) + "\n")
+    state["old_root"] = extract(BASE, PRIVATE / "old")
+    state["new_root"] = extract(os.environ["CANDIDATE_SHA"], PRIVATE / "new")
+    state["restore_root"] = extract(BASE, PRIVATE / "rollback")
+    for name, port in zip(DATABASES, (18081, 18082, 18083, 18084)):
+        state[name] = config(state, name, port)
+    save(state)
+    emit("identity", {"baseline_sha": BASE, "candidate_sha": os.environ["CANDIDATE_SHA"],
+                      "recipe_sha": os.environ["CANDIDATE_SHA"], "platform": "ubuntu-24.04/x86_64", "postgres": "18"})
+
+
+def baseline(state):
+    root, cfg = state["old_root"], state["package_old"]
+    run_install(installed(root, "migrate", cfg))
+    run_install(installed(root, "migrate", cfg))
+    initialize(root, cfg, state["admin_secret"], True)
+    initialize(root, cfg, state["admin_secret"], False)
+    with Server(root, cfg, 18081) as server:
+        server.login(state["admin_secret"])
+        server.request("POST", "/api/v1/catalog/sites", {"name": "安装恢复合成站", "entry_url": "https://package.invalid"}, expected=201)
+        server.request("POST", "/api/v1/catalog/tags", {"key": "package_tag", "name": "安装合成标签", "category_key": "codex"}, expected=201)
+        sql("""INSERT INTO access_users(login,password_hash,role)
+          SELECT 'package_reader',password_hash,'reader' FROM access_users WHERE login='package_admin';
+          INSERT INTO access_instances(display_name) VALUES ('合成同名实例'),('合成同名实例');
+          INSERT INTO access_instance_targets(stable_key,instance_id) SELECT 'package_'||id,id FROM access_instances;
+          INSERT INTO access_grants(actor_id,instance_id,permission)
+          SELECT u.id,i.id,p FROM access_users u CROSS JOIN access_instances i
+          CROSS JOIN unnest(ARRAY['read','configure']) p WHERE u.login='package_admin';
+          INSERT INTO access_grants(actor_id,instance_id,permission)
+          SELECT u.id,min(i.id),'read' FROM access_users u CROSS JOIN access_instances i
+          WHERE u.login='package_reader' GROUP BY u.id;""", "package_old")
+        for index in (1, 2):
+            rule = {"name": "停用合成规则", "tag_keys": ["package_tag"], "match_mode": "any", "max_multiplier": "1",
+                    "plan": {"key": "package_ci", "version": 1, "executor": "deterministic_simulation", "rounds": 1, "checks": ["availability"]},
+                    "target": {"instance_id": f"package_{index}", "group_id": "no_downstream"}}
+            _, result = server.request("POST", "/api/v1/intake/rules", rule, expected=201)
+            state["allowed_rule" if index == 1 else "denied_rule"] = result["id"]
+        server.request("POST", "/api/v1/auth/logout", {}, expected=204)
+        verify_business(server, state)
+    state["backup_snapshot"] = snapshot("package_old")
+    state["backup_public_snapshot"] = snapshot("package_old", cross_version=True)
+    state["seeded_identities"] = seeded_identities("package_old")
+    backup = PRIVATE / "old.dump"
+    backup.write_bytes(db("pg_dump", "package_old"))
+    backup.chmod(0o600)
+    save(state)
+    emit("baseline", {"empty_migration": True, "repeat_migration": True, "interactive_init": True,
+                      "repeat_init_rejected": True, "real_login": 200, "catalog_read": 200,
+                      "scope_denial": 403, "clean_stop": True, "backup": "pg_dump -Fc; private ephemeral only"})
+
+
+def upgrade(state):
+    db("pg_restore", "package_upgrade", (PRIVATE / "old.dump").read_bytes())
+    demand(snapshot("package_upgrade") == state["backup_snapshot"], "升级前恢复摘要不一致")
+    root, cfg = state["new_root"], state["package_upgrade"]
+    run_install(installed(root, "migrate", cfg))
+    run_install(installed(root, "migrate", cfg))
+    demand(snapshot("package_upgrade", cross_version=True) == state["backup_public_snapshot"],
+           "升级改变业务/权限/审计事实")
+    verify_setup_versions("package_upgrade", root, state["seeded_identities"])
+    with Server(root, cfg, 18082) as server:
+        verify_business(server, state)
+        _, html = server.request("GET", "/")
+        demand(b'id="app"' in html and b"/assets/" in html, "安装包缺少静态入口")
+        for path in ("/.env", "/Cargo.toml", "/src/main.rs", "/api/v1/not-found"):
+            server.request("GET", path, expected=404)
+        server.request("POST", "/api/v1/catalog/snapshots", {}, expected=404)
+        server.request("POST", "/api/v1/auth/login", {"login": "package_admin", "password": state["admin_secret"]},
+                       expected=403, origin="https://wrong.invalid")
+    emit("upgrade", {"restore_to_new_database": True, "migration_repeat": True, "data_scope_rules_audit_equal": True,
+                     "real_login": 200, "catalog_read": 200, "wrong_origin": 403, "source_routes": 404, "clean_stop": True})
+
+
+def recovery(state):
+    db("pg_restore", "package_restore", (PRIVATE / "old.dump").read_bytes())
+    demand(snapshot("package_restore") == state["backup_snapshot"], "旧包回退恢复摘要不一致")
+    root, cfg = state["restore_root"], state["package_restore"]
+    run_install(installed(root, "check", cfg))
+    with Server(root, cfg, 18083) as server:
+        verify_business(server, state)
+    demand(snapshot("package_old") == state["backup_snapshot"], "旧库被新版本流程修改")
+    emit("recovery", {"different_location": True, "old_package_sha": BASE, "original_database_unchanged": True,
+                      "data_scope_rules_audit_equal_before_login": True, "real_login": 200,
+                      "catalog_read": 200, "scope_denial": 403, "clean_stop": True})
+
+
+def negative(state):
+    root, cfg = state["new_root"], state["package_empty"]
+    run_install(installed(root, "check", cfg), expected_error="SCHEMA_PENDING")
+    run_install(installed(root, "api", cfg), expected_error="SCHEMA_PENDING")
+    demand(sql("SELECT count(*) FROM pg_tables WHERE schemaname='public'", "package_empty") == "0", "服务角色自动迁移")
+    run_install(installed(root, "migrate", cfg))
+    run_install(installed(root, "migrate", cfg))
+    run_install(installed(root, "init-admin", cfg), data=b"must-not-be-used\n", expected_error="INIT_LOCAL_TERMINAL")
+    bad = PRIVATE / "bad.json"
+    value = json.loads(Path(cfg).read_text())
+    value["AUTH_ORIGIN"] = "http://public.invalid"
+    value["isolated_loopback"] = False
+    bad.write_text(json.dumps(value))
+    bad.chmod(0o600)
+    run_install(installed(root, "api", str(bad)), expected_error="CONFIG_HTTPS")
+    sql("UPDATE _sqlx_migrations SET checksum=decode('00','hex') WHERE version=(SELECT max(version) FROM _sqlx_migrations)", "package_empty")
+    run_install(installed(root, "check", cfg), expected_error="SCHEMA_DIVERGED")
+    web = Path(root) / "web/index.html"
+    original = web.read_bytes()
+    try:
+        web.write_bytes(original + b"corrupt")
+        run_install(installed(root, "verify", cfg), expected_error="PKG_HASH")
+        run_install(installed(root, "api", cfg), expected_error="PKG_HASH")
+    finally:
+        web.write_bytes(original)
+    unexpected = Path(root) / "m2-seed"
+    try:
+        unexpected.write_text("not shipped")
+        run_install(installed(root, "verify", cfg), expected_error="PKG_ALLOWLIST")
+    finally:
+        unexpected.unlink()
+    emit("negative", {"pending_schema_rejected": True, "no_automatic_migration": True,
+                      "pipe_init_rejected": True, "wrong_origin_rejected": True, "checksum_rejected": True,
+                      "schema_checksum_rejected": True, "development_file_rejected": True})
+
+
+def cleanup():
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    if PRIVATE.exists():
+        for name in DATABASES:
+            sql(f"DROP DATABASE IF EXISTS {name} WITH (FORCE);")
+        sql("DROP ROLE IF EXISTS package_owner;")
+        demand(PRIVATE.resolve().is_relative_to(WORK.resolve()), "清理路径越界")
+        shutil.rmtree(PRIVATE)
+    emit("cleanup", {"private_configs_dumps_terminals_databases_removed": True,
+                     "retained": "two archives, archive checksums, redacted installation-evidence.json"})
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("stage", choices=["setup", "baseline", "upgrade", "recovery", "negative", "cleanup"])
+    args = parser.parse_args()
+    demand(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("PACKAGE_PRIVATE_CI") == "1", "仅限私有 CI 隔离夹具")
+    def interrupted(_signum, _frame):
+        raise RuntimeError("隔离阶段超过时间限制")
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        if args.stage in {"setup", "cleanup"}:
+            globals()[args.stage]()
+        else:
+            globals()[args.stage](json.loads(STATE.read_text()))
+    except Exception as error:
+        # 不打印异常值：库错误可能含连接信息或生成的合成秘密。
+        detail = str(error) if type(error) is RuntimeError else type(error).__name__
+        print(f"INSTALLATION_STAGE_FAILED:{args.stage}:{detail}", file=sys.stderr)
+        sys.exit(1)

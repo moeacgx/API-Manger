@@ -13,9 +13,11 @@ permissions:
 jobs:
   isolated-path:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.candidate_sha == github.sha &&
+      github.event.repository.private && github.event_name == 'workflow_dispatch' &&
+      inputs.candidate_sha == github.sha &&
       (github.ref == 'refs/heads/feat/integration-m2-candidate' ||
-       github.ref == 'refs/heads/feat/integration-product-operations-candidate')
+       github.ref == 'refs/heads/feat/integration-product-operations-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-candidate')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -45,7 +47,7 @@ jobs:
           set -euo pipefail
           test "$CANDIDATE_SHA" = "$GITHUB_SHA"
           case "$GITHUB_REF" in
-            refs/heads/feat/integration-m2-candidate|refs/heads/feat/integration-product-operations-candidate) ;;
+            refs/heads/feat/integration-m2-candidate|refs/heads/feat/integration-product-operations-candidate|refs/heads/feat/integration-product-acceptance-candidate) ;;
             *) exit 1 ;;
           esac
       - uses: actions/checkout@v4

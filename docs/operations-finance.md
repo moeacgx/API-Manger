@@ -349,3 +349,136 @@ downstream/upstream namespace。登记内容超出规则/汇率/来源数量上�
 带隔离 PostgreSQL 的 CI 中用 55 秒上限执行 workspace/all-features 测试。默认财务单元
 测试不连数据库；all-features 才启用财务/API PostgreSQL 回归。因本机 D 盘剩余空间低于
 1 GiB，本次没有启动本机数据库或重复大型构建，必须以推送的完整 SHA CI 作为数据库验收。
+
+## 运营首页权威只读切片（本地候选，尚未运行 PostgreSQL 验收）
+
+`GET /api/v1/operations/home?category_key=codex&model_key=<exact-model-key>`
+只接受唯一的两个参数（总长 1024 字节，模型键 200 字节）；用途沿用目录人工确认的
+`catalog_categories.key`，不从标签、显示名称或模型别名推导。币种与计费单位固定为
+`CNY/token_reference`，不接受客户端身份、实例列表、任务正文或凭据引用。
+
+响应 `schema_version=operations.home.v1` 包含 `as_of`、`pending_approvals`、
+`saved_site_groups`、`recent_listing`。正式同源 Cookie 和 `no-store` 与现有路由一致；
+缺失/失效会话返回 401，站点目录 Read 角色不足或跨源返回 403，参数错误 422。
+合法目录读取者没有 ApproveBind 角色或当前实例 grant 时，首页保持 200，但待审批部分
+明确为 `state=forbidden`；不是“没有待办”。服务/锁超时失败关闭，不返回部分成功正文。
+所有领域读取在同一事务中，禁止每条记录新开事务；不写审批头、审计、收藏或
+`access_sessions.last_seen_at`，不调用任何下游或提供者。
+
+### 待复核权威与界限
+
+`pending_approvals` 使用规则版本到实例的不可变 `intake_rule_scopes` 映射，当前
+`RequestIdentity.instances(ApproveBind)` 取得并持有用户、会话、实例、grant 锁；不调用
+会刷新活动的 `instance(ApproveBind)`。无需为候选额外授予同实例 Read/Configure。
+随后持有规则共享 advisory 栅栏，复用 `approvals::passed_rule_job` 和 `facts` 的只读
+复核：全部模拟试测证据、最新规则/方案/标签、目录资格、报价、目标 enabled/allow_bind
+及稳定实例映射；再执行与审批一致的 `BindingRequest.validate()`，不能把只能构造但不
+符合绑定契约的请求显示为待复核。事实锁序沿用审批的目标→目录，不能预先锁目录再
+回头读取目标。用户/会话/授权、规则、任务/版本/范围、目标和目录的既有锁保持到提交。
+
+审批头不加表级 SHARE 锁、不加行锁、不补建行。目录报价读取完成后、返回 DTO 前，
+组合入口调用 `Pending::recheck_decisions_on`，仅对最多 50 个已授权合格任务 ID 做一次
+普通批量 SELECT。事务为 READ COMMITTED：这条最终语句开始前已提交的决定必定剔除；
+尚未提交或语句开始之后提交的决定可能仍显示，点击复核须再次使用正式审批当前校验。
+顶层 `as_of` 是报价比较时点，不是审批决定截止时间；此处不提供未来不会被决定的保证。
+独立审批头写入无需等待整个首页读事务结束。其他既有事实锁仍可能因真正共享的目标、
+目录或权限变更而等待；等待超过 2 秒或总读取超过 8 秒失败关闭。
+
+只从未决定的 rule 任务中按 job ID 的 C 排序扫描前 50 条，返回 `job_id`、`rule_id`、
+`rule_version`、`instance_id`、`line_id`、`state=ready_to_review` 和
+`provenance=simulated_rule_preflight`。这仅代表可打开复核，不代表同意接入或线上健康。
+manual、未通过、已决定和无法匹配服务端行/快照的旧数据不返回；可证实过期、失格或
+变更的任务被省略并反映在 `omitted`，原因固定为 `stale_ineligible_or_unresolved_omitted`。
+没有安全映射的历史任务直接不进入此授权选择范围，不按名称猜实例。
+
+这是有界扫描的待复核列表，不是全局待办计数或完备收件箱：`scanned` 是实际检查数量，
+`truncated=true` 表示初次扫描存在第 51 条候选，不承诺返回时它仍未决定。
+最终决定复核只删除、不补扫，保持原排序；新决定计入 `omitted`，因此返回可少于 50 条
+甚至为空，同时保留原 `scanned/truncated`。不能把 `items.length` 渲染成精确待审批总数。
+既有 preflight 要读取当前冲突规则全集，因此先在同一规则栅栏检查最多 128 条及 1 MiB；
+超出时该部分 `state=unavailable,reason=preflight_rule_scope_exceeds_bound`，不以截断
+规则作无冲突证明。遗留任务 payload 限每条 64 KiB；无法解析的安全省略。
+
+### 收藏站点下分组的可比最低目录倍率
+
+`saved_site_groups.selection=groups_under_saved_sites` 明确是当前操作者显式收藏的站点，
+不是分组收藏、常用频率推测或全目录。单一分类键和精确模型键选择最多 200 条线路，
+按 site/group/line 的 C 排序，持有收藏、站点、组、分类、线路、当前报价读锁。
+当前收录、无待审、已授权、组与线路上架、分类启用才可进入比较。
+
+所有报价使用顶层同一 `as_of`（数据库事务时间）；先 `QuoteInput.validate(as_of)` 再
+`evaluate(as_of)`，排除未来 checked_at、未校验、缺有效期、过期、非 CNY/token_reference、
+未就绪或与 Decimal 重算结果不相等的 rank key。名义 2、实付 1 CNY/额度 10 的结果是
+0.2，不能回退到名义 2。相同 Decimal 结果按 line ID 决胜，不按字符串字典序比数字。
+
+`minimum_comparable` 仅指此选择范围内合格的当前可比报价；可回查 site/group/line/quote
+稳定 ID，并含 `effective_multiplier` 与 `checked_at`。`scanned/comparable/excluded`
+暴露覆盖，`scope_complete` 只表示这次目录候选扫描未截断，不表示所有未知报价已变为可比。
+存在未知/过期等资料仍在 excluded 中，绝不可声称它们没有更低价格。超过 200 条时
+`truncated=true,scope_complete=false,minimum_comparable=null`，不会由前 200 个样本
+宣称全收藏范围最低价。来源为 `catalog_current_quotes`；这是目录价格，不能填入财务实付、
+覆盖、收入、成本、完整毛利或实际综合倍率。
+
+### 近期上新缺失的权威来源
+
+`recent_listing` 固定返回 `state=unavailable`、
+`reason=verified_first_publication_source_missing`、`provenance=catalog_listing_state_only`、
+`historic_coverage=unknown`。没有伪造空列表、日期或零数量。
+
+核对当前合法写入路径：`Catalog::insert_group`/`insert_line` 在新建目录项时接受 listed，
+重复上游键的冲突分支仅复用身份；`Catalog::set_line_state` 按组版本改变线路与分组 listed；
+受 postgres-integration/isolated-fixture 限制的测试夹具和 `m2-seed` 也通过这些方法创建
+已上架样本，不能充当生产首发证据。目录 HTTP 测试装配的组/线路创建路由仍属测试端口。
+发现导入保存站点/来源快照，分类确认修改分类/标签；报价、收藏各有独立时间，它们都不
+记录“这个分组首次正式发布”。SQL 默认 listed=false 也不构成首发时间。
+
+后续应由目录所有实际 listing 写入路径在同一提交追加 publication 事件：稳定 site/group
+身份、来源及来源稳定事件键、授权/验证口径、发生时间与记录时间、之前/之后状态、发布
+代数及前一事件引用。首次有来源证明的 false→true 只能标记 verified publication；
+只有权威历史证明是首次发布才标记 first_publication。旧数据已 listed=true 仍保持
+first_publication unknown；重新上架记录 relist 并递增发布代数，不能覆盖首次证明。
+外部来源还须验证范围与重复/冲突事件。本切片不加迁移、不回填历史、不提供登记写接口。
+
+### 验证边界
+
+新增 `operations_home_cookie_authority_prices_pending_and_unknown_recency` 使用独立 schema
+及虚构数据、实际登录 Cookie，检查角色/实例授权、决定与陈旧任务过滤、只读指纹、
+精确分类/模型/CNY/token_reference、1:10 Decimal 折算、过期/未来/不可比/rank 错误排除、
+收藏移除及 unavailable 首发来源。它随 all-features 离线编译，本任务禁止启动本地
+PostgreSQL且禁止 push，因此此处不声称数据库断言已经执行；需要接收方在既有隔离
+PostgreSQL CI 中运行并审查。纯参数单元测试可本机执行。没有前端或首页设计变更，
+真实账单与原生封窗来源仍为 #19 的独立未完成验收项。
+
+本地验证记录：`cargo test --workspace --all-features --locked --offline -j2 --no-run`
+成功，包含新 PostgreSQL 合同测试的可执行文件；单独 api-server/all-features 编译曾暴露
+既有 discovery fixture feature 未传递问题，采用工作区 all-features 统一 feature 后编译
+成功，未为此改工作流或依赖。`cargo clippy -p api-server --lib --test operations_home
+--all-features --locked --offline -j2 -- -D warnings` 与格式检查通过。
+分离执行（每次 55 秒硬超时）的
+`operations_home::tests::home_scope_requires_one_exact_category_and_model` 和既有
+`domain::tests::exact_decimal_and_no_double_conversion` 各 1 项通过。
+新 PostgreSQL 合同测试本机未执行；本候选只做一个本地提交，不推送、不触发远端 CI。
+
+### 审批头并发读取复核（本地后续修复）
+
+既有 `operations_home_cookie_authority_prices_pending_and_unknown_recency` 进一步覆盖：
+
+- `independent_approval_write_does_not_block_home`：独立连接完成一个虚构审批头 UPDATE
+  后通过 oneshot 屏障通知读方；写事务直到首页请求返回才释放。读方 1.5 秒硬超时，
+  写方持锁等待最多 5 秒，验证已有决定不返回、独立合格任务仍返回且只读指纹不变。
+  旧表级 SHARE 锁会等待写方并使这个断言失败；本地禁止数据库，未声称实际运行红绿测试。
+- `final_decision_snapshot_omits_newly_committed_job`：同一 READ COMMITTED 读取事务先生成
+  shortlist，另一连接提交其中任务的决定，然后最终批量复核将它排除；不依赖休眠。
+- 250 字节合法任务 ID 的历史夹具：事实可构造，但加 `approval-` 前缀的 request_id 超过
+  绑定契约 256 字节限制，必须省略；不修改审批写路径或 BindingRequest 契约。
+
+此轮 PostgreSQL 合同仍只离线编译，不在本机启动数据库，也不推送触发 CI。
+
+本轮实际检查：`cargo fmt --all -- --check`、`git diff --check`、
+`cargo test --workspace --all-features --locked --offline -j2 --no-run` 以及
+`cargo clippy -p api-server --lib --test operations_home --all-features --locked --offline
+-j2 -- -D warnings` 均通过。编译产物中包含完整 PostgreSQL `operations_home` 目标。
+编译后以每个进程 55 秒硬超时分别执行
+`operations_home::tests::home_scope_requires_one_exact_category_and_model` 和
+`approvals::tests::only_complete_simulated_rule_evidence_can_be_approved`，各 1 项通过。
+数据库并发、HTTP Cookie 和最终快照断言未执行；仍需获准的隔离 PostgreSQL 环境验证。

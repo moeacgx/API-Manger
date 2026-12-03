@@ -59,7 +59,7 @@ jobs:
             doc_args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2
           - id: operations-http
             name: 运营 HTTP 全特性 PostgreSQL
-            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test finance --test traffic_history
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test finance --test traffic_history --test operations_home
           - id: quality
             name: 质量排程全特性 PostgreSQL 与文档
             args: -p api-manger-quality-jobs --all-features --locked -j2

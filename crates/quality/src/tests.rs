@@ -13,6 +13,9 @@ use zeroize::Zeroizing;
 
 use crate::*;
 
+#[path = "artifact_tests.rs"]
+mod artifacts;
+
 #[derive(Clone)]
 struct Port {
     base: String,
@@ -143,7 +146,10 @@ async fn read_request(stream: &mut TcpStream) -> (String, Value) {
         .unwrap_or("")
         .to_owned();
     let body = serde_json::from_slice(&bytes[start..start + length]).unwrap();
-    (authorization, body)
+    (
+        format!("{}\n{authorization}", header.lines().next().unwrap()),
+        body,
+    )
 }
 
 fn response(text: &str, include_cache: bool) -> Response {
@@ -174,11 +180,13 @@ fn check(kind: CheckKind, samples: u32, configured: bool) -> CheckSpec {
     CheckSpec {
         kind,
         version: "check-v1".into(),
-        sample_bank_version: if kind == CheckKind::Candy {
-            CANDY_BANK_VERSION.into()
-        } else {
-            "bank-v1".into()
-        },
+        sample_bank_version: match kind {
+            CheckKind::Candy => CANDY_BANK_VERSION,
+            CheckKind::HtmlDrawing => HTML_DRAWING_BANK_VERSION,
+            CheckKind::ImageGeneration => IMAGE_GENERATION_BANK_VERSION,
+            _ => "bank-v1",
+        }
+        .into(),
         required: true,
         configured,
         samples,

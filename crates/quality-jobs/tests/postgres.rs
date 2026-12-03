@@ -1169,3 +1169,6 @@ async fn independent_worker_handles_share_the_global_eight_round_limit() {
     assert!(ninth.is_none());
     assert_eq!(count, 8);
 }
+
+#[path = "support/artifacts.rs"]
+mod artifacts;

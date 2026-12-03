@@ -145,16 +145,23 @@ impl PlanSpec {
                 .map(|c| CheckSpec {
                     kind: c.kind,
                     version: "1".into(),
-                    sample_bank_version: if c.kind == CheckKind::Candy {
-                        CANDY_BANK_VERSION
-                    } else {
-                        "fixed-v1"
+                    sample_bank_version: match c.kind {
+                        CheckKind::Candy => CANDY_BANK_VERSION,
+                        CheckKind::HtmlDrawing => api_manger_quality::HTML_DRAWING_BANK_VERSION,
+                        CheckKind::ImageGeneration => {
+                            api_manger_quality::IMAGE_GENERATION_BANK_VERSION
+                        }
+                        _ => "fixed-v1",
                     }
                     .into(),
                     required: c.required,
                     configured: matches!(
                         c.kind,
-                        CheckKind::Availability | CheckKind::Candy | CheckKind::CacheStability
+                        CheckKind::Availability
+                            | CheckKind::Candy
+                            | CheckKind::CacheStability
+                            | CheckKind::HtmlDrawing
+                            | CheckKind::ImageGeneration
                     ),
                     samples: c.samples,
                     minimum_samples: c.minimum_samples,

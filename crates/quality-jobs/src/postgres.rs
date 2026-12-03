@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct QualityJobs {
     pub(crate) pool: PgPool,
-    identity: Option<RequestIdentity>,
+    pub(crate) identity: Option<RequestIdentity>,
+    pub(crate) artifact_policy: Option<crate::artifacts::ArtifactPolicy>,
     // 仅轮转起点为进程内提示；队列、预算和栅栏仍全部以数据库为准。
     pub(crate) claim_cursor: Arc<Mutex<String>>,
 }
@@ -34,6 +35,7 @@ impl QualityJobs {
         Self {
             pool,
             identity: None,
+            artifact_policy: None,
             claim_cursor: Arc::default(),
         }
     }
@@ -41,10 +43,11 @@ impl QualityJobs {
         Self {
             pool,
             identity: Some(identity),
+            artifact_policy: None,
             claim_cursor: Arc::default(),
         }
     }
-    async fn actor(&self, conn: &mut PgConnection, write: bool) -> Result<i64, Error> {
+    pub(crate) async fn actor(&self, conn: &mut PgConnection, write: bool) -> Result<i64, Error> {
         Ok(self
             .identity
             .as_ref()
@@ -53,7 +56,7 @@ impl QualityJobs {
             .await?
             .id)
     }
-    async fn scope(
+    pub(crate) async fn scope(
         &self,
         conn: &mut PgConnection,
         key: &str,
@@ -376,6 +379,18 @@ impl QualityJobs {
                 reason = "plan_changed";
             } else if let Some(blocked) = current_target(&mut tx, &snapshot, false).await? {
                 reason = blocked;
+            } else if spec.selections.iter().any(|s| {
+                s.line_id == snapshot.binding.line_id
+                    && s.checks.iter().any(|c| {
+                        matches!(
+                            c.kind,
+                            api_manger_quality::CheckKind::HtmlDrawing
+                                | api_manger_quality::CheckKind::ImageGeneration
+                        )
+                    })
+            }) {
+                // 当前尚无受信独立作品复核端口，不能借助其它通过项签发资格。
+                reason = "manual_review_required";
             } else if row.try_get::<&str, _>("status")? == "completed" && spec.rounds >= 2 {
                 let rounds=sqlx::query("SELECT id,round,evidence,source FROM quality_rounds WHERE job_id=$1 ORDER BY round LIMIT 20").bind(id).fetch_all(&mut *tx).await?;
                 let mut start = None;

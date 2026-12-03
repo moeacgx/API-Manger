@@ -35,6 +35,11 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/quality/jobs/{id}", get(job))
         .route("/api/v1/quality/jobs/{id}/cancel", post(cancel))
         .route("/api/v1/quality/jobs/{id}/candidate", get(candidate))
+        .route("/api/v1/quality/jobs/{id}/artifacts", get(artifacts))
+        .route(
+            "/api/v1/quality/jobs/{id}/artifacts/{reference}",
+            get(download),
+        )
         .layer(DefaultBodyLimit::max(65536))
 }
 #[derive(Default, Deserialize)]
@@ -125,6 +130,8 @@ mod tests {
             "/api/v1/quality/jobs/id",
             "/api/v1/quality/jobs/id/candidate",
             "/api/v1/quality/plans/key/evidence",
+            "/api/v1/quality/jobs/id/artifacts",
+            "/api/v1/quality/jobs/id/artifacts/qa-test",
         ] {
             let request = Request::builder()
                 .uri(path)
@@ -165,6 +172,85 @@ mod tests {
                     .unwrap()
                     .status(),
                 StatusCode::FORBIDDEN
+            );
+        }
+    }
+}
+
+async fn artifacts(
+    Extension(s): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, QualityHttpError> {
+    Ok((
+        [("cache-control", "no-store")],
+        Json(s.quality.artifacts(&id).await?),
+    ))
+}
+async fn download(
+    Extension(s): Extension<AppState>,
+    Path((id, reference)): Path<(String, String)>,
+) -> Result<Response, QualityHttpError> {
+    let artifact = s.quality.download_artifact(&id, &reference).await?;
+    Ok(artifact_response(artifact))
+}
+fn artifact_response(artifact: api_manger_quality_jobs::artifacts::ArtifactDownload) -> Response {
+    // 强制不透明附件下载，禁止同源内联渲染。
+    let disposition = if artifact.png {
+        "attachment; filename=artifact.png"
+    } else {
+        "attachment; filename=artifact.html"
+    };
+    (
+        [
+            ("content-type", "application/octet-stream"),
+            ("content-disposition", disposition),
+            ("x-content-type-options", "nosniff"),
+            (
+                "content-security-policy",
+                "sandbox; default-src 'none'; frame-ancestors 'none'",
+            ),
+            ("cache-control", "no-store"),
+            ("cross-origin-resource-policy", "same-origin"),
+        ],
+        artifact.content.to_vec(),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod artifact_http_tests {
+    use super::*;
+    #[tokio::test]
+    async fn opaque_attachment_headers_and_body_prevent_inline_execution() {
+        for png in [false, true] {
+            let body = b"<script>fetch('https://never.invalid')</script>";
+            let response =
+                artifact_response(api_manger_quality_jobs::artifacts::ArtifactDownload {
+                    content: body.to_vec().into(),
+                    png,
+                });
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/octet-stream"
+            );
+            assert!(
+                response.headers()["content-disposition"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("attachment;")
+            );
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                "sandbox; default-src 'none'; frame-ancestors 'none'"
+            );
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                body
             );
         }
     }

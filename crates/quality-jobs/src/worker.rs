@@ -32,6 +32,7 @@ impl AuthorizedTargetPort for Unconfigured {
 impl QualityJobs {
     /// 周期任务只使用已保存范围及其原始创建者，不借用浏览器会话。
     pub async fn schedule(&self) -> Result<(), Error> {
+        self.purge_expired_artifacts().await?;
         let mut tx = transaction(&self.pool).await?;
         let row=sqlx::query("SELECT p.key,p.current_version,p.owner_id,v.spec FROM quality_plans p JOIN quality_plan_versions v ON v.plan_key=p.key AND v.version=p.current_version WHERE p.next_due_at<=clock_timestamp() AND (v.spec->>'enabled')::boolean AND v.spec->>'periodic_seconds' IS NOT NULL ORDER BY p.next_due_at,p.key LIMIT 1 FOR UPDATE OF p SKIP LOCKED").fetch_optional(&mut *tx).await?;
         if let Some(row) = row {
@@ -128,8 +129,9 @@ impl QualityJobs {
             &claim.snapshot.binding.line_id,
             claim.round,
         )?;
+        let store = crate::artifacts::ClaimStore { jobs: self, claim };
         let result = executor
-            .run_round(
+            .run_round_with_artifacts(
                 &guard,
                 claim.snapshot.binding.clone(),
                 plan,
@@ -141,8 +143,13 @@ impl QualityJobs {
                     request_timeout: Duration::from_secs(u64::from(
                         claim.spec.request_timeout_seconds,
                     )),
-                    maximum_response_bytes: 16384,
+                    maximum_response_bytes: if self.artifact_policy.is_some() {
+                        8 * 1024 * 1024
+                    } else {
+                        16384
+                    },
                 },
+                &store,
             )
             .await;
         self.finish(claim, result).await
@@ -224,6 +231,20 @@ impl QualityJobs {
                 || !spec.line_budget.fits(reserved(&line_row)?, tokens, cost)
             {
                 stop(&mut tx, &claim.id, "budget_exhausted", "budget_limit").await?;
+                tx.commit().await?;
+                return Ok(false);
+            }
+            if crate::artifacts::artifact_sample(sample).is_some()
+                && !crate::artifacts::reserve(&mut tx, self.artifact_policy.as_ref(), claim, sample)
+                    .await?
+            {
+                stop(
+                    &mut tx,
+                    &claim.id,
+                    "budget_exhausted",
+                    "artifact_budget_limit",
+                )
+                .await?;
                 tx.commit().await?;
                 return Ok(false);
             }

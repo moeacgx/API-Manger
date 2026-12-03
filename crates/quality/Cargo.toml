@@ -13,6 +13,8 @@ url.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sha2 = "0.10"
 zeroize = "1"
+base64 = "0.22"
+png = "0.18"
 lmfpd = { git = "https://github.com/Ikaleio/lm-detector", rev = "59ce13d1d206f29d980a9c2f8e494d7dee36402a" }
 
 [lints]

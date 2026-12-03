@@ -354,8 +354,13 @@ impl IsolatedMigration {
             if conflict.is_none()
                 && let Some(parent) = draft.parent()
             {
-                let parent_row = sqlx::query("SELECT planned,receipt FROM legacy_migration_receipts WHERE operation_key=$1 AND object_ref=$2 AND planned->'draft'->>'kind'='group' AND outcome='applied' AND rollback_state IS NULL")
-                        .bind(operation).bind(parent).fetch_optional(&mut *tx).await?;
+                let parent_kind = match draft {
+                    Draft::Group { .. } => "site",
+                    Draft::Line { .. } => "group",
+                    _ => return Err(Error::Approval),
+                };
+                let parent_row = sqlx::query("SELECT planned,receipt FROM legacy_migration_receipts WHERE operation_key=$1 AND object_ref=$2 AND planned->'draft'->>'kind'=$3 AND outcome='applied' AND rollback_state IS NULL")
+                        .bind(operation).bind(parent).bind(parent_kind).fetch_optional(&mut *tx).await?;
                 if let Some(parent_row) = parent_row {
                     let parent_item: PlannedItem = decode(parent_row.try_get("planned")?)?;
                     let parent_receipt: Receipt = decode(parent_row.try_get("receipt")?)?;

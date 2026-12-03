@@ -21,6 +21,7 @@ mod finance_http;
 mod intake_http;
 pub mod knowledge_http;
 pub mod knowledge_quality;
+mod metadata_http;
 #[cfg(feature = "migration-control-test")]
 mod migration_http;
 mod operations_home;
@@ -453,6 +454,7 @@ fn router_configured(
             get(finance_http::detail),
         )
         .merge(admin)
+        .merge(metadata_http::routes(state.clone()))
         .with_state(state)
         .merge(traffic_history::router(
             pool.clone(),
@@ -694,6 +696,9 @@ async fn site_icon(
 ) -> Result<Response, HttpError> {
     let site = state.catalog.site(&id).await?;
     let fallback = site.name.chars().next().unwrap_or('?').to_string();
+    if let Some(bytes) = state.catalog.manual_site_icon(&id).await? {
+        return Ok(icon_response(bytes));
+    }
     let Some(icon) = state.catalog.site_icon(&id).await? else {
         return Ok((
             StatusCode::NOT_FOUND,
@@ -712,7 +717,11 @@ async fn site_icon(
         )
             .into_response());
     }
-    let mut response = Response::new(Body::from(icon.bytes));
+    Ok(icon_response(icon.bytes))
+}
+
+fn icon_response(bytes: Vec<u8>) -> Response {
+    let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
@@ -722,7 +731,7 @@ async fn site_icon(
         axum::http::header::X_CONTENT_TYPE_OPTIONS,
         axum::http::HeaderValue::from_static("nosniff"),
     );
-    Ok(response)
+    response
 }
 async fn discovery_receipts(
     Extension(state): Extension<AppState>,

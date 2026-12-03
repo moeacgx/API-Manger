@@ -4,8 +4,13 @@ import { APP_PAGES, DEFAULT_PAGE, pagesForRole, resolveLandingPage } from './app
 describe('组合后的导航与角色边界', () => {
   it('同时保留运行状态、目录、入库、模型测试、财务核对、流量历史及设置入口', () => {
     expect(APP_PAGES.map((page) => page.id)).toEqual([
-      'readiness', 'operations', 'catalog', 'intake', 'quality', 'finance', 'traffic', 'setup',
+      'readiness', 'operations', 'ops-assistant', 'catalog', 'intake', 'quality', 'finance', 'traffic', 'setup',
     ])
+    // 运营助手是独立入口，不替换运行状态、运营首页或标签助手；登录落点不变。
+    expect(APP_PAGES.find((page) => page.id === 'ops-assistant')?.label).toBe('运营助手')
+    expect(pagesForRole('reader').map((page) => page.id)).toContain('ops-assistant')
+    expect(resolveLandingPage('ops-assistant', 'reader')).toBe('ops-assistant')
+    expect(resolveLandingPage('/ops/assistant', 'reader')).toBe(DEFAULT_PAGE)
     // 两个运营页用当前角色的导航文案注册，而不是当成尚未实现的完整运营首页或稳定性排行。
     expect(APP_PAGES.find((page) => page.id === 'finance')?.label).toBe('财务核对')
     expect(APP_PAGES.find((page) => page.id === 'traffic')?.label).toBe('流量历史')

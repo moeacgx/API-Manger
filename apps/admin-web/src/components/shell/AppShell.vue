@@ -14,7 +14,7 @@ const current = computed(() => APP_PAGES.find((item) => item.id === props.page) 
 const pages = computed(() => pagesForRole(props.user.role))
 // 目录、入库、设置、模型测试、财务核对与流量历史都是密集表格页，需要更宽的版心；运行状态页保持阅读宽度。
 const mainWidth = computed(() =>
-  ['catalog', 'intake', 'setup', 'quality', 'finance', 'traffic', 'operations'].includes(props.page)
+  ['catalog', 'intake', 'setup', 'quality', 'finance', 'traffic', 'operations', 'ops-assistant'].includes(props.page)
     ? 'max-w-7xl'
     : 'max-w-4xl',
 )

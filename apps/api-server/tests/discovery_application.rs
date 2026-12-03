@@ -1,5 +1,7 @@
 #![cfg(feature = "postgres-integration")]
 //! 只在后端隔离 PostgreSQL CI 执行；不构造真实网络传输。
+#[path = "support/catalog_metadata.rs"]
+mod catalog_metadata;
 use api_manger_access::{Access, Secret, authorization::RequestIdentity, postgres::PostgresStore};
 use api_manger_catalog::{Catalog, Snapshot};
 use api_manger_discovery::{
@@ -344,6 +346,14 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     let icon_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='discovery_icon' AND resource_ref LIKE $1 AND result_code='committed'").bind(format!("icon:{fetched_site}:{}:%", http_config.id)).fetch_one(&pool).await.unwrap();
     assert_eq!(fetch_audit, 1);
     assert_eq!(icon_audit, 1);
+
+    catalog_metadata::discovered_icon_override_roundtrip(
+        &app,
+        &Catalog::authorized(pool.clone(), identity.clone()),
+        &format!("__Host-api_manger_session={}", token.as_str()),
+        fetched_site,
+    )
+    .await;
 
     let before_replay = fingerprint(&pool).await;
     let replay = app

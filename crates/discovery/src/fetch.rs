@@ -435,6 +435,12 @@ pub struct IconOutcome {
 }
 
 fn safe_icon(bytes: &[u8], content_type: &str, cache: &IconCache) -> Result<CachedIcon, Failure> {
+    let (bytes, width, height) = normalize_icon(bytes, content_type)?;
+    cache.put(bytes, width, height)
+}
+
+/// 纯图像边界：无网络、无缓存写入，管理员上传与发现共用同一解码限制。
+pub fn normalize_icon(bytes: &[u8], content_type: &str) -> Result<(Vec<u8>, u32, u32), Failure> {
     if bytes.len() > MAX_ICON {
         return Err(Failure::TooLarge);
     }
@@ -466,11 +472,88 @@ fn safe_icon(bytes: &[u8], content_type: &str, cache: &IconCache) -> Result<Cach
     if bytes.len() > MAX_ICON {
         return Err(Failure::TooLarge);
     }
-    cache.put(bytes, width, height)
+    Ok((bytes, width, height))
+}
+
+/// 上传只接受规范标准 Base64；长度预检在解码分配之前执行。
+pub fn decode_uploaded_icon(
+    encoded: &str,
+    media_type: &str,
+) -> Result<(Vec<u8>, u32, u32), Failure> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    if encoded.is_empty() || encoded.len() > 349_528 {
+        return Err(Failure::TooLarge);
+    }
+    if !matches!(media_type, "image/png" | "image/jpeg") {
+        return Err(Failure::ContentType);
+    }
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| Failure::InvalidImage)?;
+    if STANDARD.encode(&bytes) != encoded {
+        return Err(Failure::InvalidImage);
+    }
+    normalize_icon(&bytes, media_type)
 }
 
 pub fn icon_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod metadata_codec_tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut buffer = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(width, height)
+            .write_to(&mut buffer, ImageFormat::Png)
+            .unwrap();
+        buffer.into_inner()
+    }
+
+    #[test]
+    fn metadata_upload_is_real_decode_bounded_and_canonical() {
+        assert!(decode_uploaded_icon("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "image/png").is_ok());
+        let valid = png(2, 3);
+        let encoded = STANDARD.encode(&valid);
+        let (normalized, w, h) = decode_uploaded_icon(&encoded, "image/png").unwrap();
+        assert_eq!((w, h), (2, 3));
+        assert_eq!(
+            normalize_icon(&normalized, "image/png").unwrap().0,
+            normalized
+        );
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(b"<script>not-an-image</script>");
+        assert_eq!(
+            normalize_icon(&trailing, "image/png").unwrap().0,
+            normalized
+        );
+        for (data, media) in [
+            (encoded.clone(), "image/jpeg"),
+            (encoded.clone(), "image/svg+xml"),
+            (encoded.clone(), "image/png; charset=utf-8"),
+            (format!("data:image/png;base64,{encoded}"), "image/png"),
+            (format!("{encoded}\n"), "image/png"),
+            (String::new(), "image/png"),
+            ("____".into(), "image/png"),
+            ("AA".into(), "image/png"),
+            (STANDARD.encode(b"\x89PNG\r\n\x1a\nforged"), "image/png"),
+            (STANDARD.encode(png(513, 1)), "image/png"),
+            (STANDARD.encode(png(1, 513)), "image/png"),
+            (STANDARD.encode(vec![0; 262_145]), "image/png"),
+        ] {
+            assert!(decode_uploaded_icon(&data, media).is_err());
+        }
+        let mut jpeg = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut jpeg, ImageFormat::Jpeg)
+            .unwrap();
+        let (bytes, _, _) =
+            decode_uploaded_icon(&STANDARD.encode(jpeg.into_inner()), "image/jpeg").unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 }
 
 /// 一实例最多 32 来源、两并发会话、单会话两请求与一条发现；没有自动重试或排队。

@@ -6,7 +6,7 @@ const KNOWLEDGE_MIGRATION_VERSION: i64 = 202612070020;
 
 pub(super) fn matches(applied: &[(i64, Vec<u8>, bool)]) -> bool {
     let expected: Vec<_> = MIGRATIONS.iter().collect();
-    expected.len() == 36
+    expected.len() == 37
         && expected.last().is_some_and(|m| m.version == SCHEMA_VERSION)
         && expected
             .iter()
@@ -28,6 +28,22 @@ pub(super) fn matches(applied: &[(i64, Vec<u8>, bool)]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_migration_requires_the_exact_37_entry_set() {
+        let exact: Vec<_> = MIGRATIONS
+            .iter()
+            .map(|m| (m.version, m.checksum.to_vec(), true))
+            .collect();
+        assert_eq!(exact.len(), 37);
+        assert!(matches(&exact));
+        let mut old = exact.clone();
+        old.retain(|m| m.0 != 202612070228);
+        assert!(!matches(&old));
+        let mut changed = exact;
+        changed.iter_mut().find(|m| m.0 == 202612070228).unwrap().1[0] ^= 1;
+        assert!(!matches(&changed));
+    }
 
     #[test]
     fn fixed_candidate_contract_rejects_missing_changed_failed_and_extra_migrations() {
@@ -111,7 +127,7 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))
             .collect();
-        assert_eq!(exact.len(), 36);
+        assert_eq!(exact.len(), 37);
         assert!(matches(&exact));
         let mut missing = exact.clone();
         missing.retain(|m| m.0 != 202612070221);
@@ -140,7 +156,7 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))
             .collect();
-        assert_eq!(exact.len(), 36);
+        assert_eq!(exact.len(), 37);
         assert!(matches(&exact));
         let mut missing = exact.clone();
         missing.retain(|m| m.0 != 202612070223);
@@ -155,7 +171,7 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))
             .collect();
-        assert_eq!(exact.len(), 36);
+        assert_eq!(exact.len(), 37);
         assert!(matches(&exact));
         let mut missing = exact.clone();
         missing.retain(|m| m.0 != 202612070224);
@@ -171,7 +187,7 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))
             .collect();
-        assert_eq!(exact.len(), 36);
+        assert_eq!(exact.len(), 37);
         assert!(matches(&exact));
         let mut missing = exact.clone();
         missing.retain(|m| m.0 != 202612070225);
@@ -187,7 +203,7 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))
             .collect();
-        assert_eq!(exact.len(), 36);
+        assert_eq!(exact.len(), 37);
         assert!(exact.iter().any(|m| m.0 == 202612070225));
         assert!(matches(&exact));
         let mut missing = exact.clone();
@@ -203,8 +219,8 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))
             .collect();
-        assert_eq!(exact.len(), 36);
-        assert_eq!(exact.last().unwrap().0, 202612070227);
+        assert_eq!(exact.len(), 37);
+        assert_eq!(exact.last().unwrap().0, 202612070228);
         assert!(matches(&exact));
         for version in exact.iter().map(|m| m.0) {
             let mut missing = exact.clone();

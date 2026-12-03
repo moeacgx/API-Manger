@@ -12,7 +12,10 @@ permissions:
   contents: read
 jobs:
   isolated-path:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/integration-m2-candidate' && inputs.candidate_sha == github.sha
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.candidate_sha == github.sha &&
+      (github.ref == 'refs/heads/feat/integration-m2-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-operations-candidate')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -35,9 +38,19 @@ jobs:
       ADMIN_WEB_ROOT: apps/admin-web/dist
     steps:
       - name: 验证工作流绑定候选SHA
-        run: test "${{ inputs.candidate_sha }}" = "${GITHUB_SHA}" && test "${GITHUB_REF}" = "refs/heads/feat/integration-m2-candidate"
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_SHA" = "$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            refs/heads/feat/integration-m2-candidate|refs/heads/feat/integration-product-operations-candidate) ;;
+            *) exit 1 ;;
+          esac
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@v6.1.1
         with:

@@ -110,14 +110,21 @@ PTY 诊断将首次创建与重复初始化分别标为 `first` / `repeat`，阶
 
 ## 同 SHA 候选包的无数据库预演自检
 
-`packaging.ci_rehearsal.planner_self_check(root, candidate_sha)` 是供协调者在既有获批
-私有演练中显式调用的独立函数；本次没有接入自动工作流或改动旧恢复阶段。
+既有私有安装演练在 `negative` 后、`if: always()` 的 `cleanup` 前增加固定 `planner` 阶段，
+使用原入口的 `GITHUB_ACTIONS=true` 与 `PACKAGE_PRIVATE_CI=1` 双开关。
+阶段从既有演练状态读取候选解包位置 `new_root`，从既有 `CANDIDATE_SHA` 读取完整
+40 位小写十六进制 SHA，调用 `packaging.ci_rehearsal.planner_self_check(root, candidate_sha)`。
+调用有独立 55 秒外限（沿用 5 秒强制退出宽限）；旧恢复、业务检查和其他阶段的顺序与超时不变。
+普通 push/PR 仍只做离线防护；没有新增输入、权限或真实演练入口。
 root 必须是已解包候选；函数再次核验所有包成员和应用/配方 SHA 均等于 candidate_sha，
 随后仅调用包内绝对路径 `bin/api-manger-migration-plan dry-run`，总预算 10 秒。
 使用代码内固定合成白名单 DTO，核验确切站点投影、摘要及计划 ID、重复输出一致，
 再检查 sanitized=false 严格拒绝（退出码 2、空 stdout、唯一 MIG_CONTRACT 换行）。
 不接受安装配置参数，不继承 PATH/HOME、代理、数据库或凭据环境，不调用 db/sql。
 返回值只含固定命令相对路径、阶段、状态、计数及拒绝证明，不保存原记录或完整计划。
-失败仅抛固定 PLANNER_* 码；由调用方单独记录失败，不得替代、覆盖或跳过旧恢复结果。
+成功通过既有 `emit` 写入 `planner` 项，仅包含固定的 command、stage、status、summary、
+deterministic、rejection 字段；失败统一输出 `INSTALLATION_STAGE_FAILED:planner:PLANNER_STAGE_FAILED`，
+包括读取状态、包身份和子进程异常，不转发原始错误。失败不写成功项，既有 always 清理仍执行，
+不得替代、覆盖或跳过旧恢复结果。
 未调用此函数不能声称候选包预演自检通过；本机 Rust 进程测试也不证明 Linux 归档可运行。
 这仍是合成只读工具检查，不是旧系统迁移、真实业务验收或 #21 完成证明。

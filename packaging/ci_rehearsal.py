@@ -844,6 +844,14 @@ def negative(state):
                       "schema_checksum_rejected": True, "development_file_rejected": True})
 
 
+def planner(state):
+    """仅传递既有候选位置和完整 SHA，不传递数据库或凭据。"""
+    candidate = os.environ.get("CANDIDATE_SHA", "")
+    demand(len(candidate) == 40 and all(char in "0123456789abcdef" for char in candidate),
+           "PLANNER_CANDIDATE_SHA")
+    emit("planner", planner_self_check(state["new_root"], candidate))
+
+
 def cleanup():
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     if PRIVATE.exists():
@@ -858,7 +866,7 @@ def cleanup():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=["setup", "baseline", "fresh", "upgrade", "recovery", "negative", "cleanup"])
+    parser.add_argument("stage", choices=["setup", "baseline", "fresh", "upgrade", "recovery", "negative", "planner", "cleanup"])
     args = parser.parse_args()
     demand(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("PACKAGE_PRIVATE_CI") == "1", "仅限私有 CI 隔离夹具")
     def interrupted(_signum, _frame):
@@ -872,7 +880,9 @@ if __name__ == "__main__":
     except Exception as error:
         # 不打印异常值：库错误可能含连接信息或生成的合成秘密。
         detail = initialization_error_code(error)
-        if detail is None:
+        if args.stage == "planner":
+            detail = "PLANNER_STAGE_FAILED"
+        elif detail is None:
             detail = str(error) if type(error) is RuntimeError else type(error).__name__
         print(f"INSTALLATION_STAGE_FAILED:{args.stage}:{detail}", file=sys.stderr)
         sys.exit(1)

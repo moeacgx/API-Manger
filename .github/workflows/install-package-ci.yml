@@ -124,6 +124,8 @@ jobs:
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py recovery
       - name: 坏校验、错误配置、管道初始化与未迁移 schema 拒绝
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py negative
+      - name: 候选包规划器固定合成正反例（无数据库）
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py planner
       - name: 清理隔离数据库、配置、口令、备份与安装目录
         if: always()
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py cleanup

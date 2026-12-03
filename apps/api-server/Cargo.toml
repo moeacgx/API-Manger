@@ -21,6 +21,7 @@ api-manger-intake.workspace = true
 api-manger-access.workspace = true
 api-manger-downstream.workspace = true
 api-manger-discovery.workspace = true
+api-manger-quality-jobs.workspace = true
 axum.workspace = true
 tokio.workspace = true
 sqlx.workspace = true

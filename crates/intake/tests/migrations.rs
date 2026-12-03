@@ -18,6 +18,7 @@ async fn empty_and_catalog_only_upgrade_repeat_without_version_collision() {
         202612060004,
         202612070015,
         202612070016,
+        202612070113,
     ] {
         let old_catalog = base != 0;
         let schema = format!(
@@ -41,7 +42,10 @@ async fn empty_and_catalog_only_upgrade_repeat_without_version_collision() {
             old.migrations = Cow::Owned(
                 old.iter()
                     .filter(|m| {
-                        m.version <= base && (base != 202612060003 || m.version != 202612050002)
+                        m.version <= base
+                            && (base != 202612060003 || m.version != 202612050002)
+                            // d121070 已应用设置/分类迁移，但还没有质量迁移。
+                            && (base != 202612070113 || m.version != 202612070017)
                     })
                     .cloned()
                     .collect(),

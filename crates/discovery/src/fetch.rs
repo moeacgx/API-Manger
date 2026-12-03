@@ -368,7 +368,7 @@ impl Network for FixtureNetwork {
                         0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
                         0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
                         0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x02, 0x00,
-                        0x00, 0x05, 0x00, 0x01, 0xa5, 0xf6, 0x45, 0x40, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x05, 0x00, 0x01, 0x7a, 0x5e, 0xab, 0x3f, 0x00, 0x00, 0x00, 0x00,
                         0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
                     ],
                 )
@@ -701,6 +701,23 @@ fn finish_failure(result: &mut Collected, failure: Failure) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(feature = "postgres-integration")]
+    #[tokio::test]
+    async fn isolated_fixture_png_passes_product_decode_and_reencode() {
+        let network = FixtureNetwork;
+        let url = Url::parse("https://origin.example.org/assets/icon.png").unwrap();
+        let addresses = network.resolve(url.host_str().unwrap()).await.unwrap();
+        let response = network.get(&url, &addresses, MAX_ICON).await.unwrap();
+        let cache = IconCache::default();
+        // 必须走产品的限额、CRC 校验和重编码路径，不能只检查 PNG 文件头。
+        let icon = safe_icon(&response.body, &response.content_type, &cache).unwrap();
+        assert_eq!((icon.width, icon.height), (1, 1));
+        let encoded = cache.read(&icon.cache_reference).unwrap();
+        assert_eq!(icon_digest(&encoded), icon.sha256);
+        let second = safe_icon(&encoded, "image/png", &IconCache::default()).unwrap();
+        assert_eq!((second.width, second.height), (1, 1));
+    }
 
     struct Fixture {
         hits: AtomicUsize,

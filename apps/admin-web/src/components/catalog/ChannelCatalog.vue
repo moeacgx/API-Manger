@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { Database, Globe, KeyRound, ListChecks, Plus, ShieldCheck, Tags, TriangleAlert, X } from '@lucide/vue'
-import type { CreateSiteInput, CreateTagInput, LineItem } from '@/api/catalog'
+import { computed, ref, watch } from 'vue'
+import { Database, Globe, KeyRound, ListChecks, Plus, Settings, ShieldCheck, Tags, TriangleAlert, X } from '@lucide/vue'
+import type { CreateSiteInput, CreateTagInput, LineItem, ModelLine } from '@/api/catalog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -17,6 +17,10 @@ import ModelLinesTable from './ModelLinesTable.vue'
 import SiteDetailDrawer from './SiteDetailDrawer.vue'
 import SiteList from './SiteList.vue'
 import TagManagerDialog from './TagManagerDialog.vue'
+import TaxonomyManagerDialog from './TaxonomyManagerDialog.vue'
+import { useFavorites } from '@/composables/useFavorites'
+import { useTaxonomy } from '@/composables/useTaxonomy'
+import { useSources } from '@/composables/useSources'
 
 const {
   view,
@@ -56,6 +60,52 @@ const {
   retryTags,
   dismissNotice,
 } = useCatalog()
+
+// 个人收藏：所有者由服务端会话决定，已收藏状态以收藏列表为准。
+const {
+  status: favoriteStatus,
+  pending: favoritePending,
+  actionError: favoriteError,
+  add: addFavorite,
+  remove: removeFavorite,
+  dismissActionError: dismissFavoriteError,
+} = useFavorites()
+
+// 分类配置只在管理员打开对话框时读取，避免普通浏览多发请求。
+const taxonomy = useTaxonomy({ autoLoad: false })
+const taxonomyOpen = ref(false)
+watch(taxonomyOpen, (open) => {
+  if (open) {
+    void taxonomy.loadOverview()
+    void taxonomy.loadHistory()
+  }
+})
+
+// 来源能力、回执与刷新：只在打开站点抽屉时读取，是否可刷新只看服务端声明。
+const sources = useSources({ autoLoad: false })
+// 显式分析要带政策版本：抽屉打开时读取一次，未读到时抽屉里的分析按钮保持禁用。
+watch(
+  () => detail.value.phase,
+  (phase) => {
+    if (phase === 'ready') {
+      if (sources.capabilities.value.phase === 'idle') void sources.loadCapabilities()
+      if (taxonomy.overview.value.phase === 'idle') void taxonomy.loadOverview()
+    }
+  },
+)
+
+/** 抽屉里“单独试测”复用页面已有的手动试测对话框。 */
+function onDrawerManualIntake(line: ModelLine) {
+  manualLine.value = {
+    ...line,
+    site_id: '',
+    site_name: '',
+    group_id: '',
+    group_name: '',
+    category_key: '',
+    confirmed_tag_keys: [],
+  }
+}
 
 const addOpen = ref(false)
 const tagOpen = ref(false)
@@ -122,6 +172,10 @@ async function onSaveClassification(payload: {
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
+        <Button variant="outline" @click="taxonomyOpen = true">
+          <Settings aria-hidden="true" />
+          分类配置
+        </Button>
         <Button variant="outline" @click="tagOpen = true">
           <Tags aria-hidden="true" />
           稳定标签
@@ -143,6 +197,18 @@ async function onSaveClassification(payload: {
       <div class="flex min-w-0 flex-1 items-start justify-between gap-2">
         <AlertDescription>{{ notice.text }}</AlertDescription>
         <Button variant="ghost" size="sm" aria-label="关闭提示" @click="dismissNotice()">
+          <X aria-hidden="true" />
+        </Button>
+      </div>
+    </Alert>
+
+    <Alert v-if="favoriteError" variant="destructive">
+      <TriangleAlert class="mt-0.5 size-5 shrink-0 text-danger" aria-hidden="true" />
+      <div class="flex min-w-0 flex-1 items-start justify-between gap-2">
+        <AlertDescription>
+          收藏操作没有完成：{{ describeCatalogError(favoriteError.error).title }}。
+        </AlertDescription>
+        <Button variant="ghost" size="sm" aria-label="关闭收藏提示" @click="dismissFavoriteError()">
           <X aria-hidden="true" />
         </Button>
       </div>
@@ -210,8 +276,12 @@ async function onSaveClassification(payload: {
             :has-filters="view.q !== ''"
             :busy="mutating"
             :collecting-id="collectingId"
+            :favorite-status="favoriteStatus"
+            :favorite-pending="favoritePending"
             @open="openSite"
             @collect="collectSite"
+            @favorite-add="addFavorite"
+            @favorite-remove="removeFavorite"
             @add-site="addOpen = true"
             @clear-filters="clearFilters"
             @retry="reload"
@@ -234,8 +304,12 @@ async function onSaveClassification(payload: {
             :has-filters="view.q !== ''"
             :busy="mutating"
             :collecting-id="collectingId"
+            :favorite-status="favoriteStatus"
+            :favorite-pending="favoritePending"
             @open="openSite"
             @collect="collectSite"
+            @favorite-add="addFavorite"
+            @favorite-remove="removeFavorite"
             @add-site="addOpen = true"
             @clear-filters="clearFilters"
             @retry="reload"
@@ -262,6 +336,13 @@ async function onSaveClassification(payload: {
       :last-saved-group-id="lastSavedGroupId"
       :refresh="detailRefresh"
       :classification-failure="classificationFailure"
+      :favorite-status="favoriteStatus"
+      :favorite-pending="favoritePending"
+      :sources="sources"
+      :policy-version="taxonomy.policyVersion.value"
+      @favorite-add="addFavorite"
+      @favorite-remove="removeFavorite"
+      @manual-intake="onDrawerManualIntake"
       @close="closeDetail"
       @show-model="showModel"
       @back-to-site="backToSite"
@@ -286,6 +367,8 @@ async function onSaveClassification(payload: {
       @create="submitTag"
       @retry="retryTags"
     />
+
+    <TaxonomyManagerDialog v-model:open="taxonomyOpen" :taxonomy="taxonomy" />
 
     <!-- 目录模型行的试测入口：与入库规则共用同一后端资格检查。 -->
     <!-- 倍率上限取该线路当前的折算倍率；不参与比较的报价不给上限，由对话框要求管理员补齐。 -->

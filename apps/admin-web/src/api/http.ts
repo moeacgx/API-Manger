@@ -32,6 +32,8 @@ export interface SendOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
   body?: unknown
   signal?: AbortSignal
+  /** 额外请求头（如 Idempotency-Key）；传输层仍不带 Authorization。 */
+  headers?: Record<string, string>
   timeoutMs: number
   fetchImpl?: typeof fetch
 }
@@ -58,6 +60,12 @@ async function sendCore(
   scope?.addEventListener('abort', forwardAbort, { once: true })
 
   const headers: Record<string, string> = { Accept: 'application/json' }
+  for (const [name, value] of Object.entries(options.headers ?? {})) {
+    // 身份只来自同源 cookie：任何调用方都不能经这里带入 Authorization 或 Cookie。
+    const lower = name.toLowerCase()
+    if (lower === 'authorization' || lower === 'cookie') continue
+    headers[name] = value
+  }
   if (options.body !== undefined) headers['Content-Type'] = 'application/json'
 
   try {
@@ -118,6 +126,24 @@ export function readErrorMessage(text: string): string | undefined {
     }
   } catch {
     // 忽略：不把响应原文带进界面。
+  }
+  return undefined
+}
+
+/** 取服务端 {"error":{"code"}}：409 要区分 conflict 与 stale_context，504 要认出 provider_timeout。 */
+export function readErrorCode(text: string): string | undefined {
+  if (!text) return undefined
+  try {
+    const data: unknown = JSON.parse(text)
+    if (typeof data === 'object' && data !== null && 'error' in data) {
+      const error = (data as { error: unknown }).error
+      if (typeof error === 'object' && error !== null && 'code' in error) {
+        const code = (error as { code: unknown }).code
+        if (typeof code === 'string' && /^[a-z_]{1,64}$/.test(code)) return code
+      }
+    }
+  } catch {
+    // 忽略：解析失败只保留状态码。
   }
   return undefined
 }

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import {
   ArrowLeft,
+  FlaskConical,
   LoaderCircle,
   PackageCheck,
   PackageX,
@@ -25,14 +26,21 @@ import {
   formatRawValue,
   formatTimestamp,
   listingCounts,
-  listingStatus,
-  quoteStatus,
 } from '@/lib/catalog-format'
 import ClassificationEditor from './ClassificationEditor.vue'
 import GroupClassificationSummary from './GroupClassificationSummary.vue'
-import QuoteDisplay from './QuoteDisplay.vue'
 import SourceLink from './SourceLink.vue'
 import StatusBadge from './StatusBadge.vue'
+import FavoriteButton from './FavoriteButton.vue'
+import GroupAnalysisPanel from './GroupAnalysisPanel.vue'
+import GroupLinesPanel from './GroupLinesPanel.vue'
+import SiteIcon from './SiteIcon.vue'
+import SourcesPanel from './SourcesPanel.vue'
+import type { ModelLine } from '@/api/catalog'
+import type { FavoriteStatus } from '@/composables/useFavorites'
+import { useGroupAnalysis } from '@/composables/useGroupAnalysis'
+import { useGroupIntake, type GateSite } from '@/composables/useGroupIntake'
+import type { useSources } from '@/composables/useSources'
 
 const props = defineProps<{
   state: DetailState
@@ -43,6 +51,13 @@ const props = defineProps<{
   lastSavedGroupId?: string | null
   refresh?: DetailRefreshState
   classificationFailure?: ClassificationFailure | null
+  /** 个人收藏状态；不传时不显示收藏按钮。 */
+  favoriteStatus?: (siteId: string) => FavoriteStatus
+  favoritePending?: ReadonlySet<string>
+  /** 来源状态；不传时不显示来源与回执面板。 */
+  sources?: ReturnType<typeof useSources>
+  /** 分类政策版本，显式分析要带上；未读到时为 null。 */
+  policyVersion?: number | null
 }>()
 
 const emit = defineEmits<{
@@ -60,9 +75,46 @@ const emit = defineEmits<{
   'reload-detail': [id: string]
   'dismiss-failure': []
   retry: [id: string]
+  'favorite-add': [id: string]
+  'favorite-remove': [id: string]
+  'manual-intake': [line: ModelLine]
 }>()
 
 const editing = ref<string | null>(null)
+
+// 本组多选试测与显式分析的状态只对当前站点有效，换站点或关闭后清空。
+const intake = useGroupIntake()
+const analysis = useGroupAnalysis()
+const analysisOpen = ref<string | null>(null)
+
+watch(
+  () => (props.state.phase === 'closed' ? null : props.state.id),
+  () => {
+    intake.reset()
+    analysis.reset()
+    analysisOpen.value = null
+  },
+)
+
+const gate = computed<GateSite>(() => ({
+  collection_state: site.value?.collection_state ?? 'uncollected',
+  authorization_state: site.value?.authorization_state ?? 'unconfigured',
+}))
+
+const tagLabels = computed<Record<string, string>>(() =>
+  Object.fromEntries(props.tags.map((tag) => [tag.key, tag.name])),
+)
+
+function attemptFor(groupId: string) {
+  const current = analysis.attempt.value
+  return current && current.groupId === groupId ? current : null
+}
+
+function runAnalysis(group: GroupInfo, fresh: boolean) {
+  const version = group.version ?? 0
+  const policy = props.policyVersion ?? 0
+  void (fresh ? analysis.startNew(group.id, version, policy) : analysis.run(group.id, version, policy))
+}
 
 watch(
   () => (props.state.phase === 'closed' ? null : props.state.id),
@@ -84,7 +136,7 @@ watch(
 const ready = computed(() => (props.state.phase === 'ready' ? props.state.detail : null))
 const site = computed(() => ready.value?.site ?? null)
 const groups = computed<GroupInfo[]>(() => ready.value?.groups ?? [])
-const sources = computed(() => ready.value?.sources ?? [])
+const siteSources = computed(() => ready.value?.sources ?? [])
 const rawEntries = computed(() => (site.value ? Object.entries(site.value) : []))
 const listing = computed(() =>
   listingCounts(groups.value.flatMap((group) => group.lines)),
@@ -129,10 +181,22 @@ function errorCopy() {
   <Dialog :open="state.phase !== 'closed'" @update:open="onOpenChange">
     <DialogContent side="right">
       <header class="flex items-start justify-between gap-4 border-b p-4">
-        <div class="min-w-0">
-          <DialogTitle class="break-words">{{ title }}</DialogTitle>
-          <DialogDescription v-if="site" class="break-all">{{ site.entry_url }}</DialogDescription>
-          <DialogDescription v-else>读取站点、分组、来源与模型线路</DialogDescription>
+        <div class="flex min-w-0 items-start gap-3">
+          <SiteIcon v-if="site" :site-id="site.id" :name="site.name" />
+          <div class="min-w-0">
+            <DialogTitle class="break-words">{{ title }}</DialogTitle>
+            <DialogDescription v-if="site" class="break-all">{{ site.entry_url }}</DialogDescription>
+            <DialogDescription v-else>读取站点、分组、来源与模型线路</DialogDescription>
+            <FavoriteButton
+              v-if="site && favoriteStatus"
+              class="mt-1 -ml-3"
+              :site-name="site.name"
+              :status="favoriteStatus(site.id)"
+              :pending="favoritePending?.has(site.id)"
+              @add="emit('favorite-add', site.id)"
+              @remove="emit('favorite-remove', site.id)"
+            />
+          </div>
         </div>
         <DialogClose as-child>
           <Button variant="ghost" size="sm">
@@ -207,9 +271,9 @@ function errorCopy() {
 
           <section aria-labelledby="sources-title">
             <h3 id="sources-title" class="text-sm font-semibold text-foreground">来源</h3>
-            <ul v-if="sources.length" class="mt-2 space-y-2">
+            <ul v-if="siteSources.length" class="mt-2 space-y-2">
               <li
-                v-for="(source, index) in sources"
+                v-for="(source, index) in siteSources"
                 :key="`${source.url}-${index}`"
                 class="rounded-md border bg-background p-3"
               >
@@ -221,6 +285,8 @@ function errorCopy() {
             </ul>
             <p v-else class="mt-2 text-sm text-muted-foreground">没有记录来源。</p>
           </section>
+
+          <SourcesPanel v-if="sources" :site-id="site.id" :sources="sources" />
 
           <section aria-labelledby="groups-title">
             <div class="flex flex-wrap items-baseline justify-between gap-2">
@@ -272,50 +338,34 @@ function errorCopy() {
                   @reload="onReload"
                 />
 
+                <GroupLinesPanel
+                  :lines="group.lines"
+                  :site="gate"
+                  :intake="intake"
+                  @manual-intake="emit('manual-intake', $event)"
+                  @show-model="emit('show-model', $event)"
+                />
+
                 <div class="mt-3">
-                  <p class="text-xs font-medium text-muted-foreground">
-                    模型线路（{{ group.lines.length }}）
-                  </p>
-                  <ul v-if="group.lines.length" class="mt-1 space-y-2">
-                    <li
-                      v-for="line in group.lines"
-                      :key="line.id"
-                      class="flex flex-wrap items-start justify-between gap-2 rounded-md border bg-card p-2"
-                    >
-                      <div class="min-w-0">
-                        <p class="text-sm font-medium break-words text-foreground">
-                          {{ line.model_name }}
-                        </p>
-                        <p class="font-mono text-xs break-all text-muted-foreground">
-                          {{ line.model_key }}
-                        </p>
-                        <div class="mt-1 flex flex-wrap gap-1">
-                          <StatusBadge
-                            :tone="listingStatus(line.listed).tone"
-                            :icon="line.listed ? PackageCheck : PackageX"
-                          >
-                            {{ listingStatus(line.listed).text }}
-                          </StatusBadge>
-                          <StatusBadge :tone="quoteStatus(line.quote.state).tone">
-                            {{ quoteStatus(line.quote.state).text }}
-                          </StatusBadge>
-                        </div>
-                      </div>
-                      <div class="flex flex-col items-end gap-1">
-                        <QuoteDisplay :quote="line.quote" compact />
-                        <button
-                          type="button"
-                          class="text-xs text-foreground underline underline-offset-4"
-                          @click="emit('show-model', line.model_key)"
-                        >
-                          查看该模型的全部线路
-                        </button>
-                      </div>
-                    </li>
-                  </ul>
-                  <p v-else class="mt-1 text-sm text-muted-foreground">
-                    该分组还没有记录模型线路。
-                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    :aria-expanded="analysisOpen === group.id"
+                    @click="analysisOpen = analysisOpen === group.id ? null : group.id"
+                  >
+                    <FlaskConical aria-hidden="true" />
+                    {{ analysisOpen === group.id ? '收起分类分析' : '分类分析（离线夹具）' }}
+                  </Button>
+                  <GroupAnalysisPanel
+                    v-if="analysisOpen === group.id"
+                    class="mt-3"
+                    :attempt="attemptFor(group.id)"
+                    :policy-version="policyVersion ?? null"
+                    :labels="tagLabels"
+                    @analyze="runAnalysis(group, false)"
+                    @analyze-new="runAnalysis(group, true)"
+                    @reload="onReload"
+                  />
                 </div>
               </li>
             </ul>
@@ -323,7 +373,7 @@ function errorCopy() {
           </section>
 
           <p class="text-xs text-muted-foreground">
-            目录只读展示目录与分类；试测、入库和下游同步不在这里进行。
+            本组线路可逐条加入试测，通过后只进入待管理员确认；下游同步不在这里进行。
           </p>
         </template>
       </div>

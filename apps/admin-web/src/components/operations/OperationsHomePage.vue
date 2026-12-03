@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, watch } from 'vue'
 import { LayoutDashboard, LoaderCircle, RefreshCw, ShieldAlert, TriangleAlert } from '@lucide/vue'
+import type { FinanceApi } from '@/api/finance'
 import type { OperationsApi } from '@/api/operations'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { useOperationsHome } from '@/composables/useOperationsHome'
 import type { AppPage } from '@/lib/app-pages'
+import OperationsFinancePanel from './OperationsFinancePanel.vue'
 import OperationsPendingPanel from './OperationsPendingPanel.vue'
 import OperationsPricePanel from './OperationsPricePanel.vue'
 import OperationsRecentPanel from './OperationsRecentPanel.vue'
@@ -23,6 +25,8 @@ const props = withDefaults(
     role: string
     /** 仅测试注入；生产使用同源客户端。 */
     api?: OperationsApi
+    /** 仅测试注入；生产使用同源财务客户端。 */
+    financeApi?: FinanceApi
     autoLoad?: boolean
   }>(),
   { autoLoad: true },
@@ -135,5 +139,8 @@ const showDenied = computed(() => home.value.phase === 'forbidden' || home.value
         </template>
       </section>
     </div>
+
+    <!-- 财务区块独立于目录范围：默认收起、主动打开才读取；角色变化时重新挂载为收起状态。 -->
+    <OperationsFinancePanel :key="role" :api="financeApi" />
   </div>
 </template>

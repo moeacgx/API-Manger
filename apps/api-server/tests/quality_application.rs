@@ -181,7 +181,7 @@ async fn quality_cookie_commands_are_versioned_and_unregistered_targets_stay_blo
         .await
         .unwrap();
     assert_eq!(requests, 0);
-    // 不存在的附件必须经正式会话鉴权后返回 404，不能绕过服务端范围检查。
+    // 格式错误先拒绝；格式合法但不存在的附件经会话鉴权后返回 404。
     assert_eq!(
         call(
             &app,
@@ -193,19 +193,22 @@ async fn quality_cookie_commands_are_versioned_and_unregistered_targets_stay_blo
         )
         .await
         .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let missing_artifact = format!(
+        "/api/v1/quality/jobs/missing/artifacts/qa-{}",
+        "0".repeat(64)
+    );
+    assert_eq!(
+        call(&app, &cookie, "GET", &missing_artifact, None, Value::Null)
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        call(
-            &app,
-            "",
-            "GET",
-            "/api/v1/quality/jobs/missing/artifacts/qa-missing",
-            None,
-            Value::Null
-        )
-        .await
-        .0,
+        call(&app, "", "GET", &missing_artifact, None, Value::Null)
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
     pool.close().await;

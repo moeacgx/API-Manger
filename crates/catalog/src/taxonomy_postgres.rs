@@ -412,6 +412,29 @@ impl Catalog {
         response: &AnalysisOutput,
         request_id: &str,
     ) -> Result<RecordOutcome, TaxonomyError> {
+        self.record_analysis_inner(preview, response, request_id, None)
+            .await
+    }
+    pub async fn record_installed_analysis(
+        &self,
+        preview: &Preview,
+        response: &AnalysisOutput,
+        request_id: &str,
+        provider: &str,
+    ) -> Result<RecordOutcome, TaxonomyError> {
+        if !valid_rule_key(provider) || provider == "deterministic_fixture" {
+            return Err(TaxonomyError::Unavailable);
+        }
+        self.record_analysis_inner(preview, response, request_id, Some(provider))
+            .await
+    }
+    async fn record_analysis_inner(
+        &self,
+        preview: &Preview,
+        response: &AnalysisOutput,
+        request_id: &str,
+        provider: Option<&str>,
+    ) -> Result<RecordOutcome, TaxonomyError> {
         if request_id.is_empty()
             || request_id.len() > 128
             || !request_id
@@ -446,12 +469,15 @@ impl Catalog {
         }
         response.validate(preview, Utc::now())?;
         let data = serde_json::to_value(&current).map_err(|_| TaxonomyError::Unavailable)?;
-        let output = serde_json::to_value(response).map_err(|_| TaxonomyError::Unavailable)?;
+        let mut output = serde_json::to_value(response).map_err(|_| TaxonomyError::Unavailable)?;
+        if let Some(provider) = provider {
+            output["_provider"] = serde_json::json!(provider);
+        }
         let prior=sqlx::query("SELECT context,response FROM catalog_analyses WHERE group_id=$1 AND request_id=$2 FOR UPDATE")
             .bind(&current.group_id).bind(request_id).fetch_optional(&mut *tx).await?;
         if let Some(prior) = prior {
             if prior.try_get::<Value, _>("context")? != data
-                || prior.try_get::<Value, _>("response")? != output
+                || (provider.is_none() && prior.try_get::<Value, _>("response")? != output)
             {
                 return Err(TaxonomyError::Conflict);
             }
@@ -494,7 +520,7 @@ impl Catalog {
                     id: r.try_get("id")?,
                     context: serde_json::from_value(r.try_get("context")?)
                         .map_err(|_| TaxonomyError::Unavailable)?,
-                    response: serde_json::from_value(r.try_get("response")?)
+                    response: serde_json::from_value(public_response(r.try_get("response")?))
                         .map_err(|_| TaxonomyError::Unavailable)?,
                     created_at: r.try_get("created_at")?,
                     expires_at: r.try_get("expires_at")?,
@@ -569,6 +595,28 @@ impl Catalog {
         // 无身份调用仅留给本模块集成夹具，不开放正式 HTTP 或 Worker 后门。
         if cfg!(any(test, feature = "postgres-integration")) {
             return Ok(fallback);
+        }
+        Err(TaxonomyError::Unauthenticated)
+    }
+    async fn authorize_taxonomy_inference(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<(), TaxonomyError> {
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *connection)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout='5s'")
+            .execute(&mut *connection)
+            .await?;
+        if let Some(identity) = &self.identity {
+            let actor = identity.lock(connection).await?;
+            if actor.role != api_manger_access::Role::Administrator {
+                return Err(TaxonomyError::Forbidden);
+            }
+            return Ok(());
+        }
+        if cfg!(any(test, feature = "postgres-integration")) {
+            return Ok(());
         }
         Err(TaxonomyError::Unauthenticated)
     }
@@ -653,7 +701,7 @@ impl Catalog {
         let rows=sqlx::query("SELECT a.id,a.response,a.created_at,a.expires_at,a.policy_version,a.group_version,ARRAY(SELECT tag_key FROM catalog_current_suggestions s WHERE s.analysis_id=a.id ORDER BY tag_key) current_tags FROM catalog_analyses a WHERE group_id=$1 AND ($2::text IS NULL OR a.id COLLATE \"C\">$2 COLLATE \"C\") ORDER BY a.id COLLATE \"C\" LIMIT 51")
             .bind(group_id).bind(after).fetch_all(&mut *tx).await?;
         let has_more = rows.len() > 50;
-        let items=rows.iter().take(50).map(|r|Ok(serde_json::json!({"id":r.try_get::<String,_>("id")?,"record_kind":"candidate_suggestion","provider":"deterministic_fixture","response":r.try_get::<Value,_>("response")?,"created_at":r.try_get::<chrono::DateTime<Utc>,_>("created_at")?,"expires_at":r.try_get::<chrono::DateTime<Utc>,_>("expires_at")?,"policy_version":r.try_get::<i64,_>("policy_version")?,"group_version":r.try_get::<i64,_>("group_version")?,"current_tag_keys":r.try_get::<Vec<String>,_>("current_tags")?}))).collect::<Result<Vec<_>,TaxonomyError>>()?;
+        let items=rows.iter().take(50).map(|r|Ok(serde_json::json!({"id":r.try_get::<String,_>("id")?,"record_kind":"candidate_suggestion","provider":saved_provider(&r.try_get::<Value,_>("response")?),"response":public_response(r.try_get::<Value,_>("response")?),"created_at":r.try_get::<chrono::DateTime<Utc>,_>("created_at")?,"expires_at":r.try_get::<chrono::DateTime<Utc>,_>("expires_at")?,"policy_version":r.try_get::<i64,_>("policy_version")?,"group_version":r.try_get::<i64,_>("group_version")?,"current_tag_keys":r.try_get::<Vec<String>,_>("current_tags")?}))).collect::<Result<Vec<_>,TaxonomyError>>()?;
         let next = if has_more {
             items.last().and_then(|v| v.get("id")).cloned()
         } else {
@@ -790,6 +838,54 @@ impl Catalog {
         Ok(
             serde_json::json!({"id":row.try_get::<String,_>("id")?,"expires_at":row.try_get::<chrono::DateTime<Utc>,_>("expires_at")?}),
         )
+    }
+}
+
+fn public_response(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        o.remove("_provider");
+    }
+    v
+}
+fn saved_provider(v: &Value) -> &str {
+    v.get("_provider")
+        .and_then(Value::as_str)
+        .unwrap_or("deterministic_fixture")
+}
+impl Catalog {
+    pub async fn prepare_taxonomy_inference(
+        &self,
+        preview: &Preview,
+        key: &str,
+    ) -> Result<Option<Value>, TaxonomyError> {
+        if key.is_empty()
+            || key.len() > 128
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        {
+            return Err(invalid("分析请求键格式无效"));
+        }
+        let mut tx = self.pool.begin().await?;
+        self.authorize_taxonomy_inference(&mut tx).await?;
+        let current = context(&mut tx, &preview.data.group_id).await?;
+        if current != preview.data {
+            return Err(TaxonomyError::Stale);
+        }
+        let row=sqlx::query("SELECT id,context,response,expires_at FROM catalog_analyses WHERE group_id=$1 AND request_id=$2").bind(&current.group_id).bind(key).fetch_optional(&mut *tx).await?;
+        if let Some(row) = row {
+            if row.try_get::<Value, _>("context")?
+                != serde_json::to_value(current).map_err(|_| TaxonomyError::Unavailable)?
+            {
+                return Err(TaxonomyError::Conflict);
+            }
+            let expires: chrono::DateTime<Utc> = row.try_get("expires_at")?;
+            let output: Value = row.try_get("response")?;
+            let result = serde_json::json!({"outcome":"already_recorded","request_id":key,"provider":saved_provider(&output),"measured":false,"response":public_response(output.clone()),"receipt":{"id":row.try_get::<String,_>("id")?,"expires_at":expires}});
+            return Ok(Some(result));
+        }
+        tx.commit().await?;
+        Ok(None)
     }
 }
 

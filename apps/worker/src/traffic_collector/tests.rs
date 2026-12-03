@@ -2,10 +2,10 @@ use super::*;
 use api_manger_traffic::{BindingProof, ModelKey};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
-fn id(s: &str) -> Id {
+pub(super) fn id(s: &str) -> Id {
     Id::new(s).unwrap()
 }
-fn grant(instance: i64, revision: u64) -> ReadOnlyGrant {
+pub(super) fn grant(instance: i64, revision: u64) -> ReadOnlyGrant {
     ReadOnlyGrant {
         service: id("collector-service"),
         instance_id: instance,

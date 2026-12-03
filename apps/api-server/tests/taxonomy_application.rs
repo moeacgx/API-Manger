@@ -849,4 +849,420 @@ async fn exercise(pool: PgPool) {
         Err(TaxonomyError::Forbidden)
     );
     assert_eq!(counts(&pool).await, before);
+    sqlx::query("UPDATE access_users SET role='administrator' WHERE id=$1")
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    provider_regressions(&pool, &app, &admin, &one, admin_id).await;
+}
+
+// 后端在进程内返回真实结构，不代表模型或网络已执行。
+struct InstalledTestBackend {
+    calls: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    wait: std::sync::atomic::AtomicBool,
+    fail: std::sync::atomic::AtomicBool,
+}
+impl api_manger_catalog::taxonomy::provider::InferenceBackend for InstalledTestBackend {
+    fn infer(
+        &self,
+        request: Vec<u8>,
+        _: usize,
+    ) -> api_manger_catalog::taxonomy::provider::BackendFuture<'_> {
+        Box::pin(async move {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.wait.load(std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(api_manger_catalog::taxonomy::provider::BackendFailure);
+            }
+            let r: Value = serde_json::from_slice(&request).unwrap();
+            let decisions=r["instructions"].as_array().unwrap().iter().map(|i|{
+                let key=i["key"].as_str().unwrap();
+                let (verdict,reason)=if key=="codex"||key=="codex_plus"{if n.is_multiple_of(2){("match","supported")}else{("no_match","excluded")}}else if key=="claude"{("no_match","excluded")}else{("insufficient","missing")};
+                json!({"kind":i["kind"],"key":i["key"],"rule_version":i["rule_version"],"verdict":verdict,"confidence":if verdict=="insufficient"{0}else{90},"reason_code":reason,"evidence_keys":if verdict=="insufficient"{vec![]}else{vec!["e0"]}})
+            }).collect::<Vec<_>>();
+            Ok(serde_json::to_vec(&json!({"schema":r["schema"],"context_digest":r["context_digest"],"group_version":r["group_version"],"policy_version":r["policy_version"],"decisions":decisions})).unwrap())
+        })
+    }
+}
+async fn provider_regressions(
+    pool: &PgPool,
+    app: &Router,
+    admin: &str,
+    reader: &str,
+    admin_id: i64,
+) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let backend = Arc::new(InstalledTestBackend {
+        calls: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        wait: AtomicBool::new(false),
+        fail: AtomicBool::new(false),
+    });
+    let installed = api_server::install_taxonomy_inference(
+        app.clone(),
+        api_manger_catalog::taxonomy::provider::StructuredAdapter::install(
+            "installed_contract_model_v1",
+            backend.clone(),
+        )
+        .unwrap(),
+    );
+    let c = Catalog::new(pool.clone());
+    let site = c
+        .create_site(CreateSite {
+            name: "推理测试".into(),
+            entry_url: "https://provider-regression.invalid".into(),
+        })
+        .await
+        .unwrap();
+    let group = c
+        .insert_group(&site.id, "public", "公开分组", "公开说明", true)
+        .await
+        .unwrap();
+    c.insert_line(&group, "gpt-real-id", "GPT", true)
+        .await
+        .unwrap();
+    c.classify(
+        &group,
+        1,
+        api_manger_catalog::Classification {
+            category_key: Some("claude".into()),
+            tag_keys: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let p = c.preview_taxonomy(&group).await.unwrap();
+    let body = json!({"expected_group_version":p.data.group_version,"expected_policy_version":p.data.policy.version});
+    let path = format!("/api/v1/catalog/groups/{group}/taxonomy/analyses");
+    assert_eq!(
+        call_with_key(
+            &installed,
+            &path,
+            reader,
+            "https://localhost",
+            body.clone(),
+            "reader-key"
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_with_key(
+            &installed,
+            &path,
+            admin,
+            "https://localhost",
+            body.clone(),
+            "invalid key"
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // 路由中间件必须在 JSON/版本校验前保留安装级管理员门禁。
+    let non_admin_clock_sql = "UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '2 minutes' WHERE actor_id=(SELECT id FROM access_users WHERE login='reader_one')";
+    sqlx::query(non_admin_clock_sql)
+        .execute(pool)
+        .await
+        .unwrap();
+    for request_body in [
+        json!({"unexpected":"bad-json-shape"}),
+        json!({"expected_group_version":999,"expected_policy_version":999}),
+    ] {
+        let status = call_with_key(
+            &installed,
+            &path,
+            reader,
+            "https://localhost",
+            request_body,
+            "non-admin-invalid",
+        )
+        .await
+        .0;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let reader_clock_unchanged:bool=sqlx::query_scalar("SELECT last_seen_at<clock_timestamp()-interval '1 minute' FROM access_sessions WHERE actor_id=(SELECT id FROM access_users WHERE login='reader_one')").fetch_one(pool).await.unwrap();
+    assert!(reader_clock_unchanged);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    let last_seen_sql = "UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '2 minutes' WHERE actor_id=$1";
+    sqlx::query(last_seen_sql)
+        .bind(admin_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let audit_before_failure: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM access_business_audit")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let analyses_before_failure: i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_analyses")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    backend.fail.store(true, Ordering::SeqCst);
+    let (failed_status, _) = call_with_key(
+        &installed,
+        &path,
+        admin,
+        "https://localhost",
+        body.clone(),
+        "provider-failure-key",
+    )
+    .await;
+    assert_eq!(failed_status, StatusCode::SERVICE_UNAVAILABLE);
+    let unchanged:bool=sqlx::query_scalar("SELECT last_seen_at<clock_timestamp()-interval '1 minute' FROM access_sessions WHERE actor_id=$1").bind(admin_id).fetch_one(pool).await.unwrap();
+    assert!(unchanged);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM access_business_audit")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        audit_before_failure
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM catalog_analyses")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        analyses_before_failure
+    );
+    backend.fail.store(false, Ordering::SeqCst);
+    sqlx::query(last_seen_sql)
+        .bind(admin_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let analyses_before_success: i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_analyses")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let audits_before_success: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM access_business_audit")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (status, first) = call_with_key(
+        &installed,
+        &path,
+        admin,
+        "https://localhost",
+        body.clone(),
+        "installed-key",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let refreshed:bool=sqlx::query_scalar("SELECT last_seen_at>clock_timestamp()-interval '1 minute' FROM access_sessions WHERE actor_id=$1").bind(admin_id).fetch_one(pool).await.unwrap();
+    assert!(refreshed);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM catalog_analyses")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        analyses_before_success + 1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM access_business_audit")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        audits_before_success + 1
+    );
+    assert_eq!(first["provider"], "installed_contract_model_v1");
+    assert_eq!(first["measured"], false);
+    assert!(
+        first["response"]["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["verdict"] == "match")
+    );
+    sqlx::query(last_seen_sql)
+        .bind(admin_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let replay_calls = backend.calls.load(Ordering::SeqCst);
+    let (_, again) = call_with_key(
+        &installed,
+        &path,
+        admin,
+        "https://localhost",
+        body.clone(),
+        "installed-key",
+    )
+    .await;
+    assert_eq!(again["response"], first["response"]);
+    assert_eq!(again["receipt"], first["receipt"]);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), replay_calls);
+    let replay_unchanged:bool=sqlx::query_scalar("SELECT last_seen_at<clock_timestamp()-interval '1 minute' FROM access_sessions WHERE actor_id=$1").bind(admin_id).fetch_one(pool).await.unwrap();
+    assert!(replay_unchanged);
+    // 改回默认路由，历史仍显示原提供者，不刷新到期或重算输出。
+    let (_, default_replay) = call_with_key(
+        app,
+        &path,
+        admin,
+        "https://localhost",
+        body.clone(),
+        "installed-key",
+    )
+    .await;
+    assert_eq!(default_replay["provider"], first["provider"]);
+    assert_eq!(default_replay["response"], first["response"]);
+    let (_, history) = call(&installed, "GET", &path, Some(reader), None, None).await;
+    assert_eq!(history["items"][0]["provider"], first["provider"]);
+    assert!(history["items"][0]["response"].get("_provider").is_none());
+    sqlx::query(last_seen_sql)
+        .bind(admin_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM access_business_audit")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    backend.wait.store(true, Ordering::SeqCst);
+    let calls_before = backend.calls.load(Ordering::SeqCst);
+    let task_app = installed.clone();
+    let task_path = path.clone();
+    let task_cookie = admin.to_owned();
+    let task_body = body.clone();
+    let pending_pair = tokio::spawn(async move {
+        tokio::join!(
+            call_with_key(
+                &task_app,
+                &task_path,
+                &task_cookie,
+                "https://localhost",
+                task_body.clone(),
+                "parallel-key"
+            ),
+            call_with_key(
+                &task_app,
+                &task_path,
+                &task_cookie,
+                "https://localhost",
+                task_body,
+                "parallel-key"
+            )
+        )
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while backend.calls.load(Ordering::SeqCst) < calls_before + 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    backend.release.notify_waiters();
+    let (a, b) = pending_pair.await.unwrap();
+    backend.wait.store(false, Ordering::SeqCst);
+    assert_eq!(a.0, StatusCode::OK);
+    assert_eq!(b.0, StatusCode::OK);
+    assert_eq!(a.1["response"], b.1["response"]);
+    assert_eq!(a.1["receipt"], b.1["receipt"]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM access_business_audit")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        before + 1
+    );
+    let (_, detail) = call(
+        &installed,
+        "GET",
+        &format!("/api/v1/catalog/sites/{}", site.id),
+        Some(reader),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(detail["groups"][0]["category_key"], "claude");
+    assert_eq!(detail["groups"][0]["confirmed_tag_keys"], json!([]));
+    let revocation_calls = backend.calls.load(Ordering::SeqCst);
+    sqlx::query(last_seen_sql)
+        .bind(admin_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    backend.wait.store(true, Ordering::SeqCst);
+    let a = installed.clone();
+    let path2 = path.clone();
+    let cookie = admin.to_owned();
+    let input = body.clone();
+    let pending = tokio::spawn(async move {
+        call_with_key(
+            &a,
+            &path2,
+            &cookie,
+            "https://localhost",
+            input,
+            "revoked-key",
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while backend.calls.load(Ordering::SeqCst) == revocation_calls {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query("UPDATE access_users SET role='reader' WHERE id=$1")
+        .bind(admin_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    backend.release.notify_one();
+    assert_eq!(pending.await.unwrap().0, StatusCode::FORBIDDEN);
+    let revoked_clock_unchanged:bool=sqlx::query_scalar("SELECT last_seen_at<clock_timestamp()-interval '1 minute' FROM access_sessions WHERE actor_id=$1").bind(admin_id).fetch_one(pool).await.unwrap();
+    assert!(revoked_clock_unchanged);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM catalog_analyses WHERE group_id=$1 AND request_id='revoked-key'"
+        )
+        .bind(&group)
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        0
+    );
+    sqlx::query("UPDATE access_users SET role='administrator' WHERE id=$1")
+        .bind(admin_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    backend.wait.store(false, Ordering::SeqCst);
+    let prior_calls = backend.calls.load(Ordering::SeqCst);
+    sqlx::query("UPDATE catalog_groups SET version=version+1 WHERE id=$1")
+        .bind(&group)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut changed = body;
+    changed["expected_group_version"] = json!(p.data.group_version + 1);
+    assert_eq!(
+        call_with_key(
+            &installed,
+            &path,
+            admin,
+            "https://localhost",
+            changed,
+            "installed-key"
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(backend.calls.load(Ordering::SeqCst), prior_calls);
 }

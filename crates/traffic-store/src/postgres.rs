@@ -27,6 +27,7 @@ impl<P: TrustedPorts> ObservationStore<P> {
         before.validate(ports.now())?;
         fence(&mut tx, target, &before).await?;
         check_evicted(&mut tx, target, &before).await?;
+        ports.before_commit(&mut tx, subject, target).await?;
         tx.commit().await?;
         drop(authority);
         let now = ports.now();
@@ -116,6 +117,7 @@ impl<P: TrustedPorts> ObservationStore<P> {
         // 每次最多新增一行；索引顺序截断到固定数量，不遍历其他实例或目标。
         sqlx::query("WITH removed AS (DELETE FROM traffic_observation_samples WHERE id IN (SELECT id FROM traffic_observation_samples WHERE instance_id=$1 AND target_id=$2 ORDER BY window_end DESC,window_start DESC,id DESC OFFSET $3 LIMIT 1) RETURNING window_end) UPDATE traffic_observation_fences SET evicted_through_end=GREATEST(evicted_through_end,(SELECT max(window_end) FROM removed)) WHERE instance_id=$1 AND target_id=$2")
             .bind(instance).bind(target.as_str()).bind(MAX_ROWS_PER_TARGET).execute(&mut *tx).await?;
+        ports.before_commit(&mut tx, subject, target).await?;
         tx.commit().await?;
         drop(authority);
         Ok(Receipt {

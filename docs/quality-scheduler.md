@@ -6,7 +6,7 @@
 
 已连接：正式 Cookie 同源 API → PostgreSQL 不可变计划 → 独立质量队列 → 逐请求持久预算 → 真实 HTTP 可用性、糖果和缓存测项 → 分页逐轮证据。CI 用合成账号、实例和受信回环上游走完整链路，始终保存 `protocol_fixture`，不能生成实测候选。
 
-正式 Worker 默认装配 `Unconfigured`。生产验证器和受信目标登记流程尚未开通，后台目的限定委托只提供显式编译的合成适配器，因此真实上游能力不对外开放。未登记返回 `target_not_registered`，未配置验证器返回 `not_configured`，不把这些端口算作生产验收。`CommandTargetPort` 仅是服务端即时命令的凭据桥：在端口内部调用 #29 `Credentials::read_for_command`，同时匹配实例、上游内部 ID、凭据 ID/版本和 `ModelTest` 用途；不把 Cookie 写进任务以冒充后台委托。
+正式 Worker 默认装配 `Unconfigured`。生产验证器和受信目标登记流程尚未开通，后台目的限定委托提供显式 trusted-model-test 产品特性，但没有正式安装组合，因此真实上游能力不对外开放。未登记返回 `target_not_registered`，未配置验证器返回 `not_configured`，不把这些端口算作生产验收。`CommandTargetPort` 仅是服务端即时命令的凭据桥：在端口内部调用 #29 `Credentials::read_for_command`，同时匹配实例、上游内部 ID、凭据 ID/版本和 `ModelTest` 用途；不把 Cookie 写进任务以冒充后台委托。
 
 `lm-detector` 固定提交及离线许可契约见 [质量执行器](model-quality.md)。模型验真、Veridrop、HTML 绘画和生图仍为 `not_configured`；能力不存在时为 `not_applicable`。多候选排名不视作身份。作品端口仅定义受限引用，不提供后台同源 HTML 执行接口。
 
@@ -125,17 +125,19 @@ HTML 不解析、不执行、不取外链、不同源内联渲染。PNG 必须�
 所有 PostgreSQL 测试使用正常 Backend CI 的独立服务和逐用例隔离 schema。
 
 
-## 后台 ModelTest 委托边界（仅显式编译适配器）
+## 后台 ModelTest 委托边界（显式产品特性）
 
-`quality-jobs/postgres-integration` 提供 `RegisteredEndpoint`、`TrustedInstallation`、
-`AuthorityId` 与 `BackgroundTrial`，并启用 access 的同名特性。默认构建没有后台读取
+`quality-jobs/trusted-model-test` 提供 `RegisteredEndpoint`、`TrustedInstallation`、
+`AuthorityId` 与 `BackgroundTrial`，仅启用 access/trusted-model-test，不依赖数据库测试特性。默认构建没有后台读取
 入口，正式 Worker 仍用 `Unconfigured`。没有 HTTP 授权接口、部署配置、启动时自动
 发放或真实供应商接线。用户的计划/DTO 不能成为安装激活指令。
 
 受信安装方显式创建 `TrustedInstallation`，从自己的登记数据提供内部实例/上游目标、
 完整线路模型映射、登记版本和 endpoint，再对排程器已领取的 Claim 调用 `issue`。
 这些对象不实现 Deserialize。缺少精确映射或独立批准的目标证据时必须拒绝安装。
-`RegisteredEndpoint` 验证协议：夹具只接受数字回环 HTTP，真实试运行只接受 HTTPS；
+`RegisteredEndpoint` 验证协议：正式特性只接受 AuthorizedTrial 的 HTTPS，拒绝数字回环、
+localhost及其子域、未指定地址、HTTP、用户信息、查询与fragment；额外开启
+postgres-integration才允许明确的ProtocolFixture数字回环HTTP。
 这项静态验证本身不证明主机可信。真实安装方和获批主机尚未提供，不能据此启用生产。
 
 迁移 `202612070221` 追加 `quality_model_test_authorities`。保留此前 29 份 SQL，固定
@@ -171,7 +173,7 @@ ModelTest 用途授权，固定 management_version、实例及目标 version。�
 保持原合同。所有锁在调用网络之前释放。后台端口绑定存储的 RegisteredEndpoint，
 不把密钥、原始目标或可以混接的 AuthorizedTargetPort 暴露给调用者。
 
-旧 `delegate_background_trial`/`Withdrawal` 内存路径仅保留显式隔离 ProtocolFixture
+旧 `delegate_background_trial`/`Withdrawal` 内存路径仅编入 postgres-integration，保留显式隔离 ProtocolFixture
 用例，创建时拒绝 AuthorizedTrial，每次访问也拒绝把无持久行的真实试运行当成权威。
 夹具始终保留 `protocol_fixture`，不产生入库资格。跨进程撤销证明只来自持久路径，
 不来自 RwLock。生产 Worker 组合、真实安装方、真实密钥/供应商均未启用。
@@ -201,3 +203,33 @@ attempted 时，任务保持 unknown 和原预留计费；同轮其它已观察�
 内部装配路径可以执行存储的 RegisteredEndpoint。普通未装配委托的 Worker execute
 行为保留；既防止把受信端口交给普通排程器，也防止把任意同来源端口塞进委托排程器。
 本地针对性无数据库测试与 PG 回归编译分别核对，PG 未运行时不声称完成数据库验收。
+
+
+### 产品构建与受信安装调用入口
+
+- 无特性：原 `QualityJobs::worker` 和 `Unconfigured` 行为不变，不公开后台安装/解密桥。
+- `api-manger-quality-jobs/trusted-model-test`：单向开启
+  `api-manger-access/trusted-model-test`，编入持久安装、解密桥、发送gate和绑定端口执行。
+  不启用任一 crate 的 postgres-integration，不公开内存委托/Withdrawal，access 不公开
+  `KeyRing::from_test_config`。正式路径只有持久许可；仅构造HTTPS登记不等于获得许可。
+- `postgres-integration`：依赖上述产品特性，再开放既有独立PG/回环夹具和测试KeyRing。
+  旧PG回归名字保持不变；all-features属于测试构成，不能用来发行正式Worker。
+
+正常产品依赖可以显式选择 `api-manger-quality-jobs` 的 `trusted-model-test`。
+安装方从自己的可信登记构造 `RegisteredEndpoint::trusted(scope,binding,version,
+Source::AuthorizedTrial,https_endpoint)`；该构造不联网、不做DNS、不发放许可。
+安装方使用 `TrustedInstallation::new(pool).issue(&claim,reference,registered,expires,
+allow_periodic)`，返回绑定许可的 QualityJobs 和只用于撤销的 AuthorityId。
+随后 `jobs.background_trial(&claim,&credentials).execute(&executor)` 才是完整执行入口；
+它复用原 Credentials/信封/AAD，解密前和样本预算意图事务都走原持久门禁。
+`installation.revoke(id)` 可以由独立池执行。没有从任意URL/环境变量/浏览器DTO获取目标
+或密钥的新接口。已委托句柄的公开generic execute仍在调用替代端口之前拒绝。
+
+HTTPS和非回环只是形状约束，不代替独立主机批准、登记证明或DNS/出站边界；本次没有
+选定提供商、接真实密钥或运行真实测项。Capabilities、试测算法、证据来源与入库门禁均
+保持原合同。apps/worker的Cargo和主程序未改，正式Worker仍Unconfigured；下一片必须
+显式接入受信安装登记，不得通过打开postgres-integration充当正式装配。
+
+无库回归在仅产品特性下实际验证正式HTTPS对象构造、回环/协议源拒绝、缺持久许可拒绝、
+关闭数据库池不能发放授权、默认未配置与generic端口混接拒绝；外部调用形状测试编译
+完整安装→BackgroundTrial执行→撤销链，但不执行链中的数据库、解密或网络动作。

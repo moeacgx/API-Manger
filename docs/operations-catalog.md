@@ -202,3 +202,29 @@ Provider 请求和响应沿用上一节类型合同，HTTP 不提供浏览器写
 - 本片未新建低倍率榜或稳定榜接口。现有目录报价仍按正规化倍率、有效期、货币和计费单位显示；未知价格不置为 0、不排在已验证最低价之前。没有 #18 真实样本的稳定榜仍属于证据不足，前端不能用离线分类夹具拼装榜单。
 
 测试只在同 SHA 的 Backend CI 隔离 PostgreSQL 验证，包括正式 Cookie/no Bearer、Origin、安装级角色、版本竞争、确切证据绑定、预览无写入、分析幂等、确认值保护、停用及两个用户收藏；#11/#3 回归保持。为遵守本任务不触发旧 M1 页面验收，M1 工作流对此独立分支跳过；未启动本机数据库/容器/浏览器，未装配或调用远程服务。前端 Vue、真实 Provider 和稳定榜均待后续实现，不代表 Issue #16 已整体完成。
+
+## #16 推理服务安装边界（本地交付，未选择生产提供者）
+
+默认 router、main 和夹具入口仍使用原来的 deterministic_fixture；没有真实服务自动发现或网络调用。可信宿主可显式构造 `StructuredAdapter::install(server_identity, Arc<dyn InferenceBackend>)` 并调用 `api_server::install_taxonomy_inference(existing_cookie_router, adapter)` 安装到现有 Cookie 分析 action。安装身份是部署代码指定的稳定键，不来自客户端 URL、Key、Provider、actor 或请求头；生产后端尚未选定或获准使用。该交付是可安装的结构化适配器，不是模型/Agent/Jev 已运行的证明。
+
+`InferenceBackend::infer(request_bytes, response_limit) -> BackendFuture<Result<Vec<u8>, BackendFailure>>` 由另行安装的推理驱动实现。驱动必须在接收/生成时遵守 64 KiB 输出上限；适配器再次限长并严格解析，不透传驱动错误或原始文本。适配器每次调用最多 20 秒、输入最多 128 KiB、每安装实例最多两个并发调用（超额立即不可用，无排队/重试）。适配器不调用工具、Shell、浏览器或回调；下游真实网络预算和驱动资源回收仍须安装方验证。
+
+请求是固定 `schema/context_digest/group_version/policy_version/contract/instructions/data` JSON。contract 为服务器规则，instructions 为管理员模板、纳入/排除与正反例。data 仅含公开分组名称/描述、组内实际模型键/名及每来源白名单事实；私有管理员证据、原始快照、URL、来源系统句柄、认证资料、确认值不发送。证据用本次局部 `e0/e1/...` 映射到原稳定键，内部站点/分组 ID 不发送；响应的摘要绑定完整内部上下文。来源事实始终 supplier_claim，既不是实测，也不授予确认、调度、试测、路由或权限。
+
+驱动只可返回一份 JSON 对象（拒绝多对象、尾部内容和未知字段）：
+
+```text
+{ schema, context_digest, group_version, policy_version,
+  decisions: [{ kind, key, rule_version, verdict, confidence,
+                reason_code, evidence_keys: ["e0"] }] }
+```
+
+每个本次启用规则恰好一次；三态/版本/摘要及证据键严格匹配。`supported` 只适用于 match，`excluded` 只适用于 no_match；`missing/weak/ambiguous/conflicting` 只适用于 insufficient，理由由服务器维护的固定短语映射，不接受任意 reason 文本。肯定/否定须有证据且置信度 ≥60；同时肯定多个用途拒绝落库。语义上的真假仍需后续模型验证和人工复核，结构正确不代表质量通过。
+
+HTTP DTO 保持不变，仍需精确 Origin、当前人类 Cookie、安装级写角色、两个预期版本及单个合法 Idempotency-Key。新增 preflight 在推理前重新验证权威写权限并检查重放；推理不持数据库事务。返回后沿用原政策→站点→分组锁定、确切来源/上下文/版本/TTL 校验，并在同一事务内重新验证角色及提交建议/审计。撤权、变更或过期响应不落库。
+
+已提交相同分组/请求键/完整上下文直接返回原验证响应及 receipt，不再触发推理；即使原回执已过期，也只重放原到期时间，资格视图仍判过期。键被用于新上下文则冲突。跨进程的真实保证是「提交一次」：并发调用可能各自消耗推理预算，数据库锁和已有 request_id 唯一约束让最先提交者胜出，后到的不同响应返回首次保存的结果，不覆盖、不追加建议或审计。同进程限制两个执行，不承诺全局 exactly-once inference，也不持 DB 锁等待模型。
+
+提供者来源保存在现有分析 response JSON 的内部 `_provider` 有界字段，与完整结果同事务提交；对外删除该内部字段，`AnalysisOutput` 类型与客户端不变，history 和重放顶层 provider 从保存值读取。无该字段的历史行继续称 deterministic_fixture，绝不回填或改写旧行。新迁移无需增加；若后续需要签名模型版本、账单/真实执行证明，应另行评审其持久化合同。
+
+本片离线合同测试覆盖三态、私有证据过滤、未知/超长/错摘要/非法理由与证据、超时、并发上限和请求预算。现有 taxonomy_application 内补充真实迁移 schema 的 Cookie 回归（安装提供者三态、无权/无效键/重放不调用、撤权期间等待、不同并发输出首次提交、原确认值不变），这里只编译和列出，未运行 PostgreSQL。未运行 CI、服务、浏览器或真实样本；独立 PG 执行、可信驱动选择与生产模型输出质量为未完成门禁。

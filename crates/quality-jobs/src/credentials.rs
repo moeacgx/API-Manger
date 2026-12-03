@@ -1,5 +1,5 @@
 //! 即时命令与显式编译的后台受信适配器；后台不保存 Cookie。
-#[cfg(feature = "postgres-integration")]
+#[cfg(feature = "trusted-model-test")]
 pub mod background;
 use crate::domain::{Source, TargetSnapshot};
 use api_manger_access::{

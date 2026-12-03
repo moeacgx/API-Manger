@@ -1,5 +1,6 @@
 //! 正式 Cookie/Origin 中间件下的分类与个人收藏。DTO 不接受身份、来源或 Provider 输出。
 use crate::{AppState, HttpError};
+use api_manger_catalog::taxonomy::provider::StructuredAdapter;
 use api_manger_catalog::taxonomy::*;
 use axum::{
     Extension, Json, Router,
@@ -218,10 +219,14 @@ async fn analyze(
     Extension(s): Extension<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    installed: Option<Extension<std::sync::Arc<StructuredAdapter>>>,
     Json(i): Json<Analyze>,
 ) -> Result<Json<Value>, TaxonomyHttpError> {
     let preview = s.catalog.preview_taxonomy(&id).await?;
     // 请求键由客户端稳定重用以重放，由显式新分析生成新键。
+    if headers.get_all("idempotency-key").iter().count() != 1 {
+        return Err(TaxonomyError::Invalid("分析请求键格式无效".into()).into());
+    }
     let request_id = headers
         .get("idempotency-key")
         .ok_or_else(|| {
@@ -235,19 +240,45 @@ async fn analyze(
     {
         return Err(TaxonomyError::Stale.into());
     }
-    // 预览事务已结束。Provider 不持数据库锁，不接收浏览器传入的上下文或权限。
-    let output = analyze_with(&DeterministicProvider, &preview).await?;
-    let outcome = s
+    if let Some(saved) = s
         .catalog
-        .record_taxonomy_analysis_request(&preview, &output, &request_id)
-        .await?;
-    let receipt = s
+        .prepare_taxonomy_inference(&preview, &request_id)
+        .await?
+    {
+        return Ok(Json(saved));
+    }
+    let outcome = if let Some(Extension(adapter)) = installed {
+        let output = adapter.analyze(&preview).await?;
+        s.catalog
+            .record_installed_analysis(&preview, &output, &request_id, adapter.identity())
+            .await
+    } else {
+        let output = analyze_with(&DeterministicProvider, &preview).await?;
+        s.catalog
+            .record_taxonomy_analysis_request(&preview, &output, &request_id)
+            .await
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(TaxonomyError::Conflict) => {
+            if let Some(saved) = s
+                .catalog
+                .prepare_taxonomy_inference(&preview, &request_id)
+                .await?
+            {
+                return Ok(Json(saved));
+            }
+            return Err(TaxonomyError::Conflict.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut saved = s
         .catalog
-        .taxonomy_analysis_request_receipt(&id, &request_id)
-        .await?;
-    Ok(Json(
-        json!({"outcome":outcome,"request_id":request_id,"provider":"deterministic_fixture","measured":false,"response":output,"receipt":receipt}),
-    ))
+        .prepare_taxonomy_inference(&preview, &request_id)
+        .await?
+        .ok_or(TaxonomyError::Unavailable)?;
+    saved["outcome"] = serde_json::to_value(outcome).map_err(|_| TaxonomyError::Unavailable)?;
+    Ok(Json(saved))
 }
 async fn evidence(
     Extension(s): Extension<AppState>,

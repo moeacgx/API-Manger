@@ -1,4 +1,4 @@
-//! 显式受信安装适配器，仅 postgres-integration 编译开启。
+//! 显式受信安装适配器，由 trusted-model-test 显式编译开启。
 //! 无 HTTP DTO、Cookie、后台全局密钥读取器；重启丢失委托并回到未配置。
 mod durable;
 pub use durable::{AuthorityId, TrustedInstallation};
@@ -18,6 +18,7 @@ use api_manger_quality::{
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use std::sync::Arc;
+#[cfg(feature = "postgres-integration")]
 use tokio::sync::{RwLock, RwLockReadGuard};
 
 /// URL 只允许安装适配器从自有登记表取得，不能从用户计划或 HTTP DTO 构造。
@@ -37,6 +38,31 @@ impl RegisteredEndpoint {
         source: Source,
         base: String,
     ) -> Result<Self, Error> {
+        // 正式委托不接受合成来源；测试特性只增加显式隔离夹具分支。
+        if !source_allowed(source) {
+            return Err(Error::Invalid);
+        }
+        if source == Source::AuthorizedTrial {
+            let url = url::Url::parse(&base).map_err(|_| Error::Invalid)?;
+            let local = match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+                Some(url::Host::Ipv6(ip)) => {
+                    ip.is_loopback()
+                        || ip.is_unspecified()
+                        || ip
+                            .to_ipv4_mapped()
+                            .is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+                }
+                Some(url::Host::Domain(host)) => {
+                    let host = host.trim_end_matches('.');
+                    host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost")
+                }
+                None => true,
+            };
+            if local {
+                return Err(Error::Invalid);
+            }
+        }
         let endpoint = Self {
             scope,
             binding,
@@ -69,12 +95,15 @@ impl RegisteredEndpoint {
                 key,
                 capabilities,
             ),
+            #[cfg(feature = "postgres-integration")]
             Source::ProtocolFixture => AuthorizedTarget::protocol_fixture(
                 self.binding.clone(),
                 &self.base,
                 key,
                 capabilities,
             ),
+            #[cfg(not(feature = "postgres-integration"))]
+            Source::ProtocolFixture => Err(Reason::AuthorizationDenied),
             Source::Simulation => Err(Reason::AuthorizationDenied),
         }
     }
@@ -95,10 +124,13 @@ pub struct Delegation {
     stamp: (i64, i64, i64),
     expires: DateTime<Utc>,
     allow_periodic: bool,
+    #[cfg(feature = "postgres-integration")]
     active: Arc<RwLock<bool>>,
     durable_id: Option<i64>,
 }
+#[cfg(feature = "postgres-integration")]
 pub struct Withdrawal(Arc<RwLock<bool>>);
+#[cfg(feature = "postgres-integration")]
 impl Withdrawal {
     /// 等待已持读锁的短事务结束；返回后不再允许新的密钥访问或请求意图。
     pub async fn revoke(&self) {
@@ -106,12 +138,17 @@ impl Withdrawal {
     }
 }
 impl Delegation {
+    fn configured(&self) -> bool {
+        source_allowed(self.endpoint.source)
+            && (self.durable_id.is_some() || fixture_allowed(self.endpoint.source))
+    }
     pub(crate) fn expires_at(&self) -> DateTime<Utc> {
         self.expires
     }
 
     fn matches(&self, claim: &Claim) -> bool {
-        claim.actor == self.claim.actor
+        self.configured()
+            && claim.actor == self.claim.actor
             && claim.id == self.claim.id
             && claim.round == self.claim.round
             && claim.fence == self.claim.fence
@@ -123,6 +160,7 @@ impl Delegation {
             && self.endpoint.matches(&claim.snapshot)
             && reference_matches(self.reference, &claim.snapshot)
     }
+    #[cfg(feature = "postgres-integration")]
     pub(crate) async fn lease(&self) -> Result<RwLockReadGuard<'_, bool>, Error> {
         let guard = self.active.read().await;
         if !*guard {
@@ -148,7 +186,7 @@ impl Delegation {
         match self.durable_id {
             Some(id) => self.durable_current(conn, id).await,
             // 内存委托永远不能充当真实试运行的持久权威。
-            None => Ok(self.endpoint.source == Source::ProtocolFixture),
+            None => Ok(fixture_allowed(self.endpoint.source)),
         }
     }
 }
@@ -193,6 +231,7 @@ async fn model_test_authority(
 impl QualityJobs {
     /// 仅既有隔离协议夹具可调用；真实试运行必须经过 TrustedInstallation。
     /// 委托限定这一次活租约；恢复、换轮、换凭据或重启均需重新显式登记。
+    #[cfg(feature = "postgres-integration")]
     pub async fn delegate_background_trial(
         &self,
         claim: &Claim,
@@ -319,9 +358,10 @@ impl<S: CredentialStore, V: Validator> AuthorizedTargetPort for BackgroundPort<'
             .delegation
             .as_ref()
             .ok_or(Reason::CheckNotConfigured)?;
-        if binding != &self.claim.snapshot.binding {
+        if !delegation.configured() || binding != &self.claim.snapshot.binding {
             return Err(Reason::AuthorizationDenied);
         }
+        #[cfg(feature = "postgres-integration")]
         let _permit = delegation
             .lease()
             .await
@@ -345,7 +385,12 @@ impl<S: CredentialStore, V: Validator> AuthorizedTargetPort for BackgroundPort<'
         delegation.endpoint.target(key.as_str().to_owned())
     }
     async fn before_request(&self, binding: &ModelBinding, sample: &str) -> Result<(), Reason> {
-        if self.jobs.delegation.is_none() {
+        if self
+            .jobs
+            .delegation
+            .as_ref()
+            .is_none_or(|d| !d.configured())
+        {
             return Err(Reason::CheckNotConfigured);
         }
         if binding != &self.claim.snapshot.binding
@@ -361,7 +406,7 @@ impl<S: CredentialStore, V: Validator> AuthorizedTargetPort for BackgroundPort<'
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres-integration"))]
 mod tests {
     use super::*;
     use api_manger_access::{
@@ -594,3 +639,21 @@ mod tests {
         ));
     }
 }
+
+fn fixture_allowed(source: Source) -> bool {
+    #[cfg(feature = "postgres-integration")]
+    {
+        source == Source::ProtocolFixture
+    }
+    #[cfg(not(feature = "postgres-integration"))]
+    {
+        let _ = source;
+        false
+    }
+}
+fn source_allowed(source: Source) -> bool {
+    source == Source::AuthorizedTrial || fixture_allowed(source)
+}
+
+#[cfg(test)]
+mod runtime_tests;

@@ -772,6 +772,11 @@ async fn require_admin(
     let intake_request = request.uri().path().starts_with("/api/v1/intake/");
     let favorite_request = request.uri().path().starts_with("/api/v1/catalog/sites/")
         && request.uri().path().ends_with("/favorite");
+    let taxonomy_analysis_request = *request.method() == axum::http::Method::POST
+        && request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|path| path.as_str() == "/api/v1/catalog/groups/{id}/taxonomy/analyses");
     let result = async {
         let mut tx = state
             .pool
@@ -782,7 +787,12 @@ async fn require_admin(
             .execute(&mut *tx)
             .await
             .map_err(|_| api_manger_access::Error::Unavailable)?;
-        if intake_request {
+        if taxonomy_analysis_request {
+            let actor = identity.lock(&mut tx).await?;
+            if actor.role != api_manger_access::Role::Administrator {
+                return Err(api_manger_access::Error::Forbidden);
+            }
+        } else if intake_request {
             identity.lock(&mut tx).await?;
         } else {
             identity
@@ -1072,6 +1082,14 @@ async fn insert_line(
             serde_json::json!({"id":state.catalog.insert_line(&group_id,&input.model_key,&input.model_name,input.listed).await?}),
         ),
     ))
+}
+
+/// 可信宿主显式安装；默认 router/main 不调用，不从环境、浏览器或网络发现后端。
+pub fn install_taxonomy_inference(
+    router: Router,
+    adapter: api_manger_catalog::taxonomy::provider::StructuredAdapter,
+) -> Router {
+    router.layer(Extension(Arc::new(adapter)))
 }
 
 #[cfg(test)]

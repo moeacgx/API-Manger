@@ -1,11 +1,12 @@
 //! 只读固定 GET 单次采集组合。无 Cookie、HTTP 触发路由、定时任务或安装凭据读取。
+pub mod durable;
 use api_manger_traffic::{
     Id, Window,
     newapi::{self, ReadError, ReadResponse, StabilityRequest},
 };
-use api_manger_traffic_store::{
-    AuthorityGuard, Error, ObservationStore, Receipt, Registration, TrustedPorts,
-};
+use api_manger_traffic_store::{AuthorityGuard, Error, Registration, TrustedPorts};
+#[cfg(test)]
+use api_manger_traffic_store::{ObservationStore, Receipt};
 use sqlx::{PgConnection, PgPool, Row};
 use std::{future::Future, io::Cursor, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
@@ -89,7 +90,7 @@ impl Policy {
 }
 /// 可撤销的进程内私有安装配置。安装方撤销/替换必须使用同一实例，不得旁路替换引用。
 #[derive(Clone)]
-pub struct InstalledCollector {
+struct InstalledCollector {
     policy: Arc<RwLock<Option<Arc<Policy>>>>,
 }
 impl InstalledCollector {
@@ -105,10 +106,12 @@ impl InstalledCollector {
             )?)))),
         })
     }
+    #[cfg(test)]
     pub async fn revoke(&self) {
         *self.policy.write().await = None;
     }
     /// 替换许可/凭据/端点必须推进安装许可版本；正在网络读取的旧任务提交前拒绝。
+    #[cfg(test)]
     pub async fn replace(
         &self,
         subject: ServiceSubject,
@@ -147,10 +150,8 @@ impl Clock for SystemClock {
 
 /// 默认 None 即关闭，不获取连接。只有持有专用服务许可/私有端点装配的组合根可调用。
 /// 普通 Cookie、实例 Read grant 和 target 选择器都不能调用或构造此任务。
-pub async fn run_once(
-    pool: PgPool,
-    installed: Option<&InstalledCollector>,
-) -> Result<Receipt, Error> {
+#[cfg(test)]
+async fn run_once(pool: PgPool, installed: Option<&InstalledCollector>) -> Result<Receipt, Error> {
     let installed = installed.ok_or(Error::Disabled)?;
     let transport = HttpsTransport::new()?;
     let attempt = Attempt::start(installed, transport, SystemClock).await?;

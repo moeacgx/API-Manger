@@ -39,7 +39,8 @@ impl TrustedInstallation {
         expires: DateTime<Utc>,
         allow_periodic: bool,
     ) -> Result<(QualityJobs, AuthorityId), Error> {
-        if !endpoint.matches(&claim.snapshot)
+        if !source_allowed(endpoint.source)
+            || !endpoint.matches(&claim.snapshot)
             || !reference_matches(reference, &claim.snapshot)
             || (claim.periodic && !allow_periodic)
             || expires > claim.snapshot.expires_at
@@ -64,6 +65,7 @@ impl TrustedInstallation {
             stamp,
             expires,
             allow_periodic,
+            #[cfg(feature = "postgres-integration")]
             active: Arc::new(RwLock::new(true)),
             durable_id: None,
         };
@@ -180,7 +182,7 @@ impl Delegation {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres-integration"))]
 mod tests {
     use super::*;
     #[test]

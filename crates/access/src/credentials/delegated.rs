@@ -1,4 +1,4 @@
-//! 仅显式编译适配器可用的后台 ModelTest 端口；生产默认没有此入口。
+//! trusted-model-test 显式生产特性的后台 ModelTest 端口；默认不装配。
 use super::{CredentialStore, Credentials, Envelope, Purpose, Reason, Reference, Validator};
 use crate::Secret;
 use sqlx::{PgConnection, Row};

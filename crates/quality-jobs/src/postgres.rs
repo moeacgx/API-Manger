@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 pub struct QualityJobs {
     pub(crate) pool: PgPool,
     pub(crate) identity: Option<RequestIdentity>,
-    #[cfg(feature = "postgres-integration")]
+    #[cfg(feature = "trusted-model-test")]
     pub(crate) delegation: Option<Arc<crate::credentials::background::Delegation>>,
     pub(crate) artifact_policy: Option<crate::artifacts::ArtifactPolicy>,
     // 仅轮转起点为进程内提示；队列、预算和栅栏仍全部以数据库为准。
@@ -38,7 +38,7 @@ impl QualityJobs {
             pool,
             identity: None,
             artifact_policy: None,
-            #[cfg(feature = "postgres-integration")]
+            #[cfg(feature = "trusted-model-test")]
             delegation: None,
             claim_cursor: Arc::default(),
         }
@@ -48,7 +48,7 @@ impl QualityJobs {
             pool,
             identity: Some(identity),
             artifact_policy: None,
-            #[cfg(feature = "postgres-integration")]
+            #[cfg(feature = "trusted-model-test")]
             delegation: None,
             claim_cursor: Arc::default(),
         }
@@ -662,7 +662,7 @@ EXISTS (
 )
 "#;
 
-#[cfg(feature = "postgres-integration")]
+#[cfg(feature = "trusted-model-test")]
 pub(crate) async fn delegated_unresolved_on(
     conn: &mut PgConnection,
     claim: &crate::worker::Claim,

@@ -16,6 +16,15 @@ pub trait TrustedPorts: Send + Sync {
     fn lock_authority(&self) -> impl Future<Output = Result<AuthorityGuard, Error>> + Send {
         async { Ok(AuthorityGuard::default()) }
     }
+    /// 在所有数据库写入后、提交前复核真实时钟与持久许可；失败则回滚本次事务。
+    fn before_commit(
+        &self,
+        _tx: &mut PgConnection,
+        _subject: &Self::Subject,
+        _target: &Id,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        async { Ok(()) }
+    }
     /// 在传入的事务连接内锁定当前许可、实例、目标及登记版本，直到事务结束。
     /// 撤权/解绑/换实例必须竞争同一把数据库锁并推进 revision，禁止缓存替代锁定回读。
     fn resolve(

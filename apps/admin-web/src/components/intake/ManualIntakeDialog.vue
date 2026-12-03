@@ -106,19 +106,71 @@ function buildPlan(): TestPlan | null {
   }
 }
 
+// 回执判定只认恰好一条、带明确线路身份、且就是本次提交线路的结果；
+// 空、缺字段、异线、重复、多项或互相矛盾的回执都不能宣布已建、排除或重复。
+type ReceiptVerdict =
+  | { kind: 'created' }
+  | { kind: 'duplicate' }
+  | { kind: 'excluded'; reasons: string[]; conflicts: string[] }
+  | { kind: 'unknown' }
+
+const UNKNOWN_RECEIPT: ReceiptVerdict = { kind: 'unknown' }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+}
+
+function judgeReceipt(value: unknown, lineId: string): ReceiptVerdict {
+  if (!isRecord(value)) return UNKNOWN_RECEIPT
+  const { items, excluded } = value
+  if (!Array.isArray(items) || !Array.isArray(excluded)) return UNKNOWN_RECEIPT
+  if (items.length + excluded.length !== 1) return UNKNOWN_RECEIPT
+  if (items.length === 1) {
+    const entry: unknown = items[0]
+    if (!isRecord(entry) || typeof entry.created !== 'boolean') return UNKNOWN_RECEIPT
+    const job = entry.job
+    if (!isRecord(job) || !isRecord(job.candidate) || job.candidate.line_id !== lineId) {
+      return UNKNOWN_RECEIPT
+    }
+    return { kind: entry.created ? 'created' : 'duplicate' }
+  }
+  const entry: unknown = excluded[0]
+  if (!isRecord(entry) || entry.line_id !== lineId) return UNKNOWN_RECEIPT
+  return { kind: 'excluded', reasons: stringList(entry.reasons), conflicts: stringList(entry.conflicts) }
+}
+
 async function submit() {
   const plan = buildPlan()
   if (!plan || !max.value) return
-  const result = await createManualJobs([props.lineId], max.value, plan)
+  // 回执绑定本次请求提交时的线路，之后属性变化不改变判定对象。
+  const submittedLineId = props.lineId
+  const result = await createManualJobs([submittedLineId], max.value, plan)
   if (!result.ok) {
     resultTone.value = 'error'
     resultText.value = describeIntakeError(result.error).detail
     return
   }
-  const created = result.value.items.filter((item) => item.created).length
-  if (created === 0 && result.value.excluded.length === 0) {
+  const verdict = judgeReceipt(result.value, submittedLineId)
+  if (verdict.kind === 'excluded') {
+    const reasons = verdict.reasons.length ? reasonList(verdict.reasons) : '服务端未给出原因'
+    const conflicts = verdict.conflicts.length ? `；冲突：${verdict.conflicts.join('、')}` : ''
+    resultTone.value = 'warning'
+    resultText.value = `服务端排除了该线路，没有创建任务：${reasons}${conflicts}。`
+    return
+  }
+  if (verdict.kind === 'duplicate') {
     resultTone.value = 'warning'
     resultText.value = '该模型已按同一方案与倍率上限入队，没有创建重复任务。'
+    return
+  }
+  if (verdict.kind === 'unknown') {
+    resultTone.value = 'warning'
+    resultText.value =
+      '回执里没有恰好一条明确属于该线路的结果，无法确认是否已入队、已排除或重复；请到试测队列核对，不要直接重复提交。'
     return
   }
   resultTone.value = 'success'

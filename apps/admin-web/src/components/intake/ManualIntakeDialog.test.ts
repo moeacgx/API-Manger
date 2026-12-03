@@ -49,7 +49,7 @@ function makeClient() {
     previewRule: vi.fn(),
     enqueueRule: vi.fn(),
     createManualJobs: vi.fn().mockResolvedValue({
-      items: [{ job: { id: 'j9' }, created: true }],
+      items: [{ job: { id: 'j9', candidate: { line_id: 'l1' } }, created: true }],
       excluded: [],
     }),
     fetchJobs: vi.fn(),
@@ -248,5 +248,160 @@ describe('ManualIntakeDialog：资格检查与入队', () => {
     expect(text).toContain('无法连接后端')
     expect(text).not.toContain('资格检查通过')
     wrapper.unmount()
+  })
+
+  it('执行时排除线路：不能显示已创建任务，也不发成功事件', async () => {
+    const client = makeClient()
+    client.fetchLineEligibility.mockResolvedValue({ eligible: true, reasons: [], effective_multiplier: '0.20' })
+    client.createManualJobs.mockResolvedValue({
+      items: [],
+      excluded: [{ line_id: 'l1', reasons: ['site_unauthorized'], conflicts: [] }],
+    })
+    const wrapper = mount(ManualIntakeDialog, {
+      props: {
+        open: true,
+        lineId: 'l1',
+        modelName: 'GPT-5',
+        modelKey: 'gpt-5',
+        maxMultiplier: '0.20',
+        api: client as unknown as IntakeApi,
+      },
+      attachTo: document.body,
+    })
+    try {
+      await flushPromises()
+      const enqueue = bodyButton('加入试测')
+      expect(enqueue?.disabled).toBe(false)
+      enqueue!.click()
+      await flushPromises()
+      expect(client.createManualJobs).toHaveBeenCalledTimes(1)
+      const text = document.body.textContent ?? ''
+      expect({
+        successEvents: wrapper.emitted('enqueued')?.length ?? 0,
+        claimsCreation: text.includes('已为该模型创建独立任务'),
+        saysNotCreated: text.includes('没有创建任务'),
+      }).toEqual({ successEvents: 0, claimsCreation: false, saysNotCreated: true })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+// 回执作用域：单线路请求只认恰好一条、带明确线路身份、且就是本次提交时 lineId 的结果。
+async function enqueueWith(result: unknown) {
+  const client = makeClient()
+  client.fetchLineEligibility.mockResolvedValue({ eligible: true, reasons: [], effective_multiplier: '0.20' })
+  client.createManualJobs.mockResolvedValue(result)
+  const wrapper = mount(ManualIntakeDialog, {
+    props: {
+      open: true,
+      lineId: 'l1',
+      modelName: 'GPT-5',
+      modelKey: 'gpt-5',
+      maxMultiplier: '0.20',
+      api: client as unknown as IntakeApi,
+    },
+    attachTo: document.body,
+  })
+  await flushPromises()
+  expect(bodyButton('加入试测')?.disabled).toBe(false)
+  bodyButton('加入试测')!.click()
+  await flushPromises()
+  const text = document.body.textContent ?? ''
+  return {
+    client,
+    wrapper,
+    text,
+    verdict: {
+      emitted: wrapper.emitted('enqueued')?.length ?? 0,
+      created: text.includes('已为该模型创建独立任务'),
+      duplicate: text.includes('没有创建重复任务'),
+      excluded: text.includes('服务端排除了该线路'),
+      unknown: text.includes('无法确认'),
+    },
+  }
+}
+
+const UNKNOWN_VERDICT = { emitted: 0, created: false, duplicate: false, excluded: false, unknown: true }
+const ownJob = { id: 'j-own', candidate: { line_id: 'l1' } }
+const ownExcluded = { line_id: 'l1', reasons: ['site_unauthorized'], conflicts: [] }
+
+const unknownCases = [
+  { label: '空回执', result: { items: [], excluded: [] } },
+  {
+    label: '另一线路的新任务',
+    result: { items: [{ job: { id: 'j-o', candidate: { line_id: 'l-other' } }, created: true }], excluded: [] },
+  },
+  {
+    label: '另一线路被排除',
+    result: { items: [], excluded: [{ line_id: 'l-other', reasons: ['site_unauthorized'], conflicts: [] }] },
+  },
+  { label: '同线路同时创建和排除', result: { items: [{ job: ownJob, created: true }], excluded: [ownExcluded] } },
+  { label: '返回任务缺少 candidate', result: { items: [{ job: { id: 'j-x' }, created: true }], excluded: [] } },
+  {
+    label: '返回任务缺少 line_id',
+    result: { items: [{ job: { id: 'j-x', candidate: {} }, created: true }], excluded: [] },
+  },
+  { label: '排除项缺少 line_id', result: { items: [], excluded: [{ reasons: ['site_unauthorized'], conflicts: [] }] } },
+  {
+    label: '同线路重复两项',
+    result: { items: [{ job: ownJob, created: true }, { job: ownJob, created: false }], excluded: [] },
+  },
+  {
+    label: '本线加另一线路多项',
+    result: {
+      items: [
+        { job: ownJob, created: true },
+        { job: { id: 'j-o', candidate: { line_id: 'l-other' } }, created: true },
+      ],
+      excluded: [],
+    },
+  },
+  { label: 'created 缺失', result: { items: [{ job: ownJob }], excluded: [] } },
+  { label: 'created 不是布尔值', result: { items: [{ job: ownJob, created: 'yes' }], excluded: [] } },
+]
+
+describe('ManualIntakeDialog：回执作用域', () => {
+  it.each(unknownCases)('无法确认本线结果（$label）：不宣布已建、排除或重复，也不自动重发', async ({ result }) => {
+    const { client, wrapper, verdict } = await enqueueWith(result)
+    try {
+      expect(verdict).toEqual(UNKNOWN_VERDICT)
+      expect(client.createManualJobs).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('本线精确任务且 created=true：发一次成功事件并提示待管理员确认', async () => {
+    const { wrapper, verdict, text } = await enqueueWith({ items: [{ job: ownJob, created: true }], excluded: [] })
+    try {
+      expect(verdict).toEqual({ emitted: 1, created: true, duplicate: false, excluded: false, unknown: false })
+      expect(text).toContain('通过后只进入待管理员确认')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('本线精确任务且 created=false：保留重复提示，不发成功事件', async () => {
+    const { wrapper, verdict } = await enqueueWith({ items: [{ job: ownJob, created: false }], excluded: [] })
+    try {
+      expect(verdict).toEqual({ emitted: 0, created: false, duplicate: true, excluded: false, unknown: false })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('本线精确排除项：显示原原因码与冲突，不发成功事件', async () => {
+    const { wrapper, verdict, text } = await enqueueWith({
+      items: [],
+      excluded: [{ line_id: 'l1', reasons: ['site_unauthorized'], conflicts: ['target-a'] }],
+    })
+    try {
+      expect(verdict).toEqual({ emitted: 0, created: false, duplicate: false, excluded: true, unknown: false })
+      expect(text).toContain('没有创建任务')
+      expect(text).toContain('冲突：target-a')
+    } finally {
+      wrapper.unmount()
+    }
   })
 })

@@ -525,3 +525,6 @@ impl From<TaxonomyError> for crate::Error {
         }
     }
 }
+
+#[path = "taxonomy_provider.rs"]
+pub mod provider;

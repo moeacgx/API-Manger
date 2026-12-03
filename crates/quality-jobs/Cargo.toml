@@ -6,7 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-postgres-integration = ["api-manger-access/postgres-integration"]
+trusted-model-test = ["api-manger-access/trusted-model-test", "dep:url"]
+postgres-integration = ["trusted-model-test", "api-manger-access/postgres-integration"]
 
 [dependencies]
 api-manger-quality.workspace = true
@@ -19,6 +20,7 @@ chrono.workspace = true
 tokio.workspace = true
 sha2 = "0.10"
 zeroize = "1"
+url = { workspace = true, optional = true }
 
 [dev-dependencies]
 api-manger-runtime.workspace = true

@@ -119,7 +119,7 @@ impl QualityJobs {
         executor: &QualityExecutor,
         port: &impl AuthorizedTargetPort,
     ) -> Result<(), Error> {
-        #[cfg(feature = "postgres-integration")]
+        #[cfg(feature = "trusted-model-test")]
         if self.delegation.is_some() {
             return Err(Error::Forbidden);
         }
@@ -190,7 +190,7 @@ impl QualityJobs {
         // 顺序与 #29 会话写命令一致：用户 → 实例 → 授权 → 计划 → 任务。
         let authority = worker_authority(tx, claim.actor, claim.snapshot.instance_id).await?
             && credential_authority(tx, claim.actor, &claim.snapshot).await?;
-        #[cfg(feature = "postgres-integration")]
+        #[cfg(feature = "trusted-model-test")]
         if let Some(delegation) = &self.delegation
             && !delegation.current(tx, claim).await?
         {
@@ -214,7 +214,7 @@ impl QualityJobs {
         {
             return Ok(false);
         }
-        #[cfg(feature = "postgres-integration")]
+        #[cfg(feature = "trusted-model-test")]
         if self.delegation.is_some() && delegated_unresolved_on(tx, claim).await? {
             stop(tx, &claim.id, "blocked", "prior_unknown").await?;
             return Ok(false);
@@ -285,9 +285,9 @@ impl QualityJobs {
                 return Ok(false);
             }
             // 到这里可能等过预算锁；在实际意图写语句中复验绝对截止时间。
-            #[cfg(not(feature = "postgres-integration"))]
+            #[cfg(not(feature = "trusted-model-test"))]
             let expires: Option<chrono::DateTime<Utc>> = None;
-            #[cfg(feature = "postgres-integration")]
+            #[cfg(feature = "trusted-model-test")]
             let expires = self.delegation.as_ref().map(|d| d.expires_at());
             let inserted=sqlx::query("INSERT INTO quality_requests(job_id,round,sample_key,fence,reserved_tokens,reserved_cost) SELECT $1,$2,$3,$4,$5,$6 WHERE EXISTS(SELECT 1 FROM quality_jobs WHERE id=$1 AND status='running' AND fence=$4 AND round=$2 AND lease_until>clock_timestamp()) AND ($7::timestamptz IS NULL OR clock_timestamp()<$7)")
                 .bind(&claim.id).bind(claim.round as i32).bind(sample).bind(claim.fence).bind(tokens).bind(cost).bind(expires).execute(&mut *tx).await?;
@@ -298,9 +298,9 @@ impl QualityJobs {
             sqlx::query("UPDATE quality_jobs SET requests_reserved=requests_reserved+1,tokens_reserved=tokens_reserved+$2,cost_reserved=cost_reserved+$3 WHERE id=$1").bind(&claim.id).bind(tokens).bind(cost).execute(&mut *tx).await?;
             sqlx::query("UPDATE quality_line_budgets SET requests_reserved=requests_reserved+1,tokens_reserved=tokens_reserved+$3,cost_reserved=cost_reserved+$4 WHERE plan_key=$1 AND line_id=$2").bind(&claim.key).bind(&claim.snapshot.binding.line_id).bind(tokens).bind(cost).execute(&mut *tx).await?;
         }
-        #[cfg(not(feature = "postgres-integration"))]
+        #[cfg(not(feature = "trusted-model-test"))]
         let expires: Option<chrono::DateTime<Utc>> = None;
-        #[cfg(feature = "postgres-integration")]
+        #[cfg(feature = "trusted-model-test")]
         let expires = self.delegation.as_ref().map(|d| d.expires_at());
         // 目标锁等待也可能跨过有效期；解密前不能复用早先的 live 布尔快照。
         let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_jobs WHERE id=$1 AND status='running' AND fence=$2 AND round=$3 AND lease_until>clock_timestamp()) AND ($4::timestamptz IS NULL OR clock_timestamp()<$4) AND clock_timestamp()<$5")

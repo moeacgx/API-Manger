@@ -209,8 +209,8 @@ dependencies = [
  "sqlx",
  "tokio",
  "zeroize",
+ "url",
 ]
-
 [[package]]
 name = "api-manger-runtime"
 version = "0.1.0"

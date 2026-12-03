@@ -203,8 +203,7 @@ mod tests {
             Secret::new("a".repeat(64)),
             Secret::new("b".repeat(64)),
         )
-        .ok()
-        .expect("合成目标应有效");
+        .unwrap_or_else(|_| panic!("合成目标应有效"));
         for candidate in ["a".repeat(64), "b".repeat(64)] {
             assert!(
                 matches!(

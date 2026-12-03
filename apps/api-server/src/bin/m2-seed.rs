@@ -90,6 +90,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             sqlx::query("INSERT INTO finance_read_sources(target_key,source_namespace,evidence_side) VALUES('m2-fixture','m2-no-observations',$1)")
                 .bind(side).execute(&pool).await?;
         }
+        // 两个方向共用同一来源；只登记授权栅栏，不产生账单或观测证据。
+        sqlx::query("INSERT INTO finance_ledger_source_fences(source_namespace,instance_id,binding_generation,authorized) VALUES('m2-no-observations','m2-ledger',1,true)")
+            .execute(&pool).await?;
         sqlx::query("INSERT INTO traffic_history_targets(target_key,instance_id,ledger_instance_id,channel_id,group_code,requested_model,upstream_model,binding_generation,source_ref,registration_revision,bucket_level,bucket_seconds,max_age_seconds,enabled) VALUES('m2-fixture',$1,'m2-ledger',7,'no-downstream','simulation/pass','simulation/pass',1,'m2-no-observations',1,'5m',300,600,true)")
             .bind(instance).execute(&pool).await?;
         let catalog = Catalog::new(pool.clone());
@@ -104,6 +107,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .fixture_authorize(&site.id)
             .await
             .map_err(|_| "授权失败")?;
+        // 首页只读取当前管理员收藏的合成站点，沿用正式集成夹具的精确归属。
+        sqlx::query("INSERT INTO catalog_favorites(actor_id,site_id) VALUES($1,$2)")
+            .bind(actor)
+            .bind(&site.id)
+            .execute(&pool)
+            .await?;
         catalog
             .create_tag(CreateTag {
                 key: "m2_fixture".into(),

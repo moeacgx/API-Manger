@@ -10,24 +10,35 @@ use api_manger_finance::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
 use sqlx::{PgConnection, Row};
 use std::collections::BTreeSet;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct HomeQuery {
-    target: Vec<String>,
+fn targets(query: Option<&str>) -> Result<Vec<String>, FinanceError> {
+    let query = query.ok_or(FinanceError::Invalid)?;
+    if query.len() > 4096 {
+        return Err(FinanceError::Limit);
+    }
+    let mut targets = Vec::new();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key != "target" || targets.len() >= home::MAX_TARGETS {
+            return Err(FinanceError::Invalid);
+        }
+        targets.push(value.into_owned());
+    }
+    if targets.is_empty() {
+        return Err(FinanceError::Invalid);
+    }
+    Ok(targets)
 }
 
 pub(super) async fn home(
     State(state): State<super::AppState>,
     headers: HeaderMap,
-    Query(query): Query<HomeQuery>,
+    RawQuery(query): RawQuery,
 ) -> Response {
     let response = async {
         state
@@ -35,9 +46,10 @@ pub(super) async fn home(
             .check_read_origin(&headers)
             .map_err(|e| e.into_response())?;
         let identity = identity(&state, &headers).map_err(|e| e.into_response())?;
+        let targets = targets(query.as_deref()).map_err(http_error)?;
         state
             .finance
-            .home(&identity, &query.target)
+            .home(&identity, &targets)
             .await
             .map(Json)
             .map(IntoResponse::into_response)
@@ -51,6 +63,7 @@ pub(super) async fn detail(
     State(state): State<super::AppState>,
     headers: HeaderMap,
     Path(target): Path<String>,
+    RawQuery(query): RawQuery,
 ) -> Response {
     let response = async {
         state
@@ -58,6 +71,9 @@ pub(super) async fn detail(
             .check_read_origin(&headers)
             .map_err(|e| e.into_response())?;
         let identity = identity(&state, &headers).map_err(|e| e.into_response())?;
+        if query.is_some() {
+            return Err(http_error(FinanceError::Invalid));
+        }
         state
             .finance
             .detail(&identity, &target)
@@ -128,9 +144,9 @@ impl TrustedHomePorts for FinancePorts {
             .instance(tx, instance, Permission::Read)
             .await
             .map_err(map_access)?;
-        let row = sqlx::query("SELECT t.target_key,t.instance_id,t.ledger_instance_id,t.channel_id,t.group_id,t.requested_model,t.upstream_model,t.purpose,t.binding_generation,t.billing_unit,t.currency,t.period_start,t.period_end,t.registration_revision,t.max_age_seconds,t.billing_rules,t.exchange_rates,t.low_margin,t.cache_deviation,t.minimum_samples,t.provenance FROM finance_read_targets t JOIN access_instance_targets a ON a.stable_key=t.target_key AND a.instance_id=t.instance_id WHERE t.target_key=$1 AND t.instance_id=$2 FOR SHARE OF t,a")
+        let row = sqlx::query("SELECT t.target_key,t.instance_id,t.ledger_instance_id,t.channel_id,t.group_id,t.requested_model,t.upstream_model,t.purpose,t.binding_generation,t.billing_unit,t.currency,t.period_start,t.period_end,t.registration_revision,t.max_age_seconds,CASE WHEN octet_length(t.billing_rules::text)<=65536 THEN t.billing_rules END AS billing_rules,CASE WHEN octet_length(t.exchange_rates::text)<=65536 THEN t.exchange_rates END AS exchange_rates,t.low_margin,t.cache_deviation,t.minimum_samples,t.provenance FROM finance_read_targets t JOIN access_instance_targets a ON a.stable_key=t.target_key AND a.instance_id=t.instance_id WHERE t.target_key=$1 AND t.instance_id=$2 FOR SHARE OF t,a")
             .bind(target).bind(instance).fetch_optional(&mut *tx).await?.ok_or(FinanceError::Denied)?;
-        let sources = sqlx::query("SELECT source_namespace,evidence_side FROM finance_read_sources WHERE target_key=$1 ORDER BY evidence_side,source_namespace FOR SHARE")
+        let sources = sqlx::query("SELECT source_namespace,evidence_side FROM finance_read_sources WHERE target_key=$1 ORDER BY evidence_side,source_namespace LIMIT 9 FOR SHARE")
             .bind(target).fetch_all(&mut *tx).await?;
         if sources.is_empty() || sources.len() > 8 {
             return Err(FinanceError::Denied);
@@ -231,7 +247,7 @@ impl TrustedHomePorts for FinancePorts {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let rows = sqlx::query("SELECT e.record_kind,e.source_namespace,e.provenance,e.payload,b.frozen_at,b.watermark_end,extract(epoch from b.created_at)::bigint AS updated_at FROM finance_ledger_events e JOIN finance_ledger_batches b ON b.id=e.batch_id JOIN finance_ledger_source_fences f ON f.source_namespace=e.source_namespace AND f.instance_id=e.instance_id AND f.binding_generation=e.binding_generation WHERE e.instance_id=$1 AND e.channel_id=$2 AND e.group_id=$3 AND e.requested_model=$4 AND e.upstream_model=$5 AND e.binding_generation=$6 AND e.currency=$7 AND e.billing_unit=$8 AND e.period_start=$9 AND e.period_end=$10 AND e.payload->'data'->'scope'->>'purpose'=$11 AND e.source_namespace=ANY($12) AND b.authorization_state='authorized' AND b.source_verification='verified' AND f.authorized ORDER BY e.occurred_at,e.source_namespace,e.stable_record_key LIMIT 5001")
+        let rows = sqlx::query("SELECT e.record_kind,e.source_namespace,e.provenance,CASE WHEN octet_length(e.payload::text)<=32768 AND sum(octet_length(e.payload::text)::bigint) OVER ()<=2097152 THEN e.payload END AS payload,b.frozen_at,b.watermark_end,floor(extract(epoch from b.created_at))::bigint AS updated_at FROM finance_ledger_events e JOIN finance_ledger_batches b ON b.id=e.batch_id JOIN finance_ledger_source_fences f ON f.source_namespace=e.source_namespace AND f.instance_id=e.instance_id AND f.binding_generation=e.binding_generation WHERE e.instance_id=$1 AND e.channel_id=$2 AND e.group_id=$3 AND e.requested_model=$4 AND e.upstream_model=$5 AND e.binding_generation=$6 AND e.currency=$7 AND e.billing_unit=$8 AND e.period_start=$9 AND e.period_end=$10 AND e.payload->'data'->'scope'->>'purpose'=$11 AND e.source_namespace=ANY($12) AND b.authorization_state='authorized' AND b.source_verification='verified' AND f.authorized ORDER BY e.occurred_at,e.source_namespace,e.stable_record_key LIMIT 5001")
             .bind(&scope.instance_id).bind(&scope.channel_id).bind(&scope.group_id).bind(&scope.model).bind(&registration.basis.upstream_model)
             .bind(i64::try_from(scope.binding_generation).map_err(|_| FinanceError::Invalid)?).bind(&registration.basis.currency).bind(unit(&scope.unit)).bind(scope.window.start).bind(scope.window.end).bind(&scope.purpose).bind(&sources).fetch_all(&mut *tx).await?;
         if rows.len() > home::MAX_RECORDS {
@@ -283,11 +299,7 @@ impl TrustedHomePorts for FinancePorts {
         Ok(Snapshot {
             registration: registration.clone(),
             input,
-            updated_at: if updated_at == 0 {
-                self.now()
-            } else {
-                updated_at
-            },
+            updated_at,
             frozen_at,
             watermark,
             scope_complete: false,

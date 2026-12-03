@@ -196,7 +196,8 @@ async fn isolated_pool() -> (PgPool, String, PgPool) {
 #[tokio::test]
 async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_provenance() {
     let (pool, schema, admin) = isolated_pool().await;
-    let outcome = tokio::spawn(async move {
+    let cleanup_pool = pool.clone();
+    let outcome = tokio::task::LocalSet::new().run_until(async move { tokio::task::spawn_local(async move {
         let access = Access::new(PostgresStore::new(pool.clone()));
         let fixture_value = "finance-test-key-12";
         let actor_id = access.initialize("finance.reader", Secret::new(fixture_value.into())).await.unwrap();
@@ -241,23 +242,51 @@ async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_prov
         assert_eq!(view.status(), StatusCode::OK);
         assert_eq!(view.headers()["cache-control"], "no-store");
         let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(view.into_body(), 1_000_000).await.unwrap()).unwrap();
-        assert_eq!(body["state"], "insufficient");
+        assert_eq!(body["state"], "Insufficient");
         assert_eq!(body["report"]["revenue"]["total"], serde_json::Value::Null);
-        assert_eq!(body["report"]["actual_cost"]["known_amount"], "4");
+        assert_eq!(body["report"]["actual_cost"]["known_amount"].as_str().unwrap().parse::<Decimal>().unwrap(), d("4"));
         assert_eq!(body["report"]["actual_cost"]["total"], serde_json::Value::Null);
         assert_eq!(body["report"]["gross_profit"], serde_json::Value::Null);
         assert!(body["evidence"].as_array().unwrap().iter().any(|e| e["record_id"] == "bill-0"));
         let home = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/home?target=finance-target").header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(home.status(), StatusCode::OK);
+        // 迟到争议修订保留旧账，但使完整实付不可确认；不能回退旧已对账版本。
+        let mut correction = synthetic_batch();
+        correction.stable_key = "late-dispute".into();
+        let mut bill = match correction.events.last().unwrap().clone() { FinanceEvent::Bill(bill) => bill, _ => unreachable!() };
+        bill.evidence.record_id = "bill-1-revision-2".into();
+        bill.revision = 2;
+        bill.state = BillState::Disputed;
+        correction.events = vec![FinanceEvent::Bill(bill)];
+        Ledger::new(pool.clone()).ingest(&correction, &VerifiedFixture).await.unwrap();
+        let partial = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(partial.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(partial.into_body(), 1_000_000).await.unwrap()).unwrap();
+        assert_eq!(body["report"]["actual_cost"]["known_amount"].as_str().unwrap().parse::<Decimal>().unwrap(), d("2"));
+        assert!(body["report"]["actual_cost"]["total"].is_null());
+        assert!(body["report"]["gross_profit"].is_null());
+        assert!(body["report"]["multiplier"]["value"].is_null());
+        for query in ["target=finance-target&instance_id=999", "target=finance-target&target=finance-target"] {
+            let invalid = enabled.clone().oneshot(HttpRequest::builder().uri(format!("/api/v1/finance/home?{query}")).header("origin","https://localhost").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(invalid.headers()["cache-control"], "no-store");
+        }
         let cross = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/other-instance-target").header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(cross.status(), StatusCode::FORBIDDEN);
         let unregistered = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/unregistered-target").header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(unregistered.status(), StatusCode::FORBIDDEN);
         sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='read'").bind(actor_id).bind(instance_id).execute(&pool).await.unwrap();
-        let revoked = enabled.oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+        let revoked = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
-    }).await;
-    pool.close().await;
+        sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')").bind(actor_id).bind(instance_id).execute(&pool).await.unwrap();
+        Ledger::new(pool.clone()).revoke_source("finance-fixture", "ledger-instance", 1).await.unwrap();
+        let revoked_source = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(revoked_source.status(), StatusCode::FORBIDDEN);
+        sqlx::query("UPDATE access_users SET enabled=FALSE WHERE id=$1").bind(actor_id).execute(&pool).await.unwrap();
+        let revoked_user = enabled.oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(revoked_user.status(), StatusCode::UNAUTHORIZED);
+    }).await }).await;
+    cleanup_pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&admin)
         .await

@@ -44,6 +44,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: 编译测试（与执行超时分开）
         run: cargo test --workspace --all-features --locked --no-run
+      # 分组选择会改变特性统一范围；API 测试仍需要发现模块的隔离采集夹具。
+      - name: 预编译 API 全特性测试组
+        run: cargo test -p api-server --all-features --features api-manger-discovery/postgres-integration --locked --no-run
+      - name: 预编译质量排程全特性测试组
+        run: cargo test -p api-manger-quality-jobs --all-features --locked --no-run
+      - name: 预编译其余工作区全特性测试组
+        run: cargo test --workspace --exclude api-server --exclude api-manger-quality-jobs --all-features --locked --no-run
       - name: 构建
         run: cargo build --workspace --locked
       - name: 执行迁移并验证可重复运行
@@ -52,8 +59,12 @@ jobs:
           timeout 40s target/debug/api-server --migrate
       - name: 默认工作区测试（最多 60 秒）
         run: timeout --signal=TERM --kill-after=5s 55s cargo test --locked --workspace
-      - name: 单元与真实 PostgreSQL 集成测试（最多 60 秒）
-        run: timeout --signal=TERM --kill-after=5s 55s cargo test --workspace --all-features --locked
+      - name: API 单元、PostgreSQL 与文档测试（55 秒加 5 秒退出宽限）
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test -p api-server --all-features --features api-manger-discovery/postgres-integration --locked
+      - name: 质量排程单元、PostgreSQL 与文档测试（55 秒加 5 秒退出宽限）
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test -p api-manger-quality-jobs --all-features --locked
+      - name: 其余工作区单元、PostgreSQL 与文档测试（55 秒加 5 秒退出宽限）
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test --workspace --exclude api-server --exclude api-manger-quality-jobs --all-features --locked
       - name: 验证两个运行角色正常退出
         shell: bash
         run: |

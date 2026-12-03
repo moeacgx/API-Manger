@@ -53,15 +53,25 @@ jobs:
           - id: default
             name: 默认工作区与迁移退出
             args: --workspace --locked -j2
-          - id: api
-            name: API 全特性 PostgreSQL 与文档
-            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2
+          - id: api-core
+            name: API 核心全特性 PostgreSQL 与文档
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --lib --bins --test access_postgres --test auth --test business_access --test discovery_application --test health --test instance_setup --test quality_application --test static_assets --test taxonomy_application
+            doc_args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2
+          - id: operations-http
+            name: 运营 HTTP 全特性 PostgreSQL
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test finance --test traffic_history
           - id: quality
             name: 质量排程全特性 PostgreSQL 与文档
             args: -p api-manger-quality-jobs --all-features --locked -j2
+          - id: traffic
+            name: 流量全特性 PostgreSQL 与文档
+            args: -p api-manger-traffic -p api-manger-traffic-store --all-features --locked -j2
+          - id: finance
+            name: 财务全特性 PostgreSQL 与文档
+            args: -p api-manger-finance --all-features --locked -j2
           - id: remaining
             name: 其余工作区全特性 PostgreSQL 与文档
-            args: --workspace --exclude api-server --exclude api-manger-quality-jobs --all-features --locked -j2
+            args: --workspace --exclude api-server --exclude api-manger-quality-jobs --exclude api-manger-traffic --exclude api-manger-traffic-store --exclude api-manger-finance --all-features --locked -j2
     services:
       postgres:
         image: postgres:18
@@ -81,6 +91,7 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: 2
       TEST_ARGS: ${{ matrix.args }}
+      API_DOC_ARGS: ${{ matrix.doc_args }}
     steps:
       - uses: actions/checkout@v4
       - name: 安装锁定的 Rust 工具链
@@ -99,13 +110,19 @@ jobs:
           df -i . /tmp
           if [ -d target ]; then du -sh target; fi
       - name: API 与其余工作区数据库迁移
-        if: matrix.id == 'api' || matrix.id == 'remaining'
+        if: matrix.id == 'api-core' || matrix.id == 'remaining'
         run: |
           cargo build -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --bin api-server
           timeout 40s target/debug/api-server --migrate
           timeout 40s target/debug/api-server --migrate
       - name: 本组单元、集成与文档测试（55 秒加 5 秒退出宽限）
         run: timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS
+      # API 显式选择目标后不自动运行 doctest，全特性文档在此仅执行一次。
+      # core 预编译已构建同特性库与依赖；Cargo 不支持 --doc --no-run，
+      # rustdoc 示例编译与执行共享下面的 55 秒上限。
+      - name: API 全特性文档测试（55 秒加 5 秒退出宽限）
+        if: matrix.id == 'api-core'
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $API_DOC_ARGS --doc
       - name: 默认工作区构建
         if: matrix.id == 'default'
         run: cargo build --workspace --locked -j2

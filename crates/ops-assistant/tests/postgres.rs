@@ -23,7 +23,10 @@ impl VerifiedEvidence for FixtureEvidence {
             .bind(target.instance.as_str()).bind(target.channel.as_str()).bind(target.group.as_str()).bind(target.model.as_str()).fetch_optional(&mut *conn).await.map_err(|_|Error::Unavailable)?.ok_or(Error::NotFound)?;
         let evidence: Vec<Evidence> =
             serde_json::from_value(row.try_get("payload").unwrap()).map_err(|_| Error::Invalid)?;
-        assert!(matches!(access.purpose(), EvidencePurpose::UseKnowledge(_)));
+        assert!(matches!(
+            access.purpose(),
+            EvidencePurpose::UseKnowledge(_) | EvidencePurpose::KnowledgeHypothesisSourceUse
+        ));
         let refs: Vec<_> = evidence.iter().map(|e| e.reference.clone()).collect();
         if !source_permission(conn, target, access, &refs, "use").await? {
             return Err(Error::Forbidden);
@@ -63,7 +66,12 @@ impl VerifiedEvidence for FixtureEvidence {
 }
 struct FixtureAgent;
 impl RegisteredAgent for FixtureAgent {
-    async fn lock_proposer(&self, conn: &mut PgConnection, target: &Target) -> Result<Id, Error> {
+    async fn lock_proposer(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        _: &Id,
+    ) -> Result<Id, Error> {
         let registered:Option<bool>=sqlx::query_scalar("SELECT enabled AND expires_at>clock_timestamp() FROM fixture_ops_agents WHERE purpose='knowledge_hypothesis' AND instance_id=$1 AND channel_id=$2 AND group_id=$3 AND model_id=$4 FOR SHARE")
             .bind(target.instance.as_str()).bind(target.channel.as_str()).bind(target.group.as_str()).bind(target.model.as_str()).fetch_optional(&mut *conn).await.map_err(|_|Error::Unavailable)?;
         if registered != Some(true) {

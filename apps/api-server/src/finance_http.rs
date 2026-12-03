@@ -18,6 +18,8 @@ use serde::Serialize;
 use sqlx::{PgConnection, Row};
 use std::collections::BTreeSet;
 
+mod traffic;
+
 const TARGET_PAGE_DEFAULT: usize = 20;
 const TARGET_PAGE_MAX: usize = 50;
 const TARGET_SCAN_MAX: usize = 50;
@@ -535,14 +537,17 @@ impl TrustedHomePorts for FinancePorts {
     async fn load_target(
         &self,
         tx: &mut PgConnection,
+        subject: &Self::Subject,
         target: &str,
         registration: &Registration,
+        as_of: i64,
     ) -> Result<Snapshot, FinanceError> {
         // resolve 已持有当前用户→会话→实例→许可→登记→来源锁；同事务比较完整记录摘要。
         let mut snapshot = self.load(tx, registration).await?;
         snapshot.scope_complete = api_manger_finance::closure::current_seal_on(tx, target)
             .await
             .map_err(|_| FinanceError::Unavailable)?;
+        snapshot.traffic = traffic::load_optional(tx, subject, target, registration, as_of).await?;
         Ok(snapshot)
     }
 

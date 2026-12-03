@@ -1,5 +1,7 @@
 //! 目录试测知识的受信登记与只读证据接点。没有登记、授权或上游调用写接口。
 use crate::knowledge_http::TrustedKnowledge;
+pub mod agent;
+pub use agent::{CatalogHypothesisCapability, grant_catalog_hypothesis};
 use api_manger_access::{Permission, Role, authorization::RequestIdentity};
 use api_manger_ops_assistant::{
     Error, Id, Target,
@@ -154,6 +156,7 @@ impl KnowledgeEnrollment for CatalogQuality {
         r.target()
     }
 }
+
 async fn source_access(
     conn: &mut PgConnection,
     target: &Target,

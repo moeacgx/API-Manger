@@ -1,6 +1,10 @@
 #![cfg(feature = "postgres-integration")]
 //! 真实候选 schema 合成夹具；本机只编译/列名，后续 Linux 隔离运行。
-use api_manger_ops_assistant::{Id, Target};
+use api_manger_ops_assistant::{
+    Error as KnowledgeError, Id, Target,
+    knowledge::{Change, Lesson, Reason, Status},
+    store::{Operation, Write},
+};
 use api_server::knowledge_quality::trusted_catalog_quality;
 use axum::{
     Router,
@@ -89,13 +93,25 @@ async fn registered_quality_schema_permissions_history_and_fences() {
         .connect_with(options)
         .await
         .unwrap();
+    let options2 = root
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", schema.as_str())]);
+    let pool2 = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options2)
+        .await
+        .unwrap();
     let p = pool.clone();
-    let mut handle = tokio::spawn(async move { contract(&p).await });
+    let p2 = pool2.clone();
+    let mut handle = tokio::spawn(async move { contract(&p, &p2).await });
     let result = tokio::time::timeout(std::time::Duration::from_secs(50), &mut handle).await;
     if result.is_err() {
         handle.abort();
         let _ = handle.await;
     };
+    pool2.close().await;
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&root)
@@ -104,7 +120,7 @@ async fn registered_quality_schema_permissions_history_and_fences() {
     root.close().await;
     result.expect("最多50秒").expect("合成 schema 合同");
 }
-async fn contract(pool: &PgPool) {
+async fn contract(pool: &PgPool, second_pool: &PgPool) {
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     let mut users = Vec::new();
@@ -228,6 +244,7 @@ async fn contract(pool: &PgPool) {
         StatusCode::SERVICE_UNAVAILABLE
     );
     let app = trusted_catalog_quality(pool.clone()).install(api_server::router(pool.clone()));
+    agent_hypothesis_contract(pool, second_pool, instance, other).await;
     let before = counts(pool).await;
     assert_eq!(
         call(
@@ -523,6 +540,347 @@ async fn contract(pool: &PgPool) {
         StatusCode::FORBIDDEN
     );
     assert_eq!(counts(pool).await, after);
+}
+
+fn agent_write(target: Target, entry: &str, head: u64, status: Status, reason: Reason) -> Write {
+    Write {
+        id: id(entry),
+        target,
+        expected_head: head,
+        expected_business_version: 1,
+        expected_evidence_version: 1,
+        operation: Operation::Append(Change {
+            lesson: Lesson::ReviewQuality,
+            status,
+            reason,
+        }),
+    }
+}
+fn id(value: &str) -> Id {
+    Id::new(value).unwrap()
+}
+async fn agent_hypothesis_contract(pool: &PgPool, second_pool: &PgPool, instance: i64, other: i64) {
+    use api_server::knowledge_quality::grant_catalog_hypothesis;
+
+    let selector = id(SELECTOR);
+    let bound_entry = id("agent-hypothesis-bound");
+    let expiry = chrono::Utc::now() + chrono::Duration::minutes(10);
+    let capability =
+        grant_catalog_hypothesis(pool.clone(), &selector, Some(bound_entry.clone()), expiry)
+            .await
+            .unwrap();
+    let sessions: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT token_digest,last_seen_at FROM access_sessions ORDER BY token_digest",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let baseline = counts(pool).await;
+
+    assert!(matches!(
+        capability
+            .propose(agent_write(
+                target(instance),
+                "agent-human-review",
+                0,
+                Status::Reviewed,
+                Reason::UserConfirmation,
+            ))
+            .await,
+        Err(KnowledgeError::Forbidden)
+    ));
+    assert!(matches!(
+        capability
+            .propose(agent_write(
+                target(instance),
+                "agent-hypothesis-other-entry",
+                0,
+                Status::Hypothesis,
+                Reason::AgentSuggestion,
+            ))
+            .await,
+        Err(KnowledgeError::Forbidden)
+    ));
+    let wrong_instance = Target {
+        instance: id(&other.to_string()),
+        ..target(instance)
+    };
+    assert!(matches!(
+        capability
+            .propose(agent_write(
+                wrong_instance,
+                bound_entry.as_str(),
+                0,
+                Status::Hypothesis,
+                Reason::AgentSuggestion,
+            ))
+            .await,
+        Err(KnowledgeError::Forbidden)
+    ));
+    let wrong_registration = Target {
+        instance: id(&instance.to_string()),
+        channel: id(&format!("catalog-trial:{SECOND}")),
+        group: id(&format!("catalog-group:{SECOND}")),
+        model: id(&format!("catalog-model:{SECOND}")),
+    };
+    assert!(matches!(
+        capability
+            .propose(agent_write(
+                wrong_registration,
+                bound_entry.as_str(),
+                0,
+                Status::Hypothesis,
+                Reason::AgentSuggestion,
+            ))
+            .await,
+        Err(KnowledgeError::Forbidden)
+    ));
+    assert_eq!(counts(pool).await, baseline);
+
+    let receipt = capability
+        .propose(agent_write(
+            target(instance),
+            bound_entry.as_str(),
+            0,
+            Status::Hypothesis,
+            Reason::AgentSuggestion,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(receipt.number, 1);
+    assert_eq!(receipt.business_version, 1);
+    let revision: Value = sqlx::query_scalar(
+        "SELECT revision FROM ops_knowledge_revisions WHERE entry_id=$1 AND version=1",
+    )
+    .bind(bound_entry.as_str())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(revision["change"]["status"], "Hypothesis");
+    assert_eq!(revision["change"]["reason"], "AgentSuggestion");
+    assert_eq!(revision["actor"]["Agent"], "Operations");
+    let audit: (String, String, String) = sqlx::query_as(
+        "SELECT principal_kind,principal_ref,operation FROM ops_knowledge_audit WHERE entry_id=$1 AND version=1",
+    )
+    .bind(bound_entry.as_str())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(audit.0, "registered_agent");
+    assert_eq!(audit.2, "hypothesis");
+    let agent_id: String = sqlx::query_scalar(
+        "SELECT agent_id::text FROM ops_knowledge_agent_authorities WHERE selector=$1::text::uuid AND entry_id=$2",
+    )
+    .bind(SELECTOR)
+    .bind(bound_entry.as_str())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(audit.1, agent_id);
+    assert!(!revision.to_string().contains("credential"));
+    assert!(!revision.to_string().contains("private-question"));
+    let after_success = counts(pool).await;
+
+    assert!(matches!(
+        capability
+            .propose(agent_write(
+                target(instance),
+                bound_entry.as_str(),
+                0,
+                Status::Hypothesis,
+                Reason::AgentSuggestion,
+            ))
+            .await,
+        Err(KnowledgeError::Conflict)
+    ));
+    assert_eq!(counts(pool).await, after_success);
+
+    let expiring = grant_catalog_hypothesis(
+        pool.clone(),
+        &selector,
+        None,
+        chrono::Utc::now() - chrono::Duration::seconds(1),
+    )
+    .await;
+    assert!(matches!(expiring, Err(KnowledgeError::Expired)));
+    assert_eq!(counts(pool).await, after_success);
+
+    let mut stale = agent_write(
+        target(instance),
+        bound_entry.as_str(),
+        1,
+        Status::Hypothesis,
+        Reason::AgentSuggestion,
+    );
+    stale.expected_business_version = 2;
+    assert!(matches!(
+        capability.propose(stale).await,
+        Err(KnowledgeError::Conflict)
+    ));
+    let mut stale = agent_write(
+        target(instance),
+        bound_entry.as_str(),
+        1,
+        Status::Hypothesis,
+        Reason::AgentSuggestion,
+    );
+    stale.expected_evidence_version = 999;
+    assert!(matches!(
+        capability.propose(stale).await,
+        Err(KnowledgeError::Conflict)
+    ));
+    sqlx::query("UPDATE access_instances SET enabled=false WHERE id=$1")
+        .bind(instance)
+        .execute(second_pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        capability
+            .propose(agent_write(
+                target(instance),
+                bound_entry.as_str(),
+                1,
+                Status::Hypothesis,
+                Reason::AgentSuggestion
+            ))
+            .await,
+        Err(KnowledgeError::Forbidden)
+    ));
+    sqlx::query("UPDATE access_instances SET enabled=true WHERE id=$1")
+        .bind(instance)
+        .execute(second_pool)
+        .await
+        .unwrap();
+    assert_eq!(counts(pool).await, after_success);
+    // 当前头锁让许可在最后一次复核前到期，整个写事务必须回滚。
+    let short = grant_catalog_hypothesis(
+        pool.clone(),
+        &selector,
+        Some(bound_entry.clone()),
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+    )
+    .await
+    .unwrap();
+    let mut blocker = second_pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM ops_knowledge_entries WHERE id=$1 FOR UPDATE")
+        .bind(bound_entry.as_str())
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let request = agent_write(
+        target(instance),
+        bound_entry.as_str(),
+        1,
+        Status::Hypothesis,
+        Reason::AgentSuggestion,
+    );
+    let job = tokio::spawn(async move { short.propose(request).await });
+    sqlx::query("SELECT pg_sleep(1.1)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+    assert!(matches!(job.await.unwrap(), Err(KnowledgeError::Forbidden)));
+    assert_eq!(counts(pool).await, after_success);
+
+    capability.revoke_source_use_on(second_pool).await.unwrap();
+    assert!(matches!(
+        capability
+            .propose(agent_write(
+                target(instance),
+                bound_entry.as_str(),
+                1,
+                Status::Hypothesis,
+                Reason::AgentSuggestion,
+            ))
+            .await,
+        Err(KnowledgeError::Forbidden)
+    ));
+    assert_eq!(counts(pool).await, after_success);
+
+    capability.revoke_on(second_pool).await.unwrap();
+    assert!(matches!(
+        capability
+            .propose(agent_write(
+                target(instance),
+                bound_entry.as_str(),
+                1,
+                Status::Hypothesis,
+                Reason::AgentSuggestion,
+            ))
+            .await,
+        Err(KnowledgeError::Forbidden)
+    ));
+    assert_eq!(counts(pool).await, after_success);
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT event FROM ops_knowledge_agent_authority_audit WHERE agent_id=$1::text::uuid ORDER BY id",
+    )
+    .bind(&agent_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        [
+            "granted",
+            "source_granted",
+            "source_revoked",
+            "agent_revoked"
+        ]
+    );
+    assert!(sqlx::query("UPDATE ops_knowledge_agent_authorities SET revoked_at=NULL WHERE agent_id=$1::text::uuid").bind(&agent_id).execute(pool).await.is_err());
+    assert!(sqlx::query("UPDATE ops_knowledge_agent_source_grants SET purpose='disclose' WHERE agent_id=$1::text::uuid").bind(&agent_id).execute(pool).await.is_err());
+    assert!(
+        sqlx::query(
+            "DELETE FROM ops_knowledge_agent_authority_audit WHERE agent_id=$1::text::uuid"
+        )
+        .bind(&agent_id)
+        .execute(pool)
+        .await
+        .is_err()
+    );
+    let same_sessions: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT token_digest,last_seen_at FROM access_sessions ORDER BY token_digest",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(sessions, same_sessions);
+    let concurrent = std::sync::Arc::new(
+        grant_catalog_hypothesis(pool.clone(), &selector, Some(id("agent-race")), expiry)
+            .await
+            .unwrap(),
+    );
+    let writing = concurrent.clone();
+    let t = target(instance);
+    let proposal = tokio::spawn(async move {
+        writing
+            .propose(agent_write(
+                t,
+                "agent-race",
+                0,
+                Status::Hypothesis,
+                Reason::AgentSuggestion,
+            ))
+            .await
+    });
+    concurrent.revoke_on(second_pool).await.unwrap();
+    let result = proposal.await.unwrap();
+    assert!(result.is_ok() || matches!(result, Err(KnowledgeError::Forbidden)));
+    let settled = counts(pool).await;
+    assert!(matches!(
+        concurrent
+            .propose(agent_write(
+                target(instance),
+                "agent-race",
+                0,
+                Status::Hypothesis,
+                Reason::AgentSuggestion
+            ))
+            .await,
+        Err(KnowledgeError::Forbidden)
+    ));
+    assert_eq!(counts(pool).await, settled);
 }
 
 async fn consultation_call(

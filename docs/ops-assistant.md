@@ -34,7 +34,7 @@
 
 人类入口仅接受 #29 的 `RequestIdentity`，按用户→会话→实例读取授权→精确对象专用授权→资源→知识头加锁；写前再次验证会话期限和专用许可。`ops_knowledge_grants` 是内部登记数据，不存在公开 grant/config 路由、自动管理员兜底或授权种子迁移。read/edit/confirm/invalidate/rollback 各自独立、默认无记录即拒绝，并同时检查 enabled 和到期时间。一般编辑许可不能确认、失效或回退；Cookie 身份不能作为 Agent 登记。
 
-Agent 单独使用 `RegisteredAgent` 可信服务端端口，必须验证服务身份、独立用途 `knowledge_hypothesis` 和精确作用域，锁住登记及撤权状态直到提交。只允许追加假设，禁止人类会话冒充、确认/失效/回退和业务绑定；默认 `Unconfigured` 总是拒绝。正式注册认证模块未提供，本片没有生产 Agent 身份实现。
+Agent 单独使用 `RegisteredAgent` 可信服务端端口，必须验证进程内不透明能力对象、固定用途 `knowledge_hypothesis`、独立来源用途 `knowledge_hypothesis_source_use` 和精确 CatalogTrial selector/实例/目录版本/可选条目。`grant_catalog_hypothesis` 仅供可信服务安装代码调用，无 HTTP/配置路由；数据库保存随机 Agent UUID、固定范围和可撤销许可，不保存明文凭据。写事务按服务身份→启用实例→Agent 动作许可→来源使用许可→目录登记的固定顺序加锁，并在修订落盘前用数据库时钟再次检查时效；并发撤销须等待当前事务结束，后续调用立即拒绝。撤销写入不可变固定审计事件，数据库触发器禁止改范围、续期、复活或删除记录。只允许追加 `AgentSuggestion/Hypothesis`，不接受人类 Cookie、主体字符串、外部正文、证据/授权声明；确认、编辑、失效、回退、历史披露、咨询及任何业务绑定均无权。`Unconfigured` 仍默认拒绝。此能力对象不是 Agent 进程启动器，也不提供 Agent 外部认证或工具调用。
 
 `VerifiedEvidence` 只由可信组合层安装，必须在同一短事务核对真实实例、渠道、组和模型关系，锁定业务版本与证据目录版本，返回 `VerifiedSnapshot`。#17 试测、#18 真实流量、#19 已对账成本和操作历史必须各自实现源头不可变标识与脱敏投影；禁止按同名合并、从浏览器/聊天直接提交 Evidence/Assessment/Actor、在持锁事务中访问网络或模型。版本包含完整证据集合的 epoch，缺少/新加入证据也须推进版本；有权资源不等于有权查看其中所有数据，适配器只能返回已许可的摘要。默认未配置返回 Unavailable，不能把这里的合成来源接成生产。领域同步 EvidenceRead 只消费本次已核实快照，不持有 async 连接。
 
@@ -200,3 +200,44 @@ independent_action_permission_unconfigured；即使响应者提议了合法动�
 Read 而没有该来源 disclose 的人列表不见它，直接提问或用它作游标均403；撤销前者来源
 许可后刷新列表为空，原 selector 提问403并清空页面旧证据。在响应者等待期间撤权也必须
 403且无 assessment；失效会话401。以上真实schema回归本轮只编译列名，尚待隔离PG执行。
+
+## 服务端目录知识假设能力（225，本地未装配）
+
+`knowledge_quality::agent::grant_catalog_hypothesis(pool, selector, entry, expires_at)`
+是受信安装方的 Rust 接口。它核对当前目录、质量计划/目标/作业和实例，显式创建服务身份、
+动作许可、独立来源使用许可，并写入两条固定签发审计。返回的能力对象不实现
+Deserialize/Serialize/Debug，无 UUID/主体字符串/Cookie 恢复构造器；审计 UUID 不是凭据。
+数据库没有能力明文或密钥摘要，认证依据是只能由可信安装代码取得的进程内对象。
+进程重启后须由可信安装方明确签发新代次；本片没有跨进程凭据认证、Agent 启动或安装路由。
+
+每个随机 UUID 是不可变许可代次，绑定既有不可变 selector、实例、目录 group/line、
+精确 request/expected model、mapping/target version 和可选 entry。到期不超过一小时，
+同时受目标登记和激活截止时间限制。复用旧 UUID、改作用域/用途/截止时间、删除墓碑或
+把 revoked_at 改回空值都由数据库触发器拒绝；新签发始终是独立新代次。
+
+动作固定 `knowledge_hypothesis`，来源许可固定 `knowledge_hypothesis_source_use`。
+能力的 `propose` 只接收既有 Write 的固定标识、期望版本及枚举命令，必须为
+`AgentSuggestion/Hypothesis`，课题仅 ReviewQuality/TrialDoesNotProveProfit/Unknown。
+没有正文、聊天、Provider、证据或权限输入。内部仍调用 `KnowledgeStore::propose_agent`，
+来源材料由当前同事务 CatalogTrial 投影构造。私有 `HypothesisEvidence` 绑定能力对象，
+不能以审计 UUID 伪造；普通 CatalogQuality 继续仅允许人类原用途。服务没有咨询、历史披露、
+确认、编辑、失效、回退、入库、路由、清理或工具执行权，成功回执仍只有 number/business_version。
+
+事务锁序为服务身份 → 启用实例 → 动作许可 → 独立来源许可 → 目录登记 → 质量资源 → 知识头。
+资源锁全部持至提交，等待后用 clock_timestamp 重新核定许可时效；最终知识写入后、提交前
+再复核服务身份/范围/条目/动作/来源/激活许可，失败回滚知识头、修订和审计。
+该最终权限检查不依赖可替换领域时钟。成功仅写不可变 Hypothesis 和脱敏知识审计，
+不触碰任何 access_sessions 活动或规则、业务路由、质量请求和队列。
+
+`revoke` / `revoke_on` 撤销身份及其动作/来源许可，`revoke_source_use` 及对应 `_on`
+仅撤销独立来源使用许可。`_on` 接受受信数据库池以支持独立连接撤回，仍需原能力对象；
+不是字符串撤销或授权接口。撤销与写入用身份行锁串行：已获锁写入先提交或回滚，撤销
+提交后的全部旧能力请求被拒绝。重复撤销不新增审计，不复活已撤销许可。
+
+本独立分支33份迁移，最高202612070225，原32份 SQL bytes 不变，不包含另一工作项224；
+Home 后续同时合入224时，才将纯清单数量窄同步为34。没有修改迁移执行逻辑。
+既有 knowledge_quality_postgres 目标加入真实 schema 合成能力正向路径、双池撤销、
+精确条目/同名异实例/另一selector、非法人工动作、期望版本重放、到期等待、墓碑和审计
+不可变以及无会话活动/业务副作用反例；本轮仅编译列名，未执行 PostgreSQL。
+正式启用仍欠隔离 PostgreSQL 执行和独立审查、可信安装生命周期/跨进程秘密端口接线。
+本片不会把固定合成数据签收为生产调用，也不代表完整 Issue #20 完成。

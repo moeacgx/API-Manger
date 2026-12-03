@@ -314,9 +314,11 @@ fn overlapping_sources_and_comparison_scopes_are_not_stitched() {
 }
 
 fn traffic(r: &Registration) -> TrafficObservation {
+    let mut observation_evidence = evidence("aggregate", Side::Downstream);
+    observation_evidence.source = format!("{TRAFFIC_SOURCE_PREFIX}fixture");
     TrafficObservation {
         basis: r.basis.clone(),
-        evidence: evidence("aggregate", Side::Downstream),
+        evidence: observation_evidence,
         received_at: 210,
         window: r.basis.scope.window.clone(),
         upstream_calls: 10,
@@ -587,4 +589,35 @@ async fn homepage_transaction_reads_current_license_and_rejects_revocation() {
         .unwrap();
     api_manger_runtime::close_pool(&admin).await.unwrap();
     outcome.unwrap();
+}
+
+#[test]
+fn independent_observation_never_changes_financial_report_or_bill_evidence() {
+    let (_, plain) = fixture();
+    let before = projected(plain);
+    let (r, mut with) = fixture();
+    let mut observation = traffic(&r);
+    observation.trial_passed = false;
+    with.traffic = Some(observation);
+    let after = projected(with);
+    assert_eq!(
+        serde_json::to_value(&before.report).unwrap(),
+        serde_json::to_value(&after.report).unwrap()
+    );
+    assert_eq!(before.evidence, after.evidence);
+    assert_eq!(before.scope_complete, after.scope_complete);
+    assert!(
+        !after
+            .suggestions
+            .iter()
+            .any(|s| s.kind == SuggestionKind::TrialIsNotOnlineHealth)
+    );
+    let (r, mut wrong) = fixture();
+    let mut t = traffic(&r);
+    t.evidence.source = r.namespaces.iter().next().unwrap().source.clone();
+    wrong.traffic = Some(t);
+    assert_eq!(
+        project("t".into(), &r, wrong, 220).unwrap_err(),
+        Error::ScopeMismatch
+    );
 }

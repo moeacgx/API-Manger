@@ -10,6 +10,7 @@ use std::{collections::BTreeSet, future::Future, io::Write, time::Duration};
 pub const MAX_TARGETS: usize = 20;
 pub const MAX_RECORDS: usize = 5_000;
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const TRAFFIC_SOURCE_PREFIX: &str = "traffic-observation:";
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -113,10 +114,12 @@ pub trait TrustedHomePorts: Send + Sync {
     fn load_target(
         &self,
         tx: &mut PgConnection,
+        subject: &Self::Subject,
         target: &str,
         registration: &Registration,
+        as_of: i64,
     ) -> impl Future<Output = Result<Snapshot, Error>> + Send {
-        let _ = target;
+        let _ = (subject, target, as_of);
         self.load(tx, registration)
     }
     /// 仅从本地可信账本读取有界快照，不能现场访问下游。超限须失败，不能截断伪装完整。
@@ -172,7 +175,9 @@ impl<P: TrustedHomePorts> HomeReader<P> {
             let mut items = Vec::new();
             let mut seen_evidence = BTreeSet::new();
             for (target, registration) in ordered.into_iter().zip(registrations) {
-                let snapshot = ports.load_target(&mut tx, &target, &registration).await?;
+                let snapshot = ports
+                    .load_target(&mut tx, subject, &target, &registration, as_of)
+                    .await?;
                 let item = project(target, &registration, snapshot, as_of)?;
                 for evidence in &item.evidence {
                     if !seen_evidence.insert(evidence.clone()) {
@@ -473,7 +478,11 @@ fn project(
     let traffic = if let Some(mut t) = snapshot.traffic {
         if t.basis != r.basis
             || t.window != r.basis.scope.window
-            || !r.namespaces.contains(&Namespace::of(&t.evidence))
+            || !t.evidence.source.starts_with(TRAFFIC_SOURCE_PREFIX)
+            || t.evidence.source.len() <= TRAFFIC_SOURCE_PREFIX.len()
+            || t.evidence.instance_id != r.basis.scope.instance_id
+            || t.evidence.binding_generation != r.basis.scope.binding_generation
+            || r.namespaces.iter().any(|n| n.source == t.evidence.source)
             || !identifier(&t.evidence.record_id)
             || t.received_at < 0
             || t.received_at > as_of

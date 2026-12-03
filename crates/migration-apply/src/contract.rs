@@ -6,7 +6,7 @@ const KNOWLEDGE_MIGRATION_VERSION: i64 = 202612070020;
 
 pub(super) fn matches(applied: &[(i64, Vec<u8>, bool)]) -> bool {
     let expected: Vec<_> = MIGRATIONS.iter().collect();
-    expected.len() == 33
+    expected.len() == 35
         && expected.last().is_some_and(|m| m.version == SCHEMA_VERSION)
         && expected
             .iter()
@@ -111,7 +111,7 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))
             .collect();
-        assert_eq!(exact.len(), 33);
+        assert_eq!(exact.len(), 35);
         assert!(matches(&exact));
         let mut missing = exact.clone();
         missing.retain(|m| m.0 != 202612070221);
@@ -140,7 +140,7 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))
             .collect();
-        assert_eq!(exact.len(), 33);
+        assert_eq!(exact.len(), 35);
         assert!(matches(&exact));
         let mut missing = exact.clone();
         missing.retain(|m| m.0 != 202612070223);
@@ -155,13 +155,46 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))
             .collect();
-        assert_eq!(exact.len(), 33);
+        assert_eq!(exact.len(), 35);
         assert!(matches(&exact));
         let mut missing = exact.clone();
         missing.retain(|m| m.0 != 202612070224);
         assert!(!matches(&missing));
         let mut changed = exact;
         changed.iter_mut().find(|m| m.0 == 202612070224).unwrap().1[0] ^= 1;
+        assert!(!matches(&changed));
+    }
+
+    #[test]
+    fn registered_agent_authority_requires_exact_checksum() {
+        let exact: Vec<_> = MIGRATIONS
+            .iter()
+            .map(|m| (m.version, m.checksum.to_vec(), true))
+            .collect();
+        assert_eq!(exact.len(), 35);
+        assert!(matches(&exact));
+        let mut missing = exact.clone();
+        missing.retain(|m| m.0 != 202612070225);
+        assert!(!matches(&missing));
+        let mut changed = exact;
+        changed.iter_mut().find(|m| m.0 == 202612070225).unwrap().1[0] ^= 1;
+        assert!(!matches(&changed));
+    }
+
+    #[test]
+    fn finance_traffic_link_requires_226_including_225() {
+        let exact: Vec<_> = MIGRATIONS
+            .iter()
+            .map(|m| (m.version, m.checksum.to_vec(), true))
+            .collect();
+        assert_eq!(exact.len(), 35);
+        assert!(exact.iter().any(|m| m.0 == 202612070225));
+        assert!(matches(&exact));
+        let mut missing = exact.clone();
+        missing.retain(|m| m.0 != 202612070226);
+        assert!(!matches(&missing));
+        let mut changed = exact;
+        changed.iter_mut().find(|m| m.0 == 202612070226).unwrap().1[0] ^= 1;
         assert!(!matches(&changed));
     }
 }

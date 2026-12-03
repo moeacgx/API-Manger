@@ -328,6 +328,59 @@ pub async fn read_history_on(
     .await
 }
 
+/// 精确窗口读取与历史分页共享登记校验、当前栅栏及行codec，绝不创建栅栏或补采。
+/// 调用方已锁当前用户/实例Read/服务许可/登记。返回全部有界变体，不能挑选最新一条。
+pub async fn read_exact_window_on(
+    conn: &mut PgConnection,
+    target: &Id,
+    registration: &HistoryRegistration,
+    window: Window,
+    now: u64,
+) -> Result<Vec<ObservationView>, Error> {
+    registration.validate(now)?;
+    // 复用原协议的精确闭合桶/未来时间门禁，不把任意历史页拼成窗口。
+    newapi::StabilityRequest::new(
+        registration.proof.key.channel_id,
+        registration.proof.key.group_code.as_str(),
+        registration.proof.key.requested_model.as_str(),
+        registration.proof.key.upstream_model.as_str(),
+        (&registration.bucket_level, registration.bucket_seconds),
+        window,
+        now,
+    )
+    .map_err(Error::Protocol)?;
+    if now.saturating_sub(window.end) > RETENTION_SECONDS {
+        return Ok(vec![]);
+    }
+    let row=sqlx::query("SELECT revision,generation,scope_hash,evicted_through_end FROM traffic_observation_fences WHERE instance_id=$1 AND target_id=$2 FOR SHARE")
+        .bind(registration.proof.key.instance.as_str()).bind(target.as_str()).fetch_optional(&mut *conn).await?;
+    let Some(row) = row else {
+        return Ok(vec![]);
+    };
+    if row.try_get::<i64, _>("revision")? != registration.revision as i64
+        || row.try_get::<i64, _>("generation")? != registration.proof.key.binding_generation as i64
+        || row.try_get::<String, _>("scope_hash")? != registration.scope()
+    {
+        return Err(Error::Changed);
+    }
+    if row
+        .try_get::<Option<i64>, _>("evicted_through_end")?
+        .is_some_and(|end| window.end as i64 <= end)
+    {
+        return Err(Error::HistoryEvicted);
+    }
+    let rows=sqlx::query("SELECT * FROM traffic_observation_samples WHERE instance_id=$1 AND target_id=$2 AND scope_hash=$3 AND generation=$4 AND window_start=$5 AND window_end=$6 ORDER BY id LIMIT 5")
+        .bind(registration.proof.key.instance.as_str()).bind(target.as_str()).bind(registration.scope())
+        .bind(registration.proof.key.binding_generation as i64).bind(window.start as i64).bind(window.end as i64)
+        .fetch_all(conn).await?;
+    if rows.len() as i64 > MAX_WINDOW_VARIANTS {
+        return Err(Error::Invalid);
+    }
+    rows.into_iter()
+        .map(|row| view(row, registration, now))
+        .collect()
+}
+
 fn validate_cursor(
     query: &PageQuery,
     target: &Id,

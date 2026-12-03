@@ -183,6 +183,61 @@ async fn resolve(
         max_age_seconds: number("max_age_seconds")?,
     })
 }
+/// 财务本地对读复用正式Read解析；独立服务许可必须先锁，再锁当前流量登记/栅栏。
+/// 不读取origin/credential，不提供采集或HTTP写入口。
+pub(crate) async fn resolve_observation_on(
+    conn: &mut PgConnection,
+    identity: &RequestIdentity,
+    target: &Id,
+    instance: i64,
+    service: &str,
+    authority_version: i64,
+) -> Result<HistoryRegistration, Error> {
+    let version: Option<i64> = sqlx::query_scalar(
+        "SELECT version FROM traffic_collector_authorities WHERE service_id=$1 FOR SHARE",
+    )
+    .bind(service)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if version != Some(authority_version) {
+        return Err(Error::Unauthorized);
+    }
+    if !observation_authority_current(conn, service, authority_version).await? {
+        return Err(Error::Unauthorized);
+    }
+    let row=sqlx::query("SELECT instance_id,CASE WHEN octet_length(registration::text)<=8192 THEN registration END registration FROM traffic_collector_authority_targets WHERE service_id=$1 AND target_key=$2 AND authority_version=$3 FOR SHARE")
+        .bind(service).bind(target.as_str()).bind(authority_version).fetch_optional(&mut *conn).await?.ok_or(Error::Unauthorized)?;
+    if row.try_get::<i64, _>("instance_id")? != instance {
+        return Err(Error::Unauthorized);
+    }
+    let actual: Option<i64> =
+        sqlx::query_scalar("SELECT instance_id FROM access_instance_targets WHERE stable_key=$1")
+            .bind(target.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+    if actual != Some(instance) {
+        return Err(Error::Unauthorized);
+    }
+    let registration = resolve(conn, identity, target)
+        .await
+        .map_err(|_| Error::Unauthorized)?;
+    let key = &registration.proof.key;
+    // 与224持久采集许可的exact合同逐字段一致；窗口另由财务不可变登记约束。
+    let exact = json!({"ledger":key.instance.as_str(),"channel":key.channel_id,"group":key.group_code.as_str(),"requested":key.requested_model.as_str(),"upstream":key.upstream_model.as_str(),"generation":key.binding_generation,"source":registration.proof.source.as_str(),"revision":registration.revision,"bucket":registration.bucket_level,"seconds":registration.bucket_seconds,"age":registration.max_age_seconds});
+    if row.try_get::<serde_json::Value, _>("registration")? != exact {
+        return Err(Error::Changed);
+    }
+    Ok(registration)
+}
+pub(crate) async fn observation_authority_current(
+    conn: &mut PgConnection,
+    service: &str,
+    version: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM traffic_collector_authorities WHERE service_id=$1 AND version=$2 AND enabled AND expires_at>clock_timestamp() AND protocol='newapi-stability-16e54faa-get')")
+        .bind(service).bind(version).fetch_one(conn).await.map_err(Into::into)
+}
+
 fn project(page: ObservationPage) -> serde_json::Value {
     let items:Vec<_>=page.items.into_iter().map(|item|{
         let metrics=item.sample.metrics.map(|m|json!({

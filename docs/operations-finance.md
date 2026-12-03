@@ -217,10 +217,10 @@ sequenceDiagram
 
 固定合同来自 `2ccc4ef732529a5f4096baf442ca6a62e7791acb` 的
 `docs/traffic-observation-store.md`。可信观察适配器将对应目标/窗口的 #18 结果映射为
-`TrafficObservation`，不拉取网络、不依赖该候选 crate。输出恒为
+`TrafficObservation`；财务领域不依赖流量crate，正式API本地适配器复用已合入的traffic-store读取。输出恒为
 `complete=false, stable_sample=false, suitability="aggregate_only"`，不含收费字段；
 429 的分母是上游状态样本数，失败尝试的分母是渠道尝试数，不能互换。
-观察与财务 Basis、窗口及来源必须完全匹配；冲突或过期只能提示观察资料问题。
+观察与财务 Basis、窗口必须完全匹配，来源由独立可信关联授权而非账单namespace；冲突或过期只能提示观察资料问题。
 NewAPI 的聚合 `charged_micro_usd`、缓存量、失败次数不进入财务 `Input`，不补账单覆盖。
 
 只读建议包括：已确认亏损、低毛利、资料不足/低覆盖、观察到的线上错误、观察冲突/过期、
@@ -661,3 +661,62 @@ PG相关断言只编译/list，不能将无数据库单测当作真实数据库�
 纯测试和16项reconciliation测试，共19项通过，每个进程55秒硬超时。新到期边界测试为
 `verifier_completion_must_precede_fresh_persistence_clock`；closure_postgres和finance Cookie
 正文只编译/list，未运行数据库红绿；所有31份迁移（含222）blob与父提交完全一致。
+
+
+### 财务详情的本地线上观察对读（226，独立候选）
+
+本片只把已有 #18 PostgreSQL 观察接到财务详情，不增加采集/生产控制/账单来源或真实
+完整覆盖。保留原 Cookie、Read、401/403、财务 DTO 外形与全部金额口径。没有关联时
+`traffic=null`；新增 `finance_traffic_observation_links` 默认空且 enabled=false，无HTTP
+写入。仅可信安装边界能登记财务target/revision、流量target/revision、224服务许可ID/
+版本。关联范围不可修改，启停必须逐次推进link_revision；重绑应使用新的正式财务登记。
+本分支追加226，共34份，原33份SQL不动，不含并行225；组合时清单由Home负责人同步。
+
+精确合同按锁定的两份当前登记验证，避免重复保存维度：访问实例ID相等、账本实例字符串、
+渠道原文必须等于流量channel_id的规范十进制字符串（7不能匹配07/channel-7）、组码、
+原始请求模型、上游模型、绑定代数均完全相同。财务purpose、单位、币种和[start,end)
+由不可变财务登记及revision绑定，流量source/bucket/age由当前traffic登记revision及
+224服务授权的exact JSON共同绑定；不能按展示名、同名实例、最新行或近似模型推测。
+一个财务target最多一个关联；没有模型试测正式关联，本路径trial_passed固定false。
+
+同一短事务先完成财务用户→会话→实例/Read→登记/来源fence，再锁关联→224服务父许可→
+精确服务子项→已授权同实例当前流量登记→traffic_observation_fences。同实例检查在
+调用正式traffic resolve之前完成，不能借另一个实例的财务授权读观察；服务许可独立于
+财务来源fence。采集服务先锁父许可、再用共享实例/登记锁，读取不升级这些共享锁；服务
+撤销/重配争用相同父行。等待后查询clock_timestamp检查enabled/版本/期限，观察查询后
+再次检查期限。只读用savepoint局限可选观察的语句/锁错误，回滚可选段后仍保留财务明细；
+若总事务超时/连接失效，则遵循原整体失败上限，不承诺部分数据一定返回。无网络、凭据
+解密、会话activity、审计、任务、价格、控制或采集写入。
+
+`read_exact_window_on` 与历史分页共用HistoryRegistration校验、相同scope hash和view
+行codec；只查询确切target/scope/generation/start/end，最多5行用于识别最多4个变体的
+越限，单行SQL既有64KiB上限。读取保留期14天和evicted边界；未观测/已淘汰/未授权/
+范围漂移/窗口不合法/越限均留空。历史分页ceiling快照与原路由未改。财务只接受一个
+有metrics的精确观察，多个变体即使看起来相似也留空，绝不选最后一条或相加压掉冲突。
+单行conflicting、未知来源/时间、覆盖不足/刷盘错误等标为观察复核；late或Stale标为陈旧，
+不生成“当前线上错误”建议。未来接收时间/错误计数关系/metrics自身窗口不符留空。
+观察与整个财务详情使用同一as_of，避免新样本晚于详情时点导致财务投影失败。
+
+沿用`traffic.observation`：只有请求尝试/上游调用/状态样本/失败/429计数、准确窗口、
+received_at、stale/conflicting与可回查Evidence。Evidence.source以`traffic-observation:`
+命名并附当前source_ref，record_id为`observation-<全局行ID>`；它不进入财务账单namespaces
+或详情顶层账单evidence集合，不能用作金额凭证。完整标记始终`complete=false`、
+`stable_sample=false`、`suitability=aggregate_only`。新鲜、无矛盾且有429/失败时才给
+ReviewOnlineErrors，否则可给ReviewObservation；建议仅人工复核，不自动调度/停用。
+缓存用量、收费、利润、封窗、目录最低价与试测结果均不由它产生。
+
+合成Cookie合同`cookie_finance_exact_traffic_observation_is_independently_authorized_and_never_settlement`
+覆盖默认无映射/未启用、正式Read与独立服务授权、精确窗口429建议、非可信服务登记、
+异实例同名/数值近似/错代数/邻窗/无metrics/重复矛盾/登记版本漂移/撤权再授权不复活、
+无写指纹；在封窗前后分别比较完整财务report与账单evidence不变。该测试在既有finance
+PG目标中，正文仅预编译/list；没有运行托管CI或本地数据库。纯投影测试验证独立观察
+不改变报告、试测不推断；精确维度与多行/未知/迟到样本也有纯合同。生产真实关联、
+真实采集/#446、逐尝试账单及最终隔离验收仍未完成，这一接口不构成 #19 签收。
+
+本轮本机证据：`cargo fmt --all -- --check`、`git diff --check`、
+`cargo test --workspace --all-features --locked --offline -j2 --no-run` 和
+`cargo clippy --workspace --all-features --all-targets --locked --offline -j2 -- -D warnings`
+通过。编译后各进程55秒硬上限分离执行财务纯合同18项（显式排除既有PG门禁用例）、API
+观察比较2项、固定协议自造解码1项、traffic-store纯门禁2项、精确迁移合同9项，共32项通过。
+finance测试二进制仅列举PG用例，未执行新增Cookie/SQL/迁移断言；未启动或触发任何服务。
+父提交33份SQL blob逐项一致、无225、追加226共34份；不变更依赖锁或任何工作流。

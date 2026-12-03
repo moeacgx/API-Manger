@@ -17,6 +17,7 @@ pub enum EvidencePurpose {
     UseKnowledge(OperationKind),
     DiscloseHistory,
     Consultation,
+    KnowledgeHypothesisSourceUse,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationKind {
@@ -139,6 +140,7 @@ pub trait RegisteredAgent: Send + Sync {
         &self,
         conn: &mut PgConnection,
         target: &Target,
+        entry: &Id,
     ) -> impl Future<Output = Result<Id, Error>> + Send;
 }
 pub struct Unconfigured;
@@ -153,7 +155,7 @@ impl VerifiedEvidence for Unconfigured {
     }
 }
 impl RegisteredAgent for Unconfigured {
-    async fn lock_proposer(&self, _: &mut PgConnection, _: &Target) -> Result<Id, Error> {
+    async fn lock_proposer(&self, _: &mut PgConnection, _: &Target, _: &Id) -> Result<Id, Error> {
         Err(Error::Forbidden)
     }
 }
@@ -322,13 +324,7 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         identity: &impl RegisteredAgent,
         write: Write,
     ) -> Result<WriteReceipt, Error> {
-        if !matches!(
-            write.operation,
-            Operation::Append(Change {
-                status: Status::Hypothesis,
-                ..
-            })
-        ) {
+        if !agent_operation_allowed(write.operation) {
             return Err(Error::Forbidden);
         }
         self.write(None, identity, write).await
@@ -363,7 +359,9 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
                 authorize_operation(identity, &mut tx, &write.target, write.operation).await?;
             (Actor::User(principal.clone()), principal, "human")
         } else {
-            let principal = agent.lock_proposer(&mut tx, &write.target).await?;
+            let principal = agent
+                .lock_proposer(&mut tx, &write.target, &write.id)
+                .await?;
             (
                 Actor::Agent(AssistantRole::Operations),
                 principal,
@@ -376,7 +374,11 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
             } else {
                 Principal::RegisteredAgent(principal.clone())
             },
-            purpose: EvidencePurpose::UseKnowledge(operation_kind(write.operation)),
+            purpose: if human.is_some() {
+                EvidencePurpose::UseKnowledge(operation_kind(write.operation))
+            } else {
+                EvidencePurpose::KnowledgeHypothesisSourceUse
+            },
         };
         let verified = self
             .evidence
@@ -428,7 +430,11 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         }
         if let Some(identity) = human {
             authorize_operation(identity, &mut tx, &write.target, write.operation).await?;
-        } else if agent.lock_proposer(&mut tx, &write.target).await? != principal {
+        } else if agent
+            .lock_proposer(&mut tx, &write.target, &write.id)
+            .await?
+            != principal
+        {
             return Err(Error::Forbidden);
         }
         let final_snapshot = self
@@ -504,6 +510,14 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
                 .map_err(db)?;
         if updated.rows_affected() != 1 {
             return Err(Error::Conflict);
+        }
+        if human.is_none()
+            && agent
+                .lock_proposer(&mut tx, &write.target, &write.id)
+                .await?
+                != principal
+        {
+            return Err(Error::Forbidden);
         }
         if let Some(identity) = human {
             // 显式成功命令才计入活动；与知识修订、审计一起提交或回滚。
@@ -638,6 +652,68 @@ fn operation_names(operation: Operation) -> (&'static str, &'static str) {
             Status::Invalidated => ("invalidate", "invalidate"),
             Status::NeedsCheck => ("confirm", "check"),
         },
+    }
+}
+
+fn agent_operation_allowed(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Append(Change {
+            status: Status::Hypothesis,
+            reason: crate::knowledge::Reason::AgentSuggestion,
+            ..
+        })
+    )
+}
+
+#[cfg(test)]
+mod agent_authority_tests {
+    use super::*;
+
+    #[test]
+    fn agent_authority_is_limited_to_hypothesis_and_its_source_purpose_is_distinct() {
+        assert!(agent_operation_allowed(Operation::Append(Change {
+            lesson: crate::knowledge::Lesson::ReviewQuality,
+            status: Status::Hypothesis,
+            reason: crate::knowledge::Reason::AgentSuggestion,
+        })));
+        for operation in [
+            Operation::Append(Change {
+                lesson: crate::knowledge::Lesson::ReviewQuality,
+                status: Status::ObservedSupport,
+                reason: crate::knowledge::Reason::EvidenceUpdate,
+            }),
+            Operation::Append(Change {
+                lesson: crate::knowledge::Lesson::ReviewQuality,
+                status: Status::Reviewed,
+                reason: crate::knowledge::Reason::UserConfirmation,
+            }),
+            Operation::Append(Change {
+                lesson: crate::knowledge::Lesson::ReviewQuality,
+                status: Status::Invalidated,
+                reason: crate::knowledge::Reason::EvidenceExpired,
+            }),
+            Operation::Append(Change {
+                lesson: crate::knowledge::Lesson::ReviewQuality,
+                status: Status::Hypothesis,
+                reason: crate::knowledge::Reason::EvidenceUpdate,
+            }),
+            Operation::Rollback { source: 1 },
+        ] {
+            assert!(!agent_operation_allowed(operation));
+        }
+        assert_eq!(
+            EvidencePurpose::KnowledgeHypothesisSourceUse,
+            EvidencePurpose::KnowledgeHypothesisSourceUse
+        );
+        assert_ne!(
+            EvidencePurpose::KnowledgeHypothesisSourceUse,
+            EvidencePurpose::DiscloseHistory
+        );
+        assert_ne!(
+            EvidencePurpose::KnowledgeHypothesisSourceUse,
+            EvidencePurpose::Consultation
+        );
     }
 }
 async fn authorize(

@@ -738,7 +738,7 @@ async fn exercise(pool: PgPool) {
     let favorite_remove_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='favorite_remove' AND resource_ref=$1 AND result_code='committed'").bind(&site.id).fetch_one(&pool).await.unwrap();
     assert!(taxonomy_audit > 0);
     assert_eq!(favorite_add_audit, 1);
-    assert_eq!(favorite_remove_audit, 1);
+    assert_eq!(favorite_remove_audit, 0);
     assert_eq!(
         call(
             &app,
@@ -787,6 +787,8 @@ async fn exercise(pool: PgPool) {
             .0,
         StatusCode::NO_CONTENT
     );
+    let favorite_remove_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='favorite_remove' AND resource_ref=$1 AND result_code='committed'").bind(&site.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(favorite_remove_audit, 0);
     assert_eq!(
         call(
             &app,
@@ -811,6 +813,8 @@ async fn exercise(pool: PgPool) {
             StatusCode::NO_CONTENT
         );
     }
+    let favorite_remove_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='favorite_remove' AND resource_ref=$1 AND result_code='committed'").bind(&site.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(favorite_remove_audit, 1);
     let state_after: Value =
         sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM catalog_sites s")
             .fetch_one(&pool)

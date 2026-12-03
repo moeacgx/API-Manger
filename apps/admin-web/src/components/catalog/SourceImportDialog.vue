@@ -89,11 +89,12 @@ const disabledReason = computed<string | null>(() => {
   if (blockReason.value) return blockReason.value
   const current = state.value
   if (current.busy) return '正在提交；请等待回执。'
+  if (current.reading) return '正在读取回执；读取完成后才能提交或重放。'
   if (current.result?.kind === 'unknown') {
-    return '结果未知：先读取回执；不能用新操作号绕过，也不能自动重发。'
+    return '结果未知：先成功读取回执；不能用新操作号绕过，也不能自动重发。'
   }
   if (current.result?.kind === 'conflict' && !props.importer.conflictResolved.value) {
-    return '幂等冲突：先读取回执；确认后修改 operation_id 才能重新提交。'
+    return '幂等冲突：先成功读取回执；确认后修改 operation_id 才能重新提交。'
   }
   if (!validation.value || !validation.value.ok) return '修正校验问题后才能提交。'
   return null
@@ -103,7 +104,7 @@ const receipt = computed<SourceReceipt | null>(() =>
   result.value?.kind === 'receipt' ? result.value.receipt : null,
 )
 
-/** 只有来源与操作号都与本次提交一致的成功回执才是成功证据。 */
+/** 只有通过校验、且来源/操作号/类型都与本次提交一致的成功回执才是成功证据。 */
 const provesSuccess = computed(() => {
   const value = receipt.value
   const sent = submitted.value
@@ -111,6 +112,7 @@ const provesSuccess = computed(() => {
     value !== null &&
     value.status === 'success' &&
     sent !== null &&
+    value.source_kind === props.source.kind &&
     receiptMatchesOperation(value, sent.sourceId, sent.operationId)
   )
 })
@@ -125,6 +127,11 @@ const failureCopy = computed(() => {
 })
 
 const isUnknown = computed(() => result.value?.kind === 'unknown')
+
+/** POST 的成功响应不合格：按未知处理，不能显示为成功。 */
+const isResponseInvalid = computed(
+  () => result.value?.kind === 'unknown' && result.value.responseInvalid === true,
+)
 
 const receipts = computed(() => state.value.receipts)
 
@@ -154,6 +161,8 @@ function receiptTime(value: SourceReceipt): string {
   return formatTimestamp(value.captured_at)
 }
 
+let fileReadSequence = 0
+
 async function onFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
@@ -164,11 +173,22 @@ async function onFile(event: Event) {
     fileError.value = `文件为 ${formatImportBytes(file.size)}，超过 1 MiB；没有读取。`
     return
   }
+  // 文件读取是异步的：来源切换或更新的一次选择会丢弃这次迟到的内容。
+  const targetSourceId = props.source.id
+  const readId = ++fileReadSequence
   try {
     // File.text() 按 UTF-8 解码；非法字节会变成 U+FFFD，由本地检查拦下。
-    props.importer.setText(await file.text())
+    const text = await file.text()
+    if (
+      readId !== fileReadSequence ||
+      props.source.id !== targetSourceId ||
+      props.importer.state.value.sourceId !== targetSourceId
+    ) {
+      return
+    }
+    props.importer.setText(text)
   } catch {
-    fileError.value = '无法读取这个文件。'
+    if (readId === fileReadSequence) fileError.value = '无法读取这个文件。'
   }
 }
 
@@ -401,10 +421,18 @@ const errorDetail = (error: unknown): string => {
           <Alert v-else-if="isUnknown" variant="default">
             <CircleHelp class="mt-0.5 size-5 shrink-0 text-warning" aria-hidden="true" />
             <div class="grid gap-1">
-              <AlertTitle>结果未知，先读取回执</AlertTitle>
+              <AlertTitle>
+                {{ isResponseInvalid ? '服务端返回的成功响应不可信，按结果未知处理' : '结果未知，先读取回执' }}
+              </AlertTitle>
               <AlertDescription>
-                网络、超时或服务端错误可能发生在写入前后。不要换操作号，也不要自动重发；先读取回执。
-                读取到的 latest / last_success 与本次操作号不一致，也不能证明没有写入。
+                <template v-if="isResponseInvalid">
+                  响应的来源、操作号、来源类型、状态、时间、许可或快照不符合契约，不能当作成功，也不能刷新为成功。
+                  先成功读取回执，再用同一来源、操作号与请求体显式重放。
+                </template>
+                <template v-else>
+                  网络、超时或服务端错误可能发生在写入前后。GET 只能看到历史回执，且不包含请求指纹；即使操作号相同，
+                  也不能证明本次请求体已写入。先读取回执，再用原来源、原操作号与同一请求体显式重放；不要换号，也不要自动重发。
+                </template>
               </AlertDescription>
             </div>
           </Alert>
@@ -414,8 +442,8 @@ const errorDetail = (error: unknown): string => {
             <div class="grid gap-1">
               <AlertTitle>操作号冲突（409）</AlertTitle>
               <AlertDescription>
-                同一来源与操作号已经记录了不同内容。原回执不会被覆盖；先读取回执核对，确认后再把 operation_id
-                改成新的值重新提交。草稿会保留。
+                同一来源与操作号已经记录了不同内容。原回执不会被覆盖；匹配的历史回执也不能结算这次冲突。
+                先成功读取回执，再把 operation_id 改成新的值重新提交。草稿会保留。
               </AlertDescription>
             </div>
           </Alert>
@@ -436,7 +464,7 @@ const errorDetail = (error: unknown): string => {
               <dt class="text-muted-foreground">回执状态</dt>
               <dd class="flex flex-wrap items-center gap-1">
                 <StatusBadge :tone="receiptCopy?.tone">{{ receiptCopy?.text }}</StatusBadge>
-                <StatusBadge v-if="isThisOperation(receipt)" tone="success">本次来源与操作号</StatusBadge>
+                <StatusBadge v-if="isThisOperation(receipt)" tone="success">本次提交的回执</StatusBadge>
                 <StatusBadge v-else tone="warning">与本次提交不一致</StatusBadge>
               </dd>
             </div>
@@ -495,10 +523,13 @@ const errorDetail = (error: unknown): string => {
             </Button>
           </div>
           <p v-if="result.kind === 'unknown' && !state.receiptsRead" class="text-xs text-muted-foreground">
-            读取回执之后才解锁重放；重放只使用首次提交的请求体，不读取当前草稿。
+            成功读取回执之后才解锁重放；重放只使用首次提交的来源、操作号和请求体，不读取当前草稿。
+          </p>
+          <p v-if="result.kind === 'unknown' && state.receiptsRead" class="text-xs text-muted-foreground">
+            已读取历史回执；它们不结算本次请求。请用原操作号与同一请求体显式重放。
           </p>
           <p v-if="result.kind === 'conflict' && state.receiptsRead" class="text-xs text-muted-foreground">
-            已读取回执。确认没有匹配的本次回执后，请修改 JSON 里的 operation_id 再提交。
+            已读取历史回执；它们不结算本次冲突。请修改 JSON 里的 operation_id 后重新提交。
           </p>
           <p v-if="state.receiptsError" class="text-xs text-danger">
             回执读取失败：{{ errorDetail(state.receiptsError) }}
@@ -522,6 +553,7 @@ const errorDetail = (error: unknown): string => {
           </div>
           <p class="text-xs text-muted-foreground">
             服务端按提交顺序返回 latest 与 last_success；两者都是 null 时表示尚无记录。
+            历史回执不含请求指纹，即使操作号相同也不能证明当前请求体已写入。
           </p>
           <dl class="grid gap-2 rounded-md border p-3 text-xs sm:grid-cols-2">
             <div>
@@ -531,7 +563,9 @@ const errorDetail = (error: unknown): string => {
                   {{ receiptStatusCopy(receipts.latest.status).text }}
                 </StatusBadge>
                 <code class="break-all">{{ receipts.latest.operation_id }}</code>
-                <StatusBadge v-if="isThisOperation(receipts.latest)" tone="success">本次操作</StatusBadge>
+                <StatusBadge v-if="isThisOperation(receipts.latest)" tone="warning">
+                  同操作号历史回执（无请求指纹）
+                </StatusBadge>
                 <span class="text-muted-foreground">{{ receiptTime(receipts.latest) }}</span>
               </dd>
               <dd v-else class="mt-0.5 text-muted-foreground">
@@ -543,7 +577,9 @@ const errorDetail = (error: unknown): string => {
               <dd v-if="receipts?.last_success" class="mt-0.5 flex flex-wrap items-center gap-1">
                 <StatusBadge tone="success">导入成功</StatusBadge>
                 <code class="break-all">{{ receipts.last_success.operation_id }}</code>
-                <StatusBadge v-if="isThisOperation(receipts.last_success)" tone="success">本次操作</StatusBadge>
+                <StatusBadge v-if="isThisOperation(receipts.last_success)" tone="warning">
+                  同操作号历史回执（无请求指纹）
+                </StatusBadge>
                 <span class="text-muted-foreground">{{ receiptTime(receipts.last_success) }}</span>
               </dd>
               <dd v-else class="mt-0.5 text-muted-foreground">

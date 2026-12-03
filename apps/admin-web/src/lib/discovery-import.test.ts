@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   MAX_IMPORT_BYTES,
+  MAX_RECEIPT_SNAPSHOTS,
   formatImportBytes,
   importTemplate,
   inspectImportText,
@@ -9,6 +10,8 @@ import {
   newImportOperationId,
   receiptMatchesOperation,
   sourceUrlIssue,
+  validateReceiptsEnvelope,
+  validateSourceReceipt,
 } from './discovery-import'
 
 // 本地检查只提前拦下服务端会拒绝的请求；服务端仍是权威。
@@ -508,5 +511,116 @@ describe('结构化导入的本地检查', () => {
     }
     expect(isUsableImportOperationId(newImportOperationId('Bad Prefix'))).toBe(true)
     expect(formatImportBytes(2048)).toBe('2.0 KiB')
+  })
+})
+
+describe('回执校验', () => {
+  function validReceipt(overrides: Record<string, unknown> = {}) {
+    return {
+      source_id: 'administrator_one',
+      operation_id: 'import_one',
+      status: 'success',
+      captured_at: '2026-12-01T00:00:00Z',
+      source_kind: 'administrator',
+      permission: 'approved_export',
+      permission_reference: 'grant-1',
+      acquisition: 'administrator_import',
+      snapshots: [{ site_id: 's1', snapshot_id: 'n1', review_required: false }],
+      ...overrides,
+    }
+  }
+
+  const expected = {
+    sourceId: 'administrator_one',
+    operationId: 'import_one',
+    sourceKind: 'administrator' as const,
+  }
+
+  it('接受完整且匹配的成功回执，并丢弃额外字段', () => {
+    const result = validateSourceReceipt(validReceipt({ extra: true }), expected)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.receipt.snapshots).toEqual([
+      { site_id: 's1', snapshot_id: 'n1', review_required: false },
+    ])
+    expect('extra' in result.receipt).toBe(false)
+  })
+
+  it('拒绝缺失、来源/操作号/类型不一致、未知状态和非法字段', () => {
+    const cases: [string, unknown][] = [
+      ['null', null],
+      ['数组', []],
+      ['缺少来源', validReceipt({ source_id: undefined })],
+      ['来源不一致', validReceipt({ source_id: 'other_source' })],
+      ['操作号不一致', validReceipt({ operation_id: 'import_two' })],
+      ['操作号格式', validReceipt({ operation_id: 'Bad' })],
+      ['来源类型不一致', validReceipt({ source_kind: 'price_ai' })],
+      ['未知状态', validReceipt({ status: 'done' })],
+      ['非法时间', validReceipt({ captured_at: '2026-13-01T00:00:00Z' })],
+      ['未知许可', validReceipt({ permission: 'nope' })],
+      ['许可依据过长', validReceipt({ permission_reference: 'x'.repeat(201) })],
+      ['server_fetch', validReceipt({ acquisition: 'server_fetch' })],
+      ['快照非数组', validReceipt({ snapshots: {} })],
+      ['快照缺字段', validReceipt({ snapshots: [{ site_id: 's', review_required: false }] })],
+      [
+        '快照复核标记类型',
+        validReceipt({ snapshots: [{ site_id: 's', snapshot_id: 'n', review_required: 'no' }] }),
+      ],
+      ['成功无快照', validReceipt({ snapshots: [] })],
+      ['成功缺许可', validReceipt({ permission: 'missing' })],
+      ['失败带快照', validReceipt({ status: 'failed' })],
+    ]
+    for (const [label, raw] of cases) {
+      expect(validateSourceReceipt(raw, expected).ok, label).toBe(false)
+    }
+  })
+
+  it('拒绝超过 100 个快照和超长快照标识', () => {
+    const many = Array.from({ length: MAX_RECEIPT_SNAPSHOTS + 1 }, (_, index) => ({
+      site_id: `s${index}`,
+      snapshot_id: `n${index}`,
+      review_required: false,
+    }))
+    expect(validateSourceReceipt(validReceipt({ snapshots: many }), expected).ok).toBe(false)
+    expect(
+      validateSourceReceipt(
+        validReceipt({
+          snapshots: [{ site_id: 's'.repeat(501), snapshot_id: 'n', review_required: false }],
+        }),
+        expected,
+      ).ok,
+    ).toBe(false)
+  })
+
+  it('GET 信封接受 null 与历史记录，拒绝坏结构、错误来源和非成功 last_success', () => {
+    expect(validateReceiptsEnvelope({ latest: null, last_success: null }, 'administrator_one').ok).toBe(
+      true,
+    )
+    expect(
+      validateReceiptsEnvelope(
+        { latest: validReceipt(), last_success: validReceipt({ operation_id: 'import_zero' }) },
+        'administrator_one',
+      ).ok,
+    ).toBe(true)
+    expect(validateReceiptsEnvelope(null, 'administrator_one').ok).toBe(false)
+    expect(validateReceiptsEnvelope({}, 'administrator_one').ok).toBe(false)
+    expect(
+      validateReceiptsEnvelope(
+        { latest: validReceipt({ source_id: 'other_source' }), last_success: null },
+        'administrator_one',
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateReceiptsEnvelope(
+        {
+          latest: validReceipt({ status: 'failed', snapshots: [] }),
+          last_success: validReceipt({ status: 'failed', snapshots: [] }),
+        },
+        'administrator_one',
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateReceiptsEnvelope({ latest: null, last_success: validReceipt() }, 'administrator_one').ok,
+    ).toBe(false)
   })
 })

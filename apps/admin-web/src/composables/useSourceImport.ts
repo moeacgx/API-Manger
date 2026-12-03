@@ -11,17 +11,23 @@ import {
 import {
   inspectImportText,
   newImportOperationId,
-  receiptMatchesOperation,
+  validateReceiptsEnvelope,
+  validateSourceReceipt,
   type ImportValidation,
 } from '@/lib/discovery-import'
 
 // 结构化导入状态机。规则与 POST .../imports 契约一致：
 // - 只发送本地检查通过、且来源类型匹配的请求；服务端仍是权威。
-// - 200 只代表收到回执；只有回执 status=success 且来源/操作号与本次一致才算导入成功。
-// - 结果未知（网络、超时、5xx、无法解析的成功响应）时保留来源、操作号和不可变请求；
-//   先读回执，之后只允许用同一操作号与同一请求体显式重放，绝不自动重发。
-// - 409 表示同一来源与操作号已有不同内容；必须显式读取回执后再修改操作号提交，
-//   不会静默换号，也不会覆盖原回执。
+// - 200 只代表收到回执。POST 响应必须通过严格、有限的回执校验（来源、操作号、
+//   来源类型、状态、时间、许可、快照）；不合格或与本次不一致按结果未知处理，
+//   不能当作成功，也不能刷新成成功。
+// - GET 回执只显示可见的历史记录。它没有请求指纹，即使来源与操作号相同，
+//   也不能证明当前请求体已写入，不能结算未知结果或冲突。
+// - 结果未知时保留来源、操作号和不可变请求；先读回执，之后只允许用同一来源、
+//   同一操作号与同一请求体显式重放。只有校验过的 POST 回执能结算。
+// - 409 表示同一来源与操作号已有不同内容；匹配的历史回执也不能改判。必须
+//   成功读取回执并换一个操作号后才能重新提交，草稿保留。
+// - POST 与 GET 互斥：任一在途时另一个不能开始，忙标记总会在当前请求结束时复位。
 // - 来源、会话或页面变化时丢弃在途响应。
 
 export type ImportPhase =
@@ -44,7 +50,8 @@ export interface SubmittedImport {
 
 export type ImportResult =
   | { kind: 'receipt'; receipt: SourceReceipt }
-  | { kind: 'unknown'; error: unknown }
+  /** responseInvalid 表示 POST 的成功响应本身不合格，仍按未知处理。 */
+  | { kind: 'unknown'; error: unknown; responseInvalid?: boolean }
   | { kind: 'conflict'; error: unknown }
   | { kind: 'rejected'; error: unknown }
 
@@ -56,7 +63,7 @@ export interface ImportState {
   submitted: SubmittedImport | null
   result: ImportResult | null
   busy: boolean
-  /** 未知或冲突后是否已完成一次回执读取。 */
+  /** 未知或冲突后是否已完成一次成功的回执读取。 */
   receiptsRead: boolean
   receipts: SourceReceipts | null
   receiptsError: unknown
@@ -91,6 +98,14 @@ function emptyState(sourceId: string | null = null, kind: SourceKind | null = nu
   }
 }
 
+function cancelled(): ImportActionResult {
+  return { ok: false, error: new CatalogApiError('cancelled') }
+}
+
+function rejected(message: string): ImportActionResult {
+  return { ok: false, error: new CatalogApiError('invalid', undefined, message) }
+}
+
 /** 明确拒绝：4xx 中扣除 408/409；服务端在这些情况下没有写回执。 */
 function isDefinitiveRejection(error: unknown): boolean {
   if (!(error instanceof CatalogApiError)) return false
@@ -98,21 +113,10 @@ function isDefinitiveRejection(error: unknown): boolean {
     return true
   }
   if (error.kind === 'invalid') return true
-  if (error.kind === 'conflict') return true
   if (typeof error.status === 'number') {
     return error.status >= 400 && error.status < 500 && error.status !== 408
   }
   return false
-}
-
-function isUnknownOutcome(error: unknown): boolean {
-  if (!(error instanceof CatalogApiError)) return true
-  if (error.kind === 'network' || error.kind === 'timeout' || error.kind === 'invalid_response') {
-    return true
-  }
-  if (error.kind === 'cancelled') return false
-  if (typeof error.status === 'number') return error.status >= 500 || error.status === 408
-  return error.kind === 'failed'
 }
 
 export function useSourceImport(options: UseSourceImportOptions = {}) {
@@ -121,12 +125,14 @@ export function useSourceImport(options: UseSourceImportOptions = {}) {
     options.newOperationId ?? ((prefix?: string) => newImportOperationId(prefix))
 
   const state = shallowRef<ImportState>(emptyState())
-  let sequence = 0
+  let sendSequence = 0
+  let readSequence = 0
   let controller: AbortController | null = null
   let readController: AbortController | null = null
 
   function abortInFlight() {
-    sequence++
+    sendSequence++
+    readSequence++
     controller?.abort()
     controller = null
     readController?.abort()
@@ -152,7 +158,7 @@ export function useSourceImport(options: UseSourceImportOptions = {}) {
     if (current.busy) return 'submitting'
     if (current.result?.kind === 'unknown') return 'unknown'
     if (current.result?.kind === 'conflict') {
-      // 只有明确读过回执、并且草稿已经改用另一个操作号，才允许重新提交；
+      // 只有明确读取过回执、并且草稿已经改用另一个操作号，才允许重新提交；
       // 否则仍然停在冲突状态，不能用“换号”绕过未核对的请求。
       return conflictResolved.value ? 'ready' : 'conflict'
     }
@@ -160,7 +166,7 @@ export function useSourceImport(options: UseSourceImportOptions = {}) {
     return current.validation.ok ? 'ready' : 'invalid'
   })
 
-  /** 冲突后已明确读取回执，且草稿换了一个操作号。 */
+  /** 冲突后已成功读取回执，且草稿换了一个操作号。 */
   const conflictResolved = computed(() => {
     const current = state.value
     if (current.result?.kind !== 'conflict' || !current.receiptsRead) return false
@@ -174,31 +180,24 @@ export function useSourceImport(options: UseSourceImportOptions = {}) {
     )
   })
 
-  const canSubmit = computed(() => phase.value === 'ready' && state.value.validation?.ok === true)
+  const canSubmit = computed(
+    () =>
+      phase.value === 'ready' &&
+      state.value.validation?.ok === true &&
+      !state.value.busy &&
+      !state.value.reading,
+  )
 
   const canReplay = computed(
     () =>
       state.value.result?.kind === 'unknown' &&
       state.value.receiptsRead &&
       state.value.submitted !== null &&
-      !state.value.busy,
+      !state.value.busy &&
+      !state.value.reading,
   )
 
-  /** 只有服务端回执同时匹配本次来源和操作号，才算本次提交的结果。 */
-  const exactReceipt = computed<SourceReceipt | null>(() => {
-    const submitted = state.value.submitted
-    if (!submitted) return null
-    const candidates = [state.value.receipts?.latest, state.value.receipts?.last_success]
-    return (
-      candidates.find(
-        (receipt) =>
-          receipt !== null &&
-          receipt !== undefined &&
-          receiptMatchesOperation(receipt, submitted.sourceId, submitted.operationId),
-      ) ?? null
-    )
-  })
-
+  /** 只有通过校验的 POST 回执才可能代表成功。 */
   const outcomeIsSuccess = computed(
     () => state.value.result?.kind === 'receipt' && state.value.result.receipt.status === 'success',
   )
@@ -208,25 +207,40 @@ export function useSourceImport(options: UseSourceImportOptions = {}) {
   }
 
   async function send(sourceId: string, submitted: SubmittedImport): Promise<ImportActionResult> {
+    if (state.value.busy || state.value.reading) {
+      return rejected('另一个请求正在进行；等它结束后再试。')
+    }
+    const sourceKind = state.value.kind
+    if (state.value.sourceId !== sourceId || sourceKind === null) {
+      return rejected('来源已变化；请重新打开导入。')
+    }
     state.value = { ...state.value, busy: true, result: null, receiptsRead: false }
     controller?.abort()
     const current = new AbortController()
     controller = current
-    const id = ++sequence
+    const id = ++sendSequence
     try {
       // 重放时同样从不可变正文重建请求，避免草稿后续编辑改变指纹。
-      const response = await api.importSource(sourceId, JSON.parse(submitted.body) as ImportRequest, {
+      const raw = await api.importSource(sourceId, JSON.parse(submitted.body) as ImportRequest, {
         signal: current.signal,
       })
-      if (id !== sequence || state.value.sourceId !== sourceId) {
-        return { ok: false, error: new CatalogApiError('cancelled') }
+      if (id !== sendSequence || state.value.sourceId !== sourceId) return cancelled()
+
+      const validation = validateSourceReceipt(raw, {
+        sourceId,
+        operationId: submitted.operationId,
+        sourceKind,
+      })
+      if (!validation.ok) {
+        // 成功响应不合格或与本次不一致：只能按未知处理，不能当成功，也不能刷新为成功。
+        const error = new CatalogApiError('invalid_response', undefined, validation.reason)
+        settle({ kind: 'unknown', error, responseInvalid: true })
+        return { ok: false, error }
       }
-      settle({ kind: 'receipt', receipt: response })
+      settle({ kind: 'receipt', receipt: validation.receipt })
       return { ok: true }
     } catch (error) {
-      if (id !== sequence || state.value.sourceId !== sourceId) {
-        return { ok: false, error: new CatalogApiError('cancelled') }
-      }
+      if (id !== sendSequence || state.value.sourceId !== sourceId) return cancelled()
       if (error instanceof CatalogApiError && error.kind === 'cancelled') {
         state.value = { ...state.value, busy: false }
         return { ok: false, error }
@@ -239,12 +253,13 @@ export function useSourceImport(options: UseSourceImportOptions = {}) {
         settle({ kind: 'rejected', error })
         return { ok: false, error }
       }
-      if (isUnknownOutcome(error)) {
-        settle({ kind: 'unknown', error })
-        return { ok: false, error }
-      }
-      settle({ kind: 'rejected', error })
+      // 网络、超时、5xx、无法解析的响应：可能已写入，也可能没有。
+      settle({ kind: 'unknown', error })
       return { ok: false, error }
+    } finally {
+      if (id === sendSequence && state.value.busy) {
+        state.value = { ...state.value, busy: false }
+      }
     }
   }
 
@@ -258,7 +273,7 @@ export function useSourceImport(options: UseSourceImportOptions = {}) {
       !request ||
       current.validation?.ok !== true
     ) {
-      return { ok: false, error: new CatalogApiError('invalid', undefined, '当前内容还不能提交。') }
+      return rejected('当前内容还不能提交。')
     }
     const submitted: SubmittedImport = {
       sourceId: current.sourceId,
@@ -271,62 +286,58 @@ export function useSourceImport(options: UseSourceImportOptions = {}) {
   }
 
   /**
-   * 结果未知或冲突后，唯一先做的恢复动作：读回执。
-   * 回执里出现完全匹配的来源/操作号时才把结果改判；不匹配不能证明没有写入。
+   * 未知或冲突后的恢复动作：先成功读取一次回执。
+   * GET 只展示历史记录，绝不改写结果；它没有请求指纹，不能结算当前请求。
    */
   async function readReceipts(): Promise<ImportActionResult> {
     const sourceId = state.value.sourceId
-    if (sourceId === null || state.value.reading) {
-      return { ok: false, error: new CatalogApiError('invalid', undefined, '没有可读取的来源。') }
-    }
+    if (sourceId === null) return rejected('没有可读取的来源。')
+    if (state.value.reading) return rejected('已经在读取回执。')
+    if (state.value.busy) return rejected('提交进行中；等回执后再读取。')
+
     readController?.abort()
     const current = new AbortController()
     readController = current
-    const id = ++sequence
+    const id = ++readSequence
     state.value = { ...state.value, reading: true, receiptsError: null }
     try {
-      const receipts = await api.fetchReceipts(sourceId, { signal: current.signal })
-      if (id !== sequence || state.value.sourceId !== sourceId) {
-        return { ok: false, error: new CatalogApiError('cancelled') }
+      const raw = await api.fetchReceipts(sourceId, { signal: current.signal })
+      if (id !== readSequence || state.value.sourceId !== sourceId) return cancelled()
+
+      const validation = validateReceiptsEnvelope(raw, sourceId)
+      if (!validation.ok) {
+        const error = new CatalogApiError('invalid_response', undefined, validation.reason)
+        state.value = { ...state.value, reading: false, receiptsError: error }
+        return { ok: false, error }
       }
-      const submitted = state.value.submitted
-      const match = submitted
-        ? [receipts.latest, receipts.last_success].find(
-            (receipt) =>
-              receipt !== null &&
-              receiptMatchesOperation(receipt, submitted.sourceId, submitted.operationId),
-          )
-        : undefined
       state.value = {
         ...state.value,
         reading: false,
-        receipts,
+        receipts: validation.receipts,
         receiptsError: null,
         receiptsRead: true,
-        // 完全匹配的回执是本次结果的确证：成功写入或明确未写。
-        result: match ? { kind: 'receipt', receipt: match } : state.value.result,
       }
+      // 故意不修改 result：历史回执不能证明当前请求体已写入。
       return { ok: true }
     } catch (error) {
-      if (id !== sequence || state.value.sourceId !== sourceId) {
-        return { ok: false, error: new CatalogApiError('cancelled') }
-      }
+      if (id !== readSequence || state.value.sourceId !== sourceId) return cancelled()
       state.value = { ...state.value, reading: false, receiptsError: error }
       return { ok: false, error }
+    } finally {
+      if (id === readSequence && state.value.reading) {
+        state.value = { ...state.value, reading: false }
+      }
     }
   }
 
   /**
-   * 结果未知时，在读回执之后允许一次显式重放：同一来源、同一操作号、同一不可变请求体。
-   * 绝不自动调用；草稿之后的编辑不会改变重放内容。
+   * 结果未知时，在成功读取回执之后允许一次显式重放：
+   * 同一来源、同一操作号、同一不可变请求体。绝不自动调用。
    */
   async function replaySameRequest(): Promise<ImportActionResult> {
     const current = state.value
     if (!canReplay.value || !current.submitted || current.sourceId === null) {
-      return {
-        ok: false,
-        error: new CatalogApiError('invalid', undefined, '先读取回执，才能用原操作号重放。'),
-      }
+      return rejected('先成功读取回执，才能用原操作号重放。')
     }
     return send(current.sourceId, current.submitted)
   }
@@ -357,7 +368,6 @@ export function useSourceImport(options: UseSourceImportOptions = {}) {
     canSubmit,
     canReplay,
     conflictResolved,
-    exactReceipt,
     outcomeIsSuccess,
     selectSource,
     setText,

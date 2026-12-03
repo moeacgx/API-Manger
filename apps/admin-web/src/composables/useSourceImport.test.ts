@@ -138,7 +138,7 @@ describe('结构化导入状态机', () => {
     expect(api.importSource.mock.calls[1]![1].operation_id).toBe('import_one')
   })
 
-  it('完全匹配的回执才能把未知结果改判为已确认结果', async () => {
+  it('历史回执即使来源与操作号相同，也不能结算未知请求', async () => {
     const { api, importer } = setup()
     api.importSource.mockRejectedValueOnce(new CatalogApiError('invalid_response', 200))
     importer.setText(documentText())
@@ -146,9 +146,17 @@ describe('结构化导入状态机', () => {
 
     api.fetchReceipts.mockResolvedValue({
       latest: receipt({ status: 'success' }),
-      last_success: null,
+      last_success: receipt({ status: 'success' }),
     })
     await importer.readReceipts()
+    // GET 没有请求指纹；同操作号的历史成功不能证明本次请求体已写入。
+    expect(importer.state.value.result?.kind).toBe('unknown')
+    expect(importer.outcomeIsSuccess.value).toBe(false)
+    expect(importer.canReplay.value).toBe(true)
+
+    // 只有显式重放后、经过校验的 POST 回执才能结算。
+    api.importSource.mockResolvedValueOnce(receipt())
+    await importer.replaySameRequest()
     expect(importer.state.value.result?.kind).toBe('receipt')
     expect(importer.outcomeIsSuccess.value).toBe(true)
   })
@@ -158,7 +166,10 @@ describe('结构化导入状态机', () => {
     api.importSource.mockRejectedValueOnce(new CatalogApiError('network'))
     importer.setText(documentText())
     await importer.submit()
-    api.fetchReceipts.mockResolvedValue({ latest: null, last_success: null })
+    api.fetchReceipts.mockResolvedValue({
+      latest: receipt({ status: 'success' }),
+      last_success: receipt({ status: 'success' }),
+    })
     await importer.readReceipts()
 
     api.importSource.mockRejectedValueOnce(new CatalogApiError('conflict', 409))
@@ -268,6 +279,121 @@ describe('结构化导入状态机', () => {
     const result = await importer.replaySameRequest()
     expect(result.ok).toBe(false)
     expect(api.importSource).toHaveBeenCalledTimes(1)
+  })
+
+  it('POST 成功响应必须与来源、操作号和来源类型一致，否则按未知处理', async () => {
+    const { api, importer } = setup()
+    api.importSource.mockResolvedValue(receipt({ source_id: 'other_source' }))
+    importer.setText(documentText())
+    await importer.submit()
+
+    expect(importer.state.value.result?.kind).toBe('unknown')
+    expect(importer.outcomeIsSuccess.value).toBe(false)
+    expect(importer.state.value.busy).toBe(false)
+  })
+
+  it('结构不合法的 POST 成功响应按未知处理', async () => {
+    for (const response of [
+      null,
+      {},
+      receipt({ snapshots: [] }),
+      receipt({ captured_at: 'not-a-date' }),
+      receipt({ snapshots: [{ site_id: '', snapshot_id: 'n', review_required: false }] }),
+    ]) {
+      const { api, importer } = setup()
+      api.importSource.mockResolvedValue(response as unknown as SourceReceipt)
+      importer.setText(documentText())
+      await importer.submit()
+
+      expect(importer.state.value.result?.kind).toBe('unknown')
+      expect(importer.outcomeIsSuccess.value).toBe(false)
+    }
+  })
+
+  it('409 即使有匹配的历史成功回执也保持冲突，改操作号后才恢复', async () => {
+    const { api, importer } = setup()
+    api.importSource.mockRejectedValueOnce(new CatalogApiError('conflict', 409))
+    importer.setText(documentText())
+    await importer.submit()
+    api.fetchReceipts.mockResolvedValue({
+      latest: receipt({ status: 'success' }),
+      last_success: receipt({ status: 'success' }),
+    })
+    await importer.readReceipts()
+
+    expect(importer.state.value.result?.kind).toBe('conflict')
+    expect(importer.conflictResolved.value).toBe(false)
+    expect(importer.canSubmit.value).toBe(false)
+
+    importer.setText(documentText('import_two'))
+    expect(importer.conflictResolved.value).toBe(true)
+    expect(importer.canSubmit.value).toBe(true)
+  })
+
+  it('提交进行中不能同时读取回执，忙标记不会卡住', async () => {
+    const { api, importer } = setup()
+    let resolveImport!: (value: SourceReceipt) => void
+    api.importSource.mockReturnValueOnce(
+      new Promise<SourceReceipt>((resolve) => {
+        resolveImport = resolve
+      }),
+    )
+    importer.setText(documentText())
+    const pending = importer.submit()
+    expect(importer.state.value.busy).toBe(true)
+
+    const read = await importer.readReceipts()
+    expect(read.ok).toBe(false)
+    expect(api.fetchReceipts).not.toHaveBeenCalled()
+
+    resolveImport(receipt())
+    await pending
+    expect(importer.state.value.busy).toBe(false)
+    expect(importer.state.value.result?.kind).toBe('receipt')
+  })
+
+  it('读取回执进行中不能提交，读取结束后标志复位', async () => {
+    const { api, importer } = setup()
+    api.importSource.mockRejectedValueOnce(new CatalogApiError('network'))
+    importer.setText(documentText())
+    await importer.submit()
+
+    let resolveRead!: (value: unknown) => void
+    api.fetchReceipts.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRead = resolve
+      }),
+    )
+    const pendingRead = importer.readReceipts()
+    expect(importer.state.value.reading).toBe(true)
+    expect(importer.canSubmit.value).toBe(false)
+
+    const rejected = await importer.submit()
+    expect(rejected.ok).toBe(false)
+    expect(api.importSource).toHaveBeenCalledTimes(1)
+
+    resolveRead({ latest: null, last_success: null })
+    await pendingRead
+    expect(importer.state.value.reading).toBe(false)
+    expect(importer.state.value.receiptsRead).toBe(true)
+  })
+
+  it('换来源时迟到的回执读取不会写入新来源', async () => {
+    const { api, importer } = setup()
+    let resolveRead!: (value: unknown) => void
+    api.fetchReceipts.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRead = resolve
+      }),
+    )
+    const pending = importer.readReceipts()
+    importer.selectSource('other_source', 'administrator')
+    resolveRead({ latest: receipt({ source_id: 'other_source' }), last_success: null })
+    await pending
+
+    expect(importer.state.value.sourceId).toBe('other_source')
+    expect(importer.state.value.receipts).toBeNull()
+    expect(importer.state.value.receiptsRead).toBe(false)
   })
 
   it('生成的建议操作号符合格式，但不会自动写入草稿', () => {

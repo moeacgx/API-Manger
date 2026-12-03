@@ -6,7 +6,10 @@ import type {
   NewApiModelInput,
   NewApiPricingInput,
   ReceiptStatus,
+  SnapshotReceipt,
   SourceKind,
+  SourceReceipt,
+  SourceReceipts,
 } from '@/api/sources'
 
 // 结构化导入的本地检查：只把管理员明确提交的已获准资料整理成 ImportRequest。
@@ -28,6 +31,9 @@ export const MAX_DECLARED_MODELS = 500
 export const MAX_GROUPS = 100
 export const MAX_STABLE_ID_BYTES = 500
 export const MAX_URL_BYTES = 2048
+export const MAX_RECEIPT_SNAPSHOTS = 100
+export const MAX_RECEIPT_ID_BYTES = 500
+export const MAX_RECEIPT_TEXT_BYTES = 200
 
 export const IMPORT_STATUSES: readonly ReceiptStatus[] = [
   'success',
@@ -792,13 +798,179 @@ export function inspectImportText(text: string, expectedKind: SourceKind): Impor
   return { ok: true, errors: [], warnings, bytes, request, summary }
 }
 
-/** 原操作号是否就是这条回执；只有来源与操作号都一致才拿它当证据。 */
+/**
+ * 只用于界面标注“同操作号”。GET 回执没有请求指纹，
+ * 即使来源与操作号一致也不能证明当前请求体已写入；结算必须依赖校验过的 POST 回执。
+ */
 export function receiptMatchesOperation(
   receipt: { source_id?: unknown; operation_id?: unknown } | null | undefined,
   sourceId: string,
   operationId: string,
 ): boolean {
   return receipt?.source_id === sourceId && receipt.operation_id === operationId
+}
+
+const RECEIPT_SOURCE_KINDS: readonly SourceKind[] = [
+  'price_ai',
+  'veridrop',
+  'original_new_api',
+  'administrator',
+]
+const RECEIPT_PERMISSIONS = ['approved_export', 'administrator_owned', 'missing'] as const
+const RECEIPT_ACQUISITIONS = ['administrator_import', 'server_fetch'] as const
+
+export interface ReceiptExpectation {
+  sourceId: string
+  /** POST 回执必须与本次提交的操作号一致；GET 历史回执只校验格式。 */
+  operationId?: string
+  /** POST 回执必须与所选来源类型一致。 */
+  sourceKind?: SourceKind
+}
+
+export type ReceiptValidation =
+  | { ok: true; receipt: SourceReceipt }
+  | { ok: false; reason: string }
+
+function receiptId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && byteLength(value) <= MAX_RECEIPT_ID_BYTES
+}
+
+/**
+ * 严格、有限地校验一条回执。来源、操作号、来源类型、状态、时间、许可与快照
+ * 任一不符合契约都返回错误；错误响应的成功状态不能被当成导入成功。
+ */
+export function validateSourceReceipt(
+  raw: unknown,
+  expected: ReceiptExpectation,
+): ReceiptValidation {
+  if (!isPlainObject(raw)) return { ok: false, reason: '回执不是对象。' }
+  if (raw.source_id !== expected.sourceId) {
+    return { ok: false, reason: '回执来源与本次来源不一致。' }
+  }
+  if (!isUsableImportOperationId(raw.operation_id)) {
+    return { ok: false, reason: '回执操作号格式不合法。' }
+  }
+  if (expected.operationId !== undefined && raw.operation_id !== expected.operationId) {
+    return { ok: false, reason: '回执操作号与本次提交不一致。' }
+  }
+  if (
+    typeof raw.source_kind !== 'string' ||
+    !RECEIPT_SOURCE_KINDS.includes(raw.source_kind as SourceKind)
+  ) {
+    return { ok: false, reason: '回执来源类型无法识别。' }
+  }
+  if (expected.sourceKind !== undefined && raw.source_kind !== expected.sourceKind) {
+    return { ok: false, reason: '回执来源类型与所选来源不一致。' }
+  }
+  if (typeof raw.status !== 'string' || !IMPORT_STATUSES.includes(raw.status as ReceiptStatus)) {
+    return { ok: false, reason: '回执状态无法识别。' }
+  }
+  if (!isRfc3339DateTime(raw.captured_at)) {
+    return { ok: false, reason: '回执观察时间不是合法 RFC 3339。' }
+  }
+  if (
+    typeof raw.permission !== 'string' ||
+    !RECEIPT_PERMISSIONS.includes(raw.permission as (typeof RECEIPT_PERMISSIONS)[number])
+  ) {
+    return { ok: false, reason: '回执许可状态无法识别。' }
+  }
+  if (
+    typeof raw.permission_reference !== 'string' ||
+    byteLength(raw.permission_reference) > MAX_RECEIPT_TEXT_BYTES
+  ) {
+    return { ok: false, reason: '回执许可依据格式不合法。' }
+  }
+  if (
+    typeof raw.acquisition !== 'string' ||
+    !RECEIPT_ACQUISITIONS.includes(raw.acquisition as (typeof RECEIPT_ACQUISITIONS)[number])
+  ) {
+    return { ok: false, reason: '回执获取方式无法识别。' }
+  }
+  if (raw.acquisition !== 'administrator_import') {
+    return { ok: false, reason: '回执不是管理员结构化导入。' }
+  }
+  if (!Array.isArray(raw.snapshots)) {
+    return { ok: false, reason: '回执快照列表不合法。' }
+  }
+  if (raw.snapshots.length > MAX_RECEIPT_SNAPSHOTS) {
+    return { ok: false, reason: '回执快照数量超出上限。' }
+  }
+  const snapshots: SnapshotReceipt[] = []
+  for (const entry of raw.snapshots) {
+    if (!isPlainObject(entry)) return { ok: false, reason: '回执快照不是对象。' }
+    if (!receiptId(entry.site_id) || !receiptId(entry.snapshot_id)) {
+      return { ok: false, reason: '回执快照标识不合法。' }
+    }
+    if (typeof entry.review_required !== 'boolean') {
+      return { ok: false, reason: '回执快照复核标记不合法。' }
+    }
+    snapshots.push({
+      site_id: entry.site_id,
+      snapshot_id: entry.snapshot_id,
+      review_required: entry.review_required,
+    })
+  }
+  const status = raw.status as ReceiptStatus
+  if (status === 'success') {
+    if (snapshots.length === 0) {
+      return { ok: false, reason: '成功回执缺少快照。' }
+    }
+    if (raw.permission === 'missing') {
+      return { ok: false, reason: '成功回执不能缺少许可。' }
+    }
+  } else if (snapshots.length > 0) {
+    return { ok: false, reason: '非成功回执不应带快照。' }
+  }
+  return {
+    ok: true,
+    receipt: {
+      source_id: expected.sourceId,
+      operation_id: raw.operation_id,
+      status,
+      captured_at: raw.captured_at,
+      source_kind: raw.source_kind as SourceKind,
+      permission: raw.permission,
+      permission_reference: raw.permission_reference,
+      acquisition: 'administrator_import',
+      snapshots,
+    },
+  }
+}
+
+export type ReceiptsValidation =
+  | { ok: true; receipts: SourceReceipts }
+  | { ok: false; reason: string }
+
+/** GET 只返回可见的历史回执；结构不合法时整次读取失败，不猜测。 */
+export function validateReceiptsEnvelope(raw: unknown, sourceId: string): ReceiptsValidation {
+  if (!isPlainObject(raw)) return { ok: false, reason: '回执列表不是对象。' }
+  if (!('latest' in raw) || !('last_success' in raw)) {
+    return { ok: false, reason: '回执列表缺少 latest 或 last_success。' }
+  }
+  type ParsedReceipt =
+    | { ok: true; receipt: SourceReceipt | null }
+    | { ok: false; reason: string }
+  const parse = (value: unknown, label: string): ParsedReceipt => {
+    if (value === null) return { ok: true, receipt: null }
+    const result = validateSourceReceipt(value, { sourceId })
+    return result.ok
+      ? { ok: true, receipt: result.receipt }
+      : { ok: false, reason: `${label}：${result.reason}` }
+  }
+  const latest = parse(raw.latest, 'latest')
+  if (!latest.ok) return { ok: false, reason: latest.reason }
+  const lastSuccess = parse(raw.last_success, 'last_success')
+  if (!lastSuccess.ok) return { ok: false, reason: lastSuccess.reason }
+  if (lastSuccess.receipt && lastSuccess.receipt.status !== 'success') {
+    return { ok: false, reason: 'last_success 不是成功回执。' }
+  }
+  if (latest.receipt === null && lastSuccess.receipt !== null) {
+    return { ok: false, reason: 'latest 为空但 last_success 不为空。' }
+  }
+  return {
+    ok: true,
+    receipts: { latest: latest.receipt, last_success: lastSuccess.receipt },
+  }
 }
 
 /** 模板只使用虚构域名；导入不会访问这些地址。 */

@@ -224,6 +224,98 @@ describe('结构化导入对话框', () => {
     wrapper.unmount()
   })
 
+  it('POST 回执与本次来源不一致时按未知处理，不通知成功', async () => {
+    const { api, wrapper } = mountDialog()
+    api.importSource.mockResolvedValue(receipt({ source_id: 'other_source' }))
+    await flushPromises()
+    await type(documentText())
+    action('submit-import')!.click()
+    await flushPromises()
+
+    expect(bodyText()).toContain('结果未知')
+    expect(bodyText()).not.toContain('本次导入成功')
+    expect(wrapper.emitted('imported')).toBeUndefined()
+    expect(action('replay-import')?.disabled).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('结构不合法的 POST 成功响应按未知处理，不通知成功', async () => {
+    const { api, wrapper } = mountDialog()
+    api.importSource.mockResolvedValue(null)
+    await flushPromises()
+    await type(documentText())
+    action('submit-import')!.click()
+    await flushPromises()
+
+    expect(bodyText()).toContain('结果未知')
+    expect(bodyText()).not.toContain('本次导入成功')
+    expect(wrapper.emitted('imported')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('未知后读取到同操作号历史成功，也不显示成功，只解锁重放', async () => {
+    const { api, wrapper } = mountDialog()
+    api.importSource.mockRejectedValueOnce(new CatalogApiError('network'))
+    await flushPromises()
+    await type(documentText())
+    action('submit-import')!.click()
+    await flushPromises()
+
+    api.fetchReceipts.mockResolvedValueOnce({ latest: receipt(), last_success: receipt() })
+    action('read-import-receipts')!.click()
+    await flushPromises()
+
+    expect(bodyText()).toContain('结果未知')
+    expect(bodyText()).not.toContain('本次导入成功')
+    expect(wrapper.emitted('imported')).toBeUndefined()
+    expect(action('replay-import')?.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('409 读取到匹配历史成功也不改判，必须改操作号', async () => {
+    const { api, wrapper } = mountDialog()
+    api.importSource.mockRejectedValueOnce(new CatalogApiError('conflict', 409))
+    await flushPromises()
+    await type(documentText())
+    action('submit-import')!.click()
+    await flushPromises()
+
+    api.fetchReceipts.mockResolvedValueOnce({ latest: receipt(), last_success: receipt() })
+    action('read-import-receipts')!.click()
+    await flushPromises()
+
+    expect(bodyText()).toContain('操作号冲突（409）')
+    expect(action('submit-import')?.disabled).toBe(true)
+
+    await type(documentText('import_two'))
+    expect(action('submit-import')?.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('读取回执进行中禁用提交', async () => {
+    const { api, wrapper } = mountDialog()
+    api.importSource.mockResolvedValue(receipt())
+    await flushPromises()
+    await type(documentText())
+    action('submit-import')!.click()
+    await flushPromises()
+
+    let resolveRead!: (value: unknown) => void
+    api.fetchReceipts.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRead = resolve
+      }),
+    )
+    action('read-panel-receipts')!.click()
+    await flushPromises()
+    expect(action('submit-import')?.disabled).toBe(true)
+
+    resolveRead({ latest: null, last_success: null })
+    await flushPromises()
+    expect(action('submit-import')?.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
   it('超过 1 MiB 的文件不读取并说明原因', async () => {
     const { wrapper } = mountDialog()
     await flushPromises()

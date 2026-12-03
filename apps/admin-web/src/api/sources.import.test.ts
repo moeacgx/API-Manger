@@ -106,4 +106,27 @@ describe('结构化导入客户端', () => {
     await importSource('source with space', request, { fetchImpl })
     expect(calls[0]!.url).toBe(`${DISCOVERY_BASE}/sources/source%20with%20space/imports`)
   })
+
+  it('200 但正文不是 JSON：返回 invalid_response，不猜测回执', async () => {
+    const fetchImpl = vi.fn(
+      async () => new Response('not json', { status: 200 }),
+    ) as unknown as typeof fetch
+    const error = await importSource('administrator_one', request, { fetchImpl }).catch(
+      (value: unknown) => value,
+    )
+    expect((error as CatalogApiError).kind).toBe('invalid_response')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('200 的空正文原样交给状态机校验', async () => {
+    const { fetchImpl } = recorder(() => json(null))
+    const result = await importSource('administrator_one', request, { fetchImpl })
+    expect(result).toBeNull()
+  })
+
+  it('200 但来源不一致时传输层不替调用方相信它', async () => {
+    const { fetchImpl } = recorder(() => json({ ...receipt(), source_id: 'other_source' }))
+    const result = await importSource('administrator_one', request, { fetchImpl })
+    expect(result.source_id).toBe('other_source')
+  })
 })

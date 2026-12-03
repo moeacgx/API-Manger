@@ -622,7 +622,35 @@ async fn exercise(pool: PgPool) {
     );
     let (status, v) = call(&app, "GET", &preview_path, Some(&one), None, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(call(&app,"POST",&analyses_path,Some(&admin),origin,Some(json!({"expected_group_version":2,"expected_policy_version":v["preview"]["data"]["policy"]["version"]}))).await.0,StatusCode::OK);
+    // 新版本属于新分析；复用旧操作键必须冲突，不能覆盖旧上下文的回执。
+    let updated_input = json!({"expected_group_version":2,"expected_policy_version":v["preview"]["data"]["policy"]["version"]});
+    let before_changed_key = counts(&pool).await;
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &analyses_path,
+            Some(&admin),
+            origin,
+            Some(updated_input.clone())
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(counts(&pool).await, before_changed_key);
+    let (status, updated_analysis) = call_with_key(
+        &app,
+        &analyses_path,
+        &admin,
+        "https://localhost",
+        updated_input,
+        "classification-version-two",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated_analysis["request_id"], "classification-version-two");
+    assert_eq!(updated_analysis["outcome"], "recorded");
     let (_, detail) = call(
         &app,
         "GET",

@@ -178,6 +178,23 @@ describe('分类与分析客户端', () => {
     expect(calls).toHaveLength(0)
   })
 
+  it('版本变化不自动替换操作键：保留409，显式新键携带新版本', async () => {
+    const { fetchImpl, calls } = recorder(() =>
+      calls.length === 1
+        ? json({ error: { code: 'conflict', message: '操作键已绑定旧上下文' } }, 409)
+        : json({ ...recorded, request_id: 'classification-version-two' }),
+    )
+    const input = { expected_group_version: 2, expected_policy_version: 5 }
+    await expect(analyzeGroup('g1', input, 'original-analysis', { fetchImpl }))
+      .rejects.toMatchObject({ kind: 'conflict', status: 409 })
+    expect(calls).toHaveLength(1)
+    await analyzeGroup('g1', input, 'classification-version-two', { fetchImpl })
+    expect(calls).toHaveLength(2)
+    expect(calls.map((call) => headersOf(call.init)['idempotency-key']))
+      .toEqual(['original-analysis', 'classification-version-two'])
+    expect(JSON.parse(String(calls[1]!.init.body))).toEqual(input)
+  })
+
   it('409 保留服务端错误码且只发一次；调用方据此保留草案并要求人工重读', async () => {
     const { fetchImpl, calls } = recorder(() =>
       json({ error: { code: 'stale_context', message: '上下文已变化' } }, 409),

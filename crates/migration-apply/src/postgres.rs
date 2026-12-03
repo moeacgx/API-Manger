@@ -354,7 +354,7 @@ impl IsolatedMigration {
             if conflict.is_none()
                 && let Some(parent) = draft.parent()
             {
-                let parent_row = sqlx::query("SELECT planned,receipt FROM legacy_migration_receipts WHERE operation_key=$1 AND object_ref=$2 AND outcome='applied' AND rollback_state IS NULL")
+                let parent_row = sqlx::query("SELECT planned,receipt FROM legacy_migration_receipts WHERE operation_key=$1 AND object_ref=$2 AND planned->'draft'->>'kind'='group' AND outcome='applied' AND rollback_state IS NULL")
                         .bind(operation).bind(parent).fetch_optional(&mut *tx).await?;
                 if let Some(parent_row) = parent_row {
                     let parent_item: PlannedItem = decode(parent_row.try_get("planned")?)?;
@@ -378,11 +378,17 @@ impl IsolatedMigration {
                 .execute(&mut *tx)
                 .await?;
             } else {
-                receipt.written = Some(draft.create(&mut tx, &self.identity).await?);
+                let written = draft.create(&mut tx, &self.identity).await?;
+                receipt.after_version = Some(match draft {
+                    Draft::GroupTags { .. } => written["group"]["version"]
+                        .as_i64()
+                        .ok_or(Error::Database)?,
+                    _ => 1,
+                });
+                receipt.written = Some(written);
                 receipt.outcome = "applied".into();
                 receipt.reason = None;
                 receipt.object_ref = Some(draft.id().into());
-                receipt.after_version = Some(1);
             }
         }
         sqlx::query("UPDATE legacy_migration_receipts SET outcome=$3,object_ref=$4,after_version=$5,reason_code=$6,receipt=$7,updated_at=clock_timestamp() WHERE operation_key=$1 AND item_key=$2 AND outcome='pending'")

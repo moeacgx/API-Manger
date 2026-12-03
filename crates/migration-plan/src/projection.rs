@@ -380,27 +380,84 @@ fn project_tags(
                     .any(|id| group_keys.get(id) == Some(group_key))
             })
             .collect();
-        if tokens.is_empty() {
+        let group_rates: Vec<_> = s
+            .group_rates
+            .iter()
+            .filter(|other| group_keys.get(&other.id) == Some(group_key))
+            .collect();
+        let selections: Vec<_> = group_rates
+            .iter()
+            .flat_map(|rate| {
+                review.group_tags.iter().filter(move |selection| {
+                    selection.instance == s.instance && selection.group_rate_id == rate.id
+                })
+            })
+            .collect();
+        if tokens.is_empty() && selections.is_empty() {
             continue;
         }
         let sets: BTreeSet<_> = tokens
             .iter()
             .map(|t| token_labels.get(&t.id).cloned().unwrap_or_default())
             .collect();
-        if sets.iter().all(BTreeSet::is_empty) {
+        if sets.iter().all(BTreeSet::is_empty) && selections.is_empty() {
             continue;
         }
         let mut row = item(
             "group_tag_review",
-            s.group_rates
+            group_rates
                 .iter()
-                .filter(|other| group_keys.get(&other.id) == Some(group_key))
                 .map(|other| key(&s.instance, "GroupRates", other.id))
                 .collect(),
             Some(group_key.clone()),
-            &["object_labels_do_not_authorize_group"],
+            &[],
         );
-        if sets.len() > 1 {
+        if selections.is_empty() {
+            reason(&mut row, "object_labels_do_not_authorize_group");
+        } else if selections.len() != group_rates.len()
+            || selections.iter().any(|selection| {
+                selection.category_key.is_empty()
+                    || !valid_key(&selection.category_key)
+                    || selection.stable_tags.is_empty()
+                    || selection.stable_tags.len() > 32
+                    || selection.stable_tags.iter().collect::<BTreeSet<_>>().len()
+                        != selection.stable_tags.len()
+                    || selection.stable_tags.iter().any(|tag| {
+                        !valid_key(tag)
+                            || review
+                                .tag_mappings
+                                .iter()
+                                .filter(|mapping| {
+                                    mapping.instance == s.instance
+                                        && mapping.stable_tag == *tag
+                                        && unique(&s.tags, mapping.tag_id, |source| source.id)
+                                            .is_some()
+                                })
+                                .count()
+                                != 1
+                    })
+            })
+        {
+            reason(&mut row, "group_tag_mapping_unknown_or_ambiguous");
+        } else if selections.windows(2).any(|pair| {
+            pair[0].category_key != pair[1].category_key
+                || pair[0].stable_tags.iter().collect::<BTreeSet<_>>()
+                    != pair[1].stable_tags.iter().collect::<BTreeSet<_>>()
+        }) {
+            reason(&mut row, "group_tag_mapping_conflict");
+        } else {
+            let selection = selections[0];
+            row.evidence.insert(
+                "proposed_category_key".into(),
+                selection.category_key.clone(),
+            );
+            row.evidence.insert(
+                "proposed_stable_tags".into(),
+                json(&selection.stable_tags.iter().collect::<BTreeSet<_>>()),
+            );
+            reason(&mut row, "administrator_confirmation_required");
+        }
+        if sets.len() > 1 && selections.is_empty() {
             reason(&mut row, "object_tag_disagreement");
         }
         row.evidence.insert("token_tag_sets".into(), json(&sets));
@@ -486,6 +543,8 @@ fn project_rules(s: &Source, review: &Review, bad: &BTreeSet<String>, out: &mut 
                     "disabled_draft_only",
                     "rule_semantics_require_confirmation",
                     "current_ownership_unproven",
+                    "stable_target_instance_group_mapping_required",
+                    "disabled_rule_transaction_adapter_unavailable",
                 ],
             );
             row.evidence.insert("enabled".into(), "false".into());
@@ -573,6 +632,7 @@ fn project_rules(s: &Source, review: &Review, bad: &BTreeSet<String>, out: &mut 
         }
         out.push(row);
     }
+    let mut binding_keys = BTreeSet::new();
     for b in &s.sub2_bindings {
         let k = key(&s.instance, "Sub2TokenBindings", b.id);
         if bad.contains(&k) {
@@ -585,9 +645,33 @@ fn project_rules(s: &Source, review: &Review, bad: &BTreeSet<String>, out: &mut 
             &[
                 "current_ownership_unproven",
                 "never_restore_schedule_or_cleanup",
+                "managed_receipt_model_unavailable",
             ],
         );
-        row.evidence.insert("legacy_association".into(), json(b));
+        let mapping_key = (
+            b.token_id,
+            b.target_id,
+            b.rule_id,
+            b.group.as_str(),
+            digest(b.remote_id.as_bytes()),
+        );
+        if !binding_keys.insert(mapping_key) {
+            reason(&mut row, "duplicate_binding_mapping");
+        }
+        row.evidence.insert(
+            "legacy_association".into(),
+            serde_json::json!({
+                "token_id": b.token_id,
+                "target_id": b.target_id,
+                "rule_id": b.rule_id,
+                "group": b.group,
+                "remote_identity_sha256": digest(b.remote_id.as_bytes()),
+                "schedulable": b.schedulable,
+                "manual": b.manual,
+                "manually_disabled": b.manually_disabled
+            })
+            .to_string(),
+        );
         if b.manual {
             reason(&mut row, "manual_binding");
         }
@@ -599,6 +683,36 @@ fn project_rules(s: &Source, review: &Review, bad: &BTreeSet<String>, out: &mut 
         }
         if unique(&s.targets, b.target_id, |t| t.id).is_none() {
             reason(&mut row, "target_missing_or_ambiguous");
+        } else {
+            let mappings: Vec<_> = review
+                .target_mappings
+                .iter()
+                .filter(|mapping| {
+                    mapping.instance == s.instance && mapping.target_id == b.target_id
+                })
+                .collect();
+            if mappings.len() != 1
+                || mappings.first().is_some_and(|mapping| {
+                    review
+                        .candidates
+                        .iter()
+                        .filter(|candidate| candidate.id == mapping.candidate_id)
+                        .count()
+                        != 1
+                        || !review
+                            .candidates
+                            .iter()
+                            .find(|candidate| candidate.id == mapping.candidate_id)
+                            .is_some_and(|candidate| candidate.groups.contains(&b.group))
+                })
+            {
+                reason(&mut row, "target_group_mapping_unknown_or_conflicting");
+            }
+        }
+        if unique(&s.tokens, b.token_id, |t| t.id).is_some_and(|token| {
+            token.group_rate_ids.is_empty() || token.selected_models.is_empty()
+        }) {
+            reason(&mut row, "token_group_or_model_mapping_unproven");
         }
         if b.rule_id
             .is_some_and(|id| unique(&s.rules, id, |r| r.id).is_none())

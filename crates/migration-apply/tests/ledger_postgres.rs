@@ -336,3 +336,99 @@ async fn approved_scope_and_version_drift_never_overwrite_manual_objects() {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[tokio::test]
+async fn explicitly_confirmed_group_tags_apply_once_and_roll_back_in_scope() {
+    if std::env::var("MIGRATION_LEDGER_ISOLATED").as_deref() != Ok("1") {
+        return;
+    }
+    let f = Fixture::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        f.enable().await;
+        let service = f.service();
+        let base_preview = service.preview(INPUT).await.unwrap();
+        let base_keys = base_preview
+            .items
+            .iter()
+            .filter(|item| item.draft.is_some() && item.reason.is_none())
+            .map(|item| item.key.clone())
+            .collect();
+        service
+            .approve(
+                INPUT,
+                Approval {
+                    operation_key: "base".into(),
+                    preview_id: base_preview.id,
+                    approved_item_keys: base_keys,
+                },
+            )
+            .await
+            .unwrap();
+        service.step("base", 20).await.unwrap();
+
+        sqlx::query("INSERT INTO catalog_tags(key,name,category_key) VALUES('codex','Codex','codex')")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut input: Value = serde_json::from_slice(INPUT).unwrap();
+        input["review"]["group_tags"] = json!([
+            {"instance":"legacy_fixture","group_rate_id":1,"category_key":"codex","stable_tags":["codex"]}
+        ]);
+        input["sources"][0]["tags"] = json!([{"id":1,"name":"Codex"}]);
+        input["review"]["tag_mappings"] =
+            json!([{"instance":"legacy_fixture","tag_id":1,"stable_tag":"codex"}]);
+        let input = serde_json::to_vec(&input).unwrap();
+        let preview = service.preview(&input).await.unwrap();
+        let metadata = preview
+            .items
+            .iter()
+            .find(|item| {
+                matches!(
+                    item.draft,
+                    Some(api_manger_catalog::migration::Draft::GroupTags { .. })
+                )
+            })
+            .unwrap();
+        let metadata_key = metadata.key.clone();
+        assert_eq!(metadata.reason, None);
+        let approval = Approval {
+            operation_key: "labels".into(),
+            preview_id: preview.id,
+            approved_item_keys: vec![metadata_key],
+        };
+        let first = service.approve(&input, approval.clone()).await.unwrap();
+        assert_eq!(service.approve(&input, approval).await.unwrap(), first);
+        let applied = service.step("labels", 1).await.unwrap();
+        assert_eq!(applied.iter().filter(|r| r.outcome == "applied").count(), 1);
+        assert_eq!(f.count("catalog_group_tags").await, 1);
+        let group_id: String =
+            sqlx::query_scalar("SELECT id FROM catalog_groups LIMIT 1")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        let category: Option<String> =
+            sqlx::query_scalar("SELECT category_key FROM catalog_groups WHERE id=$1")
+                .bind(&group_id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(category.as_deref(), Some("codex"));
+        let rollback = service.rollback_preview("labels").await.unwrap();
+        assert!(rollback.items.iter().any(|item| item.reason.is_none()));
+        service.rollback("labels", &rollback.id, 1).await.unwrap();
+        assert_eq!(f.count("catalog_group_tags").await, 0);
+        let category: Option<String> =
+            sqlx::query_scalar("SELECT category_key FROM catalog_groups WHERE id=$1")
+                .bind(&group_id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(category, None);
+    })
+    .catch_unwind()
+    .await;
+    f.cleanup().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

@@ -73,6 +73,8 @@ fn rules_are_disabled_single_target_drafts_and_bindings_never_owned() {
         "manual_binding",
         "manually_disabled_binding",
         "current_ownership_unproven",
+        "stable_target_instance_group_mapping_required",
+        "disabled_rule_transaction_adapter_unavailable",
         "stable_tag_selection_pending",
     ] {
         if r != "stable_tag_selection_pending" {
@@ -452,4 +454,54 @@ fn cli_replays_synthetic_input_without_input_mutation() {
         a,
         serde_json::to_vec_pretty(&dry_run(input).unwrap()).unwrap()
     );
+}
+#[test]
+fn explicit_group_tag_selection_is_accepted_by_whitelist() {
+    let mut v = fixture();
+    v["review"]["group_tags"] = json!([{
+        "instance": "legacy_a",
+        "group_rate_id": 10,
+        "category_key": "coding",
+        "stable_tags": ["codex"]
+    }, {
+        "instance": "legacy_a",
+        "group_rate_id": 11,
+        "category_key": "coding",
+        "stable_tags": ["codex"]
+    }]);
+    let p = run(&v);
+    let item = p
+        .items
+        .iter()
+        .find(|i| i.kind == "group_tag_review")
+        .unwrap();
+    assert!(
+        item.reasons
+            .iter()
+            .any(|r| r == "administrator_confirmation_required")
+    );
+    assert_eq!(item.evidence["proposed_stable_tags"], "[\"codex\"]");
+}
+
+#[test]
+fn duplicate_bindings_are_reviewed_without_echoing_remote_identity() {
+    let mut v = fixture();
+    let mut duplicate = v["sources"][0]["sub2_bindings"][0].clone();
+    duplicate["id"] = json!(999);
+    let remote_id = duplicate["remote_id"].as_str().unwrap().to_owned();
+    v["sources"][0]["sub2_bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    let p = run(&v);
+    let duplicate = p.items.iter().find(|item| {
+        item.kind == "binding_evidence"
+            && item
+                .reasons
+                .iter()
+                .any(|reason| reason == "duplicate_binding_mapping")
+    });
+    assert!(duplicate.is_some());
+    assert!(has(&p, "managed_receipt_model_unavailable"));
+    assert!(!serde_json::to_string(&p).unwrap().contains(&remote_id));
 }

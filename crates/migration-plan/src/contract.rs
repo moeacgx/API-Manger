@@ -91,12 +91,22 @@ record!(GatewayBinding {
     rule_id: u64,
     enabled: bool
 });
-record!(Review {
-    tag_mappings: Vec<TagMapping>,
-    prices: Vec<PriceReview>,
-    rule_tags: Vec<RuleTags>,
-    target_mappings: Vec<TargetMapping>,
-    candidates: Vec<Candidate>
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Review {
+    pub tag_mappings: Vec<TagMapping>,
+    pub prices: Vec<PriceReview>,
+    pub rule_tags: Vec<RuleTags>,
+    pub target_mappings: Vec<TargetMapping>,
+    pub candidates: Vec<Candidate>,
+    #[serde(default)]
+    pub group_tags: Vec<GroupTagSelection>,
+}
+record!(GroupTagSelection {
+    instance: String,
+    group_rate_id: u64,
+    category_key: String,
+    stable_tags: Vec<String>
 });
 record!(TagMapping {
     instance: String,

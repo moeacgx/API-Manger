@@ -29,18 +29,30 @@ pub enum Draft {
         parent: String,
         key: String,
     },
+    GroupTags {
+        id: String,
+        parent: String,
+        source: String,
+        group_key: String,
+        category_key: String,
+        tag_keys: Vec<String>,
+    },
 }
 
 impl Draft {
     pub fn id(&self) -> &str {
         match self {
-            Self::Site { id, .. } | Self::Group { id, .. } | Self::Line { id, .. } => id,
+            Self::Site { id, .. }
+            | Self::Group { id, .. }
+            | Self::Line { id, .. }
+            | Self::GroupTags { id, .. } => id,
         }
     }
     pub fn parent(&self) -> Option<&str> {
         match self {
             Self::Site { .. } => None,
             Self::Group { parent, .. } | Self::Line { parent, .. } => Some(parent),
+            Self::GroupTags { .. } => None,
         }
     }
     pub fn order(&self) -> u8 {
@@ -48,6 +60,7 @@ impl Draft {
             Self::Site { .. } => 0,
             Self::Group { .. } => 1,
             Self::Line { .. } => 2,
+            Self::GroupTags { .. } => 3,
         }
     }
     fn table(&self) -> &'static str {
@@ -55,6 +68,7 @@ impl Draft {
             Self::Site { .. } => "catalog_sites",
             Self::Group { .. } => "catalog_groups",
             Self::Line { .. } => "catalog_lines",
+            Self::GroupTags { .. } => "catalog_groups",
         }
     }
 
@@ -67,6 +81,24 @@ impl Draft {
         .bind(self.id())
         .fetch_optional(&mut *conn)
         .await?;
+        if let Self::GroupTags { id, .. } = self {
+            let Some(row) = state else {
+                return Ok(None);
+            };
+            let tags: Vec<String> = sqlx::query_scalar(
+                "SELECT tag_key FROM catalog_group_tags WHERE group_id=$1 ORDER BY tag_key FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await?;
+            let sources: Vec<Value> = sqlx::query_scalar(
+                "SELECT to_jsonb(cs) FROM catalog_sources cs JOIN catalog_groups g ON g.site_id=cs.site_id WHERE g.id=$1 ORDER BY cs.id FOR UPDATE OF cs",
+            )
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await?;
+            return Ok(Some(json!({"group":row,"tags":tags,"sources":sources})));
+        }
         if let Self::Site { id, .. } = self
             && let Some(row) = state
         {
@@ -87,7 +119,7 @@ impl Draft {
 
     /// 有相同身份、同名异址或手工对象时返回固定原因，不覆盖、不认领。
     pub async fn conflict(&self, conn: &mut PgConnection) -> Result<Option<&'static str>, Error> {
-        if self.state(conn).await?.is_some() {
+        if self.state(conn).await?.is_some() && !matches!(self, Self::GroupTags { .. }) {
             return Ok(Some("object_already_exists"));
         }
         let exists: bool = match self {
@@ -97,6 +129,47 @@ impl Draft {
                 .bind(parent).bind(key).fetch_one(conn).await?,
             Self::Line {parent,key,..} => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM catalog_lines WHERE group_id=$1 AND model_key=$2)")
                 .bind(parent).bind(key).fetch_one(conn).await?,
+            Self::GroupTags {
+                id,
+                parent,
+                source,
+                group_key,
+                category_key,
+                tag_keys,
+            } => {
+                let matches: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM catalog_groups g JOIN catalog_sites s ON s.id=g.site_id JOIN catalog_sources cs ON cs.site_id=s.id WHERE g.id=$1 AND g.site_id=$2 AND g.upstream_key=$3 AND g.version=1 AND cs.source=$4 AND g.category_key IS NULL AND NOT EXISTS(SELECT 1 FROM catalog_group_tags gt WHERE gt.group_id=g.id)) AND (SELECT count(*)=1 FROM catalog_sources cs JOIN catalog_groups g ON g.site_id=cs.site_id WHERE g.id=$1 AND cs.source=$4)",
+                )
+                .bind(id)
+                .bind(parent)
+                .bind(group_key)
+                .bind(source)
+                .fetch_one(&mut *conn)
+                .await?;
+                if !matches || tag_keys.is_empty() {
+                    return Ok(Some("group_identity_or_classification_conflict"));
+                }
+                let valid: Vec<String> = sqlx::query_scalar(
+                    "SELECT key FROM catalog_tags WHERE key=ANY($1) AND active AND category_key=$2 FOR SHARE",
+                )
+                .bind(tag_keys)
+                .bind(category_key)
+                .fetch_all(&mut *conn)
+                .await?;
+                let category_active: Option<bool> = sqlx::query_scalar(
+                    "SELECT active FROM catalog_categories WHERE key=$1 FOR SHARE",
+                )
+                .bind(category_key)
+                .fetch_one(&mut *conn)
+                .await?;
+                if category_active != Some(true)
+                    || valid.len() != tag_keys.len()
+                    || tag_keys.iter().any(|key| !valid.contains(key))
+                {
+                    return Ok(Some("tag_inactive_or_category_conflict"));
+                }
+                false
+            }
         };
         Ok(exists.then_some("manual_or_identity_conflict"))
     }
@@ -157,9 +230,39 @@ impl Draft {
                 sqlx::query("INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) VALUES($1,$2,$3,$3,false)")
                     .bind(id).bind(parent).bind(key).execute(&mut *conn).await?;
             }
+            Self::GroupTags {
+                id,
+                category_key,
+                tag_keys,
+                ..
+            } => {
+                let changed = sqlx::query("UPDATE catalog_groups SET category_key=$2,version=version+1 WHERE id=$1 AND category_key IS NULL AND version=1")
+                    .bind(id).bind(category_key).execute(&mut *conn).await?;
+                if changed.rows_affected() != 1 {
+                    return Err(Error::Conflict);
+                }
+                for key in tag_keys {
+                    sqlx::query("INSERT INTO catalog_group_tags(group_id,tag_key) VALUES($1,$2)")
+                        .bind(id)
+                        .bind(key)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+            }
         }
         identity
-            .audit_resource(conn, None, "catalog_write", self.id(), 1, "committed")
+            .audit_resource(
+                conn,
+                None,
+                "catalog_write",
+                self.id(),
+                if matches!(self, Self::GroupTags { .. }) {
+                    2
+                } else {
+                    1
+                },
+                "committed",
+            )
             .await?;
         self.state(conn).await?.ok_or(Error::Unavailable)
     }
@@ -181,6 +284,8 @@ impl Draft {
                 .bind(id).bind(retractable_children).fetch_one(conn).await?,
             Self::Line {id,..} => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM catalog_quotes WHERE line_id=$1 UNION ALL SELECT 1 FROM intake_jobs WHERE line_id=$1 UNION ALL SELECT 1 FROM intake_execution_items WHERE line_id=$1 UNION ALL SELECT 1 FROM intake_executions)")
                 .bind(id).fetch_one(conn).await?,
+            Self::GroupTags { id, .. } => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM intake_jobs j JOIN catalog_lines l ON l.id=j.line_id WHERE l.group_id=$1 UNION ALL SELECT 1 FROM catalog_suggestions WHERE group_id=$1 UNION ALL SELECT 1 FROM intake_executions)")
+                .bind(id).fetch_one(conn).await?,
         };
         Ok(used.then_some("external_use_or_children"))
     }
@@ -195,6 +300,24 @@ impl Draft {
         identity.installation(conn, true).await?;
         if self.rollback_reason(conn, written, &[]).await?.is_some() {
             return Err(Error::Conflict);
+        }
+        if let Self::GroupTags { id, tag_keys, .. } = self {
+            sqlx::query("DELETE FROM catalog_group_tags WHERE group_id=$1 AND tag_key=ANY($2)")
+                .bind(id)
+                .bind(tag_keys)
+                .execute(&mut *conn)
+                .await?;
+            let changed = sqlx::query("UPDATE catalog_groups SET category_key=NULL,version=version+1 WHERE id=$1 AND version=2")
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Conflict);
+            }
+            identity
+                .audit_resource(conn, None, "catalog_write", self.id(), 3, "committed")
+                .await?;
+            return Ok(());
         }
         if let Self::Site { id, .. } = self {
             sqlx::query("DELETE FROM catalog_sources WHERE id=$1 AND site_id=$1")

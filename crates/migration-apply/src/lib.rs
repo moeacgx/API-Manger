@@ -48,6 +48,56 @@ impl From<api_manger_catalog::Error> for Error {
     }
 }
 
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn explicitly_mapped_group_tags_become_approvable_metadata_drafts() {
+        let mut value: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../migration-plan/fixtures/synthetic-v1.json"
+        ))
+        .unwrap();
+        value["review"]["group_tags"] = json!([
+            {
+                "instance": "legacy_a",
+                "group_rate_id": 10,
+                "category_key": "coding",
+                "stable_tags": ["codex"]
+            },
+            {
+                "instance": "legacy_a",
+                "group_rate_id": 11,
+                "category_key": "coding",
+                "stable_tags": ["codex"]
+            }
+        ]);
+        let plan = prepare(&serde_json::to_vec(&value).unwrap(), "legacy_a").unwrap();
+        let item = plan
+            .items
+            .iter()
+            .find(|item| item.evidence["kind"] == "group_tag_review")
+            .unwrap();
+        assert!(
+            item.draft.is_some(),
+            "{:?}",
+            plan.items
+                .iter()
+                .filter_map(|item| item.draft.as_ref())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(item.draft.as_ref().map(|draft| draft.order()), Some(3));
+        assert_eq!(
+            item.draft
+                .as_ref()
+                .and_then(|draft| serde_json::to_value(draft).ok())
+                .unwrap()["kind"],
+            "group_tags"
+        );
+    }
+}
+
 pub(crate) fn hash(value: &impl Serialize) -> String {
     format!(
         "{:x}",
@@ -192,6 +242,32 @@ pub fn prepare(input: &[u8], scope: &str) -> Result<Plan, Error> {
                     None
                 }
             }
+            "group_tag_review" => {
+                let group_key = row.proposed_key.as_deref().ok_or(Error::Plan)?;
+                let category = row
+                    .evidence
+                    .get("proposed_category_key")
+                    .map(String::as_str);
+                let tags = row
+                    .evidence
+                    .get("proposed_stable_tags")
+                    .map(String::as_str)
+                    .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok());
+                match (category, tags) {
+                    (Some(category_key), Some(tag_keys)) => {
+                        let id = format!("legacy_group_{}", hash(&(scope, group_key)));
+                        Some(Draft::GroupTags {
+                            id: id.clone(),
+                            parent: id,
+                            source: format!("legacy_{scope}"),
+                            group_key: group_key.to_owned(),
+                            category_key: category_key.to_owned(),
+                            tag_keys,
+                        })
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         };
         let reason = draft.is_none().then(|| {
@@ -216,12 +292,18 @@ pub fn prepare(input: &[u8], scope: &str) -> Result<Plan, Error> {
     // 多个旧对象指向同一线路时保留证据，不能由排序决定谁覆盖谁。
     let mut counts = BTreeMap::new();
     for item in &items {
-        if let Some(d) = &item.draft {
+        if let Some(d) = &item.draft
+            && !matches!(d, Draft::GroupTags { .. })
+        {
             *counts.entry(d.id().to_owned()).or_insert(0) += 1;
         }
     }
     for item in &mut items {
-        if item.draft.as_ref().is_some_and(|d| counts[d.id()] > 1) {
+        if item
+            .draft
+            .as_ref()
+            .is_some_and(|d| !matches!(d, Draft::GroupTags { .. }) && counts[d.id()] > 1)
+        {
             item.draft = None;
             item.reason = Some("multiple_sources_target_conflict".into());
         }

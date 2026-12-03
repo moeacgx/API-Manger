@@ -31,6 +31,7 @@ struct AppState {
     discovery: api_manger_discovery::Discovery,
     discovery_sources: Arc<Vec<api_manger_discovery::SourceConfig>>,
     finance: api_manger_finance::home::HomeReader<finance_http::FinancePorts>,
+    finance_enabled: bool,
     auth: auth::AuthConfig,
     #[cfg(test)]
     admin_token: Option<Arc<str>>,
@@ -191,6 +192,7 @@ fn router_configured(
             pool.clone(),
             finance_enabled.then_some(finance_http::FinancePorts),
         ),
+        finance_enabled,
         pool: pool.clone(),
         auth: config.clone(),
         #[cfg(test)]
@@ -239,6 +241,7 @@ fn router_configured(
         .route("/api/v1/health/live", get(live))
         .route("/api/v1/health/ready", get(ready))
         .route("/api/v1/finance/home", get(finance_http::home))
+        .route("/api/v1/finance/targets", get(finance_http::targets))
         .route(
             "/api/v1/finance/targets/{target}",
             get(finance_http::detail),

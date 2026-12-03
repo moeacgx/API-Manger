@@ -14,10 +14,251 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use serde::Serialize;
 use sqlx::{PgConnection, Row};
 use std::collections::BTreeSet;
 
-fn targets(query: Option<&str>) -> Result<Vec<String>, FinanceError> {
+const TARGET_PAGE_DEFAULT: usize = 20;
+const TARGET_PAGE_MAX: usize = 50;
+const TARGET_SCAN_MAX: usize = 50;
+const TARGET_SCAN_CHUNK: usize = 25;
+
+#[derive(Serialize)]
+struct TargetPage {
+    items: Vec<TargetChoice>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TargetChoice {
+    selector: String,
+    instance_label: String,
+    group_label: String,
+    requested_model_label: String,
+    purpose: String,
+    billing_unit: String,
+    currency: String,
+    comparison_window: ComparisonWindow,
+}
+
+#[derive(Serialize)]
+struct ComparisonWindow {
+    start: i64,
+    end: i64,
+}
+
+#[derive(Clone)]
+struct TargetPosition {
+    target_key: String,
+}
+
+fn target_page_query(query: Option<&str>) -> Result<(usize, Option<TargetPosition>), FinanceError> {
+    let mut limit = None;
+    let mut cursor = None;
+    if let Some(query) = query {
+        if query.len() > 1024 {
+            return Err(FinanceError::Limit);
+        }
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "limit" if limit.is_none() => {
+                    let parsed = value.parse::<usize>().map_err(|_| FinanceError::Invalid)?;
+                    if !(1..=TARGET_PAGE_MAX).contains(&parsed) || parsed.to_string() != value {
+                        return Err(FinanceError::Invalid);
+                    }
+                    limit = Some(parsed);
+                }
+                "cursor" if cursor.is_none() => {
+                    cursor = Some(decode_target_cursor(&value)?);
+                }
+                _ => return Err(FinanceError::Invalid),
+            }
+        }
+    }
+    Ok((limit.unwrap_or(TARGET_PAGE_DEFAULT), cursor))
+}
+
+fn encode_target_cursor(position: &TargetPosition) -> String {
+    let key_hex = position
+        .target_key
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("v1:{key_hex}")
+}
+
+fn decode_target_cursor(value: &str) -> Result<TargetPosition, FinanceError> {
+    if value.len() > 600 {
+        return Err(FinanceError::Limit);
+    }
+    let (version, key_hex) = value.split_once(':').ok_or(FinanceError::Invalid)?;
+    if version != "v1" {
+        return Err(FinanceError::Invalid);
+    }
+    if key_hex.is_empty()
+        || key_hex.len() > 400
+        || key_hex.len() % 2 != 0
+        || !key_hex
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(FinanceError::Invalid);
+    }
+    let bytes = key_hex
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).map_err(|_| FinanceError::Invalid)?;
+            u8::from_str_radix(text, 16).map_err(|_| FinanceError::Invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let target_key = String::from_utf8(bytes).map_err(|_| FinanceError::Invalid)?;
+    if !safe_target_key(&target_key) {
+        return Err(FinanceError::Invalid);
+    }
+    Ok(TargetPosition { target_key })
+}
+
+fn safe_target_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 160
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
+}
+
+pub(super) async fn targets(
+    State(state): State<super::AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let response = async {
+        state
+            .auth
+            .check_read_origin(&headers)
+            .map_err(|e| e.into_response())?;
+        let identity = identity(&state, &headers).map_err(|e| e.into_response())?;
+        if !state.finance_enabled {
+            return Err(http_error(FinanceError::Disabled));
+        }
+        let (limit, cursor) = target_page_query(query.as_deref()).map_err(http_error)?;
+        list_targets(&state, &identity, limit, cursor)
+            .await
+            .map(Json)
+            .map(IntoResponse::into_response)
+            .map_err(http_error)
+    }
+    .await;
+    no_store(response.unwrap_or_else(|response| response))
+}
+
+async fn list_targets(
+    state: &super::AppState,
+    identity: &RequestIdentity,
+    limit: usize,
+    mut cursor: Option<TargetPosition>,
+) -> Result<TargetPage, FinanceError> {
+    tokio::time::timeout(api_manger_finance::home::READ_TIMEOUT, async {
+        let mut tx = state.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout = '4000ms'")
+            .execute(&mut *tx)
+            .await?;
+        // 复用正式身份锁：用户、会话、实例升序、grant；只读时不触碰 last_seen。
+        let readable_instances = identity
+            .instances(&mut tx, Permission::Read)
+            .await
+            .map_err(map_access)?;
+        let mut items = Vec::with_capacity(limit);
+        let mut item_positions = Vec::with_capacity(limit);
+        let mut last_scanned = None;
+        let mut more_visible = false;
+        let mut scanned = 0;
+        let mut exhausted = readable_instances.is_empty();
+
+        while scanned < TARGET_SCAN_MAX && !exhausted {
+            let fetch = (TARGET_SCAN_CHUNK).min(TARGET_SCAN_MAX - scanned);
+            let rows = if let Some(position) = cursor.as_ref() {
+                sqlx::query("SELECT t.target_key,t.instance_id,a.display_name,t.group_id,t.requested_model,t.purpose,t.billing_unit,t.currency,t.period_start,t.period_end FROM finance_read_targets t JOIN access_instance_targets at ON at.stable_key=t.target_key AND at.instance_id=t.instance_id JOIN access_instances a ON a.id=t.instance_id AND a.enabled WHERE t.instance_id=ANY($1) AND t.target_key>$2 ORDER BY t.target_key LIMIT $3")
+                    .bind(&readable_instances).bind(&position.target_key).bind(fetch as i64)
+                    .fetch_all(&mut *tx).await?
+            } else {
+                sqlx::query("SELECT t.target_key,t.instance_id,a.display_name,t.group_id,t.requested_model,t.purpose,t.billing_unit,t.currency,t.period_start,t.period_end FROM finance_read_targets t JOIN access_instance_targets at ON at.stable_key=t.target_key AND at.instance_id=t.instance_id JOIN access_instances a ON a.id=t.instance_id AND a.enabled WHERE t.instance_id=ANY($1) ORDER BY t.target_key LIMIT $2")
+                    .bind(&readable_instances).bind(fetch as i64)
+                    .fetch_all(&mut *tx).await?
+            };
+            exhausted = rows.len() < fetch;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                let position = TargetPosition {
+                    target_key: row.try_get("target_key")?,
+                };
+                last_scanned = Some(position.clone());
+                cursor = Some(position.clone());
+                scanned += 1;
+                if !safe_target_key(&position.target_key) {
+                    continue;
+                }
+                match FinancePorts
+                    .resolve(&mut tx, identity, &position.target_key)
+                    .await
+                {
+                    Ok(registration) if home::registration_is_valid(&registration) => {
+                        if items.len() == limit {
+                            more_visible = true;
+                            break;
+                        }
+                        items.push(TargetChoice {
+                            selector: position.target_key.clone(),
+                            instance_label: row.try_get("display_name")?,
+                            group_label: row.try_get("group_id")?,
+                            requested_model_label: row.try_get("requested_model")?,
+                            purpose: row.try_get("purpose")?,
+                            billing_unit: row.try_get("billing_unit")?,
+                            currency: row.try_get::<String, _>("currency")?.trim().to_owned(),
+                            comparison_window: ComparisonWindow {
+                                start: row.try_get("period_start")?,
+                                end: row.try_get("period_end")?,
+                            },
+                        });
+                        item_positions.push(position);
+                    }
+                    Ok(_) => {}
+                    Err(FinanceError::Denied) => {}
+                    Err(error) => return Err(error),
+                }
+                if scanned >= TARGET_SCAN_MAX {
+                    break;
+                }
+            }
+            if more_visible || scanned >= TARGET_SCAN_MAX {
+                break;
+            }
+        }
+
+        let next = if more_visible {
+            item_positions.last().cloned()
+        } else if scanned >= TARGET_SCAN_MAX && !exhausted {
+            last_scanned
+        } else {
+            None
+        };
+        let page = TargetPage {
+            items,
+            next_cursor: next.as_ref().map(encode_target_cursor),
+        };
+        tx.commit().await?;
+        Ok(page)
+    })
+    .await
+    .map_err(|_| FinanceError::Unavailable)?
+}
+
+fn selected_targets(query: Option<&str>) -> Result<Vec<String>, FinanceError> {
     let query = query.ok_or(FinanceError::Invalid)?;
     if query.len() > 4096 {
         return Err(FinanceError::Limit);
@@ -46,7 +287,7 @@ pub(super) async fn home(
             .check_read_origin(&headers)
             .map_err(|e| e.into_response())?;
         let identity = identity(&state, &headers).map_err(|e| e.into_response())?;
-        let targets = targets(query.as_deref()).map_err(http_error)?;
+        let targets = selected_targets(query.as_deref()).map_err(http_error)?;
         state
             .finance
             .home(&identity, &targets)

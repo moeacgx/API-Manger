@@ -282,6 +282,12 @@ fn validate_registration(r: &Registration) -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// 共享只读入口可在展示登记前复用与详情相同的登记范围校验。
+pub fn registration_is_valid(registration: &Registration) -> bool {
+    validate_registration(registration).is_ok()
+}
+
 fn validate_distinct(rows: &[Registration]) -> Result<(), Error> {
     for (i, a) in rows.iter().enumerate() {
         for b in &rows[..i] {

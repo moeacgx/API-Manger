@@ -310,6 +310,36 @@ downstream/upstream namespace。登记内容超出规则/汇率/来源数量上�
 跨源拒绝、未登记目标、跨实例/无 grant 拒绝、grant 撤销后立即拒绝以及 no-store。
 正式身份 Cookie/权限是在隔离 PostgreSQL 中实际校验，不使用本地模拟会话端口。
 
+### 财务目标选择器（仅授权发现）
+
+`GET /api/v1/finance/targets?limit=20&cursor=<opaque>` 为后续首页/详情选择目标；
+默认 `limit=20`，允许规范十进制 `1` 至 `50`。只接受唯一的 `limit` 与 `cursor`，
+拒绝未知、重复参数；查询总长最多 1024 字节。游标语法为
+`v1:<lowercase-hex-utf8-selector>`，选择器解码后限 160 字节且须符合现有登记键语法。
+游标只表示全局唯一登记选择器的字典序位置，不是权限凭证；每页都会重新验证 Cookie、
+当前 Read grant、目标绑定和全部来源 fence。越界/格式错误回 422，未认证回 401，
+跨源/无权回 403，功能关闭回 503；响应均 `no-store`。
+
+成功 DTO 为 `{ "items": [...], "next_cursor": "..." | null }`。每个 item 只含
+`selector`、`instance_label`、`group_label`、`requested_model_label`、`purpose`、
+`billing_unit`、`currency` 与 `comparison_window: { "start", "end" }`。没有金额、
+价格规则、账户标识、账本来源名、fence 状态或凭据。结果来自服务端预登记；先按当前
+可读实例过滤，再用与详情相同的身份/目标/来源锁逐个确认，缺少或撤销任一来源 fence 的
+行不会占用返回页。单次最多扫描 50 个登记候选，极端无效登记下可能短页并返回续查
+位置；每次请求均重新检查授权。选择器 GET 只读，不刷新会话 `last_seen_at`。
+
+该接口只负责“当前可访问的已登记目标发现”，不是运营首页摘要。它不返回待办、最近
+上新、常用分组、最低报价、覆盖、成本、毛利或线上健康判断。未来首页/目录与 Vue 应以
+`selector` 精确联接现有详情/摘要合同，并继续使用正式会话、实例权限、账本 scope、
+计费单位、币种和比较窗口；待办或最近上新只能由后续有权威来源的目录/API 提供，不应
+由选择器或账本登记推测。
+
+`apps/api-server/tests/finance.rs` 的 PostgreSQL 合成 HTTP 用例通过登录取得真实 Cookie，
+验证默认关闭、同源 no-store、限制/游标错误、同名但不同实例标签、跨实例同名目标的
+稳定分页、无 grant 候选不挤占页面、缺失与撤销来源被隐藏、详情回归及读取不改
+`last_seen_at`。这些证据证明隔离夹具中的授权选择合同，不证明生产账单来源或生产目录
+数据已经接入。
+
 分离验证步骤：先编译 `cargo test -p api-server --all-features --locked --no-run`；再在
 带隔离 PostgreSQL 的 CI 中用 55 秒上限执行 workspace/all-features 测试。默认财务单元
 测试不连数据库；all-features 才启用财务/API PostgreSQL 回归。因本机 D 盘剩余空间低于

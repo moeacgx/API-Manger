@@ -205,7 +205,9 @@ async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_prov
         let instance_id: i64 = sqlx::query_scalar("INSERT INTO access_instances(display_name) VALUES('Synthetic instance') RETURNING id").fetch_one(&pool).await.unwrap();
         sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')").bind(actor_id).bind(instance_id).execute(&pool).await.unwrap();
         let other_instance: i64 = sqlx::query_scalar("INSERT INTO access_instances(display_name) VALUES('Other synthetic instance') RETURNING id").fetch_one(&pool).await.unwrap();
-        for (target, owner) in [("finance-target", instance_id), ("other-instance-target", other_instance), ("unregistered-target", instance_id)] {
+        let same_label_instance: i64 = sqlx::query_scalar("INSERT INTO access_instances(display_name) VALUES('Synthetic instance') RETURNING id").fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')").bind(actor_id).bind(same_label_instance).execute(&pool).await.unwrap();
+        for (target, owner) in [("finance-target", instance_id), ("missing-source-target", instance_id), ("other-instance-target", other_instance), ("unregistered-target", instance_id), ("same-label-target", same_label_instance)] {
             sqlx::query("INSERT INTO access_instance_targets(stable_key,instance_id) VALUES($1,$2)").bind(target).bind(owner).execute(&pool).await.unwrap();
         }
         let rule = BillingRule { version: Version { id: "fixture-rule".into(), revision: 1 }, model: "request-model".into(), purpose: "chat".into(), unit: Unit::MillionTokens, valid: Window { start: 100, end: 200 }, estimated: vec![
@@ -217,6 +219,18 @@ async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_prov
             sqlx::query("INSERT INTO finance_read_sources(target_key,source_namespace,evidence_side) VALUES('finance-target','finance-fixture',$1)").bind(side).execute(&pool).await.unwrap();
         }
         Ledger::new(pool.clone()).ingest(&synthetic_batch(), &VerifiedFixture).await.unwrap();
+        sqlx::query("INSERT INTO finance_read_targets(target_key,instance_id,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules) SELECT 'same-label-target',$1,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules FROM finance_read_targets WHERE target_key='finance-target'")
+            .bind(same_label_instance).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO finance_read_sources(target_key,source_namespace,evidence_side) SELECT 'same-label-target',source_namespace,evidence_side FROM finance_read_sources WHERE target_key='finance-target'")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO finance_read_targets(target_key,instance_id,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules) SELECT 'other-instance-target',instance_id,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules FROM finance_read_targets WHERE target_key='finance-target'")
+            .bind(other_instance).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO finance_read_sources(target_key,source_namespace,evidence_side) SELECT 'other-instance-target',source_namespace,evidence_side FROM finance_read_sources WHERE target_key='finance-target'")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO finance_read_targets(target_key,instance_id,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules) SELECT 'missing-source-target',instance_id,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules FROM finance_read_targets WHERE target_key='finance-target'")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO finance_read_sources(target_key,source_namespace,evidence_side) VALUES('missing-source-target','missing-fixture','downstream'),('missing-source-target','missing-fixture','upstream')")
+            .execute(&pool).await.unwrap();
 
         let config = api_server::auth::AuthConfig::parse("https://localhost", false, "127.0.0.1:8080".parse().unwrap()).unwrap();
         let app = api_server::router_with_auth_and_finance(pool.clone(), config.clone(), false);
@@ -224,6 +238,8 @@ async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_prov
         assert_eq!(default_closed.status(), StatusCode::UNAUTHORIZED);
         let tokenless_bearer = app.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("authorization","Bearer anything").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(tokenless_bearer.status(), StatusCode::UNAUTHORIZED);
+        let selector_without_cookie = app.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets").header("origin","https://localhost").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(selector_without_cookie.status(), StatusCode::UNAUTHORIZED);
         let enabled = api_server::router_with_auth_and_finance(pool.clone(), config, true);
         let disabled = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://evil.example").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(disabled.status(), StatusCode::FORBIDDEN);
@@ -235,9 +251,43 @@ async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_prov
         assert_eq!(login.status(), StatusCode::OK);
         let cookie = login.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
         assert!(cookie.starts_with("__Host-api_manger_session="));
+        let last_seen_before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT last_seen_at FROM access_sessions WHERE actor_id=$1").bind(actor_id).fetch_one(&pool).await.unwrap();
+        let selector_request = |uri: String| HttpRequest::builder().uri(uri).header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap();
+        let first_page = enabled.clone().oneshot(selector_request("/api/v1/finance/targets?limit=1".into())).await.unwrap();
+        assert_eq!(first_page.status(), StatusCode::OK);
+        assert_eq!(first_page.headers()["cache-control"], "no-store");
+        let first: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(first_page.into_body(), 32_000).await.unwrap()).unwrap();
+        assert_eq!(first["items"].as_array().unwrap().len(), 1);
+        assert_eq!(first["items"][0]["selector"], "finance-target");
+        assert_eq!(first["items"][0]["instance_label"], "Synthetic instance");
+        assert_eq!(first["items"][0]["comparison_window"]["start"], 100);
+        assert!(first["items"][0].get("amount").is_none());
+        assert!(first["items"][0].get("source_namespace").is_none());
+        let next_cursor = first["next_cursor"].as_str().unwrap();
+        let second_page = enabled.clone().oneshot(selector_request(format!("/api/v1/finance/targets?limit=1&cursor={next_cursor}"))).await.unwrap();
+        assert_eq!(second_page.status(), StatusCode::OK);
+        let second: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(second_page.into_body(), 32_000).await.unwrap()).unwrap();
+        assert_eq!(second["items"].as_array().unwrap().len(), 1);
+        assert_eq!(second["items"][0]["selector"], "same-label-target");
+        assert_eq!(second["items"][0]["instance_label"], "Synthetic instance");
+        assert!(second["next_cursor"].is_null());
+        let forged_position = enabled.clone().oneshot(selector_request("/api/v1/finance/targets?cursor=v1:6f746865722d696e7374616e63652d746172676574".into())).await.unwrap();
+        assert_eq!(forged_position.status(), StatusCode::OK);
+        let forged_body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(forged_position.into_body(), 32_000).await.unwrap()).unwrap();
+        assert_eq!(forged_body["items"].as_array().unwrap().len(), 1);
+        assert_eq!(forged_body["items"][0]["selector"], "same-label-target");
+        for query in ["limit=0", "limit=51", "limit=01", "limit=1&limit=2", "cursor=v2:1:61", "cursor=v1:1:zz", "other=x", &format!("cursor=v1:{}", "61".repeat(300))] {
+            let invalid = enabled.clone().oneshot(selector_request(format!("/api/v1/finance/targets?{query}"))).await.unwrap();
+            assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY, "query={query}");
+        }
+        let last_seen_after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT last_seen_at FROM access_sessions WHERE actor_id=$1").bind(actor_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(last_seen_before, last_seen_after);
         let closed_with_session = app.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(closed_with_session.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(closed_with_session.headers()["cache-control"], "no-store");
+        let closed_selector = app.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets").header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(closed_selector.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(closed_selector.headers()["cache-control"], "no-store");
         let view = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(view.status(), StatusCode::OK);
         assert_eq!(view.headers()["cache-control"], "no-store");
@@ -278,10 +328,19 @@ async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_prov
         sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='read'").bind(actor_id).bind(instance_id).execute(&pool).await.unwrap();
         let revoked = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("sec-fetch-site","same-origin").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+        let grant_hidden = enabled.clone().oneshot(selector_request("/api/v1/finance/targets".into())).await.unwrap();
+        assert_eq!(grant_hidden.status(), StatusCode::OK);
+        let grant_hidden_body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(grant_hidden.into_body(), 32_000).await.unwrap()).unwrap();
+        assert_eq!(grant_hidden_body["items"].as_array().unwrap().len(), 1);
+        assert_eq!(grant_hidden_body["items"][0]["selector"], "same-label-target");
         sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')").bind(actor_id).bind(instance_id).execute(&pool).await.unwrap();
         Ledger::new(pool.clone()).revoke_source("finance-fixture", "ledger-instance", 1).await.unwrap();
         let revoked_source = enabled.clone().oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(revoked_source.status(), StatusCode::FORBIDDEN);
+        let source_hidden = enabled.clone().oneshot(selector_request("/api/v1/finance/targets".into())).await.unwrap();
+        assert_eq!(source_hidden.status(), StatusCode::OK);
+        let source_hidden_body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(source_hidden.into_body(), 32_000).await.unwrap()).unwrap();
+        assert!(source_hidden_body["items"].as_array().unwrap().is_empty());
         sqlx::query("UPDATE access_users SET enabled=FALSE WHERE id=$1").bind(actor_id).execute(&pool).await.unwrap();
         let revoked_user = enabled.oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/finance-target").header("origin","https://localhost").header("cookie",&cookie).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(revoked_user.status(), StatusCode::UNAUTHORIZED);

@@ -138,7 +138,7 @@ impl Draft {
                 ..
             } => {
                 let matches: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM catalog_groups g JOIN catalog_sources cs ON cs.site_id=g.site_id WHERE g.id=$1 AND g.upstream_key=$3 AND g.version=1 AND cs.source=$4 AND g.category_key IS NULL AND NOT EXISTS(SELECT 1 FROM catalog_group_tags gt WHERE gt.group_id=g.id)) AND (SELECT count(*)=1 FROM catalog_sources cs JOIN catalog_groups g ON g.site_id=cs.site_id WHERE g.id=$1 AND cs.source=$4)",
+                    "SELECT EXISTS(SELECT 1 FROM catalog_groups g JOIN catalog_sources cs ON cs.site_id=g.site_id WHERE g.id=$1 AND g.upstream_key=$2 AND g.version=1 AND cs.source=$3 AND g.category_key IS NULL AND NOT EXISTS(SELECT 1 FROM catalog_group_tags gt WHERE gt.group_id=g.id)) AND (SELECT count(*)=1 FROM catalog_sources cs JOIN catalog_groups g ON g.site_id=cs.site_id WHERE g.id=$1 AND cs.source=$3)",
                 )
                 .bind(id)
                 .bind(group_key)

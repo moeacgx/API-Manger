@@ -485,6 +485,29 @@ pub fn router_with_trusted_credentials(
     ))
 }
 
+/// 显式可信安装组装：默认 main 不调用；KeyRing 必须由受保护部署配置传入。
+/// 安装配置更新只能经 PostgresPatAuthority，不暴露新的 HTTP 路由。
+pub fn router_with_installed_upstream_pat(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    keys: api_manger_access::credentials::KeyRing,
+) -> Result<Router, api_manger_access::credentials::Reason> {
+    let authority =
+        api_manger_access::credentials::installation::PostgresPatAuthority::new(pool.clone());
+    let validator = api_manger_discovery::upstream_admin::InstalledPatValidator::new(authority);
+    let writes = credential_commands::CredentialCommands::installed_upstream(
+        api_manger_access::postgres::PostgresStore::new(pool.clone()),
+        keys,
+        validator,
+    )?;
+    Ok(router_with_configuration(
+        pool,
+        config,
+        Some(Arc::new(writes)),
+        std::env::var("API_MANGER_FINANCE_READ_ENABLED").as_deref() == Ok("true"),
+    ))
+}
+
 async fn import_discovery(
     Extension(state): Extension<AppState>,
     Path(id): Path<String>,

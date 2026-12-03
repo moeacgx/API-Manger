@@ -286,3 +286,95 @@ NewAPI 字段核对依据为本机仓库已提交源码 `16e54faa7cd9f00bbdba719
 追加迁移 `202612060002_discovery_operation_order.sql` 为历史回执按已有 `recorded_at` 回填稳定序号，再为新插入使用数据库序列，并把审计时间默认值改为 `clock_timestamp()`。旧版没有记录真实提交顺序，迁移无法修复历史事务起点倒序或同时间戳的真实先后；历史回填仅是现有信息下的展示顺序，不宣称重建过去的提交顺序。新操作的提交顺序保证从该迁移起生效；原回执 JSON、观察时间与操作重放内容保持不变。
 
 本轮有界修复的失败证据：测试提交 `2a30649` 在隔离 PostgreSQL run `46939300337` 同时复现两个问题：并发读取的 latest 为 operation_0、last_success 已为 operation_4；先启动后写入的 a_second 被旧实现排在 z_first 后。旧 HTTP 入口的本地回归也先失败，收起路由后通过；新的隔离 HTTP 回归同时验证导入前后伪造来源均无站点、来源和证据副作用，受许可导入仍原子保存身份与回执。
+
+## 上游管理 PAT 的离线核验端口
+
+`api-manger-discovery::upstream_admin::UpstreamAdminPatValidator` 是可选的受信
+`access.credentials.Validator`。服务端只能通过 `TrustedValidators::register`
+以 `Purpose::UpstreamAdmin` 注册，并通过已有的
+`router_with_trusted_credentials` 组装凭据端口；普通 `router_with_auth` 与
+默认 `main` 仍保持凭据验证关闭。部署配置缺失、未启用、许可未明确或目标
+身份不合法时，构造器在本地失败，不发生 DNS 或 HTTP 请求。
+
+验证配置必须由服务端安装登记提供：`Scope { instance_id, upstream_target_id }`、
+预期 NewAPI 用户 ID、已知非秘密 proof token ID、精确 HTTPS origin、登记版本、
+许可启用位及可选到期时间。配置不可由 HTTP DTO 反序列化。UI 只能提交要存储
+的 PAT 候选给已有受信凭据流程，不能选择 origin、路径、许可、proof ID 或
+validator；浏览器提交的许可声明不构成核验依据。版本/许可变化时须从可信安装
+登记重新装配 validator；当前主程序未注入此可选凭据组合根，因此默认仍关闭，
+由部署持有者完成可信配置注入后方可启用。该端口只核验管理 PAT，不代表创建、
+轮换模型调用 token 的权限，也不改变来源 collected / authorized 状态。
+
+仅接受指定 NewAPI-Mao 提交所用的原生用户 PAT 格式：`GenerateAccessToken` 调用
+`GenerateRandomKey(29 + GetRandomInt(4))`，而该提交的 `GetRandomInt(4)` 范围为
+0–3、随机字节长度由 `length * 3 / 4` 取整，最终为 21–24 字节的标准 padded
+Base64。核验器要求标准 Base64 解码后为 21–24 字节且重新编码完全一致，前置拒绝
+dashboard session token、带前缀凭据、点分段字符串及非规范 Base64；格式检查仅
+筛除不属于这份固定 dialect 的候选，不构成身份或授权证明，后续仍须严格匹配
+官方响应的 `id` 与 `user_id`。固定源码的 `classifyDashboardCredential` 先尝试
+`ParseDashboardAccessToken` 并验证被识别的 session，再走 `model.ValidateAccessToken`
+PAT 分支；本地格式门禁阻止将其他凭据送入该 PAT 核验流程。
+
+离线核对的 NewAPI-Mao 固定提交为
+`16e54faa7cd9f00bbdba719dffd18f9e55a32d9a`：用户 API 路由的 `GET /api/token/:id`
+经 `UserAuth` 到 `controller.GetToken`，使用 `model.GetTokenByIds(id, userId)`，
+SQL 条件为精确 `id = ? and user_id = ?`，然后返回掩码 token DTO。核验器只
+反序列化 `success`、`data.id` 和 `data.user_id`，要求成功和两个正整数均与
+安装配置精确匹配；其它 DTO 字段会被忽略，不保存。不得改用
+`GET /api/user/self`（其链路包含 affiliate settle），也不调用令牌创建/刷新、
+原始 key、模型或验证码接口。本核验只使用合成 HTTP 传输测试，没有访问真实
+NewAPI 服务。
+
+生产传输固定使用 HTTPS、固定 `/api/token/{proof_token_id}` 路径、禁止代理、
+重定向和 reqwest 自动重试（锁定 reqwest 0.12.28；该版本协议 NACK 默认可能
+重试，因此显式设置 `retry(never())`）；DNS 结果与实际连接 peer 都检查为同一组
+全球单播地址。会话不超过 8 秒、请求不超过 5 秒、最多 16 个解析地址、响应最多
+16 KiB，只接受 JSON。401/403 映射为固定 `Rejected`，其它 HTTP、网络、解析、
+超限和重定向结果映射为固定 `Unproven`；响应正文、网络错误与候选凭据不进入
+日志、回执或 DTO。现有 `Credentials` 先提交操作占位，再在事务外调用 validator，
+最后按原授权版本围栏完成存储，未改变旧轮换保留与并发授权复核路径。
+
+合成测试覆盖匹配、实例/目标/用途/账号/token 不匹配、HTTP 成功但业务失败、
+未授权 HTTP、限流、服务端错误、重定向与大响应；验证器每次至多一次传输调用。
+安装许可过期会在开始时、DNS 完成而发送 Bearer 前、HTTP 响应返回后及最终批准前
+检查；当前时间到达截止秒（`now >= expiry`）即返回 `Unproven`。下述持久安装入口
+还会独立复查数据库许可，并把同一回执带入凭据最终事务；普通内存配置核验器本身
+不能提供该提交证明。
+
+## 持久安装许可与凭据提交围栏
+
+`PostgresPatAuthority` 是安装侧专用能力，没有对应 HTTP 路由或可反序列化的安装 DTO。
+最多登记 64 个精确 `(instance_id, upstream_target_id)` 槽，含撤销墓碑；站名、展示名、
+目录来源 URL、浏览器声明和第三方检测结果都不能建立许可。同名实例必须单独登记。
+输入必须显式许可、指定固定协议 `newapi-mao-16e54faa-pat-v1`、配置修订、预期远端用户
+ID、已知非秘密 token metadata ID 和最长 31 天的有限截止秒。origin 只接受规范小写
+ASCII DNS（国际域名须由受信安装方转换为 punycode）的 `https://host/`，无端口、
+凭据、路径、查询或 fragment；DNS/实际连接目的地仍复用公网检查。
+
+新增迁移 `202612070223` 维护持久许可表和全局非循环代次序列。每次插入或更新，包括
+撤销、原位重配和重发，都由数据库触发器分配新代次；删除再插入也不会复用旧代次。
+回执绑定完整作用域、代次、截止时间、canonical origin、协议/修订、远端用户/token
+ID，以及本地实例和目标版本。实例或目标禁用、改版或重建后必须重新明确登记。
+
+`InstalledPatValidator` 每次按内部作用域读取数据库，不缓存许可；它在 DNS 前、DNS
+返回而发送 Bearer 前、响应返回后和发布 `Approved` 前独立重读并精确比较回执。
+仅验证成功才携带不可由 HTTP 反序列化的 `PatPermit`。网络与这些短读查询不处于
+持有业务锁的事务。8 秒总核验边界仍覆盖许可读取与 GET；不重试或改换路径。
+
+严格组装的 `Credentials` 不接受缺少回执的普通 `Approved`。`CredentialStore` 最终
+事务沿用人类会话、角色、实例、目标、用途授权与凭据版本检查，然后以 `FOR SHARE`
+锁定同一持久许可，检查精确代次/身份/截止秒，锁保持到信封、版本及固定审计结果提交。
+另一连接池或进程的撤销/重配需要冲突行锁：若它先提交，旧回执被拒；若凭据事务先
+获得锁，它先提交，撤销随后生效。撤销不追溯撤回已经发送的数据包，也不能把已经完成
+的凭据提交改写成失败。许可到期在提交事务内校验，不能把数据库 commit 完成之后的
+墙钟流逝理解为追溯撤销。拒绝轮换保留上次密文与引用，只记固定失败操作结果，不记录
+候选、上游原文或解析器错误。
+
+仅显式受信 `router_with_installed_upstream_pat(pool, auth, protected_key_ring)` 组装
+启用该用途，沿用原凭据路由与 DTO；默认 router/main 不调用它。旧用途与测试验证器
+继续采用原接口，但它们无法在此严格路径绕过回执检查。此许可只证明固定原生 PAT 可
+读取指定 metadata，不能授权创建/轮换模型 token、ModelTest、下游写入或站点状态晋升。
+
+本地运行纯合成无数据库回归；PostgreSQL 的独立池撤销、重发、删除再建、提交锁互斥、
+旧密文保持和既有凭据路由用例仅编译/列举，尚须在批准的隔离数据库执行。未访问真实
+提供方，未启用生产配置，也未修改 PriceAI/Veridrop 许可、目录收录或其它产品规则。

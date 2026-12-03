@@ -158,6 +158,7 @@ impl CredentialStore for PostgresStore {
                 reference,
                 committed_reference,
                 authorization_stamp,
+                require_install_permit: false,
             }),
             Err(reason) => Err(Failure {
                 operation_id: Some(id),
@@ -173,7 +174,22 @@ impl CredentialStore for PostgresStore {
         outcome: Result<Envelope, Reason>,
     ) -> Result<Receipt, Failure> {
         // 提交结果未知或存储不可用时仍返回已有操作号，供运维对账，不宣称替换成功。
-        finish(self, digest, pending, outcome)
+        finish(self, digest, pending, outcome, None)
+            .await
+            .map_err(|reason| Failure {
+                operation_id: Some(pending.id),
+                reason,
+            })
+    }
+
+    async fn finish_verified(
+        &self,
+        digest: &str,
+        pending: Pending,
+        outcome: Result<Envelope, Reason>,
+        permit: Option<super::installation::PatPermit>,
+    ) -> Result<Receipt, Failure> {
+        finish(self, digest, pending, outcome, permit)
             .await
             .map_err(|reason| Failure {
                 operation_id: Some(pending.id),
@@ -358,6 +374,7 @@ async fn finish(
     digest: &str,
     pending: Pending,
     outcome: Result<Envelope, Reason>,
+    permit: Option<super::installation::PatPermit>,
 ) -> Result<Receipt, Reason> {
     let mut tx = begin_tx(&store.pool).await?;
     let reference = pending.reference;
@@ -372,12 +389,24 @@ async fn finish(
         {
             return Err(Reason::Forbidden);
         }
-        check_version(&mut tx, reference).await
+        check_version(&mut tx, reference).await?;
+        if pending.require_install_permit || permit.is_some() {
+            if reference.purpose != Purpose::UpstreamAdmin {
+                return Err(Reason::Unproven);
+            }
+            super::installation::lock_matches(&mut tx, reference.scope, permit.as_ref()).await?;
+        }
+        Ok(())
     }
     .await;
     let envelope = checked.and(outcome);
     let next_version = pending.committed_reference.version;
-    let failure = envelope.as_ref().err().copied();
+    let mut failure = envelope.as_ref().err().copied();
+    // 保留授权/许可锁，但可回滚本次信封写入，以便最后一次到期检查失败时只写固定失败回执。
+    sqlx::query("SAVEPOINT credential_publish")
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
     if let Ok(envelope) = envelope {
         sqlx::query("INSERT INTO access_credentials(id,purpose,instance_id,target_id,version,key_version,nonce,ciphertext) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET version=EXCLUDED.version,key_version=EXCLUDED.key_version,nonce=EXCLUDED.nonce,ciphertext=EXCLUDED.ciphertext,revoked=false")
             .bind(reference.id).bind(reference.purpose.as_str()).bind(reference.scope.instance_id).bind(reference.scope.upstream_target_id).bind(next_version).bind(envelope.key_version).bind(envelope.nonce).bind(envelope.ciphertext).execute(&mut *tx).await.map_err(unavailable)?;
@@ -386,6 +415,22 @@ async fn finish(
         .bind(failure.map(Reason::as_str).unwrap_or("succeeded")).bind(if failure.is_none() { Some(next_version) } else { None }).bind(pending.id).execute(&mut *tx).await.map_err(unavailable)?;
     if updated.rows_affected() != 1 {
         return Err(Reason::StaleVersion);
+    }
+    if failure.is_none()
+        && (pending.require_install_permit || permit.is_some())
+        && let Err(reason) =
+            super::installation::lock_matches(&mut tx, reference.scope, permit.as_ref()).await
+    {
+        sqlx::query("ROLLBACK TO SAVEPOINT credential_publish")
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        let updated = sqlx::query("UPDATE access_credential_operations SET result=$1,committed_version=NULL,finished_at=clock_timestamp() WHERE id=$2 AND result='validating'")
+                .bind(reason.as_str()).bind(pending.id).execute(&mut *tx).await.map_err(unavailable)?;
+        if updated.rows_affected() != 1 {
+            return Err(Reason::StaleVersion);
+        }
+        failure = Some(reason);
     }
     tx.commit().await.map_err(unavailable)?;
     if let Some(reason) = failure {

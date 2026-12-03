@@ -1,5 +1,6 @@
 //! 获准结构化导入和可选的服务端固定路径采集；没有公共联网 HTTP 入口。
 pub mod fetch;
+pub mod upstream_admin;
 use api_manger_catalog::{Error, Snapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

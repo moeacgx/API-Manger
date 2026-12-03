@@ -4,7 +4,11 @@ mod crypto;
 mod delegated;
 #[cfg(feature = "postgres-integration")]
 pub use delegated::TrustedModelTestJob;
+pub mod installation;
+#[cfg(test)]
+mod installation_tests;
 mod postgres;
+use installation::PatPermit;
 
 use crate::{Secret, token_digest};
 pub use crypto::KeyRing;
@@ -123,7 +127,24 @@ pub enum Verdict {
     Rejected,
     Unproven,
 }
+pub struct Verification {
+    pub verdict: Verdict,
+    pub permit: Option<PatPermit>,
+}
 pub trait Validator: Send + Sync {
+    fn verify(
+        &self,
+        scope: Scope,
+        purpose: Purpose,
+        candidate: &Secret,
+    ) -> impl Future<Output = Verification> + Send {
+        async move {
+            Verification {
+                verdict: self.validate(scope, purpose, candidate).await,
+                permit: None,
+            }
+        }
+    }
     fn validate(
         &self,
         scope: Scope,
@@ -146,10 +167,28 @@ pub struct Pending {
     // 经预期版本检查后只计算一次；加密、存储和回执共用同一提交引用。
     committed_reference: Reference,
     authorization_stamp: (i64, i64, i64),
+    require_install_permit: bool,
 }
 
 /// 仅供受信适配器实现；必须使用真实 access 会话及授权行，不能信任 Actor 快照。
 pub trait CredentialStore: Clone + Send + Sync {
+    fn finish_verified(
+        &self,
+        digest: &str,
+        pending: Pending,
+        outcome: Result<Envelope, Reason>,
+        permit: Option<PatPermit>,
+    ) -> impl Future<Output = Result<Receipt, Failure>> + Send {
+        async move {
+            // 未实现持久围栏的存储端口不允许严格安装路径写入。
+            let outcome = if pending.require_install_permit || permit.is_some() {
+                Err(Reason::Unproven)
+            } else {
+                outcome
+            };
+            self.finish(digest, pending, outcome).await
+        }
+    }
     fn begin(
         &self,
         digest: Option<&str>,
@@ -187,6 +226,7 @@ pub struct Credentials<S: CredentialStore, V: Validator> {
     keys: KeyRing,
     validator: V,
     validation_timeout: Duration,
+    require_install_permit: bool,
 }
 impl<S: CredentialStore, V: Validator> Credentials<S, V> {
     pub fn new(
@@ -203,7 +243,14 @@ impl<S: CredentialStore, V: Validator> Credentials<S, V> {
             keys,
             validator,
             validation_timeout,
+            require_install_permit: false,
         })
+    }
+
+    /// 可信安装 PAT 专用；普通用途与旧测试端口保持原合同。
+    pub fn require_upstream_installation(mut self) -> Self {
+        self.require_install_permit = true;
+        self
     }
 
     /// 内部目标登记，不写渠道目录或外部系统；后续目录需保存返回的内部 ID。
@@ -282,31 +329,51 @@ impl<S: CredentialStore, V: Validator> Credentials<S, V> {
         }
         let token_digest = digest(token).ok();
         // 先提交不含正文的操作号；任何网络验证均在此事务结束后进行。
-        let pending = self
+        let mut pending = self
             .store
             .begin(token_digest.as_deref(), reference, create)
             .await?;
+        pending.require_install_permit =
+            self.require_install_permit && reference.purpose == Purpose::UpstreamAdmin;
+        let mut permit = None;
         let outcome = if candidate.is_empty() || candidate.len() > 16384 {
             Err(Reason::InvalidInput)
         } else {
             match tokio::time::timeout(
                 self.validation_timeout,
                 self.validator
-                    .validate(reference.scope, reference.purpose, &candidate),
+                    .verify(reference.scope, reference.purpose, &candidate),
             )
             .await
             {
-                Ok(Verdict::Approved) => self.keys.encrypt(pending.committed_reference, &candidate),
-                Ok(Verdict::Rejected) => Err(Reason::Rejected),
-                Ok(Verdict::Unproven) => Err(Reason::Unproven),
+                Ok(Verification {
+                    verdict: Verdict::Approved,
+                    permit: verified,
+                }) => {
+                    permit = verified;
+                    if pending.require_install_permit && permit.is_none() {
+                        Err(Reason::Unproven)
+                    } else {
+                        self.keys.encrypt(pending.committed_reference, &candidate)
+                    }
+                }
+                Ok(Verification {
+                    verdict: Verdict::Rejected,
+                    ..
+                }) => Err(Reason::Rejected),
+                Ok(Verification {
+                    verdict: Verdict::Unproven,
+                    ..
+                }) => Err(Reason::Unproven),
                 Err(_) => Err(Reason::TimedOut),
             }
         };
         self.store
-            .finish(
+            .finish_verified(
                 token_digest.as_deref().ok_or(Reason::Unauthenticated)?,
                 pending,
                 outcome,
+                permit,
             )
             .await
     }
@@ -364,6 +431,7 @@ mod tests {
                 reference,
                 committed_reference: reference.next()?,
                 authorization_stamp: (0, 0, 0),
+                require_install_permit: false,
             })
         }
         async fn finish(
@@ -482,5 +550,26 @@ mod tests {
             .next(),
             Err(Reason::StaleVersion)
         );
+    }
+    #[tokio::test]
+    async fn strict_installation_path_rejects_boolean_approval_without_a_stamp() {
+        let store = MemoryStore::default();
+        let service = Credentials::new(store.clone(), keys(), Approved, Duration::from_secs(1))
+            .unwrap()
+            .require_upstream_installation();
+        let failure = service
+            .create(
+                &"c".repeat(64),
+                Scope {
+                    instance_id: 7,
+                    upstream_target_id: Some(11),
+                },
+                Purpose::UpstreamAdmin,
+                Secret::new("synthetic-inert".into()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.reason, Reason::Unproven);
+        assert!(store.0.lock().unwrap().is_none());
     }
 }

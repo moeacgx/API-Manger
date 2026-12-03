@@ -17,6 +17,7 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 from install import ERROR_CODES
 
@@ -348,7 +349,13 @@ def snapshot(database, *, cross_version=False):
     # 仅对白名单业务字段、授权和固定审计摘要求摘要；不输出用户散列或会话正文。
     values = {}
     queries = {
-        "catalog": "SELECT id,name,entry_url,version FROM catalog_sites ORDER BY id",
+        "catalog": "SELECT id,name,entry_url,version,collected,review_required,authorization_state FROM catalog_sites ORDER BY id",
+        "catalog_groups": "SELECT id,site_id,upstream_key,name,description,listed,category_key,version FROM catalog_groups ORDER BY id",
+        "catalog_lines": "SELECT id,group_id,model_key,model_name,listed,version FROM catalog_lines ORDER BY id",
+        "catalog_group_tags": "SELECT group_id,tag_key FROM catalog_group_tags ORDER BY group_id,tag_key",
+        # 分类与标签仅比较旧包共同字段；候选新增字段不混入跨版本摘要。
+        "catalog_categories": "SELECT key,name,active FROM catalog_categories ORDER BY key",
+        "catalog_tags": "SELECT key,name,category_key,active,description,match_prompt,exclude_prompt FROM catalog_tags ORDER BY key",
         "users": "SELECT id,login,role,enabled,session_version FROM access_users ORDER BY id",
         # 同 schema 恢复保留全列；仅跨版本比对使用基线已存在的公共字段。
         "instances": ("SELECT id,display_name,enabled FROM access_instances ORDER BY id"
@@ -423,11 +430,127 @@ def verify_setup_versions(database, root, identities):
         raise RuntimeError("UPGRADE_SETUP_VERSION_ROWS") from None
 
 
+CATALOG_SITES = (
+    {"name": "安装恢复合成站", "entry_url": "https://package.invalid"},
+    {"name": "安装恢复合成对照站", "entry_url": "https://package-control.invalid"},
+)
+CATALOG_TAG = {"key": "package_tag", "name": "安装合成标签", "category_key": "codex",
+               "active": True, "description": "", "match_prompt": "", "exclude_prompt": ""}
+
+
+def catalog_fixture(site_ids):
+    """期望来自固定写入规格及创建身份，不从恢复响应反推。"""
+    demand(len(site_ids) == 2 and len(set(site_ids)) == 2, "CATALOG_SEED_FAILED")
+    for identity in site_ids:
+        demand(type(identity) is str and str(uuid.UUID(identity)) == identity, "CATALOG_SEED_FAILED")
+    # 两版 create_site 都显式 INSERT collected=true，不使用 DDL 的 false 默认值。
+    sites = [dict(spec, id=identity, version=1, group_count=count, collection_state="collected",
+                  authorization_state="unconfigured", review_required=False)
+             for spec, identity, count in zip(CATALOG_SITES, site_ids, (2, 1))]
+    groups, lines = [], []
+    for index, (site_index, listed, line_listed) in enumerate(((0, True, True), (0, False, True), (1, True, False))):
+        site = sites[site_index]
+        confirmed = index == 0
+        group = {"id": f"package_group_{index}", "site_id": site["id"], "upstream_key": f"package_upstream_{index}",
+                 "name": f"安装合成分组{index}", "description": f"隔离恢复分组{index}", "listed": listed,
+                 "category_key": "codex" if confirmed else None, "version": 2 if confirmed else 1,
+                 "confirmed_tag_keys": ["package_tag"] if confirmed else []}
+        groups.append(group)
+        lines.append({"id": f"package_line_{index}", "model_key": f"package_model_{index}",
+                      "model_name": f"安装合成模型{index}", "listed": line_listed, "version": 1,
+                      "site_id": site["id"], "site_name": site["name"], "group_id": group["id"],
+                      "group_name": group["name"], "group_listed": group["listed"],
+                      "collection_state": "collected", "authorization_state": "unconfigured",
+                      "category_key": group["category_key"], "confirmed_tag_keys": group["confirmed_tag_keys"]})
+    return {"sites": sites, "groups": groups, "lines": lines, "tags": [dict(CATALOG_TAG)]}
+
+
+def seed_catalog(server):
+    """仅演练 SQL 创建分组和模型；正式包没有这些测试写入路由。"""
+    try:
+        identities = [server.request("POST", "/api/v1/catalog/sites", dict(spec), expected=201)[1]["id"]
+                      for spec in CATALOG_SITES]
+        fixture = catalog_fixture(identities)
+        server.request("POST", "/api/v1/catalog/tags",
+                       {key: CATALOG_TAG[key] for key in ("key", "name", "category_key")}, expected=201)
+        groups = [{key: group[key] for key in ("id", "site_id", "upstream_key", "name", "description", "listed")}
+                  for group in fixture["groups"]]
+        lines = [{key: line[key] for key in ("id", "group_id", "model_key", "model_name", "listed")}
+                 for line in fixture["lines"]]
+        # 固定合成规格中的唯一外部值已通过规范 UUID 验证。
+        sql("BEGIN; INSERT INTO catalog_groups(id,site_id,upstream_key,name,description,listed) "
+            "SELECT id,site_id,upstream_key,name,description,listed FROM jsonb_to_recordset($fixture$" +
+            json.dumps(groups) + "$fixture$::jsonb) AS g(id text,site_id text,upstream_key text,name text,description text,listed boolean); "
+            "INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) "
+            "SELECT id,group_id,model_key,model_name,listed FROM jsonb_to_recordset($fixture$" +
+            json.dumps(lines) + "$fixture$::jsonb) AS l(id text,group_id text,model_key text,model_name text,listed boolean); COMMIT;",
+            "package_old")
+        # 通过真实 Cookie 分类操作确认标签，其余分组必须保持无确认标签。
+        server.request("PUT", "/api/v1/catalog/groups/package_group_0/classification",
+                       {"category_key": "codex", "tag_keys": ["package_tag"], "expected_version": 1})
+        return fixture
+    except Exception:
+        raise RuntimeError("CATALOG_SEED_FAILED") from None
+
+
+def catalog_rows(actual, expected, code, *, key="id"):
+    """检查完整身份集合与共同字段，拒绝缺项、重复项和类型变化。"""
+    try:
+        fields = tuple(expected[0]) if expected else ()
+        projected = [{field: row[field] for field in fields} for row in actual]
+        demand(len(projected) == len(expected), code)
+        demand(json.dumps(sorted(projected, key=lambda row: row[key]), sort_keys=True) ==
+               json.dumps(sorted(expected, key=lambda row: row[key]), sort_keys=True), code)
+    except Exception:
+        raise RuntimeError(code) from None
+
+
+def catalog_get(server, path):
+    try:
+        return server.request("GET", path)[1]
+    except Exception:
+        # 通用请求异常可能包含 URL 或身份；禁止转发到证据。
+        raise RuntimeError("CATALOG_READ_FAILED") from None
+
+
+def verify_catalog(server, fixture):
+    sites = catalog_get(server, "/api/v1/catalog/sites")
+    try:
+        demand(type(sites["total"]) is int and sites["total"] == len(fixture["sites"]), "CATALOG_SITES_MISMATCH")
+        catalog_rows(sites["items"], fixture["sites"], "CATALOG_SITES_MISMATCH")
+    except Exception:
+        raise RuntimeError("CATALOG_SITES_MISMATCH") from None
+    for site in fixture["sites"]:
+        detail = catalog_get(server, "/api/v1/catalog/sites/" + site["id"])
+        try:
+            catalog_rows([detail["site"]], [site], "CATALOG_SITE_MISMATCH")
+        except Exception:
+            raise RuntimeError("CATALOG_SITE_MISMATCH") from None
+        expected_groups = [{key: value for key, value in group.items() if key not in {"site_id", "upstream_key"}}
+                           for group in fixture["groups"] if group["site_id"] == site["id"]]
+        try:
+            catalog_rows(detail["groups"], expected_groups, "CATALOG_GROUPS_MISMATCH")
+        except Exception:
+            raise RuntimeError("CATALOG_GROUPS_MISMATCH") from None
+        for group in detail["groups"]:
+            # 两版 Line DTO 均无 version；SQL 摘要另行覆盖持久版本。
+            expected_lines = [{key: value for key, value in line.items() if key != "version"}
+                              for line in fixture["lines"] if line["group_id"] == group["id"]]
+            try:
+                catalog_rows(group["lines"], expected_lines, "CATALOG_LINES_MISMATCH")
+            except Exception:
+                raise RuntimeError("CATALOG_LINES_MISMATCH") from None
+    tags = catalog_get(server, "/api/v1/catalog/tags")
+    try:
+        catalog_rows(tags["items"], fixture["tags"], "CATALOG_TAGS_MISMATCH", key="key")
+    except Exception:
+        raise RuntimeError("CATALOG_TAGS_MISMATCH") from None
+
+
 def verify_business(server, state):
     server.request("GET", "/api/v1/catalog/sites", expected=401)
     server.login(state["admin_secret"])
-    _, sites = server.request("GET", "/api/v1/catalog/sites")
-    demand("package.invalid" in json.dumps(sites), "目录业务数据未恢复")
+    verify_catalog(server, state["catalog_fixture"])
     _, rules = server.request("GET", "/api/v1/intake/rules")
     demand(len(rules["items"]) == 2, "管理员规则不完整")
     server.request("POST", "/api/v1/auth/logout", {}, expected=204)
@@ -476,8 +599,7 @@ def baseline(state):
     initialize(root, cfg, state["admin_secret"], False)
     with Server(root, cfg, 18081) as server:
         server.login(state["admin_secret"])
-        server.request("POST", "/api/v1/catalog/sites", {"name": "安装恢复合成站", "entry_url": "https://package.invalid"}, expected=201)
-        server.request("POST", "/api/v1/catalog/tags", {"key": "package_tag", "name": "安装合成标签", "category_key": "codex"}, expected=201)
+        state["catalog_fixture"] = seed_catalog(server)
         sql("""INSERT INTO access_users(login,password_hash,role)
           SELECT 'package_reader',password_hash,'reader' FROM access_users WHERE login='package_admin';
           INSERT INTO access_instances(display_name) VALUES ('合成同名实例'),('合成同名实例');
@@ -504,7 +626,7 @@ def baseline(state):
     backup.chmod(0o600)
     save(state)
     emit("baseline", {"empty_migration": True, "repeat_migration": True, "interactive_init": True,
-                      "repeat_init_rejected": True, "real_login": 200, "catalog_read": 200,
+                      "repeat_init_rejected": True, "real_login": 200, "catalog_read": 200, "catalog_relationships_confirmed": True,
                       "scope_denial": 403, "clean_stop": True, "backup": "pg_dump -Fc; private ephemeral only"})
 
 
@@ -527,7 +649,7 @@ def upgrade(state):
         server.request("POST", "/api/v1/auth/login", {"login": "package_admin", "password": state["admin_secret"]},
                        expected=403, origin="https://wrong.invalid")
     emit("upgrade", {"restore_to_new_database": True, "migration_repeat": True, "data_scope_rules_audit_equal": True,
-                     "real_login": 200, "catalog_read": 200, "wrong_origin": 403, "source_routes": 404, "clean_stop": True})
+                     "real_login": 200, "catalog_read": 200, "catalog_relationships_confirmed": True, "wrong_origin": 403, "source_routes": 404, "clean_stop": True})
 
 
 def fresh(state):
@@ -600,7 +722,7 @@ def recovery(state):
     demand(snapshot("package_old") == state["backup_snapshot"], "旧库被新版本流程修改")
     emit("recovery", {"different_location": True, "old_package_sha": BASE, "original_database_unchanged": True,
                       "data_scope_rules_audit_equal_before_login": True, "real_login": 200,
-                      "catalog_read": 200, "scope_denial": 403, "clean_stop": True})
+                      "catalog_read": 200, "catalog_relationships_confirmed": True, "scope_denial": 403, "clean_stop": True})
 
 
 def negative(state):

@@ -3,13 +3,13 @@ use api_manger_access::{
     Secret,
     credentials::{
         CredentialStore, Credentials, Failure, KeyRing, Purpose, Reason, Receipt, Reference, Scope,
-        Validator, Verdict,
+        Validator, Verdict, Verification,
     },
 };
 use std::time::Duration;
 use std::{future::Future, pin::Pin, sync::Arc};
 
-type Validation<'a> = Pin<Box<dyn Future<Output = Verdict> + Send + 'a>>;
+type Validation<'a> = Pin<Box<dyn Future<Output = Verification> + Send + 'a>>;
 trait RegisteredValidator: Send + Sync {
     fn validate<'a>(
         &'a self,
@@ -25,7 +25,7 @@ impl<V: Validator> RegisteredValidator for V {
         purpose: Purpose,
         candidate: &'a Secret,
     ) -> Validation<'a> {
-        Box::pin(Validator::validate(self, scope, purpose, candidate))
+        Box::pin(Validator::verify(self, scope, purpose, candidate))
     }
 }
 /// 只由服务端受信组装持有；浏览器不能登记验证器、URL 或声明用途已启用。
@@ -46,9 +46,15 @@ impl TrustedValidators {
 }
 impl Validator for TrustedValidators {
     async fn validate(&self, scope: Scope, purpose: Purpose, candidate: &Secret) -> Verdict {
+        self.verify(scope, purpose, candidate).await.verdict
+    }
+    async fn verify(&self, scope: Scope, purpose: Purpose, candidate: &Secret) -> Verification {
         match self.0.iter().find(|(p, _)| *p == purpose) {
             Some((_, validator)) => validator.validate(scope, purpose, candidate).await,
-            None => Verdict::Unproven,
+            None => Verification {
+                verdict: Verdict::Unproven,
+                permit: None,
+            },
         }
     }
 }
@@ -117,6 +123,22 @@ impl<S: CredentialStore> CredentialCommands<S, TrustedValidators> {
         Ok(Self {
             service: Credentials::new(store, keys, validators, Duration::from_secs(10))?,
             enabled,
+        })
+    }
+}
+
+impl<S: CredentialStore> CredentialCommands<S, TrustedValidators> {
+    pub fn installed_upstream(
+        store: S,
+        keys: KeyRing,
+        validator: api_manger_discovery::upstream_admin::InstalledPatValidator,
+    ) -> Result<Self, Reason> {
+        let mut validators = TrustedValidators::default();
+        validators.register(Purpose::UpstreamAdmin, validator)?;
+        Ok(Self {
+            service: Credentials::new(store, keys, validators, Duration::from_secs(10))?
+                .require_upstream_installation(),
+            enabled: vec![Purpose::UpstreamAdmin],
         })
     }
 }

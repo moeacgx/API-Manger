@@ -15,8 +15,8 @@ pub use postgres::*;
 pub const MAX_APPROVED_ITEMS: usize = 100;
 pub const MAX_STEP: usize = 20;
 pub const MAX_BATCH_BYTES: usize = 256 * 1024;
-/// 本候选包含 30 份历史迁移和原生财务封窗迁移；不得接受其他最高版本。
-pub const SCHEMA_VERSION: i64 = 202612070222;
+/// 本候选包含 31 份历史迁移和上游 PAT 安装许可迁移；不得接受其他最高版本。
+pub const SCHEMA_VERSION: i64 = 202612070223;
 pub const LEDGER_MIGRATION_VERSION: i64 = 202612070121;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

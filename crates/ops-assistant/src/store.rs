@@ -16,6 +16,7 @@ pub enum Principal {
 pub enum EvidencePurpose {
     UseKnowledge(OperationKind),
     DiscloseHistory,
+    Consultation,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationKind {
@@ -55,6 +56,16 @@ impl StoreClock for DatabaseClock {
 /// 不允许网络请求；#17/#18/#19/操作历史适配器须分别验证来源、权限与不可变引用。
 /// 未接线时使用 Unconfigured，禁止把浏览器 JSON 或模型输出作为此端口实现。
 pub trait VerifiedEvidence: Send + Sync {
+    /// 当前咨询只披露已获许可的事实，不借用编辑/确认权限，不写活动时间。
+    fn lock_consultation(
+        &self,
+        _conn: &mut PgConnection,
+        _target: &Target,
+        _access: &EvidenceAccess,
+    ) -> impl Future<Output = Result<VerifiedSnapshot, Error>> + Send {
+        async { Err(Error::Unavailable) }
+    }
+
     fn lock_snapshot(
         &self,
         conn: &mut PgConnection,
@@ -116,6 +127,7 @@ pub struct HistoryRange {
     pub through: Option<u64>,
     pub limit: u16,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedSnapshot {
     pub snapshot: Snapshot,
     pub evidence_version: u64,
@@ -215,6 +227,42 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
             evidence,
             clock,
         }
+    }
+
+    /// 单次受权读取。调用方须在响应者等待之后另开事务重读，不能沿用本次授权。
+    pub async fn consultation(
+        &self,
+        identity: &RequestIdentity,
+        enrollment: &impl KnowledgeEnrollment,
+        selector: &Id,
+    ) -> Result<(VerifiedSnapshot, u64), Error> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        configure(&mut tx).await?;
+        if identity.lock(&mut tx).await.map_err(auth_error)?.role == Role::Agent {
+            return Err(Error::Forbidden);
+        }
+        let target = enrollment.lock_target(&mut tx, identity, selector).await?;
+        let principal = authorize(identity, &mut tx, &target, "read").await?;
+        let access = EvidenceAccess {
+            principal: Principal::Human(principal),
+            purpose: EvidencePurpose::Consultation,
+        };
+        let mut verified = self
+            .evidence
+            .lock_consultation(&mut tx, &target, &access)
+            .await?;
+        if verified.snapshot.target != target || verified.evidence_version == 0 {
+            return Err(Error::Forbidden);
+        }
+        verified
+            .snapshot
+            .evidence
+            .sort_by(|a, b| a.reference.cmp(&b.reference));
+        let now = self.clock.now(&mut tx).await?;
+        evidence::assess(&verified.snapshot, now, Policy::default())?;
+        authorize(identity, &mut tx, &target, "read").await?;
+        tx.commit().await.map_err(db)?;
+        Ok((verified, now))
     }
     /// 正式人类入口。目标登记、权限、证据、CAS 和审计共用同一短事务。
     pub async fn command_enrolled(

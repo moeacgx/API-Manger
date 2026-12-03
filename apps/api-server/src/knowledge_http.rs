@@ -141,7 +141,7 @@ fn json(value: impl Serialize) -> Response {
         _ => error(Error::Unavailable),
     }
 }
-fn identity(
+pub(crate) fn identity(
     auth: &AuthConfig,
     headers: &HeaderMap,
     write: bool,

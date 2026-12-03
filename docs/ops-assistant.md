@@ -144,3 +144,59 @@ Evidence/Actor/授权/业务版本证明。历史 evidence.source 可新增 `Cat
 下一步仍需独立受信安装/登记流程的运维接线与审批、Linux 隔离 PostgreSQL 执行本片
 合成 schema 回归，以及管理端调用。#18/#19 适配、多目标质量计划、下游真实四段映射、
 对话/Provider、Agent 登记和审批业务命令均未实现。此本地候选不代表生产启用或 Issue #20 完成。
+
+## 运营咨询后端（默认未安装）
+
+可信组合根可安装 `TrustedConsultation::registered_quality(pool).install(router)`，
+或以 `with_provider` 替换受信进程内响应者。应用默认组合根没有开启咨询，现有知识历史、
+人工修订和回退路由保持独立。没有配置环境变量、授权安装接口、新迁移或 Agent Cookie 入口。
+
+前端预期落点为后续运营助手页 `/ops/assistant`；本片不添加 Vue 页面或菜单。
+使用同源 Cookie 调用以下固定 JSON 合同，POST 必须带严格 Origin 和 application/json：
+
+- `GET /api/v1/ops/targets?limit=10`：limit 为1–10，后续页传服务返回的 `after=<next>`。
+  返回 `{targets:[{selector,business_version,scope:"catalog_trial",label:"目录试测登记"}],next}`。
+  next 只能是本页最后一个可见 selector，无总数、隐藏扫描键、实例或显示名排序信息。
+  标签固定，界面以获准 selector 辅助区分上下文，不能按相似名称合并。
+- `POST /api/v1/ops/consultation`：仅接受
+  `{selector,question,business_version}`。question 非空、最多256个字符/1024字节，
+  总请求体最多2048字节，不接受控制字符。business_version 来自刚选择目标时的值，
+  只是过期检测栅栏，不能作为授权证明。禁止附加 actor/evidence/credentials/tool 等字段。
+- 成功响应：`{selector,business_version,evidence_version,intent,status,explanation,assessment,
+  unavailable_sources,preview,preview_reason,provider_failure}`。assessment 保留原结构化来源、
+  稳定引用、窗口、样本覆盖、固定结论及 flags；最多32条域证据，当前适配器最多20轮。
+  不回显问题，不返回端点、原始模型描述、正文、凭据、任意 Provider 文本。
+- intent 固定为 overview/quality/traffic/cost/history/routing/intake/cleanup。
+  status 为 explained/manual_review。失败状态为401 unauthenticated、403 forbidden、
+  409 context_changed/expired/evidence_insufficient、422 invalid_input、503 consultation_unavailable。
+  响应 no-store；前端401结束会话，403清空原上下文及证据，409重新选取版本，503显示未配置。
+
+唯一正式来源是现有精确登记的 CatalogTrial，沿用当前真实质量适配器、实例 Read、
+知识 read 和独立来源 disclose，咨询不借用 edit/confirm/use。Agent 一律403。
+普通读、提问、成功/失败响应都不刷新 idle activity，不保存问题或对话，不追加知识、
+审计、队列、审批或业务命令。绝对会话超时合同不变。
+
+窗口过期、低覆盖、矛盾、未知、模拟分别由领域 assess 判断并保留 flags。流量、已对账
+财务和操作历史尚无已核实精确对象接点，因此 unavailable_sources 始终明确列出三者，
+不得从目录行、名字或已有 home 聚合行猜测连接。
+
+响应者只收到固定分类意图、已核验且获准披露的结构化 assessment、业务版本和2048字节
+输出预算；原始短问题仅用于服务器局部分类，既不传入响应者也不持久化。
+响应者输出只可为 `{intent,proposal:null|allowlisted_action}`，不能换意图、添加字段、
+提供证据或解释文本。关闭、失败、超时（1秒）、非法输出及超预算返回固定人工复核状态。
+此端口是受信代码扩展边界，不是任意第三方代码沙箱；禁止安装网络/Shell/工具调用实现。
+
+等待响应者之前读事务已经结束；等待后新事务重新核验 Cookie、实例与专用披露许可、
+精确目标、完整证据及业务/证据版本，随后以可信数据库时间加经过时间重新 assess。
+撤权或过期会话不返回此前读到的任何证据；版本变化返回 context_changed，跨轮不缓存授权。
+
+当前目录作用域不是下游渠道，现有知识 grants 也没有独立 PreviewRouting/Intake/Cleanup
+许可。因此本片 `preview` 必须为 null，preview_reason 为 catalog_scope_not_downstream 或
+independent_action_permission_unconfigured；即使响应者提议了合法动作也不能放行。
+后续必须先接精确下游对象、独立动作许可和合格来源，再调用既有 preview 域生成只读建议；
+不得借 confirm/edit 或质量通过结果替代权限，也不自动应用任何建议。
+
+可见性/撤回验证路径：受权人从目标列表选择登记，咨询返回 CatalogTrial；另一个只有实例
+Read 而没有该来源 disclose 的人列表不见它，直接提问或用它作游标均403；撤销前者来源
+许可后刷新列表为空，原 selector 提问403并清空页面旧证据。在响应者等待期间撤权也必须
+403且无 assessment；失效会话401。以上真实schema回归本轮只编译列名，尚待隔离PG执行。

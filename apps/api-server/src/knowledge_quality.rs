@@ -506,6 +506,22 @@ async fn snapshot(
     })
 }
 impl VerifiedEvidence for CatalogQuality {
+    async fn lock_consultation(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<VerifiedSnapshot, Error> {
+        if access.purpose() != EvidencePurpose::Consultation {
+            return Err(Error::Forbidden);
+        }
+        let r = source_access(conn, target, access, "disclose").await?;
+        let verified = snapshot(conn, &r, target, true).await?;
+        // 有界证据读取之后再次核对披露许可和激活时限，不把早先许可带到事务末尾。
+        source_access(conn, target, access, "disclose").await?;
+        Ok(verified)
+    }
+
     async fn lock_snapshot(
         &self,
         conn: &mut PgConnection,
@@ -572,6 +588,114 @@ async fn historical(
         Err(Error::Unavailable) => Err(Error::Unavailable),
         Err(_) => Ok(false),
     }
+}
+
+/// 只返回当前可见选择键；游标本身也必须仍然可见，不回显隐藏行或扫描锚点。
+pub(crate) async fn consultation_targets(
+    pool: &PgPool,
+    identity: &RequestIdentity,
+    after: Option<&str>,
+    limit: u16,
+) -> Result<Vec<(String, u64)>, Error> {
+    if !(1..=10).contains(&limit) {
+        return Err(Error::Invalid);
+    }
+    if let Some(after) = after {
+        selector(after)?;
+    }
+    let mut tx = pool.begin().await.map_err(db)?;
+    sqlx::query("SET LOCAL statement_timeout='5s'")
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    sqlx::query("SET LOCAL lock_timeout='3s'")
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let actor = identity.lock(&mut tx).await.map_err(auth)?;
+    if actor.role == Role::Agent {
+        return Err(Error::Forbidden);
+    }
+    let instances = identity
+        .instances(&mut tx, Permission::Read)
+        .await
+        .map_err(auth)?;
+    // Read 与来源 disclose 必须同时存在，不以管理员名字或 edit 推断可见范围。
+    const VISIBLE: &str = r#"SELECT t.selector::text,t.target_version
+        FROM ops_knowledge_catalog_targets t
+        JOIN ops_knowledge_catalog_activation a USING(selector)
+        JOIN ops_knowledge_quality_grants q ON q.selector=t.selector AND q.actor_id=$1 AND q.purpose='disclose'
+        JOIN ops_knowledge_grants k ON k.actor_id=$1 AND k.instance_id=t.instance_id
+            AND k.channel_id='catalog-trial:'||t.selector::text AND k.group_id='catalog-group:'||t.selector::text
+            AND k.model_id='catalog-model:'||t.selector::text AND k.action='read'
+        JOIN access_instance_targets at ON at.stable_key=t.access_target AND at.instance_id=t.instance_id
+        JOIN catalog_lines l ON l.id=t.line_id AND l.group_id=t.group_id AND l.model_key=t.request_model AND l.version=t.line_version
+        JOIN catalog_groups g ON g.id=t.group_id AND g.site_id=t.site_id AND g.version=t.group_version
+        JOIN catalog_sites s ON s.id=t.site_id AND s.version=t.site_version
+        JOIN quality_targets qt ON qt.line_id=t.line_id AND qt.current_version=t.target_version
+        JOIN quality_target_versions qv ON qv.line_id=t.line_id AND qv.version=t.target_version AND qv.instance_id=t.instance_id
+        JOIN quality_plans p ON p.key=t.plan_key AND p.current_version=t.plan_version
+        JOIN quality_plan_scopes ps ON ps.plan_key=t.plan_key AND ps.version=t.plan_version AND ps.line_id=t.line_id AND ps.instance_id=t.instance_id
+        WHERE t.instance_id=ANY($2) AND qv.expires_at>clock_timestamp() AND a.enabled AND a.expires_at>clock_timestamp()
+          AND q.enabled AND q.expires_at>clock_timestamp() AND k.enabled AND k.expires_at>clock_timestamp()"#;
+    if let Some(after) = after {
+        let query =
+            format!("{VISIBLE} AND t.selector::text=$3 FOR SHARE OF t,a,q,k,at,qt,qv,p,l,g,s");
+        let row: Option<(String, i64)> = sqlx::query_as(&query)
+            .bind(actor.id)
+            .bind(&instances)
+            .bind(after)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        if row.is_none() {
+            return Err(Error::Forbidden);
+        }
+    }
+    let query = format!(
+        "{VISIBLE} AND t.selector::text>$3 ORDER BY t.selector LIMIT $4 FOR SHARE OF t,a,q,k,at,qt,qv,p,l,g,s"
+    );
+    let rows: Vec<(String, i64)> = sqlx::query_as(&query)
+        .bind(actor.id)
+        .bind(&instances)
+        .bind(after.unwrap_or(""))
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+    // 等锁后重新核定时效，撤权不能留下可见游标。
+    let rows: Vec<(String, i64)> = if rows.is_empty() {
+        rows
+    } else {
+        let keys: Vec<_> = rows.iter().map(|r| r.0.clone()).collect();
+        sqlx::query_as(&format!(
+            "{VISIBLE} AND t.selector::text=ANY($3) ORDER BY t.selector"
+        ))
+        .bind(actor.id)
+        .bind(&instances)
+        .bind(keys)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?
+    };
+    if let Some(after) = after {
+        let query = format!("{VISIBLE} AND t.selector::text=$3");
+        let row: Option<(String, i64)> = sqlx::query_as(&query)
+            .bind(actor.id)
+            .bind(&instances)
+            .bind(after)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        if row.is_none() {
+            return Err(Error::Forbidden);
+        }
+    }
+    identity.lock(&mut tx).await.map_err(auth)?;
+    tx.commit().await.map_err(db)?;
+    rows.into_iter()
+        .map(|(key, v)| Ok((key, u64::try_from(v).map_err(|_| Error::Invalid)?)))
+        .collect()
 }
 
 #[cfg(test)]

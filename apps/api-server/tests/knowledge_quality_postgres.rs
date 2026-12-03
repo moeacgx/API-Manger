@@ -278,6 +278,7 @@ async fn contract(pool: &PgPool) {
     );
     assert!(!history.to_string().contains("credential"));
     assert!(!history.to_string().contains("vendor/model.v1"));
+    consultation_contract(pool, &users[0].1, &users[1].1, users[0].0).await;
     let (_, restricted) = call(&app, &users[1].1, SELECTOR, "entry", "GET", "history", None).await;
     assert!(restricted["revisions"][0]["details"].is_null());
     let bytes: Value = sqlx::query_scalar(
@@ -522,4 +523,199 @@ async fn contract(pool: &PgPool) {
         StatusCode::FORBIDDEN
     );
     assert_eq!(counts(pool).await, after);
+}
+
+async fn consultation_call(
+    app: &Router,
+    token: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(if body.is_some() { "POST" } else { "GET" })
+                .uri(path)
+                .header("origin", "https://localhost")
+                .header("cookie", format!("__Host-api_manger_session={token}"))
+                .header("content-type", "application/json")
+                .body(
+                    body.map(|b| Body::from(b.to_string()))
+                        .unwrap_or_else(Body::empty),
+                )
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 65536).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+struct WithdrawDuringResponse {
+    pool: PgPool,
+    actor: i64,
+    session: bool,
+}
+impl api_server::consultation_http::Provider for WithdrawDuringResponse {
+    async fn respond(
+        &self,
+        input: api_server::consultation_http::ProviderInput,
+    ) -> Result<Vec<u8>, api_server::consultation_http::ProviderFailure> {
+        // 该 UPDATE 能完成也证明响应者没有持有第一段读事务的权限锁。
+        if self.session {
+            sqlx::query("UPDATE access_users SET session_version=session_version+1 WHERE id=$1")
+                .bind(self.actor)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query("UPDATE ops_knowledge_quality_grants SET enabled=false WHERE actor_id=$1 AND purpose='disclose'").bind(self.actor).execute(&self.pool).await.unwrap();
+        }
+        Ok(serde_json::to_vec(&json!({"intent":input.intent,"proposal":null})).unwrap())
+    }
+}
+async fn consultation_contract(pool: &PgPool, allowed: &str, hidden: &str, actor: i64) {
+    use api_server::consultation_http::TrustedConsultation;
+    let app = TrustedConsultation::registered_quality(pool.clone())
+        .install(api_server::router(pool.clone()));
+    let body = json!({"selector":SELECTOR,"question":"当前试测质量怎样 private-question","business_version":1});
+    sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '5 minutes' WHERE actor_id=$1").bind(actor).execute(pool).await.unwrap();
+    let activity: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT last_seen_at FROM access_sessions WHERE actor_id=$1")
+            .bind(actor)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE access_users SET role='agent' WHERE id=$1")
+        .bind(actor)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        consultation_call(&app, allowed, "/api/v1/ops/targets", None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        consultation_call(
+            &app,
+            allowed,
+            "/api/v1/ops/consultation",
+            Some(body.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE access_users SET role='administrator' WHERE id=$1")
+        .bind(actor)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '31 minutes' WHERE actor_id=$1").bind(actor).execute(pool).await.unwrap();
+    assert_eq!(
+        consultation_call(&app, allowed, "/api/v1/ops/targets", None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    sqlx::query("UPDATE access_sessions SET last_seen_at=$2 WHERE actor_id=$1")
+        .bind(actor)
+        .bind(activity)
+        .execute(pool)
+        .await
+        .unwrap();
+    let before = counts(pool).await;
+    let (status, feed) =
+        consultation_call(&app, allowed, "/api/v1/ops/targets?limit=1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(feed["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(feed["targets"][0]["selector"], SELECTOR);
+    assert!(feed["next"].is_null());
+    let (status, feed) = consultation_call(&app, hidden, "/api/v1/ops/targets?limit=1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(feed["targets"].as_array().unwrap().is_empty());
+    assert!(!feed.to_string().contains(SELECTOR));
+    let (status, denied) = consultation_call(
+        &app,
+        hidden,
+        &format!("/api/v1/ops/targets?after={SELECTOR}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!denied.to_string().contains(SELECTOR));
+    assert_eq!(
+        consultation_call(&app, hidden, "/api/v1/ops/consultation", Some(body.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, answer) = consultation_call(
+        &app,
+        allowed,
+        "/api/v1/ops/consultation",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answer["assessment"]["evidence"][0]["source"],
+        "CatalogTrial"
+    );
+    assert!(answer["preview"].is_null());
+    assert!(!answer.to_string().contains("private-question"));
+    let mut outdated = body.clone();
+    outdated["business_version"] = json!(999);
+    assert_eq!(
+        consultation_call(&app, allowed, "/api/v1/ops/consultation", Some(outdated))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let revoked = TrustedConsultation::with_provider(
+        pool.clone(),
+        WithdrawDuringResponse {
+            pool: pool.clone(),
+            actor,
+            session: false,
+        },
+    )
+    .install(api_server::router(pool.clone()));
+    let (status, withdrawn) = consultation_call(
+        &revoked,
+        allowed,
+        "/api/v1/ops/consultation",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(withdrawn.get("assessment").is_none());
+    sqlx::query("UPDATE ops_knowledge_quality_grants SET enabled=true WHERE actor_id=$1 AND purpose='disclose'").bind(actor).execute(pool).await.unwrap();
+    let logged_out = TrustedConsultation::with_provider(
+        pool.clone(),
+        WithdrawDuringResponse {
+            pool: pool.clone(),
+            actor,
+            session: true,
+        },
+    )
+    .install(api_server::router(pool.clone()));
+    assert_eq!(
+        consultation_call(&logged_out, allowed, "/api/v1/ops/consultation", Some(body))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    sqlx::query("UPDATE access_sessions SET session_version=(SELECT session_version FROM access_users WHERE id=$1) WHERE actor_id=$1").bind(actor).execute(pool).await.unwrap();
+    let unchanged: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT last_seen_at FROM access_sessions WHERE actor_id=$1")
+            .bind(actor)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(activity, unchanged);
+    assert_eq!(before, counts(pool).await);
 }

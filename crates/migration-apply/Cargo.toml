@@ -1,0 +1,28 @@
+[package]
+name = "api-manger-migration-apply"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+isolated-fixture = []
+postgres-integration = ["isolated-fixture"]
+
+[dependencies]
+api-manger-access.workspace = true
+api-manger-catalog = { path = "../catalog", features = ["isolated-migration"] }
+api-manger-migration-plan = { path = "../migration-plan" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+sqlx.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+futures-util = "0.3"
+
+[lints]
+workspace = true

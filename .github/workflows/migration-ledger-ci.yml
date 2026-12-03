@@ -1,0 +1,52 @@
+name: Migration ledger isolated CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feat/issue-21-migration-ledger']
+    paths:
+      - 'crates/migration-plan/**'
+      - 'crates/migration-apply/**'
+      - 'migrations/**'
+      - '.github/workflows/migration-ledger-ci.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migration-ledger-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  isolated-ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: ledger_fixture
+          POSTGRES_PASSWORD: migration-ledger-ci-only
+          POSTGRES_DB: migration_ledger_fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ledger_fixture -d migration_ledger_fixture"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://ledger_fixture:migration-ledger-ci-only@127.0.0.1:5432/migration_ledger_fixture
+      MIGRATION_LEDGER_ISOLATED: '1'
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 工具链
+        run: rustup show active-toolchain
+      - name: 格式与静态检查
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy -p api-manger-migration-plan -p api-manger-migration-apply --all-targets --all-features --locked -- -D warnings
+      - name: 编译隔离测试
+        run: cargo test -p api-manger-migration-plan -p api-manger-migration-apply --all-features --locked --no-run
+      - name: 执行合成计划与账本测试（最多 60 秒）
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test -p api-manger-migration-plan -p api-manger-migration-apply --all-features --locked -- --test-threads=2

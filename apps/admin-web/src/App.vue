@@ -64,7 +64,7 @@ function openHealth() {
       <ReadinessPanel v-if="page === 'readiness'" :view="state" @retry="check" />
       <ChannelCatalog v-else-if="page === 'catalog'" />
       <SetupPage v-else-if="page === 'setup'" />
-      <IntakePage v-else-if="page === 'intake'" />
+      <IntakePage v-else-if="page === 'intake'" :role="session.user.role" />
       <QualityPage v-else-if="page === 'quality'" />
       <FinanceOverviewPage v-else-if="page === 'finance'" />
       <TrafficHistoryPage v-else-if="page === 'traffic'" />

@@ -29,7 +29,8 @@ import RulePreviewDialog from './RulePreviewDialog.vue'
 
 // 身份来自同源会话 cookie：本页只在已通过会话校验的工作台里挂载，不自带任何凭据输入。
 // api 仅供组件测试注入；生产里始终使用同源客户端。
-const props = defineProps<{ api?: IntakeApi }>()
+// role 只是审批入口的界面提示，实际授权与资格由服务端校验。
+const props = defineProps<{ api?: IntakeApi; role?: string | null }>()
 
 // 规则需要稳定标签与用途分类，复用目录的只读查询。
 const catalog = useCatalog({ autoLoad: false })
@@ -71,6 +72,10 @@ const {
   closePreview,
   setPreviewPage,
   loadJob,
+  approvalByJob,
+  approvalCandidateId,
+  loadApproval,
+  decideApproval,
   createRule,
   saveRule,
   toggleRule,
@@ -329,10 +334,15 @@ function onRetryDetail(id: string) {
           :detail-loading-id="detailLoadingId"
           :detail-error="detailError"
           :has-filters="hasQueueFilters"
+          :approvals="approvalByJob"
+          :approval-candidate-id="approvalCandidateId"
+          :role-hint="props.role ?? null"
           @toggle="onToggleRow"
           @retry="reload()"
           @retry-detail="onRetryDetail"
           @clear-filters="clearQueueFilters"
+          @load-approval="loadApproval"
+          @decide-approval="(id, decision, version) => decideApproval(id, decision, version)"
         />
         <nav
           v-if="jobs.phase === 'ready' && jobs.total > jobs.limit"

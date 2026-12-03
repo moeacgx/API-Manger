@@ -218,6 +218,67 @@ export interface IntakeJob {
   evidence: JobEvidence[]
 }
 
+export type ApprovalDecision = 'approve' | 'reject'
+
+/** POST 审批只接受这两个字段；写入参数全部由服务端从当前事实重建。 */
+export interface ApprovalCommand {
+  expected_version: number
+  decision: ApprovalDecision
+}
+
+/** 最近一次模拟绑定任务；可能属于更早的审批版本，只作历史回读。 */
+export interface ApprovalTask {
+  approval_version: number
+  status: string
+  attempts: number
+  reason: string | null
+  simulated: boolean
+}
+
+/** 审计 details 的显示白名单；其他字段不进入界面。 */
+export interface ApprovalAuditDetails {
+  actor_id: number | null
+  rule_version: number | null
+  plan_version: number | null
+  model: string | null
+  simulated: boolean
+}
+
+export interface ApprovalAuditEntry {
+  approval_version: number
+  instance_id: number
+  event: string
+  details: ApprovalAuditDetails
+}
+
+/** 下游审计里的稳定引用；不包含服务器原始 details。 */
+export interface ApprovalBindingAuditEntry {
+  binding_id: string
+  operation_id: string | null
+  state: string
+  instance: string | null
+  group: string | null
+  model: string | null
+  approval_version: number
+  rule_version: number
+  plan_version: number
+  simulated: boolean
+}
+
+/**
+ * GET /jobs/{id}/approval 的严格视图。
+ * 只保留白名单字段；job_id 必须与请求一致，版本必须是非负安全整数。
+ */
+export interface ApprovalView {
+  job_id: string
+  version: number
+  decision: ApprovalDecision | null
+  simulated: boolean
+  task: ApprovalTask | null
+  audit: ApprovalAuditEntry[]
+  binding_audit: ApprovalBindingAuditEntry[]
+}
+
 export interface JobQuery {
   rule_id?: string
   site_id?: string
@@ -292,6 +353,211 @@ function kindForStatus(status: number): IntakeErrorKind {
   if (status === 409) return 'conflict'
   if (status === 422) return 'invalid'
   return 'failed'
+}
+
+const APPROVAL_LIST_LIMIT = 100
+const APPROVAL_TEXT_LIMIT = 256
+
+function approvalRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function isSafeNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function approvalText(value: unknown, max = APPROVAL_TEXT_LIMIT): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > max) return null
+  // 拒绝控制字符：审计字段来自历史数据，不能把控制序列带进界面。
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0
+    if (code < 0x20 || code === 0x7f) return null
+  }
+  return value
+}
+
+function approvalCode(value: unknown, max = 64): string | null {
+  const text = approvalText(value, max)
+  return text !== null && /^[a-z][a-z0-9_]{0,63}$/.test(text) ? text : null
+}
+
+function approvalOptionalText(
+  value: unknown,
+  max = APPROVAL_TEXT_LIMIT,
+): string | null | undefined {
+  if (value === null || value === undefined) return null
+  if (value === '') return null
+  const text = approvalText(value, max)
+  return text === null ? undefined : text
+}
+
+function parseApprovalTask(raw: unknown, status?: number): ApprovalTask | null {
+  if (raw === null || raw === undefined) return null
+  const record = approvalRecord(raw)
+  if (!record) throw new IntakeApiError('invalid_response', status)
+  const approvalVersion = record.approval_version
+  const attempts = record.attempts
+  const statusText = approvalCode(record.status)
+  const reason = approvalOptionalText(record.reason)
+  if (
+    !isSafeNonNegativeInteger(approvalVersion) ||
+    !isSafeNonNegativeInteger(attempts) ||
+    statusText === null ||
+    reason === undefined ||
+    typeof record.simulated !== 'boolean'
+  ) {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  return {
+    approval_version: approvalVersion,
+    status: statusText,
+    attempts,
+    reason,
+    simulated: record.simulated,
+  }
+}
+
+function parseApprovalAuditDetails(raw: unknown, status?: number): ApprovalAuditDetails {
+  const record = approvalRecord(raw)
+  if (!record) throw new IntakeApiError('invalid_response', status)
+  const actor = record.actor_id
+  const ruleVersion = record.rule_version
+  const planVersion = record.plan_version
+  const model = approvalOptionalText(record.model, 200)
+  if (
+    (actor !== undefined && !isSafeNonNegativeInteger(actor)) ||
+    (ruleVersion !== undefined && ruleVersion !== null && !isSafeNonNegativeInteger(ruleVersion)) ||
+    (planVersion !== undefined && planVersion !== null && !isSafeNonNegativeInteger(planVersion)) ||
+    model === undefined ||
+    (record.simulated !== undefined && typeof record.simulated !== 'boolean')
+  ) {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  return {
+    actor_id: isSafeNonNegativeInteger(actor) ? actor : null,
+    rule_version: isSafeNonNegativeInteger(ruleVersion) ? ruleVersion : null,
+    plan_version: isSafeNonNegativeInteger(planVersion) ? planVersion : null,
+    model,
+    simulated: record.simulated === true,
+  }
+}
+
+function parseApprovalAuditEntry(raw: unknown, status?: number): ApprovalAuditEntry {
+  const record = approvalRecord(raw)
+  if (!record) throw new IntakeApiError('invalid_response', status)
+  const approvalVersion = record.approval_version
+  const instanceId = record.instance_id
+  const event = approvalCode(record.event)
+  if (
+    !isSafeNonNegativeInteger(approvalVersion) ||
+    !isSafeNonNegativeInteger(instanceId) ||
+    event === null
+  ) {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  return {
+    approval_version: approvalVersion,
+    instance_id: instanceId,
+    event,
+    details: parseApprovalAuditDetails(record.details, status),
+  }
+}
+
+function parseApprovalBindingAuditEntry(
+  raw: unknown,
+  status?: number,
+): ApprovalBindingAuditEntry {
+  const record = approvalRecord(raw)
+  if (!record) throw new IntakeApiError('invalid_response', status)
+  const bindingId = approvalText(record.binding_id, 128)
+  const operationId = approvalOptionalText(record.operation_id, 128)
+  const state = approvalCode(record.state)
+  const instance = approvalOptionalText(record.instance, 128)
+  const group = approvalOptionalText(record.group, 128)
+  const model = approvalOptionalText(record.model, 200)
+  const approvalVersion = record.approval_version
+  const ruleVersion = record.rule_version
+  const planVersion = record.plan_version
+  if (
+    bindingId === null ||
+    operationId === undefined ||
+    state === null ||
+    instance === undefined ||
+    group === undefined ||
+    model === undefined ||
+    !isSafeNonNegativeInteger(approvalVersion) ||
+    !isSafeNonNegativeInteger(ruleVersion) ||
+    !isSafeNonNegativeInteger(planVersion) ||
+    typeof record.simulated !== 'boolean'
+  ) {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  return {
+    binding_id: bindingId,
+    operation_id: operationId,
+    state,
+    instance,
+    group,
+    model,
+    approval_version: approvalVersion,
+    rule_version: ruleVersion,
+    plan_version: planVersion,
+    simulated: record.simulated,
+  }
+}
+
+function parseApprovalList<T>(
+  raw: unknown,
+  parseItem: (item: unknown, status?: number) => T,
+  status?: number,
+): T[] {
+  if (!Array.isArray(raw)) throw new IntakeApiError('invalid_response', status)
+  if (raw.length > APPROVAL_LIST_LIMIT) throw new IntakeApiError('invalid_response', status)
+  return raw.map((item) => parseItem(item, status))
+}
+
+/**
+ * 严格解析审批视图：job_id 必须与请求一致；版本是非负安全整数；
+ * decision 只接受 approve/reject/null；task 与审计数组有上限并逐项校验。
+ * 任一字段不符合约定都按 invalid_response 处理，界面不使用半可信数据。
+ */
+export function parseApprovalView(raw: unknown, jobId: string, status?: number): ApprovalView {
+  const record = approvalRecord(raw)
+  if (!record || record.job_id !== jobId) {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  const version = record.version
+  if (!isSafeNonNegativeInteger(version)) {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  const rawDecision = record.decision
+  let decision: ApprovalDecision | null
+  if (rawDecision === null) {
+    decision = null
+  } else if (rawDecision === 'approve' || rawDecision === 'reject') {
+    decision = rawDecision
+  } else {
+    // 服务端总是序列化 decision（Option<String>）；键缺失、undefined 或未知值都不可信。
+    throw new IntakeApiError('invalid_response', status)
+  }
+  // 版本与决定必须一致：版本 0 只对应显式 null，非 0 版本必须有明确决定。
+  if ((version === 0 && decision !== null) || (version > 0 && decision === null)) {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  if (typeof record.simulated !== 'boolean') {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  return {
+    job_id: jobId,
+    version,
+    decision,
+    simulated: record.simulated,
+    task: parseApprovalTask(record.task, status),
+    audit: parseApprovalList(record.audit, parseApprovalAuditEntry, status),
+    binding_audit: parseApprovalList(record.binding_audit, parseApprovalBindingAuditEntry, status),
+  }
 }
 
 /** 发请求并校验状态；成功返回响应正文原文，由调用方解析。 */
@@ -477,6 +743,53 @@ export function fetchJob(
   return request<IntakeJob>(`/jobs/${encodeURIComponent(id)}`, { ...options })
 }
 
+/**
+ * 审批记录只读查询。必须由管理员显式请求；界面不得在展开或刷新时预取。
+ * 响应按严格 DTO 解析，job_id 与请求不一致即视为不可用。
+ */
+export async function fetchApproval(
+  jobId: string,
+  options: IntakeRequestOptions = {},
+): Promise<ApprovalView> {
+  const { status, text } = await send(
+    `${INTAKE_BASE}/jobs/${encodeURIComponent(jobId)}/approval`,
+    { ...options },
+  )
+  let raw: unknown
+  try {
+    raw = JSON.parse(text) as unknown
+  } catch {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  return parseApprovalView(raw, jobId, status)
+}
+
+/**
+ * 提交审批决定。请求体只有 { expected_version, decision }，不接受任何写入参数。
+ * 不在这里重试：结果暂不明时由调用方显式重新读取或重新确认。
+ */
+export async function decideApproval(
+  jobId: string,
+  command: ApprovalCommand,
+  options: IntakeRequestOptions = {},
+): Promise<ApprovalView> {
+  const { status, text } = await send(
+    `${INTAKE_BASE}/jobs/${encodeURIComponent(jobId)}/approval`,
+    {
+      method: 'POST',
+      body: { expected_version: command.expected_version, decision: command.decision },
+      ...options,
+    },
+  )
+  let raw: unknown
+  try {
+    raw = JSON.parse(text) as unknown
+  } catch {
+    throw new IntakeApiError('invalid_response', status)
+  }
+  return parseApprovalView(raw, jobId, status)
+}
+
 export const CATALOG_BASE = '/api/v1/catalog'
 
 /**
@@ -524,6 +837,8 @@ export interface IntakeApi {
   createManualJobs: typeof createManualJobs
   fetchJobs: typeof fetchJobs
   fetchJob: typeof fetchJob
+  fetchApproval: typeof fetchApproval
+  decideApproval: typeof decideApproval
   fetchLineEligibility: typeof fetchLineEligibility
 }
 
@@ -540,5 +855,7 @@ export const intakeApi: IntakeApi = {
   createManualJobs,
   fetchJobs,
   fetchJob,
+  fetchApproval,
+  decideApproval,
   fetchLineEligibility,
 }

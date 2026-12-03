@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ChevronDown, ClipboardList, LoaderCircle, TriangleAlert } from '@lucide/vue'
-import type { IntakeJob } from '@/api/intake'
+import type { ApprovalDecision, IntakeJob } from '@/api/intake'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import type { ListState } from '@/composables/useIntake'
+import type { ApprovalState, ListState } from '@/composables/useIntake'
 import { describeIntakeError, isIntakeRetryable } from '@/lib/intake-error'
 import {
   executorLabel,
@@ -20,6 +20,7 @@ import {
   reasonList,
 } from '@/lib/intake-format'
 import JobRounds from './JobRounds.vue'
+import JobApprovalPanel from './JobApprovalPanel.vue'
 
 // 队列是密集表格：一行一个模型任务，展开行显示逐轮证据。
 // 同一分组的两个模型各自一行，不会被合并成一个结果。
@@ -30,6 +31,9 @@ const props = defineProps<{
   detailLoadingId: string | null
   detailError: unknown
   hasFilters: boolean
+  approvals?: Record<string, ApprovalState>
+  approvalCandidateId?: string | null
+  roleHint?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -37,9 +41,12 @@ const emit = defineEmits<{
   retry: []
   'retry-detail': [id: string]
   'clear-filters': []
+  'load-approval': [id: string]
+  'decide-approval': [id: string, decision: ApprovalDecision, expectedVersion: number]
 }>()
 
 const rows = computed(() => props.state.items)
+const approvalStates = computed(() => props.approvals ?? {})
 
 function errorCopy() {
   return describeIntakeError(props.state.error)
@@ -170,6 +177,15 @@ function errorCopy() {
                   :loading="detailLoadingId === job.id"
                   :error="detailError"
                   @retry="emit('retry-detail', job.id)"
+                />
+                <JobApprovalPanel
+                  v-if="job.source === 'rule'"
+                  :job="details[job.id] ?? job"
+                  :state="approvalStates[job.id] ?? null"
+                  :can-decide="approvalCandidateId === job.id"
+                  :role-hint="roleHint ?? null"
+                  @load="emit('load-approval', job.id)"
+                  @decide="(decision, version) => emit('decide-approval', job.id, decision, version)"
                 />
               </td>
             </tr>

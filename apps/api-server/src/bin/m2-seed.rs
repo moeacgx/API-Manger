@@ -15,12 +15,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("仅隔离作业".into());
     }
     let db = std::env::var("DATABASE_URL")?;
-    if url::Url::parse(&db)?.path() != "/m2_fixture" {
+    let parsed = url::Url::parse(&db)?;
+    if parsed.path() != "/m2_fixture" || parsed.host_str() != Some("127.0.0.1") {
         return Err("数据库不匹配".into());
     }
     let pool = api_manger_runtime::DatabaseConfig::parse(&db)?.pool();
     let mode = std::env::args().nth(1).unwrap_or_else(|| "seed".into());
-    if mode == "expire" {
+    if mode == "approval-proof" {
+        // 只读计数用于证明回放没有创建第二任务；只输出数量，不输出会话或请求正文。
+        let proof: serde_json::Value = sqlx::query_scalar("SELECT jsonb_build_object('tasks',(SELECT count(*) FROM intake_binding_tasks),'versions',(SELECT count(*) FROM intake_approval_versions),'intents',(SELECT count(*) FROM downstream_binding_intents))")
+            .fetch_one(&pool).await?;
+        println!("{proof}");
+    } else if mode == "expire" {
         sqlx::query("UPDATE catalog_sites SET authorization_state='expired',version=version+1 WHERE entry_url='https://m2-fixture.example.test'").execute(&pool).await?;
     } else if mode == "revoke" {
         sqlx::query("UPDATE access_users SET enabled=false WHERE login='m2_admin'")
@@ -50,6 +56,42 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .execute(&pool)
         .await?;
         sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) SELECT id,$1,p FROM access_users CROSS JOIN unnest(ARRAY['read','configure']) p").bind(instance).execute(&pool).await?;
+        // 仅本次隔离实例允许管理员审批；读角色不获得审批或凭据操作能力。
+        sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'approve_bind')")
+            .bind(actor).bind(instance).execute(&pool).await?;
+        sqlx::query("INSERT INTO downstream_simulation_targets(instance_id,stable_key,group_id,enabled,allow_bind) VALUES($1,'m2-fixture','no-downstream',true,true)")
+            .bind(instance).execute(&pool).await?;
+        // 只登记合成读取范围，不写账单、观测或调用采集器；空证据必须保持未知。
+        let rule = api_manger_finance::BillingRule {
+            version: api_manger_finance::Version {
+                id: "m2-rule".into(),
+                revision: 1,
+            },
+            model: "simulation/pass".into(),
+            purpose: "chat".into(),
+            unit: api_manger_finance::Unit::MillionTokens,
+            valid: api_manger_finance::Window {
+                start: 100,
+                end: 200,
+            },
+            estimated: vec![api_manger_finance::Rate {
+                component: api_manger_finance::Component::InputMiss,
+                price: api_manger_finance::Money {
+                    amount: "1".parse()?,
+                    currency: Some("CNY".into()),
+                    fx: None,
+                },
+            }],
+            reference: vec![],
+        };
+        sqlx::query("INSERT INTO finance_read_targets(target_key,instance_id,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules) VALUES('m2-fixture',$1,'m2-ledger','m2-channel','no-downstream','simulation/pass','simulation/pass','chat',1,'million_tokens','CNY',100,200,1,'synthetic',3600,$2)")
+            .bind(instance).bind(serde_json::to_value(vec![rule])?).execute(&pool).await?;
+        for side in ["downstream", "upstream"] {
+            sqlx::query("INSERT INTO finance_read_sources(target_key,source_namespace,evidence_side) VALUES('m2-fixture','m2-no-observations',$1)")
+                .bind(side).execute(&pool).await?;
+        }
+        sqlx::query("INSERT INTO traffic_history_targets(target_key,instance_id,ledger_instance_id,channel_id,group_code,requested_model,upstream_model,binding_generation,source_ref,registration_revision,bucket_level,bucket_seconds,max_age_seconds,enabled) VALUES('m2-fixture',$1,'m2-ledger',7,'no-downstream','simulation/pass','simulation/pass',1,'m2-no-observations',1,'5m',300,600,true)")
+            .bind(instance).execute(&pool).await?;
         let catalog = Catalog::new(pool.clone());
         let site = catalog
             .create_site(CreateSite {

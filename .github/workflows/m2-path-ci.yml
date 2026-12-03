@@ -17,7 +17,8 @@ jobs:
       inputs.candidate_sha == github.sha &&
       (github.ref == 'refs/heads/feat/integration-m2-candidate' ||
        github.ref == 'refs/heads/feat/integration-product-operations-candidate' ||
-       github.ref == 'refs/heads/feat/integration-product-acceptance-candidate')
+       github.ref == 'refs/heads/feat/integration-product-acceptance-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-browser-ready-local')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -33,6 +34,8 @@ jobs:
           --health-interval 5s --health-timeout 3s --health-retries 10
     env:
       DATABASE_URL: postgres://m2_fixture:m2-ci-isolated-fixture-only@127.0.0.1:5432/m2_fixture
+      API_MANGER_FINANCE_READ_ENABLED: 'true'
+      API_MANGER_TRAFFIC_HISTORY_ENABLED: 'true'
       M2_ISOLATED_FIXTURE: '1'
       HTTP_ADDR: 127.0.0.1:8080
       AUTH_ORIGIN: http://127.0.0.1:8080
@@ -45,9 +48,10 @@ jobs:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
         run: |
           set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$CANDIDATE_SHA" = "$GITHUB_SHA"
           case "$GITHUB_REF" in
-            refs/heads/feat/integration-m2-candidate|refs/heads/feat/integration-product-operations-candidate|refs/heads/feat/integration-product-acceptance-candidate) ;;
+            refs/heads/feat/integration-m2-candidate|refs/heads/feat/integration-product-operations-candidate|refs/heads/feat/integration-product-acceptance-candidate|refs/heads/feat/integration-product-acceptance-browser-ready-local) ;;
             *) exit 1 ;;
           esac
       - uses: actions/checkout@v4

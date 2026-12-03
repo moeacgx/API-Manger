@@ -2,6 +2,8 @@ import { computed, getCurrentScope, onScopeDispose, shallowRef } from 'vue'
 import {
   IntakeApiError,
   intakeApi,
+  type ApprovalDecision,
+  type ApprovalView,
   type CreateRuleInput,
   type Execution,
   type ExecutionItem,
@@ -17,6 +19,7 @@ import {
   type UpdateRuleInput,
 } from '@/api/intake'
 import { describeIntakeError } from '@/lib/intake-error'
+import { approvalDecisionCopy, isApprovableJob } from '@/lib/intake-approval'
 import { groupRules, jobSiteOptions } from '@/lib/intake-format'
 
 export type IntakeTab = 'rules' | 'queue'
@@ -86,6 +89,36 @@ export type EligibilityState =
   | { phase: 'ready'; lineId: string; modelName: string; result: LineEligibility }
   | { phase: 'error'; lineId: string; error: unknown }
 
+export type ApprovalReadPhase = 'idle' | 'loading' | 'ready' | 'error'
+export type ApprovalSubmitPhase = 'sending' | 'accepted' | 'rejected' | 'unknown'
+
+/**
+ * 最近一次审批提交的回执：
+ * - sending   请求在途；重复点击不再发第二个请求。
+ * - accepted  服务端回执同时匹配任务、结果版本和决定。
+ * - rejected  403/409 等明确拒绝；403 不结束会话。
+ * - unknown   网络、超时、5xx、响应不可解析或版本/决定不匹配。
+ * 暂不明与后续读取分开保存：GET 不能证明本次 POST 成功。
+ */
+export interface ApprovalSubmission {
+  phase: ApprovalSubmitPhase
+  decision: ApprovalDecision
+  expectedVersion: number
+  /** 服务端接受时的结果版本；之后的 GET 当前视图不能改写这次结果。 */
+  acceptedVersion: number | null
+  error: unknown
+  /** 提交后是否已完成一次成功的显式读取；未知/拒绝后必须先读取才能再次确认。 */
+  reverified: boolean
+}
+
+export interface ApprovalState {
+  phase: ApprovalReadPhase
+  view: ApprovalView | null
+  error: unknown
+  /** 只在管理员显式提交后产生；不会自动重试。 */
+  submission: ApprovalSubmission | null
+}
+
 export interface Notice {
   tone: 'success' | 'warning' | 'error'
   text: string
@@ -119,6 +152,10 @@ function emptyList<T>(limit: number): ListState<T> {
   return { phase: 'idle', items: [], total: 0, page: 1, limit, error: null }
 }
 
+function emptyApproval(): ApprovalState {
+  return { phase: 'idle', view: null, error: null, submission: null }
+}
+
 export function useIntake(options: UseIntakeOptions = {}) {
   const api = options.api ?? intakeApi
   const limit = options.limit ?? 25
@@ -139,6 +176,8 @@ export function useIntake(options: UseIntakeOptions = {}) {
   const mutating = shallowRef(false)
   /** 同一规则版本的入队回执；关闭后重开也保留，避免丢回执后换键重发。 */
   const enqueueAttempt = shallowRef<EnqueueAttempt | null>(null)
+  /** 审批状态按任务 ID 隔离；不同展开行的读取与提交不会互相覆盖。 */
+  const approvalByJob = shallowRef<Record<string, ApprovalState>>({})
 
   // 会话结束（页面卸载）后不再发起任何请求，也不再安排轮询：
   // 旧会话的组合式函数不能在新会话里继续取数据。
@@ -154,6 +193,9 @@ export function useIntake(options: UseIntakeOptions = {}) {
   let previewSequence = 0
   let detailSequence = 0
   let eligibilitySequence = 0
+  let approvalController: AbortController | null = null
+  let approvalSequence = 0
+  let decisionSequence = 0
 
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let pollController: AbortController | null = null
@@ -173,6 +215,231 @@ export function useIntake(options: UseIntakeOptions = {}) {
       view.value.status !== 'all' ||
       view.value.source !== 'all',
   )
+
+  /**
+   * 只允许队列中第一条未决定的、已载入审批的待确认模拟规则任务提交决定。
+   * - 手动任务、未达标任务直接跳过；
+   * - 第一条符合条件的任务尚未显式读取审批时返回 null（不得预取）；
+   * - 已决定的任务跳过，继续找下一条，但下一条也必须先显式读取。
+   */
+  const approvalCandidateId = computed<string | null>(() => {
+    for (const job of jobs.value.items) {
+      if (!isApprovableJob(job)) continue
+      const state = approvalByJob.value[job.id]
+      if (!state || state.phase === 'idle' || state.phase === 'loading') return null
+      if (state.phase === 'error' || !state.view) return null
+      if (state.view.decision === null) return job.id
+    }
+    return null
+  })
+
+  function setApprovalState(jobId: string, state: ApprovalState) {
+    approvalByJob.value = { ...approvalByJob.value, [jobId]: state }
+  }
+
+  /**
+   * 显式读取审批记录。只在管理员点击时调用；展开任务、刷新队列都不预取。
+   * 单一请求序号：晚到的旧任务响应不能写进另一个面板。
+   */
+  async function loadApproval(jobId: string) {
+    if (stopped) return
+    // 审批路由只属于规则任务；手动任务或当前未载入的任务不发 GET。
+    const job = jobs.value.items.find((item) => item.id === jobId)
+    if (!job || job.source !== 'rule') return
+    // 同一任务的写入在途时不读取：GET 不能证明 POST，也不能替换写入回执。
+    if (approvalByJob.value[jobId]?.submission?.phase === 'sending') return
+    const controller = new AbortController()
+    approvalController?.abort()
+    approvalController = controller
+    const seq = ++approvalSequence
+
+    const next: Record<string, ApprovalState> = { ...approvalByJob.value }
+    for (const [key, state] of Object.entries(next)) {
+      // 切换到另一个任务时，旧面板停在“载入中”会永久转圈；恢复为可重新请求。
+      if (key !== jobId && state.phase === 'loading') next[key] = { ...state, phase: 'idle' }
+    }
+    const current = next[jobId] ?? emptyApproval()
+    next[jobId] = { ...current, phase: 'loading', error: null }
+    approvalByJob.value = next
+
+    try {
+      const fetched = await api.fetchApproval(jobId, { signal: controller.signal })
+      if (seq !== approvalSequence) return
+      // 双保险：DTO 已校验 job_id，这里再拒绝任何串任务的视图。
+      if (fetched.job_id !== jobId) {
+        setApprovalState(jobId, {
+          phase: 'error',
+          view: null,
+          error: new IntakeApiError('invalid_response'),
+          submission: approvalByJob.value[jobId]?.submission ?? null,
+        })
+        return
+      }
+      const currentSubmission = approvalByJob.value[jobId]?.submission ?? null
+      // 已接受的确定结果不能被落后副本回退；保留该结果，当前视图仍可延后刷新。
+      if (
+        currentSubmission?.phase === 'accepted' &&
+        currentSubmission.acceptedVersion !== null &&
+        fetched.version < currentSubmission.acceptedVersion
+      ) {
+        setApprovalState(jobId, {
+          ...(approvalByJob.value[jobId] ?? emptyApproval()),
+          phase: 'ready',
+          error: null,
+        })
+        return
+      }
+      setApprovalState(jobId, {
+        phase: 'ready',
+        view: fetched,
+        error: null,
+        submission:
+          currentSubmission === null
+            ? null
+            : currentSubmission.phase === 'unknown' || currentSubmission.phase === 'rejected'
+              ? { ...currentSubmission, reverified: true }
+              : currentSubmission,
+      })
+    } catch (error) {
+      if (seq !== approvalSequence) return
+      if (error instanceof IntakeApiError && error.kind === 'cancelled') return
+      setApprovalState(jobId, {
+        phase: 'error',
+        view: null,
+        error,
+        submission: approvalByJob.value[jobId]?.submission ?? null,
+      })
+    }
+  }
+
+  /** 服务端明确拒绝的审批结果；403 保留会话，由界面显示权限不足。 */
+  function isDefinitiveApprovalRejection(error: unknown): boolean {
+    if (!(error instanceof IntakeApiError)) return false
+    return (
+      error.kind === 'unauthorized' ||
+      error.kind === 'forbidden' ||
+      error.kind === 'not_found' ||
+      error.kind === 'conflict' ||
+      error.kind === 'invalid' ||
+      error.kind === 'invalid_query'
+    )
+  }
+
+  /**
+   * 提交一次审批决定。只接受第一条未决定的已载入合格任务；
+   * confirmedVersion 是确认框捕获的审批版本，必须与当前视图一致。
+   * 请求体由 API 层限定为 { expected_version, decision }，绝不自动重试。
+   */
+  async function decideApproval(
+    jobId: string,
+    decision: ApprovalDecision,
+    confirmedVersion?: number,
+  ) {
+    if (stopped) return { ok: false as const, error: new IntakeApiError('cancelled') }
+    const state = approvalByJob.value[jobId]
+    const job = jobs.value.items.find((item) => item.id === jobId)
+    const view = state?.view ?? null
+    const capturedVersion = confirmedVersion ?? view?.version
+    if (
+      !state ||
+      state.phase !== 'ready' ||
+      !view ||
+      !job ||
+      approvalCandidateId.value !== jobId ||
+      !isApprovableJob(job) ||
+      view.job_id !== jobId ||
+      view.decision !== null ||
+      view.simulated !== true ||
+      !Number.isSafeInteger(view.version) ||
+      view.version < 0 ||
+      !Number.isSafeInteger(view.version + 1) ||
+      capturedVersion === undefined ||
+      !Number.isSafeInteger(capturedVersion) ||
+      capturedVersion < 0 ||
+      capturedVersion !== view.version ||
+      state.submission?.phase === 'sending' ||
+      state.submission?.phase === 'accepted' ||
+      (state.submission !== null && !state.submission.reverified)
+    ) {
+      // 条件不满足时宁可不写：目标/版本/资格只能来自服务端当前事实。
+      return { ok: false as const, error: new IntakeApiError('cancelled') }
+    }
+
+    const expectedVersion = capturedVersion
+    const seq = ++decisionSequence
+    const pending: ApprovalSubmission = {
+      phase: 'sending',
+      decision,
+      expectedVersion,
+      acceptedVersion: null,
+      error: null,
+      reverified: false,
+    }
+    setApprovalState(jobId, { ...state, submission: pending })
+    mutating.value = true
+    try {
+      const receipt = await api.decideApproval(jobId, {
+        expected_version: expectedVersion,
+        decision,
+      })
+      if (stopped || seq !== decisionSequence) {
+        return { ok: false as const, error: new IntakeApiError('cancelled') }
+      }
+      // 正向回执必须同时匹配任务、结果版本与决定；缺一即按结果不明处理。
+      if (
+        receipt.job_id !== jobId ||
+        receipt.version !== expectedVersion + 1 ||
+        receipt.decision !== decision ||
+        receipt.simulated !== true
+      ) {
+        const error = new IntakeApiError('invalid_response')
+        setApprovalState(jobId, {
+          ...(approvalByJob.value[jobId] ?? emptyApproval()),
+          submission: { ...pending, phase: 'unknown', error },
+        })
+        notice.value = {
+          tone: 'warning',
+          text: '审批回执与提交内容不一致：结果暂不明。请重新读取审批状态确认，不要重复提交。',
+        }
+        return { ok: false as const, error }
+      }
+      setApprovalState(jobId, {
+        phase: 'ready',
+        view: receipt,
+        error: null,
+        submission: { ...pending, phase: 'accepted', acceptedVersion: receipt.version },
+      })
+      notice.value = {
+        tone: 'success',
+        text:
+          decision === 'approve'
+            ? `已记录批准（模拟）：审批版本 v${receipt.version}。只创建本地模拟绑定任务，不会向任何下游实例发起真实请求。`
+            : `已记录拒绝（模拟）：审批版本 v${receipt.version}。服务端没有创建模拟绑定任务，也不会发起真实下游请求。`,
+      }
+      return { ok: true as const, value: receipt }
+    } catch (error) {
+      if (stopped || seq !== decisionSequence) {
+        return { ok: false as const, error: new IntakeApiError('cancelled') }
+      }
+      const phase: ApprovalSubmitPhase = isDefinitiveApprovalRejection(error)
+        ? 'rejected'
+        : 'unknown'
+      setApprovalState(jobId, {
+        ...(approvalByJob.value[jobId] ?? emptyApproval()),
+        submission: { ...pending, phase, error },
+      })
+      notice.value =
+        phase === 'rejected'
+          ? { tone: 'error', text: describeIntakeError(error).title }
+          : {
+              tone: 'warning',
+              text: '暂未收到审批回执：结果未知。请重新读取审批状态确认；不要重复提交。',
+            }
+      return { ok: false as const, error }
+    } finally {
+      if (seq === decisionSequence) mutating.value = false
+    }
+  }
 
   async function loadRules() {
     if (stopped) return
@@ -749,11 +1016,15 @@ export function useIntake(options: UseIntakeOptions = {}) {
     previewController?.abort()
     detailController?.abort()
     eligibilityController?.abort()
+    approvalController?.abort()
+    approvalController = null
     rulesSequence++
     jobsSequence++
     previewSequence++
     detailSequence++
     eligibilitySequence++
+    approvalSequence++
+    decisionSequence++
   }
 
   if (getCurrentScope()) onScopeDispose(stop)
@@ -786,6 +1057,10 @@ export function useIntake(options: UseIntakeOptions = {}) {
     openPreview,
     closePreview,
     loadJob,
+    approvalByJob,
+    approvalCandidateId,
+    loadApproval,
+    decideApproval,
     createRule,
     saveRule,
     toggleRule,

@@ -14,10 +14,46 @@ use std::{
     borrow::Cow,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
+
+static NEXT_TEST_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+/// ASCII 小写、定长字段；PID 隔开进程，原子序号隔开同进程并发测试。
+fn test_schema_name(prefix: &str, process_id: u32, sequence: u64) -> String {
+    assert!(matches!(prefix, "quality" | "quality_empty"));
+    let name = format!("{prefix}_{process_id:x}_{sequence:x}");
+    assert!(name.len() <= 63);
+    name
+}
+
+fn next_test_schema(prefix: &str) -> String {
+    let sequence = NEXT_TEST_SCHEMA
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .expect("测试 schema 序号耗尽");
+    test_schema_name(prefix, std::process::id(), sequence)
+}
+
+#[test]
+fn schema_names_are_distinct_without_clock_resolution() {
+    // 这些固定输入代表完全相同的时钟瞬间；命名函数根本不依赖时钟。
+    let first = test_schema_name("quality", 1234, 7);
+    let concurrent_same_process = test_schema_name("quality", 1234, 8);
+    let concurrent_other_process = test_schema_name("quality", 1235, 7);
+    assert_ne!(first, concurrent_same_process);
+    assert_ne!(first, concurrent_other_process);
+    for name in [first, concurrent_same_process, concurrent_other_process] {
+        assert!(name.len() <= 63);
+        assert!(
+            name.bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        );
+    }
+}
 
 struct Fixture {
     root: PgPool,
@@ -33,7 +69,7 @@ impl Fixture {
         let root = api_manger_runtime::DatabaseConfig::from_env()
             .expect("仅 CI 提供隔离 PostgreSQL")
             .pool();
-        let schema = format!("quality_{}", Utc::now().timestamp_nanos_opt().unwrap());
+        let schema = next_test_schema("quality");
         sqlx::query(&format!("CREATE SCHEMA {schema}"))
             .execute(&root)
             .await
@@ -732,10 +768,7 @@ async fn empty_database_migration_is_repeatable_and_unique() {
         .unwrap()
         .pool();
     let mut conn = root.acquire().await.unwrap();
-    let schema = format!(
-        "quality_empty_{}",
-        Utc::now().timestamp_nanos_opt().unwrap()
-    );
+    let schema = next_test_schema("quality_empty");
     sqlx::query(&format!("CREATE SCHEMA {schema}"))
         .execute(&mut *conn)
         .await

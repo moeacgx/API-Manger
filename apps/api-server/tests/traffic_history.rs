@@ -693,3 +693,284 @@ async fn cookie_history_waits_for_current_grant_and_rejects_historical_fences(po
     );
     assert!(fingerprint(&pool).await == before);
 }
+
+async fn selector(
+    app: &Router,
+    query: &str,
+    cookie: Option<&str>,
+    origin: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .uri(format!("/api/v1/traffic/targets{query}"))
+        .header("authorization", "Bearer fabricated-selector-token")
+        .header("x-instance-id", "1");
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["vary"], "Cookie, Origin, Sec-Fetch-Site");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 131072).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+fn selector_cursor(after: &str) -> String {
+    format!(
+        "?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("limit", "1")
+            .append_pair("cursor", &json!({"after":after}).to_string())
+            .finish()
+    )
+}
+#[sqlx::test(migrations = "../../migrations")]
+async fn cookie_target_selector_filters_before_cursor_and_preserves_unobserved_rows(pool: PgPool) {
+    let (actor, instance) = seed(&pool).await;
+    let enabled = app(pool.clone(), true);
+    let cookie = login(&enabled).await;
+    sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '2 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE traffic_history_targets SET enabled=false,registration_revision=2 WHERE target_key='missing'").execute(&pool).await.unwrap();
+    let other: i64 = sqlx::query_scalar(
+        "SELECT instance_id FROM traffic_history_targets WHERE target_key='other'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // 两个相同实例标签必须仍可通过获准实例 ID 区分。
+    sqlx::query("UPDATE access_instances SET display_name='同名实例'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        selector(
+            &api_server::router_with_auth(pool.clone(), auth()),
+            "",
+            Some(&cookie),
+            Some("https://localhost")
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        selector(&enabled, "", None, Some("https://localhost"))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        selector(&enabled, "", Some(&cookie), Some("https://evil.test"))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        selector(&enabled, "", Some(&cookie), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, first) = selector(
+        &enabled,
+        "?limit=1",
+        Some(&cookie),
+        Some("https://localhost"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        first,
+        json!({"items":[{"target":"empty","instance":{"id":instance.to_string(),"label":"同名实例"},"group":"Paid+组","requested_model":"Model,A"}],"next":{"after":"empty"}})
+    );
+    let mut seen = vec!["empty".to_owned()];
+    let mut cursor = first["next"].clone();
+    while !cursor.is_null() {
+        let (status, page) = selector(
+            &enabled,
+            &selector_cursor(cursor["after"].as_str().unwrap()),
+            Some(&cookie),
+            Some("https://localhost"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for item in page["items"].as_array().unwrap() {
+            seen.push(item["target"].as_str().unwrap().to_owned());
+        }
+        if !page["next"].is_null() {
+            assert_eq!(
+                page["next"]["after"],
+                page["items"].as_array().unwrap().last().unwrap()["target"]
+            );
+        }
+        cursor = page["next"].clone();
+        assert!(seen.len() <= 5);
+    }
+    assert_eq!(seen, vec!["empty", "history-a", "old", "zero"]);
+    for hidden in ["other", "missing", "unregistered", "unknown"] {
+        let (status, value) = selector(
+            &enabled,
+            &selector_cursor(hidden),
+            Some(&cookie),
+            Some("https://localhost"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!value.to_string().contains(hidden));
+    }
+    for query in [
+        "?limit=51",
+        "?instance=2",
+        "?source=x",
+        "?cursor=null",
+        "?limit=1&limit=2",
+        "?cursor=%7B%22after%22%3A%22empty%22%2C%22instance%22%3A2%7D",
+    ] {
+        assert_eq!(
+            selector(&enabled, query, Some(&cookie), Some("https://localhost"))
+                .await
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert!(fingerprint(&pool).await == before);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM traffic_observation_fences")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        call(
+            &enabled,
+            "empty",
+            "",
+            Some(&cookie),
+            Some("https://localhost"),
+            None
+        )
+        .await
+        .1["state"],
+        "NeverObserved"
+    );
+    sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')")
+        .bind(actor)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, page) = selector(
+        &enabled,
+        "?limit=50",
+        Some(&cookie),
+        Some("https://localhost"),
+    )
+    .await;
+    let other_item = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["target"] == "other")
+        .unwrap();
+    assert_eq!(other_item["instance"]["id"], other.to_string());
+    assert_eq!(other_item["instance"]["label"], "同名实例");
+    sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2")
+        .bind(actor)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        selector(
+            &enabled,
+            &selector_cursor("other"),
+            Some(&cookie),
+            Some("https://localhost")
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(fingerprint(&pool).await == before);
+    sqlx::query("UPDATE access_instances SET enabled=false WHERE id=$1")
+        .bind(instance)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        selector(&enabled, "", Some(&cookie), Some("https://localhost"))
+            .await
+            .1,
+        json!({"items":[],"next":null})
+    );
+    assert!(fingerprint(&pool).await == before);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cookie_target_selector_waits_for_revocation_and_never_uses_cursor_as_grant(pool: PgPool) {
+    let (actor, instance) = seed(&pool).await;
+    let enabled = app(pool.clone(), true);
+    let cookie = login(&enabled).await;
+    let mut revoke = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2")
+        .bind(actor)
+        .bind(instance)
+        .execute(&mut *revoke)
+        .await
+        .unwrap();
+    let request = selector(
+        &enabled,
+        "?limit=1",
+        Some(&cookie),
+        Some("https://localhost"),
+    );
+    tokio::pin!(request);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut request)
+            .await
+            .is_err()
+    );
+    revoke.commit().await.unwrap();
+    let (status, page) = tokio::time::timeout(std::time::Duration::from_secs(2), &mut request)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page, json!({"items":[],"next":null}));
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        selector(
+            &enabled,
+            &selector_cursor("empty"),
+            Some(&cookie),
+            Some("https://localhost")
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(fingerprint(&pool).await == before);
+    sqlx::query("UPDATE access_users SET session_version=session_version+1 WHERE id=$1")
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = fingerprint(&pool).await;
+    assert_eq!(
+        selector(&enabled, "", Some(&cookie), Some("https://localhost"))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(fingerprint(&pool).await == before);
+}

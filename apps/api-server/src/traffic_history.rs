@@ -12,6 +12,7 @@ use axum::{
     routing::get,
 };
 use serde_json::json;
+mod targets;
 use sqlx::{PgConnection, PgPool, Row};
 
 #[derive(Clone, Copy, Default)]
@@ -35,6 +36,7 @@ struct HistoryState {
 }
 pub fn router(pool: PgPool, auth: crate::auth::AuthConfig, config: TrafficHistoryConfig) -> Router {
     Router::new()
+        .route("/api/v1/traffic/targets", get(targets::list))
         .route("/api/v1/traffic/targets/{target}/history", get(history))
         .with_state(HistoryState { pool, auth, config })
 }

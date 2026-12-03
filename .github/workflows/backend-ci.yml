@@ -14,9 +14,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend:
+  static:
+    name: Rust 格式与全特性静态检查
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装锁定的 Rust 工具链
+        run: rustup show active-toolchain
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+      - name: 静态检查前磁盘诊断
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+      - name: 静态检查
+        run: cargo clippy --workspace --all-targets --all-features --locked -j2 -- -D warnings
+      - name: 静态检查结束磁盘与产物诊断
+        if: always()
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - id: default
+            name: 默认工作区与迁移退出
+            args: --workspace --locked -j2
+          - id: api
+            name: API 全特性 PostgreSQL 与文档
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2
+          - id: quality
+            name: 质量排程全特性 PostgreSQL 与文档
+            args: -p api-manger-quality-jobs --all-features --locked -j2
+          - id: remaining
+            name: 其余工作区全特性 PostgreSQL 与文档
+            args: --workspace --exclude api-server --exclude api-manger-quality-jobs --all-features --locked -j2
     services:
       postgres:
         image: postgres:18
@@ -34,38 +79,37 @@ jobs:
     env:
       DATABASE_URL: postgres://api_manger_dev:local_dev_only@127.0.0.1:5432/api_manger_dev
       CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 2
+      TEST_ARGS: ${{ matrix.args }}
     steps:
       - uses: actions/checkout@v4
       - name: 安装锁定的 Rust 工具链
         run: rustup show active-toolchain
-      - name: 格式检查
-        run: cargo fmt --all -- --check
-      - name: 静态检查
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: 编译测试（与执行超时分开）
-        run: cargo test --workspace --all-features --locked --no-run
-      # 分组选择会改变特性统一范围；API 测试仍需要发现模块的隔离采集夹具。
-      - name: 预编译 API 全特性测试组
-        run: cargo test -p api-server --all-features --features api-manger-discovery/postgres-integration --locked --no-run
-      - name: 预编译质量排程全特性测试组
-        run: cargo test -p api-manger-quality-jobs --all-features --locked --no-run
-      - name: 预编译其余工作区全特性测试组
-        run: cargo test --workspace --exclude api-server --exclude api-manger-quality-jobs --all-features --locked --no-run
-      - name: 构建
-        run: cargo build --workspace --locked
+      - name: 编译前磁盘诊断
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+      - name: 本组精确参数预编译（执行计时之外）
+        run: cargo test $TEST_ARGS --no-run
+      - name: 编译后磁盘与产物诊断
+        if: always()
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+      - name: 本组单元、集成与文档测试（55 秒加 5 秒退出宽限）
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS
+      - name: 默认工作区构建
+        if: matrix.id == 'default'
+        run: cargo build --workspace --locked -j2
       - name: 执行迁移并验证可重复运行
+        if: matrix.id == 'default'
         run: |
           timeout 40s target/debug/api-server --migrate
           timeout 40s target/debug/api-server --migrate
-      - name: 默认工作区测试（最多 60 秒）
-        run: timeout --signal=TERM --kill-after=5s 55s cargo test --locked --workspace
-      - name: API 单元、PostgreSQL 与文档测试（55 秒加 5 秒退出宽限）
-        run: timeout --signal=TERM --kill-after=5s 55s cargo test -p api-server --all-features --features api-manger-discovery/postgres-integration --locked
-      - name: 质量排程单元、PostgreSQL 与文档测试（55 秒加 5 秒退出宽限）
-        run: timeout --signal=TERM --kill-after=5s 55s cargo test -p api-manger-quality-jobs --all-features --locked
-      - name: 其余工作区单元、PostgreSQL 与文档测试（55 秒加 5 秒退出宽限）
-        run: timeout --signal=TERM --kill-after=5s 55s cargo test --workspace --exclude api-server --exclude api-manger-quality-jobs --all-features --locked
       - name: 验证两个运行角色正常退出
+        if: matrix.id == 'default'
         shell: bash
         run: |
           set -euo pipefail
@@ -87,3 +131,24 @@ jobs:
           wait "$api_pid"
           wait "$worker_pid"
           trap - EXIT
+      - name: 作业结束磁盘与产物诊断
+        if: always()
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+
+  backend:
+    name: backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [static, tests]
+    if: always()
+    steps:
+      - name: 所有静态与执行作业必须成功
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
+          TEST_RESULT: ${{ needs.tests.result }}
+        run: |
+          test "$STATIC_RESULT" = success
+          test "$TEST_RESULT" = success

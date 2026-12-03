@@ -1,23 +1,68 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
-import { CircleHelp, History, LoaderCircle, RefreshCw, TriangleAlert } from '@lucide/vue'
-import type { SourceHistoryItem, SourceKind, SourceReceipt } from '@/api/sources'
+import { computed, ref, watch } from 'vue'
+import { CircleHelp, History, LoaderCircle, RefreshCw, TriangleAlert, Upload, X } from '@lucide/vue'
+import type {
+  DiscoverySource,
+  SourceHistoryItem,
+  SourceKind,
+  SourceReceipt,
+} from '@/api/sources'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import type { useSources } from '@/composables/useSources'
+import { useSourceImport, type SourceImportApi } from '@/composables/useSourceImport'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import { formatTimestamp } from '@/lib/catalog-format'
 import { fetchStateCopy, receiptStatusCopy, sourceFieldText } from '@/lib/discovery-format'
+import SourceImportDialog from './SourceImportDialog.vue'
 import SourceLink from './SourceLink.vue'
 import StatusBadge from './StatusBadge.vue'
 
 // 来源与回执：能力、最新与上次成功回执、固定路径刷新、来源记录分页。
 // 是否可刷新只看服务端声明；结果未知时只查询同一操作，不再刷新。
 // 刷新成功只代表资料导入，不授权、不收录、不上架，也不是同步。
+// 结构化 JSON 导入只对启用且许可已登记的 administrator_import 来源开放；
+// 它与固定路径刷新是两条入口，成功同样只写证据与回执。
 const props = defineProps<{
   siteId: string
   sources: ReturnType<typeof useSources>
+  /** 组件测试注入；生产里使用同源客户端。 */
+  importApi?: SourceImportApi
 }>()
+
+const emit = defineEmits<{ imported: [] }>()
+
+const importer = useSourceImport({ api: props.importApi })
+const importTarget = ref<DiscoverySource | null>(null)
+const importOpen = ref(false)
+const importNotice = ref<string | null>(null)
+
+function isImportEligible(entry: DiscoverySource): boolean {
+  return (
+    entry.acquisition === 'administrator_import' && entry.enabled && entry.permission_configured
+  )
+}
+
+function openImport(entry: DiscoverySource) {
+  const unresolved =
+    importer.state.value.result?.kind === 'unknown' ||
+    importer.state.value.result?.kind === 'conflict'
+  if (unresolved && importTarget.value && importTarget.value.id !== entry.id) {
+    importNotice.value =
+      '上一个来源的导入结果仍未核对；请先在对话框里读取回执并处理，不能直接换到另一个来源。'
+    return
+  }
+  importNotice.value = null
+  importTarget.value = entry
+  if (importer.state.value.sourceId !== entry.id) importer.selectSource(entry.id, entry.kind)
+  importOpen.value = true
+}
+
+/** 导入成功后同时刷新本页的来源记录，并让目录重读当前站点与列表。 */
+function onImported() {
+  void props.sources.loadHistory(props.siteId)
+  emit('imported')
+}
 
 const KIND_LABEL: Record<SourceKind, string> = {
   price_ai: 'PriceAI 导出',
@@ -107,6 +152,16 @@ const historyError = computed(() => (history.value.phase === 'error' ? describeC
       </p>
     </div>
 
+    <Alert v-if="importNotice" variant="destructive">
+      <TriangleAlert class="mt-0.5 size-5 shrink-0 text-danger" aria-hidden="true" />
+      <div class="flex min-w-0 flex-1 items-start justify-between gap-2">
+        <AlertDescription>{{ importNotice }}</AlertDescription>
+        <Button variant="ghost" size="sm" aria-label="关闭导入提示" @click="importNotice = null">
+          <X aria-hidden="true" />
+        </Button>
+      </div>
+    </Alert>
+
     <p v-if="caps.phase === 'loading'" role="status" class="flex items-center gap-2 text-sm text-muted-foreground">
       <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
       正在读取来源能力…
@@ -140,24 +195,44 @@ const historyError = computed(() => (history.value.phase === 'error' ? describeC
             </div>
           </div>
           <div class="flex max-w-xs flex-col items-end gap-1">
-            <Button
-              v-if="sources.canRefresh(entry.id) && attemptView(entry.id)?.check !== true"
-              type="button"
-              size="sm"
-              variant="outline"
-              data-action="refresh"
-              :aria-label="`刷新来源 ${entry.id}`"
-              title="按服务端固定路径刷新一次；结果未知时只能查询，不会重复请求"
-              :disabled="attemptBusy(entry.id)"
-              @click="sources.refresh(entry.id)"
-            >
-              <LoaderCircle v-if="attemptBusy(entry.id)" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
-              <RefreshCw v-else aria-hidden="true" />
-              刷新
-            </Button>
-            <p v-else-if="!sources.canRefresh(entry.id)" class="text-right text-xs text-muted-foreground">
-              {{ sources.refreshBlockReason(entry.id) }}
-            </p>
+            <template v-if="entry.acquisition === 'administrator_import'">
+              <Button
+                v-if="isImportEligible(entry)"
+                type="button"
+                size="sm"
+                variant="outline"
+                data-action="import"
+                :aria-label="`结构化导入来源 ${entry.id}`"
+                title="提交已获准的结构化 JSON；导入只写证据与回执，不授权、不收录、不同步"
+                @click="openImport(entry)"
+              >
+                <Upload aria-hidden="true" />
+                结构化导入
+              </Button>
+              <p v-else class="text-right text-xs text-muted-foreground">
+                来源未启用或缺少许可，不能提交结构化导入。
+              </p>
+            </template>
+            <template v-else>
+              <Button
+                v-if="sources.canRefresh(entry.id) && attemptView(entry.id)?.check !== true"
+                type="button"
+                size="sm"
+                variant="outline"
+                data-action="refresh"
+                :aria-label="`刷新来源 ${entry.id}`"
+                title="按服务端固定路径刷新一次；结果未知时只能查询，不会重复请求"
+                :disabled="attemptBusy(entry.id)"
+                @click="sources.refresh(entry.id)"
+              >
+                <LoaderCircle v-if="attemptBusy(entry.id)" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                <RefreshCw v-else aria-hidden="true" />
+                刷新
+              </Button>
+              <p v-else-if="!sources.canRefresh(entry.id)" class="text-right text-xs text-muted-foreground">
+                {{ sources.refreshBlockReason(entry.id) }}
+              </p>
+            </template>
           </div>
         </div>
 
@@ -249,5 +324,15 @@ const historyError = computed(() => (history.value.phase === 'error' ? describeC
         </Button>
       </div>
     </div>
+
+    <SourceImportDialog
+      v-if="importTarget"
+      :open="importOpen"
+      :source="importTarget"
+      :importer="importer"
+      :refresh-receipts="sources.loadReceipts"
+      @update:open="importOpen = $event"
+      @imported="onImported"
+    />
   </section>
 </template>

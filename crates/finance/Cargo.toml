@@ -9,6 +9,8 @@ publish.workspace = true
 postgres-integration = []
 
 [dependencies]
+api-manger-access.workspace = true
+sha2 = "0.10"
 sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true

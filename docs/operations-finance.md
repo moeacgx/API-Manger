@@ -554,3 +554,110 @@ PostgreSQL CI 中运行并审查。纯参数单元测试可本机执行。没有
 operations_home 精确参数单测，共5项通过；每次进程55秒硬超时。27份历史迁移逐项 blob
 校验一致。PostgreSQL、新触发器实际执行、Cookie数据库路径和并发数据库断言仅编译，
 本轮不运行数据库、不推送或触发托管验收，不能据此宣称 #19 已完成。
+
+
+### 精确原生账单封窗（202612070222）
+
+`finance_http::load_target` 在既有 resolve 当前读许可之后、同一事务内查验持久原生封窗。
+没有封窗、来源撤销、输入变化或过期时保持部分覆盖及已知小计；原账本刷新水位本身不
+提升完整性。`HomeReader` 仍独立调用既有 reconcile：缺失败重试、缺逐尝试覆盖、未匹配、
+争议或非最终账单、预计费都不能产出全额实付或毛利。封窗只证明选定记录集合的完整性，
+不替代金额/逐尝试结算判断；预计金额、阈值和比较算法未改。Synthetic 登记/账本不能
+取得此原生封窗。测试全部自造数据，Observed 类型测试不表示取得真实生产账单。
+
+**可信装配合同。** 新内部 `ClosureWriter(pool, Option<Arc<dyn NativeStatementVerifier>>)`
+默认 None，直接返回 Disabled，不存在生产 verifier 或新 HTTP 写路由。显式安装的
+适配器必须核验已获许可的原生声明签署者、稳定完整声明身份/证据摘要、每个精确
+命名空间及上下游侧、确切登记版本与结算范围、完整逐记录枚举及原生合法空侧声明。
+不能接受客户端 complete、数量相等、SQL MAX/水位、时间戳、合计账单/聚合、NewAPI-Mao
+#446 或一个来源替其它来源作证。同步 verify 不做网络调用；原生正文可在安全边界外
+读取验证，但数据库只保留稳定摘要、verifier ID、操作者、到期时间及受限证明结构。
+`prepare` 生成数据库材料不表示已验真，不能作为原生声明来源；示例测试 verifier 只
+允许隔离测试，不得装入生产。生产适配器及有授权的真实账单完整来源仍是未完成项。
+
+**原子绑定。** 内部写入要求当前正式管理员和精确访问实例 Read + Configure 授权，固定用户→会话→
+实例→授权→登记→来源 fence；当前读取沿用已有 Read，不增加读权限。封窗与当前读取
+持有登记/来源 SHARE，摄取和撤销取得相同 fence 的更新锁。新增来源 BEFORE INSERT
+取得目标更新锁，不能在读/封窗事务内插入未计算的必需来源。来源 fence 每次 UPDATE
+递增 closure_epoch，禁止 DELETE 后重建，撤销再授权也不能复活旧封窗。原登记不可变
+规则保持；精确摘要还绑定整个登记 JSON，包括 target_key、registration_revision、
+访问实例、账本实例、channel/group、请求/上游模型、绑定代数、purpose、unit、currency、
+[start,end)、规则/汇率/阈值和 max_age_seconds，不能跨选择器复用。
+
+**规范记录。** 最多8个精确(source,side)且上下游都必须登记；按来源/稳定事件键 C 排序
+读取整个精确范围，最多5000条、单条32KiB/总payload2MiB，超限不能截断封全。比较每条
+已验证授权批次的 observed 事件、稳定含侧记录键、发生时间、种类、作用域和全部结构化
+payload；分来源/侧计算 SHA-256，并对登记/来源集/fence世代/记录集计算带版本域的
+snapshot_digest。对象键递归排序，数组保持领域顺序，禁止浮点金额；登记 numeric 阈值
+使用数据库精确十进制文本。0与null不同。不可变事件仅允许摄取无变化重放 UPDATE，
+更正必须追加新事件，因此迟到账单/更正必定改变摘要并使旧封窗失效。
+
+**声明及幂等。** SealProof 只存 seal_key、snapshot_digest、expires_at、逐来源声明。
+每项 SourceSet 的 namespace/side/records_digest/record_count 必须逐项与数据库完全
+相等，并具独立的稳定 statement_identity_digest / statement_evidence_digest；每个摘要
+是64位小写十六进制。空集合要求 ExplicitlyEmpty，非空必须 CompleteRecords，不能由
+零计数自动生成空账单证明。声明身份不能在多个必需侧重复冒用，全部原生完整性仍必须
+经过 verifier。到期时间须晚于数据库当前时间、不超过登记 max_age，窗口必须已结束；
+读时再次比较时效和完整摘要。相同target/seal_key、verifier及证明重放幂等，不同内容
+冲突不覆盖；账本和封窗历史不回写。数据库封窗没有重放恢复旁路，过期需新的真实声明。
+
+**读取与 DTO。** 正式同源 Cookie GET 路径及 no-store/错误码不改；每次 resolve 后读取
+账本与封窗都在同一短事务，4秒statement/2秒内部写锁等待，禁止网络请求。load_target
+仅将经证明的 scope_complete 交既有 project，再通过原有新鲜度和水位必要条件；水位
+仍不构成充分条件。DTO 无新金额口径，known_amount 始终保留；完整原生集合仍可能因
+reconcile 发现争议而 scope_complete=true 但总成本/毛利为null。合法零值可以为0，
+零收入毛利率仍为null。真正没有请求时保持原 NoRecords/report=null，不伪造零利润。
+证明可由(target_key,seal_key)在内部审计查询回查，不向浏览器暴露完整来源声明。
+
+**验证范围。** 新 `native_closure_schema_replay_scope_epoch_empty_and_late_records` 覆盖
+真实schema迁移升级重复、默认拒绝、精确来源和合法空侧、并发重放/异内容冲突、不同用途/
+窗口/来源、迟到事件、来源撤销重授权、无权读取及不可变历史。既有 finance Cookie 测试
+新增 `cookie_native_window_seal_unlocks_only_reconciled_totals_and_invalidates_late_bill`：
+无封窗部分→确切账单实付4/收入3/利润-1（包含失败重试和缓存）→迟到争议封窗失效，
+重新证明完整记录后仍无实付总额；显式空上游合法0及权限撤销也有断言。
+纯函数测试覆盖规范摘要、浮点拒绝、0不同于未知、缺源/错摘要/重复声明身份/过期/未结束
+窗口及空侧门禁；原财务对账测试保持。新PG目标由既有 Backend matrix.finance 的
+`-p api-manger-finance --all-features` 自动选中，Cookie目标由 operations-http 的
+`--test finance` 选中；本轮不改workflow、不触发托管CI，PG仅编译/list，不执行。
+
+本轮本地实测：工作区 `cargo test --workspace --all-features --locked --offline -j2 --no-run`
+及 `cargo clippy --workspace --all-features --all-targets --locked --offline -j2 -- -D warnings`
+通过。编译后分离执行finance纯测试16项、reconciliation16项、migration-apply精确清单
+合同6项，共38项通过，每个进程55秒硬超时；新closure_postgres和finance Cookie二进制
+仅 `--list`，没有连接数据库或运行新PG断言。首次finance lib全选误包含既有PG门禁测试，
+它在要求DATABASE_URL处失败、连接前退出；随后明确skip该项执行纯测试，未重跑数据库。
+首轮新PG编译因旧TrustedBillSource不是Sync而失败，测试改为既有LocalSet装配后通过，
+没有改变生产来源trait。格式/差异检查通过，30份历史迁移blob原样保留。
+
+
+### 封窗写权限与验真结束后的时效栅栏
+
+`prepare` 保持原管理员+Read预备许可；正式Cookie读取的既有Read和DTO均不变。
+`ClosureWriter::seal` 必须在同一事务同时持有精确实例的Read和Configure当前许可：
+管理员角色本身不能代替Configure，其他实例Configure也不能授权。使用只加锁的
+`RequestIdentity.instances(Configure)`，不调用会刷新活动的`instance(Configure)`。
+缺许可在调用任何verifier方法之前返回Denied，封窗、账本、审计和会话活动均不变化。
+撤Configure后不能写新封窗，但Read仍可读取已有有效证据；恢复精确Configure才可继续写。
+
+先按数据库时钟验证输入，再同步离线验真。验真完成后重新核验当前会话，并读取新的
+`clock_timestamp()`（不是事务起点时间）重复验证有效期；此时`expires_at <= now`即拒绝。
+INSERT自身再以数据库当前时刻作`expires_at > now`条件，防止后检查与写语句之间越界；
+零行写入必须重新检查时效，幂等重放也要求未过期。边界指写语句评估条件的时点，
+不承诺响应抵达或事务提交后证据仍未到期，读取始终按当前时效复核。没有网络、额外
+时间配置、公开测试时钟或新的许可/路由/迁移；222及此前所有SQL原字节保留。
+
+新增私有`verify_at_persistence_boundary`顺序测试以局部原子时钟模拟验真返回前推进
+时间，覆盖到期前1秒/恰好到期/晚1秒：有效输入若验真结束后过期，后续持久化步骤调用
+计数必须为0，无睡眠或全局时钟替换。真实PG合同扩展Read-only管理员可prepare/read但
+不能seal、verifier零调用及无写指纹、其他实例Configure无效、精确许可成功、撤许可
+仍可读；Cookie完整金额测试只增加精确写授权，并验证撤Configure不影响现有金额读取。
+PG相关断言只编译/list，不能将无数据库单测当作真实数据库红绿执行证据。
+
+本轮检查：`cargo fmt --all -- --check`、`git diff --check`、
+`cargo test --workspace --all-features --locked --offline -j2 --no-run`通过；focused Clippy为
+`cargo clippy -p api-manger-finance --all-features --all-targets --locked --offline -j2 -- -D warnings`
+及`cargo clippy -p api-server --all-features --features api-manger-discovery/postgres-integration
+--test finance --locked --offline -j2 -- -D warnings`，均通过。编译后分离执行3项closure
+纯测试和16项reconciliation测试，共19项通过，每个进程55秒硬超时。新到期边界测试为
+`verifier_completion_must_precede_fresh_persistence_clock`；closure_postgres和finance Cookie
+正文只编译/list，未运行数据库红绿；所有31份迁移（含222）blob与父提交完全一致。

@@ -106,11 +106,13 @@ dependencies = [
 name = "api-manger-finance"
 version = "0.1.0"
 dependencies = [
+ "api-manger-access",
  "api-manger-runtime",
  "chrono",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
 ]

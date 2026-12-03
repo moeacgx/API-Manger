@@ -532,6 +532,20 @@ impl TrustedHomePorts for FinancePorts {
         })
     }
 
+    async fn load_target(
+        &self,
+        tx: &mut PgConnection,
+        target: &str,
+        registration: &Registration,
+    ) -> Result<Snapshot, FinanceError> {
+        // resolve 已持有当前用户→会话→实例→许可→登记→来源锁；同事务比较完整记录摘要。
+        let mut snapshot = self.load(tx, registration).await?;
+        snapshot.scope_complete = api_manger_finance::closure::current_seal_on(tx, target)
+            .await
+            .map_err(|_| FinanceError::Unavailable)?;
+        Ok(snapshot)
+    }
+
     async fn load(
         &self,
         tx: &mut PgConnection,
@@ -593,7 +607,7 @@ impl TrustedHomePorts for FinancePorts {
             attempt_coverage: coverage,
             bills,
         };
-        // 账本水位只证明批次刷新，不是精确封窗证明，因此始终按部分覆盖返回。
+        // 刷新水位不是封窗；只由 load_target 的当前原生声明证明提升完整性。
         Ok(Snapshot {
             registration: registration.clone(),
             input,

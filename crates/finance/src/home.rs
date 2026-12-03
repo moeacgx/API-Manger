@@ -109,6 +109,16 @@ pub trait TrustedHomePorts: Send + Sync {
         subject: &Self::Subject,
         target: &str,
     ) -> impl Future<Output = Result<Registration, Error>> + Send;
+    /// 组合入口带确切选择器；默认保持旧端口行为，正式端口再核验持久封窗。
+    fn load_target(
+        &self,
+        tx: &mut PgConnection,
+        target: &str,
+        registration: &Registration,
+    ) -> impl Future<Output = Result<Snapshot, Error>> + Send {
+        let _ = target;
+        self.load(tx, registration)
+    }
     /// 仅从本地可信账本读取有界快照，不能现场访问下游。超限须失败，不能截断伪装完整。
     fn load(
         &self,
@@ -162,7 +172,7 @@ impl<P: TrustedHomePorts> HomeReader<P> {
             let mut items = Vec::new();
             let mut seen_evidence = BTreeSet::new();
             for (target, registration) in ordered.into_iter().zip(registrations) {
-                let snapshot = ports.load(&mut tx, &registration).await?;
+                let snapshot = ports.load_target(&mut tx, &target, &registration).await?;
                 let item = project(target, &registration, snapshot, as_of)?;
                 for evidence in &item.evidence {
                     if !seen_evidence.insert(evidence.clone()) {

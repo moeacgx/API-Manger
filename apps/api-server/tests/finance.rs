@@ -365,3 +365,198 @@ async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_prov
     close_pool(&admin).await.unwrap();
     outcome.unwrap();
 }
+
+// 内部测试装配只接受预先冻结的精确声明，生产没有该实现。
+struct NativeFixture(api_manger_finance::closure::SealProof);
+impl api_manger_finance::closure::NativeStatementVerifier for NativeFixture {
+    fn verifier_id(&self) -> &str {
+        "isolated_cookie_native"
+    }
+    fn verify(
+        &self,
+        m: &api_manger_finance::closure::Material,
+        p: &api_manger_finance::closure::SealProof,
+    ) -> Result<(), api_manger_finance::closure::Error> {
+        if p == &self.0 && m.snapshot_digest == self.0.snapshot_digest {
+            Ok(())
+        } else {
+            Err(api_manger_finance::closure::Error::Denied)
+        }
+    }
+}
+async fn install_native_fixture_seal(
+    pool: &PgPool,
+    identity: &api_manger_access::authorization::RequestIdentity,
+    target: &str,
+    key: &str,
+) {
+    use api_manger_finance::closure::*;
+    let m = prepare(pool, identity, target).await.unwrap();
+    let proof = SealProof {
+        seal_key: key.into(),
+        snapshot_digest: m.snapshot_digest.clone(),
+        expires_at: chrono::Utc::now().timestamp() + 600,
+        statements: m
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| NativeStatement {
+                source: s.clone(),
+                statement_identity_digest: format!("{:064x}", i + 1),
+                statement_evidence_digest: "b".repeat(64),
+                extent: if s.record_count == 0 {
+                    NativeExtent::ExplicitlyEmpty
+                } else {
+                    NativeExtent::CompleteRecords
+                },
+            })
+            .collect(),
+    };
+    ClosureWriter::new(
+        pool.clone(),
+        Some(std::sync::Arc::new(NativeFixture(proof.clone()))),
+    )
+    .seal(identity, target, &proof)
+    .await
+    .unwrap();
+}
+async fn native_detail(app: &axum::Router, cookie: &str, target: &str) -> serde_json::Value {
+    let response = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(format!("/api/v1/finance/targets/{target}"))
+                .header("origin", "https://localhost")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+async fn native_register(pool: &PgPool, instance: i64, target: &str, channel: &str) {
+    let rule = BillingRule {
+        version: Version {
+            id: "fixture-rule".into(),
+            revision: 1,
+        },
+        model: "request-model".into(),
+        purpose: "chat".into(),
+        unit: Unit::MillionTokens,
+        valid: Window {
+            start: 100,
+            end: 200,
+        },
+        estimated: vec![
+            Rate {
+                component: Component::InputMiss,
+                price: money("1"),
+            },
+            Rate {
+                component: Component::CacheRead,
+                price: money("1"),
+            },
+        ],
+        reference: vec![
+            Rate {
+                component: Component::InputMiss,
+                price: money("1"),
+            },
+            Rate {
+                component: Component::CacheRead,
+                price: money("1"),
+            },
+        ],
+    };
+    sqlx::query("INSERT INTO access_instance_targets(stable_key,instance_id) VALUES($1,$2)")
+        .bind(target)
+        .bind(instance)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO finance_read_targets(target_key,instance_id,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules) VALUES($1,$2,'ledger-instance',$3,'group-4','request-model','upstream-model','chat',1,'million_tokens','CNY',100,200,1,'observed',3600,$4)")
+        .bind(target).bind(instance).bind(channel).bind(serde_json::to_value(vec![rule]).unwrap()).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO finance_read_sources(target_key,source_namespace,evidence_side) VALUES($1,'finance-fixture','downstream'),($1,'finance-fixture','upstream')").bind(target).execute(pool).await.unwrap();
+}
+#[tokio::test]
+async fn cookie_native_window_seal_unlocks_only_reconciled_totals_and_invalidates_late_bill() {
+    let (pool, schema, admin) = isolated_pool().await;
+    let cleanup = pool.clone();
+    let outcome=tokio::task::LocalSet::new().run_until(async move {tokio::task::spawn_local(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(45),async {
+            let access=Access::new(PostgresStore::new(pool.clone()));let secret="native-cookie-fixture-2026";
+            let actor=access.initialize("native.cookie",Secret::new(secret.into())).await.unwrap();
+            let instance:i64=sqlx::query_scalar("INSERT INTO access_instances(display_name) VALUES('isolated native') RETURNING id").fetch_one(&pool).await.unwrap();
+            sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')").bind(actor).bind(instance).execute(&pool).await.unwrap();
+            native_register(&pool,instance,"native-full","channel-9").await;
+            let config=api_server::auth::AuthConfig::parse("https://localhost",false,"127.0.0.1:8080".parse().unwrap()).unwrap();
+            let app=api_server::router_with_auth_and_finance(pool.clone(),config,true);
+            let mut login=serde_json::Map::new();login.insert("login".into(),json!("native.cookie"));login.insert(["pass","word"].concat(),json!(secret));
+            let response=app.clone().oneshot(HttpRequest::builder().method("POST").uri("/api/v1/auth/login").header("origin","https://localhost").header("content-type","application/json").body(Body::from(serde_json::Value::Object(login).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(),StatusCode::OK);
+            let cookie=response.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+            let identity=api_manger_access::authorization::RequestIdentity::from_cookie(cookie.split_once('=').unwrap().1).unwrap();
+            // 全部数据自造；Observed 标签仅走正式路径的类型，不代表真实生产账单。
+            let mut batch=synthetic_batch();batch.provenance=Provenance::Observed;
+            Ledger::new(pool.clone()).ingest(&batch,&VerifiedFixture).await.unwrap();
+            let partial=native_detail(&app,&cookie,"native-full").await;
+            assert_eq!(partial["scope_complete"],false);assert!(partial["report"]["actual_cost"]["total"].is_null());
+            // 读取及预备仍只要求原来的Read；真正写封窗前显式授予同实例Configure。
+            api_manger_finance::closure::prepare(&pool,&identity,"native-full").await.unwrap();
+            sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'configure')")
+                .bind(actor).bind(instance).execute(&pool).await.unwrap();
+            install_native_fixture_seal(&pool,&identity,"native-full","first").await;
+            let full=native_detail(&app,&cookie,"native-full").await;
+            assert_eq!(full["state"],"Complete");assert_eq!(full["scope_complete"],true);
+            assert_eq!(full["report"]["actual_cost"]["total"].as_str().unwrap().parse::<Decimal>().unwrap(),d("4"));
+            assert_eq!(full["report"]["revenue"]["total"].as_str().unwrap().parse::<Decimal>().unwrap(),d("3"));
+            assert_eq!(full["report"]["gross_profit"].as_str().unwrap().parse::<Decimal>().unwrap(),d("-1"));
+            assert!(!full["report"]["gross_margin"].is_null());
+            sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='configure'")
+                .bind(actor).bind(instance).execute(&pool).await.unwrap();
+            let read_only_full=native_detail(&app,&cookie,"native-full").await;
+            assert_eq!(read_only_full["scope_complete"],true);
+            assert_eq!(read_only_full["report"]["actual_cost"]["total"],full["report"]["actual_cost"]["total"]);
+            sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'configure')")
+                .bind(actor).bind(instance).execute(&pool).await.unwrap();
+
+            // 失败重试及缓存账单已计入4；迟到争议修订使旧封窗失效，小计仍保留。
+            let mut late=batch.clone();late.stable_key="native-late".into();
+            let mut bill=match late.events.last().unwrap().clone(){FinanceEvent::Bill(b)=>b,_=>unreachable!()};
+            bill.evidence.record_id="native-late-bill".into();bill.revision=2;bill.state=BillState::Disputed;late.events=vec![FinanceEvent::Bill(bill)];
+            Ledger::new(pool.clone()).ingest(&late,&VerifiedFixture).await.unwrap();
+            let partial=native_detail(&app,&cookie,"native-full").await;assert_eq!(partial["scope_complete"],false);assert!(partial["report"]["gross_profit"].is_null());
+            install_native_fixture_seal(&pool,&identity,"native-full","disputed-complete-records").await;
+            let disputed=native_detail(&app,&cookie,"native-full").await;assert_eq!(disputed["scope_complete"],true);assert!(disputed["report"]["actual_cost"]["total"].is_null());assert!(disputed["report"]["gross_profit"].is_null());
+            // 合法零收入+明确无收费尝试：上游原生空侧必须有证明，0不能变成未知。
+            native_register(&pool,instance,"native-zero","zero").await;
+            let mut zero=batch.clone();zero.stable_key="native-zero".into();zero.scope.channel_id="zero".into();
+            let mut request=match zero.events[0].clone(){FinanceEvent::Request(r)=>r,_=>unreachable!()};request.scope=zero.scope.clone();request.evidence.record_id="zero-request".into();request.final_revenue=Some(money("0"));
+            let coverage=AttemptCoverage{evidence:evidence("zero-coverage",Side::Downstream),request:request.evidence.clone(),scope:zero.scope.clone(),authorized:true,state:CoverageState::NoBillableAttempts};
+            zero.events=vec![FinanceEvent::Request(request),FinanceEvent::Coverage(coverage)];Ledger::new(pool.clone()).ingest(&zero,&VerifiedFixture).await.unwrap();
+            install_native_fixture_seal(&pool,&identity,"native-zero","zero").await;
+            let zero=native_detail(&app,&cookie,"native-zero").await;assert_eq!(zero["state"],"Complete");assert_eq!(zero["report"]["actual_cost"]["total"].as_str().unwrap().parse::<Decimal>().unwrap(),d("0"));assert_eq!(zero["report"]["revenue"]["total"].as_str().unwrap().parse::<Decimal>().unwrap(),d("0"));assert!(zero["report"]["gross_margin"].is_null());
+            // 来源撤销再恢复不复活封窗；普通读取许可仍决定可见性。
+            sqlx::query("UPDATE finance_ledger_source_fences SET authorized=false WHERE source_namespace='finance-fixture'").execute(&pool).await.unwrap();
+            sqlx::query("UPDATE finance_ledger_source_fences SET authorized=true WHERE source_namespace='finance-fixture'").execute(&pool).await.unwrap();
+            assert_eq!(native_detail(&app,&cookie,"native-zero").await["scope_complete"],false);
+            sqlx::query("DELETE FROM access_grants WHERE actor_id=$1").bind(actor).execute(&pool).await.unwrap();
+            let denied=app.oneshot(HttpRequest::builder().uri("/api/v1/finance/targets/native-zero").header("origin","https://localhost").header("cookie",cookie).body(Body::empty()).unwrap()).await.unwrap();assert_eq!(denied.status(),StatusCode::FORBIDDEN);
+        }).await.expect("45秒数据库合同上限");
+    }).await}).await;
+    cleanup.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    close_pool(&admin).await.unwrap();
+    outcome.unwrap();
+}

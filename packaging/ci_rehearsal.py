@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import signal
 import subprocess
@@ -126,6 +127,91 @@ def installed(root, command, configuration):
     return [sys.executable, str(Path(root) / "install.py"), command, "--config", configuration]
 
 
+def initialization_failure(mode, stage, status, *, timed_out=False, secret_echoed=False,
+                           expected_output_seen=False):
+    """只返回固定分类；绝不包含终端缓冲、账户名、配置或认证资料。"""
+    if mode not in {"first", "repeat"}:
+        mode = "unknown"
+    if stage not in {"login_prompt", "password_prompt", "confirmation_prompt", "credentials_sent", "child_exited"}:
+        stage = "unknown"
+    if timed_out:
+        exit_class = "timeout"
+    elif status is None:
+        exit_class = "missing_exit"
+    elif status < 0:
+        exit_class = "signaled"
+    elif mode == "first" and status == 0:
+        exit_class = "success"
+    elif mode == "repeat" and status != 0:
+        exit_class = "expected_rejection"
+    elif mode == "repeat":
+        exit_class = "unexpected_success"
+    else:
+        exit_class = "unexpected_failure"
+
+    if secret_echoed:
+        reason = "secret_echoed"
+    elif status is not None and stage != "credentials_sent":
+        reason = "prompt_incomplete"
+    elif mode == "first" and exit_class == "success" and not expected_output_seen:
+        reason = "success_message_missing"
+    elif mode == "repeat" and exit_class == "expected_rejection" and not expected_output_seen:
+        reason = "rejection_message_missing"
+    elif mode == "first" and exit_class != "success":
+        reason = "first_init_not_successful"
+    elif mode == "repeat" and exit_class != "expected_rejection":
+        reason = "repeat_init_not_rejected"
+    else:
+        return None
+    return f"INIT_FAILED:{mode}:{stage}:{exit_class}:{reason}"
+
+
+def drain_pty(fd, transcript):
+    """在 child exit 后取尽 PTY 中已缓冲的尾部输出；调用者只用它做内存判定。"""
+    chunks = []
+    while select.select([fd], [], [], 0)[0]:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return transcript + b"".join(chunks)
+
+
+class InitializationFailure(RuntimeError):
+    """只由初始化状态生成专用诊断；不接收异常文本或终端正文。"""
+
+    def __init__(self, mode, stage, status, **outcome):
+        code = initialization_failure(mode, stage, status, **outcome)
+        self.fields = tuple(code.split(":")) if code else ()
+        super().__init__("INIT_DIAGNOSTIC_INVALID")
+
+    def __str__(self):
+        return initialization_error_code(self) or "INIT_DIAGNOSTIC_INVALID"
+
+
+def initialization_error_code(error):
+    """按专用类型与完整字段白名单识别，不相信 RuntimeError 的字符串前缀。"""
+    if type(error) is not InitializationFailure:
+        return None
+    allowed = (
+        {"INIT_FAILED"}, {"first", "repeat"},
+        {"login_prompt", "password_prompt", "confirmation_prompt", "credentials_sent"},
+        {"timeout", "missing_exit", "signaled", "success", "expected_rejection",
+         "unexpected_success", "unexpected_failure"},
+        {"secret_echoed", "prompt_incomplete", "success_message_missing", "rejection_message_missing",
+         "first_init_not_successful", "repeat_init_not_rejected"},
+    )
+    fields = getattr(error, "fields", None)
+    if type(fields) is not tuple or len(fields) != len(allowed):
+        return None
+    if not all(type(value) is str and value in choices for value, choices in zip(fields, allowed)):
+        return None
+    return ":".join(fields)
+
+
 def initialize(root, configuration, secret, success, login="package_admin"):
     # PTY 是 CI 内核提供的真实终端。正式程序原有本机、回环、禁止管道边界不变。
     import pty
@@ -139,35 +225,56 @@ def initialize(root, configuration, secret, success, login="package_admin"):
     stage = 0
     status = None
     deadline = time.monotonic() + 15
+    mode = "first" if success else "repeat"
+    stages = ("login_prompt", "password_prompt", "confirmation_prompt", "credentials_sent")
+    timed_out = False
     try:
         while time.monotonic() < deadline:
             if select.select([fd], [], [], 0.1)[0]:
                 try:
-                    transcript += os.read(fd, 4096)
+                    chunk = os.read(fd, 4096)
+                    if chunk:
+                        transcript += chunk
                 except OSError:
                     pass
             if stage == 0 and "管理员登录名".encode() in transcript:
-                os.write(fd, (login + "\n").encode("ascii"))
-                stage = 1
+                try:
+                    os.write(fd, (login + "\n").encode("ascii"))
+                    stage = 1
+                except OSError:
+                    pass
             elif stage == 1 and "管理员密码".encode() in transcript:
-                if termios.tcgetattr(fd)[3] & termios.ECHO:
-                    continue
-                os.write(fd, secret.encode() + b"\n")
-                stage = 2
+                try:
+                    if not termios.tcgetattr(fd)[3] & termios.ECHO:
+                        os.write(fd, secret.encode() + b"\n")
+                        stage = 2
+                except OSError:
+                    pass
             elif stage == 2 and "再次输入密码".encode() in transcript:
-                if termios.tcgetattr(fd)[3] & termios.ECHO:
-                    continue
-                os.write(fd, secret.encode() + b"\n")
-                stage = 3
+                try:
+                    if not termios.tcgetattr(fd)[3] & termios.ECHO:
+                        os.write(fd, secret.encode() + b"\n")
+                        stage = 3
+                except OSError:
+                    pass
             waited, code = os.waitpid(pid, os.WNOHANG)
             if waited:
                 status = os.waitstatus_to_exitcode(code)
                 break
-        demand(status is not None, "初始化终端超时")
-        demand(secret.encode() not in transcript, "终端发生秘密回显")
-        demand((status == 0) == success and stage == 3, "交互初始化结果不符合预期")
+        else:
+            timed_out = True
+        if status is not None:
+            # 子进程退出后 drain 一次，确保紧邻退出写入的成功/拒绝提示不会漏判。
+            transcript = drain_pty(fd, transcript)
+        terminal_stage = stages[stage] if stage < len(stages) else "unknown"
         expected = "首个管理员初始化完成" if success else "禁止再次创建首个管理员"
-        demand(expected.encode() in transcript, "缺少真实初始化结果")
+        failure = initialization_failure(
+            mode, terminal_stage, status, timed_out=timed_out,
+            secret_echoed=secret.encode() in transcript, expected_output_seen=expected.encode() in transcript)
+        if failure:
+            raise InitializationFailure(
+                mode, terminal_stage, status, timed_out=timed_out,
+                secret_echoed=secret.encode() in transcript, expected_output_seen=expected.encode() in transcript)
     finally:
         if status is None:
             os.kill(pid, signal.SIGKILL)
@@ -473,7 +580,12 @@ def fresh(state):
                        "repeat_init_rejected": True, "unauthenticated": 401, "real_login": 200,
                        "catalog_write": 201, "catalog_readback": 200, "logout": 204,
                        "logout_denial": 401, "api_worker_clean_stop": True})
-    except Exception:
+    except Exception as error:
+        # 只允许初始化阶段产生且模式匹配的专用诊断穿透，拒绝仿造文本和其他阶段异常。
+        code = initialization_error_code(error)
+        expected_mode = {"INIT": "first", "REPEAT_INIT": "repeat"}.get(phase)
+        if code is not None and expected_mode is not None and error.fields[1] == expected_mode:
+            raise error from None
         # phase 只取本函数中的固定字面量，不使用异常消息或网络返回值。
         raise RuntimeError("FRESH_" + phase + "_FAILED") from None
 
@@ -554,6 +666,8 @@ if __name__ == "__main__":
             globals()[args.stage](json.loads(STATE.read_text()))
     except Exception as error:
         # 不打印异常值：库错误可能含连接信息或生成的合成秘密。
-        detail = str(error) if type(error) is RuntimeError else type(error).__name__
+        detail = initialization_error_code(error)
+        if detail is None:
+            detail = str(error) if type(error) is RuntimeError else type(error).__name__
         print(f"INSTALLATION_STAGE_FAILED:{args.stage}:{detail}", file=sys.stderr)
         sys.exit(1)

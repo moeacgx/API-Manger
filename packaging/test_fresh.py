@@ -13,7 +13,7 @@ import ci_bridge
 
 
 class FreshTest(unittest.TestCase):
-    def exercise(self, fail=None, wrong_identity=False, dirty=False, drift=False):
+    def exercise(self, fail=None, wrong_identity=False, dirty=False, drift=False, injected=None):
         state = {'new_root': 'candidate-archive', 'old_root': 'old-archive',
                  'package_fresh': 'fresh-config', 'package_upgrade': 'upgrade-config',
                  'fresh_admin_secret': 'memory-only-fresh', 'admin_secret': 'memory-only-old'}
@@ -24,6 +24,8 @@ class FreshTest(unittest.TestCase):
         def event(name):
             events.append(name)
             if fail == name:
+                if injected is not None:
+                    raise injected
                 raise RuntimeError('private credential https://do-not-emit.invalid')
         def run(args):
             self.assertEqual(args[1], str(Path('candidate-archive') / 'install.py'))
@@ -110,6 +112,35 @@ class FreshTest(unittest.TestCase):
         self.assertEqual((events, error), (['version'], 'FRESH_IDENTITY_FAILED'))
         events, error = self.exercise(dirty=True)
         self.assertEqual((events, error), (['version', 'blank'], 'FRESH_BLANK_FAILED'))
+
+    def test_typed_init_diagnostics_reach_both_fresh_stages(self):
+        for point, mode in [('init', 'first'), ('repeat_init', 'repeat')]:
+            diagnostic = rehearsal.InitializationFailure(mode, 'credentials_sent', 1)
+            expected = rehearsal.initialization_error_code(diagnostic)
+            self.assertIsNotNone(expected)
+            _, error = self.exercise(fail=point, injected=diagnostic)
+            self.assertEqual(error, expected)
+
+    def test_forged_text_and_other_errors_remain_redacted(self):
+        for point, phase, mode in [('init', 'INIT', 'first'), ('repeat_init', 'REPEAT_INIT', 'repeat')]:
+            code = str(rehearsal.InitializationFailure(mode, 'credentials_sent', 1))
+            for injected in (RuntimeError(code), RuntimeError(code + '\nprivate secret'),
+                             RuntimeError('private database error'), OSError('private network error')):
+                with self.subTest(point=point, kind=type(injected).__name__):
+                    _, error = self.exercise(fail=point, injected=injected)
+                    self.assertEqual(error, 'FRESH_' + phase + '_FAILED')
+
+    def test_wrong_mode_phase_or_fields_cannot_forward_diagnostic(self):
+        bad = rehearsal.InitializationFailure('first', 'credentials_sent', 1)
+        bad.fields = (*bad.fields[:-1], 'private forged reason')
+        for point, phase, diagnostic in (
+            ('init', 'INIT', bad),
+            ('init', 'INIT', rehearsal.InitializationFailure('repeat', 'credentials_sent', 1)),
+            ('repeat_init', 'REPEAT_INIT', rehearsal.InitializationFailure('first', 'credentials_sent', 1)),
+            ('write', 'WRITE', rehearsal.InitializationFailure('first', 'credentials_sent', 1)),
+        ):
+            _, error = self.exercise(fail=point, injected=diagnostic)
+            self.assertEqual(error, 'FRESH_' + phase + '_FAILED')
 
     def test_failures_are_fixed_and_never_publish_success(self):
         for point, code in [('version', 'IDENTITY'), ('blank', 'BLANK'), ('migrate', 'MIGRATE'),

@@ -220,7 +220,11 @@ class BaselineEvidenceTest(unittest.TestCase):
     def test_original_sha_passes_uri_as_database_and_discards_exact_error(self):
         base = "46f866c30bf0755d94956867029ecff5a0bc7bd6"
         cwd = Path(__file__).resolve().parent.parent
-        original = subprocess.check_output(["git", "show", base + ":packaging/install.py"], cwd=cwd).decode()
+        try:
+            original = subprocess.check_output(["git", "show", base + ":packaging/install.py"], cwd=cwd,
+                                               stderr=subprocess.DEVNULL).decode()
+        except subprocess.CalledProcessError:
+            self.skipTest("offline checkout does not contain the historical baseline object")
         namespace = {"__name__": "baseline_install"}
         exec(compile(original, "baseline_install", "exec"), namespace)
         results = [subprocess.CompletedProcess([], 0, "psql (PostgreSQL) 18.1\n", ""),
@@ -229,7 +233,11 @@ class BaselineEvidenceTest(unittest.TestCase):
             with self.assertRaisesRegex(namespace["Refused"], "^DATABASE_CHECK$"):
                 namespace["sql"](CONFIG, "SELECT 1;")
         self.assertEqual(process.call_args.kwargs["env"]["PGDATABASE"], CONFIG["DATABASE_URL"])
-        original = subprocess.check_output(["git", "show", base + ":packaging/ci_rehearsal.py"], cwd=cwd).decode()
+        try:
+            original = subprocess.check_output(["git", "show", base + ":packaging/ci_rehearsal.py"], cwd=cwd,
+                                               stderr=subprocess.DEVNULL).decode()
+        except subprocess.CalledProcessError:
+            self.skipTest("offline checkout does not contain the historical baseline object")
         namespace = {"__name__": "baseline_rehearsal", "__file__": str(cwd / "packaging/ci_rehearsal.py")}
         exec(compile(original, "baseline_rehearsal", "exec"), namespace)
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"DATABASE_CHECK\n")):

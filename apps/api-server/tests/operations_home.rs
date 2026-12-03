@@ -387,6 +387,22 @@ async fn scenario(pool: PgPool) {
         "verified_first_publication_source_missing"
     );
     assert_eq!(before, fingerprint(&pool).await);
+    assert!(
+        body["recent_listing"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        body["recent_listing"]["selection"],
+        "groups_under_saved_sites"
+    );
+    assert_eq!(body["recent_listing"]["model_key"], "fixture-model");
+    assert_eq!(body["recent_listing"]["historic_coverage"], "unknown");
+    assert_eq!(body["recent_listing"]["limit"], 20);
+    assert!(body["recent_listing"]["window_start"].is_string());
+    assert_eq!(body["recent_listing"]["window_end"], body["as_of"]);
+
     assert_eq!(body["pending_approvals"]["omitted"], 3);
     assert!(!body.to_string().contains(&invalid_request.id));
     independent_approval_write_does_not_block_home(&pool, &app, &cookie).await;

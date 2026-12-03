@@ -67,6 +67,10 @@ gh workflow run install-package-ci.yml --repo moeacgx/API-Manger \
 
 候选空库安装是独立 `fresh` 阶段，位于旧包 baseline 与候选 upgrade 之间，仍只在现有私有、显式确认且 SHA 完全匹配的手动 job 内执行，使用同样的 55 秒加 5 秒强制退出上限。它不复用恢复后的旧库，也不复用 negative 的 `package_empty`：固定使用 `package_fresh`、独立持久目录/配置/连接池与回环端口 `18085`。DB 角色仍为受检的 `package_owner`；首管理员为独立的合成 `package_fresh_admin`，使用本次作业单独生成的口令，旧包管理员/只读账号不变。
 
+PTY 诊断将首次创建与重复初始化分别标为 `first` / `repeat`，阶段只使用固定 `login_prompt`、`password_prompt`、`confirmation_prompt`、`credentials_sent`，退出分类只使用成功、预期拒绝、意外成功/失败、信号、超时等固定代码。child 已退出时额外读取 PTY 内核缓冲的尾部输出，再判断既有固定成功/拒绝提示，避免在 waitpid 后遗漏紧邻退出的提示。密码回显时只报告固定安全码，不持久化/输出 transcript、登录名、连接配置或原始错误。ECHO 尚未关闭时不会提前写密码，仍继续观察 child 状态，而不是跳过退出检查。受控离线回归验证模式/阶段/退出码区分和 PTY tail drain；本地 Windows 没有 POSIX PTY，因此没有声称跑过真实 PTY 初始化。
+
+旧托管 run `47104910888` / job `144248136003` 的原始结果“交互初始化结果不符合预期”没有暴露当时 first/repeat 阶段和 child exit；由此只能确认检查结果过于粗糙，不能从该记录断言具体失败发生在哪次初始化。此次对诊断与 tail-drain/termios轮询的窄化，不推断旧 run 的已证实根因，也不覆盖或重跑原证据。
+
 该阶段先用候选归档的版本入口核对应用 SHA 与配方 SHA 均等于本次候选，再核对数据库无用户表，然后显式迁移两次、package check、真实 PTY 初始化以及重复初始化拒绝。两个候选包进程启动后依次验证：匿名目录请求 401、同源 Cookie 登录与会话读取、写入仅用于候选空库的 `.invalid` 合成目录、以返回 ID 和固定字段读取核对唯一目录项、注销 204、再次匿名读取 401。只有 API 和 Worker 都正常退出后才记录成功。
 
 `fresh` 只持久化候选 SHA 与固定场景状态；不记录口令、Cookie、目录 ID、URL 或响应正文。任何阶段异常统一为对应固定 `FRESH_<步骤>_FAILED`，不转发异常文本。私有作业状态中的合成口令/配置随既有 always 清理删除；清理数据库白名单包含且仅新增 `package_fresh`，其他旧包/升级/回退/负例库的作用与流程不变。离线 mock 只证明顺序、隔离和失败门禁，不能算真实安装成功；新阶段仍须在最终固定候选获批后的单次托管演练中执行，旧失败 `46964579322` 保留。

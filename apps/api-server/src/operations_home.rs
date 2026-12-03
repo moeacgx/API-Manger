@@ -62,10 +62,11 @@ pub(super) async fn home(
             // 审批实例栅栏先于目录锁；所有读取保持到相同事务提交。
             let mut pending = api_manger_intake::home_read::pending_on(&mut tx, &identity, as_of).await.map_err(intake_error)?;
             let minima = api_manger_catalog::home_read::minima_on(&mut tx, &identity, &scope.0, &scope.1, as_of).await?;
+            let recent = api_manger_catalog::publication::recent_on(&mut tx, &identity, &scope.0, &scope.1, as_of).await?;
             // 最终决定快照仅筛选 shortlist，不阻塞独立审批头写入。
             pending.recheck_decisions_on(&mut tx).await.map_err(intake_error)?;
             let output = json!({"schema_version":"operations.home.v1", "as_of":as_of, "pending_approvals":pending, "saved_site_groups":minima,
-                "recent_listing":{"state":"unavailable","reason":"verified_first_publication_source_missing","provenance":"catalog_listing_state_only","historic_coverage":"unknown"}});
+                "recent_listing":recent});
             tx.commit().await?;
             Ok::<_,Error>(output)
         }).await.map_err(|_| super::HttpError(Error::Unavailable).into_response())?.map_err(|e| super::HttpError(e).into_response())?;

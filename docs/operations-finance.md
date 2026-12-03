@@ -421,9 +421,9 @@ manual、未通过、已决定和无法匹配服务端行/快照的旧数据不�
 
 ### 近期上新缺失的权威来源
 
-`recent_listing` 固定返回 `state=unavailable`、
+无当前已验证来源时，`recent_listing` 继续返回 `state=unavailable`、
 `reason=verified_first_publication_source_missing`、`provenance=catalog_listing_state_only`、
-`historic_coverage=unknown`。没有伪造空列表、日期或零数量。
+`historic_coverage=unknown`。空 items 配合 unavailable 明确表示无可信来源，不代表真实零数量。
 
 核对当前合法写入路径：`Catalog::insert_group`/`insert_line` 在新建目录项时接受 listed，
 重复上游键的冲突分支仅复用身份；`Catalog::set_line_state` 按组版本改变线路与分组 listed；
@@ -437,7 +437,7 @@ manual、未通过、已决定和无法匹配服务端行/快照的旧数据不�
 代数及前一事件引用。首次有来源证明的 false→true 只能标记 verified publication；
 只有权威历史证明是首次发布才标记 first_publication。旧数据已 listed=true 仍保持
 first_publication unknown；重新上架记录 relist 并递增发布代数，不能覆盖首次证明。
-外部来源还须验证范围与重复/冲突事件。本切片不加迁移、不回填历史、不提供登记写接口。
+外部来源还须验证范围与重复/冲突事件。以下发布账本切片追加迁移，不回填历史，不提供 HTTP 登记写接口。
 
 ### 验证边界
 
@@ -482,3 +482,75 @@ PostgreSQL CI 中运行并审查。纯参数单元测试可本机执行。没有
 `operations_home::tests::home_scope_requires_one_exact_category_and_model` 和
 `approvals::tests::only_complete_simulated_rule_evidence_can_be_approved`，各 1 项通过。
 数据库并发、HTTP Cookie 和最终快照断言未执行；仍需获准的隔离 PostgreSQL 环境验证。
+
+### 发布事件账本与首页接线（202612070219）
+
+目录为状态写入所有者。新增迁移在 `catalog_groups` 的 INSERT/上市状态 UPDATE 后同事务
+追加 `catalog_publication_events`；事件保存准确 site/group、原分组版本、前后 listed、
+顺序、发布代数、前驱及数据库记录时间，不保存提示词、响应、账号、密钥或原始证明。
+目录新建未上架仅记 tracking_started，新建已上架记 legacy_state；迁移前对象第一次变化
+先追加旧状态锚点，绝不把其记录时间当首发时间。复用历史 ID 的重建追加 legacy_state，
+旧证明不再进入当前投影。UPDATE/DELETE 触发器拒绝改写所有事件、证明及来源授权历史。
+`set_line_state` 保留原权限及版本条件，站点共享锁→分组更新锁→线路更新；并发使用同一
+分组版本的实际状态转换只有一个成功，状态与事件一起提交或回滚，无全局锁。
+
+合法写路径已核对：insert_group 创建组、set_line_state 改组状态；insert_line 仅改线路，
+报价/收藏/分类不生成分组发布事件。隔离迁移 Draft::Group 创建未上架组，其回滚删除组
+不删除审计链；发现导入只更新站点和来源快照。m2-seed 及测试通过相同目录方法写入的
+上市数据只生成未验证状态链，不成为首发证明。本机未运行 seed 或真实导入。
+
+`Catalog::publication_source` 和 `attest_publication` 是内部服务端端口，不是 HTTP 路由。
+无 RequestIdentity 默认拒绝；每次在同一事务重新核验管理员、当前会话，按站点→分组
+锁序冻结准确身份。source 需要独立 `PublicationAuthority.authorize_source`；证明需要
+`verify(scope,fact,claim)`，内建 DenyPublicationAuthority 全拒绝。实现者须由受信服务端
+装配，核验确切来源、分组、事件转换和发生时间，不能回显客户端布尔值或取名称猜身份。
+本版本没有生产 verifier、发布者历史或来源登记流程，正式首页仍通常 unavailable。
+后续如果添加 HTTP 装配必须使用现有同源 Cookie 和写操作授权；不得暴露这些 Rust 参数
+为未经验证的请求 DTO。同步验真端口不得在持锁期间做网络调用。
+
+来源以准确 group/site 固定，版本条件更新并保留 actor/version/authority_digest 历史；
+撤权和验真共享分组事务栅栏。重授权递增版本，不复活旧版本证明。证明只引用 sha256
+格式脱敏摘要（64 个小写十六进制字符）；每来源操作摘要唯一、事件唯一，完全相同的
+持久决策字段可重放，不同内容/事件/来源版本冲突不覆盖。发生时间须为 PostgreSQL
+微秒精度且不晚于数据库当前时刻，记录时间由数据库产生；发生时间由 verifier 负责
+证明，不能从本地观察日期拟合。新建未上市起点加第一次 false→true **仍不够**，仅当
+验真端口确认 complete_from_origin（发布者起源全程无缺口）才标 first_publication；
+其他第一次可信转换为 verified_publication。后续已追踪 unlisted→listed 标 relist；
+旧上市但此前从未追踪的历史首发仍 unknown。目录价格与发布、账单结算完全独立。
+
+同源 Cookie `GET /api/v1/operations/home?category_key=<exact>&model_key=<exact>` 保持
+401/403/no-store 及原权限。`recent_listing` 新字段为：
+
+- `selection=groups_under_saved_sites`、精确 category_key/model_key、window_start/window_end、
+  as_of；窗口固定为同一 as_of 前 30 天（两端包含）。当前操作者收藏、分类启用、精确模型
+  决定选择范围；不接收任意主体。当前站点/分类/组/线路及来源许可保持读取锁。
+- `scope_limit=200`、`scanned`、`authorized_sources`、`without_window_proof`、scope_complete；
+  C 排序最多选 201 个组以判断截断，只检查前 200 个，每组最多一个窗口内最近已验真事件。
+  scope_complete 仅指选定目录前缀未截断，不表示历史来源完整；无证明、未授权或超长
+  身份不会伪造记录，historic_coverage 永远 unknown。
+- `limit=20`、`truncated`、`items`：按发生时间降序、event_id 同时刻排序，最多 20 项；
+  超过组范围或输出范围都明确 truncated，不声称全局最近列表或精确数量，没有隐含翻页。
+- 每项仅 site_id/group_id/event_id/source/classification/occurred_at/recorded_at/generation/
+  predecessor/evidence_digest/currently_available。稳定 ID 可接目录钻取；当前收录、无待审、
+  授权、组及模型线路均上市才 available。下架历史证明仍可见但标 false，绝不表示可调用。
+
+无当前来源保持旧 state/reason/provenance/historic_coverage 值且 items 为空；有来源但窗口
+无证明为 available 加空列表和缺证明计数，不代表历史上从未发布。新的 available 表示
+证据读取端口可用；classification 必须分别展示，verified_publication/relist 不可改标
+首次上新。前端 Vue 接入另办；无价格、毛利、覆盖推断或自动运营动作。
+
+新增 PostgreSQL 合同 `publication_durable_first_legacy_relist_conflicts_permissions_and_rollback`
+使用虚构站点及独立 schema，覆盖空库重复迁移、旧27份升级重复、首发与旧组未知、重新上市、
+相同版本并发转换、重复证明并发、异内容/选择性操作冲突、回滚/不可变、无身份/验真/权限、
+来源撤销重授权不复活、收藏范围及重建服务后仍可读。现有 operations_home Cookie 合同保留
+旧 unavailable 断言并增加窗口、选择范围和无推测条目断言。受任务限制这些 PG 合同只编译。
+迁移清单纯函数同步到28份/202612070219，保留每份校验和、成功状态、知识和账本门禁，并
+追加缺失或漂移070219必拒绝的窄回归；原27份SQL不改。
+
+本轮离线检查：`cargo fmt --all -- --check`、`git diff --check`、
+`cargo test --workspace --all-features --locked --offline -j2 --no-run`、
+`cargo clippy --workspace --all-features --all-targets --locked --offline -j2 -- -D warnings`
+通过。编译完成后分别运行 publication 首发分类单测、migration-apply 的3项精确清单合同、
+operations_home 精确参数单测，共5项通过；每次进程55秒硬超时。27份历史迁移逐项 blob
+校验一致。PostgreSQL、新触发器实际执行、Cookie数据库路径和并发数据库断言仅编译，
+本轮不运行数据库、不推送或触发托管验收，不能据此宣称 #19 已完成。

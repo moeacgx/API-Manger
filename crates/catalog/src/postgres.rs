@@ -915,6 +915,14 @@ impl Catalog {
         listed: bool,
     ) -> Result<(), Error> {
         let mut tx = self.write_transaction().await?;
+        // 发布事件与既有版本门禁共享同一事务；先站点、分组再线路，避免并发消费同一版本。
+        sqlx::query("SELECT s.id FROM catalog_sites s JOIN catalog_groups g ON g.site_id=s.id JOIN catalog_lines l ON l.group_id=g.id WHERE l.id=$1 FOR SHARE OF s")
+            .bind(id).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
+        let version: i64 = sqlx::query_scalar("SELECT g.version FROM catalog_groups g JOIN catalog_lines l ON l.group_id=g.id WHERE l.id=$1 FOR UPDATE OF g")
+            .bind(id).fetch_one(&mut *tx).await?;
+        if version != expected_version {
+            return Err(Error::Conflict);
+        }
         let result=sqlx::query("UPDATE catalog_lines l SET listed=$3,version=l.version+1 FROM catalog_groups g WHERE l.id=$1 AND l.group_id=g.id AND g.version=$2")
             .bind(id).bind(expected_version).bind(listed).execute(&mut *tx).await?;
         if result.rows_affected() == 0 {

@@ -46,3 +46,5 @@ pub mod taxonomy;
 mod taxonomy_postgres;
 
 pub mod home_read;
+
+pub mod publication;

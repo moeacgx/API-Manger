@@ -17,6 +17,15 @@ impl Validator for SyntheticValidator {
     }
 }
 type Vault = Credentials<PostgresStore, SyntheticValidator>;
+
+/// 跨 schema 的 PostgreSQL advisory line 锁是数据库全局的；每个隔离 fixture
+/// 使用自己的线路键，防止并行用例互相争用同一个业务线路锁。
+fn fixture_line(fixture: &Fixture, label: &str) -> String {
+    format!(
+        "{label}_{}",
+        fixture.schema.strip_prefix("quality_").unwrap()
+    )
+}
 async fn setup(periodic: bool) -> (Fixture, Vault, Claim, Reference) {
     let f = Fixture::new().await;
     let vault = Credentials::new(
@@ -49,13 +58,14 @@ async fn setup(periodic: bool) -> (Fixture, Vault, Claim, Reference) {
         .await
         .unwrap()
         .reference;
-    let mut snapshot = f.line("delegated").await;
+    let line = fixture_line(&f, "delegated");
+    let mut snapshot = f.line(&line).await;
     snapshot.registration_version += 1;
     snapshot.upstream_target_id = Some(target);
     snapshot.credential_id = Some(reference.id);
     snapshot.credential_version = Some(reference.version);
     f.register(&snapshot).await;
-    let mut spec = one(&["delegated"]);
+    let mut spec = one(&[&line]);
     if periodic {
         spec.periodic_seconds = Some(60)
     }
@@ -361,7 +371,7 @@ async fn current_delegation_is_rechecked_after_resolution_before_intent() {
                         "delegated",
                         SavePlan {
                             expected_version: 1,
-                            spec: one(&["delegated"]),
+                            spec: one(&[&claim.snapshot.binding.line_id]),
                         },
                     )
                     .await
@@ -592,7 +602,8 @@ async fn delegated_cross_plan_unknown_follows_exact_line_registration_not_unrela
         .await
         .unwrap();
     // 既有非委托夹具仍按旧计划范围领取；委托发放/发送必须跨计划拒绝同登记未结意图。
-    f.enqueue("different_key", one(&["delegated"])).await;
+    f.enqueue("different_key", one(&[&claim.snapshot.binding.line_id]))
+        .await;
     let other = f.worker.claim().await.unwrap().unwrap();
     assert_eq!(other.key, "different_key");
     assert!(
@@ -612,15 +623,16 @@ async fn delegated_cross_plan_unknown_follows_exact_line_registration_not_unrela
         .finish(&other, Err(Reason::CheckNotConfigured))
         .await
         .unwrap();
-    let mut snapshot = f.line("unrelated").await;
+    let unrelated_line = fixture_line(&f, "unrelated");
+    let mut snapshot = f.line(&unrelated_line).await;
     snapshot.registration_version += 1;
     snapshot.upstream_target_id = reference.scope.upstream_target_id;
     snapshot.credential_id = Some(reference.id);
     snapshot.credential_version = Some(reference.version);
     f.register(&snapshot).await;
-    f.enqueue("unrelated_key", one(&["unrelated"])).await;
+    f.enqueue("unrelated_key", one(&[&unrelated_line])).await;
     let other = f.worker.claim().await.unwrap().unwrap();
-    assert_eq!(other.snapshot.binding.line_id, "unrelated");
+    assert_eq!(other.snapshot.binding.line_id, unrelated_line);
     let (allowed, _) = f
         .worker
         .delegate_background_trial(
@@ -688,7 +700,8 @@ async fn delegated_send_rechecks_other_plan_intent_created_after_delegation() {
         .finish(&claim, Ok(finished_evidence(&claim, vec![])))
         .await
         .unwrap();
-    f.enqueue("later_key", one(&["delegated"])).await;
+    f.enqueue("later_key", one(&[&claim.snapshot.binding.line_id]))
+        .await;
     let later = f.worker.claim().await.unwrap().unwrap();
     let (jobs, _) = f
         .worker
@@ -734,5 +747,31 @@ async fn delegated_send_rechecks_other_plan_intent_created_after_delegation() {
             .await
             .unwrap();
     assert_eq!(reserved, 0);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn fixture_line_keys_do_not_contend_with_the_same_line_in_another_schema() {
+    let f = Fixture::new().await;
+    let old_line = "delegated";
+    let unique_line = fixture_line(&f, old_line);
+    assert_ne!(old_line, unique_line);
+    let _snapshot = f.line(&unique_line).await;
+    f.enqueue("unique_fixture_line", one(&[&unique_line])).await;
+
+    // 模拟另一个 schema 的并行用例持有原先固定线路名的数据库级 advisory lock。
+    // 如果当前 fixture 也使用 delegated，claim 必然拿不到该线路；schema namespace
+    // 不作用于 pg_advisory_xact_lock(hashtextextended(line_id,...))。
+    let mut blocker = f.root.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,17017))")
+        .bind(old_line)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let claim = f.worker.claim().await.unwrap().unwrap();
+    assert_eq!(claim.snapshot.binding.line_id, unique_line);
+    assert_eq!(claim.key, "unique_fixture_line");
+    blocker.rollback().await.unwrap();
     f.cleanup().await;
 }

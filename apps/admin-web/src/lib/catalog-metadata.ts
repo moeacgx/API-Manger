@@ -150,7 +150,22 @@ export interface MetadataExpectation {
   /** 本次请求的实体 ID；回执必须是同一个对象。 */
   id: string
   /** 本次提交的内容；GET 时为 null，只校验回执结构与作用域。 */
-  submitted?: { display_name: string; icon_mode: IconMode | null } | null
+  submitted?: {
+    display_name: string
+    icon_mode: IconMode | null
+    /** 提交快照的版本；同步 PUT 的回执只能等于它或安全的它加一。 */
+    expected_version: number
+  } | null
+}
+
+/**
+ * 同步 PUT 的回执版本只能是提交快照的版本（无改动）或它加一（实际变更）。
+ * 版本倒退、跨版本跳跃，以及安全整数上限上的加一，都不能证明本次写入已经提交。
+ */
+function receiptVersionMatches(version: number, expectedVersion: number): boolean {
+  if (!Number.isSafeInteger(expectedVersion) || expectedVersion <= 0) return false
+  if (version === expectedVersion) return true
+  return expectedVersion < Number.MAX_SAFE_INTEGER && version === expectedVersion + 1
 }
 
 export type MetadataParseResult =
@@ -181,6 +196,12 @@ export function parseMetadataReceipt(
     data.version <= 0
   ) {
     return { ok: false, message: '回执缺少可用的正整数版本。' }
+  }
+  if (
+    expected.submitted &&
+    !receiptVersionMatches(data.version, expected.submitted.expected_version)
+  ) {
+    return { ok: false, message: '回执版本与本次提交不一致。' }
   }
   const name = normalizeDisplayName(data.display_name)
   if (!name.ok || name.value !== data.display_name) {

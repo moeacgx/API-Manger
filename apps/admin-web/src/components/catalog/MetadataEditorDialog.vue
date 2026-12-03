@@ -54,6 +54,7 @@ const {
   draftIconMode,
   draftIconFile,
   fileError,
+  fileReading,
   saving,
   saveError,
   submitted,
@@ -164,8 +165,20 @@ watch(
 )
 
 function onUpdateOpen(value: boolean) {
+  // 保存进行中拒绝一切关闭入口：reset() 会 abort 请求、清空草稿与提交快照，
+  // 而浏览器取消并不能证明服务端事务没有提交，迟到的回执也就无法再刷新界面。
+  if (!value && saving.value) return
   if (!value) reset()
   emit('update:open', value)
+}
+
+// Esc 与遮罩点击同样在保存未决时被拦下；只在当前编辑器内处理，不改共用 Dialog。
+function onEscapeKeyDown(event: KeyboardEvent) {
+  if (saving.value) event.preventDefault()
+}
+
+function onOutsideInteraction(event: Event) {
+  if (saving.value) event.preventDefault()
 }
 
 async function onSave() {
@@ -198,7 +211,12 @@ function onIconMode(mode: IconDraftMode) {
 
 <template>
   <Dialog :open="open" @update:open="onUpdateOpen">
-    <DialogContent class="w-[min(94vw,34rem)]">
+    <DialogContent
+      class="w-[min(94vw,34rem)]"
+      @escape-key-down="onEscapeKeyDown"
+      @pointer-down-outside="onOutsideInteraction"
+      @interact-outside="onOutsideInteraction"
+    >
       <form class="space-y-4 p-4 sm:p-5" @submit.prevent="onSave">
         <div class="flex items-start justify-between gap-3">
           <div class="min-w-0">
@@ -330,6 +348,9 @@ function onIconMode(mode: IconDraftMode) {
               <p class="text-xs text-muted-foreground">
                 <ImageUp class="mr-1 inline size-4 align-text-bottom" aria-hidden="true" />
                 只读取这一张本机文件；不接收网址，也不上传任何凭据。
+              </p>
+              <p v-if="fileReading" class="text-xs text-muted-foreground" role="status">
+                正在读取本机图片…
               </p>
               <p v-if="fileError" class="text-sm text-danger">{{ fileError }}</p>
             </div>

@@ -2,10 +2,175 @@
 use super::*;
 use api_manger_quality::{ArtifactAdapters, CheckKind, HtmlAdapter};
 use api_manger_quality_jobs::artifacts::ArtifactPolicy;
+use api_manger_quality_jobs::credentials::background::{
+    ApprovedRegistration, SchedulePermission, TrustedScheduler,
+};
 use api_manger_quality_jobs::credentials::background::{AuthorityId, TrustedInstallation};
 use axum::{Json, Router, extract::State, routing::post};
 use sqlx::Row;
 use std::sync::{Mutex, atomic::AtomicUsize};
+
+// 仅合成数据库记录，HTTPS 使用 .invalid；只调用意图 seam，不做 DNS、解密或 HTTP。
+fn scheduler_registration(claim: &Claim, reference: Reference) -> ApprovedRegistration {
+    ApprovedRegistration::new(
+        RegisteredEndpoint::trusted(
+            reference.scope,
+            claim.snapshot.binding.clone(),
+            claim.snapshot.registration_version,
+            Source::AuthorizedTrial,
+            "https://synthetic.invalid/v1".into(),
+        )
+        .unwrap(),
+        reference,
+        SchedulePermission {
+            actors: vec![claim.actor],
+            plan_key: claim.key.clone(),
+            plan_versions: claim.version..=claim.version,
+            expires_at: Utc::now() + chrono::Duration::minutes(5),
+            allow_periodic: claim.periodic,
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn trusted_scheduler_unconfigured_or_rejected_finishes_without_intent_or_authority() {
+    for mode in ["absent", "registration", "revoked", "old_lease"] {
+        let (f, vault, claim, reference) =
+            setup_with_source(false, None, Source::AuthorizedTrial).await;
+        let mut registered_claim = claim.clone();
+        if mode == "registration" {
+            registered_claim.snapshot.registration_version += 1;
+        }
+        let registrations = if mode == "absent" {
+            vec![]
+        } else {
+            vec![scheduler_registration(&registered_claim, reference)]
+        };
+        if mode == "revoked" {
+            sqlx::query(
+                "DELETE FROM access_credential_grants WHERE actor_id=$1 AND purpose='model_test'",
+            )
+            .bind(claim.actor)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+        if mode == "old_lease" {
+            sqlx::query("UPDATE quality_jobs SET fence=fence+1 WHERE id=$1")
+                .bind(&claim.id)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        }
+        let scheduler = TrustedScheduler::new(
+            f.worker.clone(),
+            registrations,
+            vault,
+            QualityExecutor::new(1).unwrap(),
+        )
+        .unwrap();
+        // 失败分支确实进入正式 execute_claim；任何备用端口或发网都会使此用例失败。
+        scheduler.execute_claim(&claim).await.unwrap();
+        assert_reserved(&f, 0).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM quality_model_test_authorities")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let (status, reason): (String, String) =
+            sqlx::query_as("SELECT status,reason FROM quality_jobs WHERE id=$1")
+                .bind(&claim.id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        if mode != "old_lease" {
+            assert_eq!(status, "blocked");
+            assert_eq!(
+                reason,
+                if mode == "absent" {
+                    "not_configured"
+                } else {
+                    "authorization_denied"
+                }
+            );
+            assert!(f.worker.claim().await.unwrap().is_none());
+        } else {
+            assert_eq!(status, "running");
+        }
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn trusted_scheduler_exact_intent_keeps_authority_evidence_and_unknown_never_replays() {
+    for periodic in [false, true] {
+        let (f, vault, claim, reference) =
+            setup_with_source(periodic, None, Source::AuthorizedTrial).await;
+        let scheduler = TrustedScheduler::new(
+            f.worker.clone(),
+            vec![scheduler_registration(&claim, reference)],
+            vault,
+            QualityExecutor::new(1).unwrap(),
+        )
+        .unwrap();
+        scheduler
+            .reserve_sample_for_test(&claim, "Availability-1")
+            .await
+            .unwrap();
+        assert_reserved(&f, 1).await;
+        let row = sqlx::query("SELECT a.*,r.sample_key,r.reserved_tokens,r.reserved_cost FROM quality_model_test_authorities a JOIN quality_requests r ON r.job_id=a.job_id AND r.round=a.round AND r.fence=a.fence")
+            .fetch_one(&f.pool).await.unwrap();
+        assert_eq!(row.get::<String, _>("job_id"), claim.id);
+        assert_eq!(row.get::<i64, _>("actor_id"), claim.actor);
+        assert_eq!(row.get::<i64, _>("credential_id"), reference.id);
+        assert_eq!(row.get::<i64, _>("credential_version"), reference.version);
+        assert_eq!(
+            row.get::<i64, _>("registration_version"),
+            claim.snapshot.registration_version
+        );
+        assert_eq!(row.get::<bool, _>("allow_periodic"), periodic);
+        assert_eq!(row.get::<Vec<u8>, _>("claim_digest").len(), 32);
+        assert_eq!(row.get::<Vec<u8>, _>("endpoint_digest").len(), 32);
+        assert!(
+            row.get::<Option<chrono::DateTime<Utc>>, _>("revoked_at")
+                .is_some()
+        );
+        assert_eq!(row.get::<String, _>("sample_key"), "Availability-1");
+        assert_eq!(
+            row.get::<i64, _>("reserved_tokens"),
+            claim.snapshot.request_token_ceiling
+        );
+        assert_eq!(
+            row.get::<i64, _>("reserved_cost"),
+            claim.snapshot.request_cost_micros_cny
+        );
+        scheduler
+            .reserve_sample_for_test(&claim, "Availability-2")
+            .await
+            .unwrap();
+        assert_reserved(&f, 1).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM quality_jobs WHERE id=$1")
+                .bind(&claim.id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            "unknown"
+        );
+        assert!(f.worker.claim().await.unwrap().is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM quality_rounds")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            0
+        );
+        f.cleanup().await;
+    }
+}
 
 async fn independent_pool(f: &Fixture) -> PgPool {
     let search = format!("SET search_path TO {}", f.schema);

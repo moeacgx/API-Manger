@@ -36,7 +36,7 @@ fn snapshot() -> TargetSnapshot {
         expires_at: Utc::now() + chrono::Duration::minutes(10),
     }
 }
-fn reference() -> Reference {
+pub(super) fn reference() -> Reference {
     Reference {
         id: 9,
         version: 10,
@@ -47,7 +47,7 @@ fn reference() -> Reference {
         },
     }
 }
-fn claim() -> Claim {
+pub(super) fn claim() -> Claim {
     let spec=serde_json::from_value(serde_json::json!({"name":"test","enabled":true,"selections":[{"line_id":"line","group_id":"group","checks":[{"kind":"availability","required":true,"samples":1,"minimum_samples":1}]}],"rounds":1,"interval_seconds":1,"minimum_observation_seconds":0,"sample_observation_ms":0,"periodic_seconds":null,"maximum_concurrency":1,"round_requests":1,"round_timeout_seconds":5,"request_timeout_seconds":1,"line_budget":{"requests":1,"tokens":4096,"cost_micros_cny":1},"plan_budget":{"requests":1,"tokens":4096,"cost_micros_cny":1},"cache_policy":null})).unwrap();
     Claim {
         id: "job".into(),

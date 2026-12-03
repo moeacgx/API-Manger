@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CatalogApiError, type CatalogMetadata, type MetadataApi } from '@/api/catalog'
+import { Dialog } from '@/components/ui/dialog'
 import type { MetadataTarget } from '@/composables/useCatalogMetadata'
 import MetadataEditorDialog from './MetadataEditorDialog.vue'
 
@@ -30,6 +31,14 @@ function makeApi(overrides: Partial<MetadataApi> = {}): MetadataApi {
     ),
     ...overrides,
   }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
 }
 
 async function openDialog(
@@ -311,5 +320,66 @@ describe('资料编辑对话框：本机图标', () => {
     const sent = saveMetadata.mock.calls[0]![2] as { icon?: Record<string, unknown> }
     expect(sent.icon).toMatchObject({ mode: 'custom', media_type: 'image/png' })
     expect(text()).toContain('资料已保存')
+  })
+})
+
+describe('资料编辑对话框：保存期间关闭门禁', () => {
+  it('保存进行中按 Esc 不会关闭、清空草稿或终止请求，回执到达后照常处理', async () => {
+    const pending = deferred<CatalogMetadata>()
+    const saveMetadata = vi.fn(() => pending.promise)
+    const wrapper = await openDialog(makeApi({ saveMetadata }))
+    await typeName('我的新名字')
+
+    submitButton().click()
+    await flushPromises()
+    expect(saveMetadata).toHaveBeenCalledTimes(1)
+
+    // 保存未决时按 Esc：不能 reset()（那会 abort 请求、清空草稿与提交快照）。
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+
+    expect(document.querySelector('[data-slot="dialog-content"]')).not.toBeNull()
+    expect((document.getElementById('metadata-name') as HTMLInputElement).value).toBe('我的新名字')
+    expect(text()).toContain('本次提交快照')
+    expect(wrapper.emitted('update:open')).toBeUndefined()
+
+    // 迟到的保存回执仍被当成这次请求：照常宣布保存并通知调用方刷新。
+    pending.resolve(record('site', 's1', 4, '我的新名字', 'automatic'))
+    await flushPromises()
+
+    expect(wrapper.emitted('saved')).toBeTruthy()
+    expect(text()).toContain('资料已保存')
+  })
+
+  it('保存进行中收到 update:open=false（外部关闭）也不卸载编辑器', async () => {
+    const pending = deferred<CatalogMetadata>()
+    const wrapper = await openDialog(makeApi({ saveMetadata: vi.fn(() => pending.promise) }))
+    await typeName('我的新名字')
+    submitButton().click()
+    await flushPromises()
+
+    wrapper.findComponent(Dialog).vm.$emit('update:open', false)
+    await flushPromises()
+
+    expect(wrapper.emitted('update:open')).toBeUndefined()
+    expect(document.querySelector('[data-slot="dialog-content"]')).not.toBeNull()
+    expect((document.getElementById('metadata-name') as HTMLInputElement).value).toBe('我的新名字')
+
+    pending.resolve(record('site', 's1', 4, '我的新名字'))
+    await flushPromises()
+    expect(wrapper.emitted('saved')).toBeTruthy()
+  })
+
+  it('保存完成后正常的关闭控制仍然可用', async () => {
+    const wrapper = await openDialog(makeApi())
+    await typeName('新的站点名')
+    submitButton().click()
+    await flushPromises()
+    expect(text()).toContain('资料已保存')
+
+    // 保存结束后不再拦截：Esc 走正常的 update:open=false。
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.emitted('update:open')?.[0]).toEqual([false])
   })
 })

@@ -2,6 +2,8 @@
 //! 无 HTTP DTO、Cookie、后台全局密钥读取器；重启丢失委托并回到未配置。
 mod durable;
 pub use durable::{AuthorityId, TrustedInstallation};
+mod scheduler;
+pub use scheduler::{ApprovedRegistration, SchedulePermission, TrustedScheduler};
 
 use crate::artifacts::ArtifactPolicy;
 use crate::{
@@ -25,6 +27,7 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 
 /// URL 只允许安装适配器从自有登记表取得，不能从用户计划或 HTTP DTO 构造。
 /// 必须同时声明完整线路绑定与内部目标 ID，验证器不把显示名或 URL 当作身份。
+#[derive(Clone)]
 pub struct RegisteredEndpoint {
     scope: Scope,
     binding: ModelBinding,
@@ -33,6 +36,7 @@ pub struct RegisteredEndpoint {
     base: String,
     artifacts: Option<RegisteredArtifacts>,
 }
+#[derive(Clone)]
 struct RegisteredArtifacts {
     adapters: ArtifactAdapters,
     policy: ArtifactPolicy,

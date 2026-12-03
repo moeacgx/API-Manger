@@ -133,6 +133,8 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
   const draftIconMode = ref<IconDraftMode>('keep')
   const draftIconFile = shallowRef<CustomIconDraft | null>(null)
   const fileError = ref<string | null>(null)
+  /** 本机图片读取是否仍在进行；失效的读取不能把它留在界面上。 */
+  const fileReading = ref(false)
 
   const saving = ref(false)
   const saveError = shallowRef<unknown>(null)
@@ -174,6 +176,15 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
    */
   function receiptMatches(next: CatalogMetadata, captured: MetadataTarget): boolean {
     return next?.id === captured.id && next?.kind === captured.kind
+  }
+
+  /**
+   * 放弃当前在途的本机文件读取：切换图标来源、保存开始/成功、换对象或重置时调用。
+   * 迟到的读取既不会落地，也不会留下错误或“正在读取”状态。
+   */
+  function invalidateFileRead(): void {
+    fileSequence++
+    fileReading.value = false
   }
 
   function clearOutcome(): void {
@@ -297,7 +308,7 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
     draftIconMode.value = 'keep'
     draftIconFile.value = null
     fileError.value = null
-    fileSequence++
+    invalidateFileRead()
     clearOutcome()
     await loadRecord('initial')
   }
@@ -343,6 +354,8 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
     saveError.value = null
     notice.value = null
 
+    // 保存一旦开始，之前发出但未完成的文件读取全部作废：本次提交只包含已落地的草稿。
+    invalidateFileRead()
     const { id, signal } = begin()
     saving.value = true
     try {
@@ -362,6 +375,8 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
       if (!receiptMatches(data, captured)) {
         throw new CatalogApiError('invalid_response', 200, '保存回执与本次编辑对象不一致。')
       }
+      // 回执已处理：清空草稿前再废弃一次旧读取，已放弃的文件不能重新填回自定义图标。
+      invalidateFileRead()
       record.value = data
       draftName.value = data.display_name
       draftIconMode.value = 'keep'
@@ -397,6 +412,8 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
   }
 
   function selectIconMode(mode: IconDraftMode): void {
+    // 切换图标来源即放弃在途读取：迟到的文件不能把模式改回 custom，也不能覆盖后选模式。
+    invalidateFileRead()
     draftIconMode.value = mode
     fileError.value = null
   }
@@ -410,6 +427,8 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
     if (!file) return
     const captured = target.value
     const token = ++fileSequence
+    // 新的选择会让此前的读取作废；真正开始读取前，旧的加载状态不能残留。
+    fileReading.value = false
     if (captured?.kind !== 'site') {
       fileError.value = '只有站点可以设置本机图片图标。'
       return
@@ -429,13 +448,18 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
     }
 
     let dataUrl: string
+    fileReading.value = true
     try {
       dataUrl = await readFileAsDataUrl(file)
     } catch {
-      if (token === fileSequence) fileError.value = '读取本机图片失败，请重新选择。'
+      // 只有这次读取仍然有效时才留下错误；被模式切换、换对象或保存作废的读取什么都不改。
+      if (stopped || token !== fileSequence || !stillCurrent(captured)) return
+      fileReading.value = false
+      fileError.value = '读取本机图片失败，请重新选择。'
       return
     }
     if (stopped || token !== fileSequence || !stillCurrent(captured)) return
+    fileReading.value = false
 
     const parsed = parseIconDataUrl(dataUrl, mediaType)
     if (!parsed.ok) {
@@ -454,7 +478,7 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
 
   function reset(): void {
     sequence++
-    fileSequence++
+    invalidateFileRead()
     controller?.abort()
     controller = null
     target.value = null
@@ -496,6 +520,7 @@ export function useCatalogMetadata(options: UseCatalogMetadataOptions = {}) {
     draftIconMode,
     draftIconFile,
     fileError,
+    fileReading,
     saving,
     saveError,
     submitted,

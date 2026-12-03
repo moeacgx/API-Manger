@@ -261,4 +261,51 @@ describe('目录资料客户端：保存', () => {
     )
     expect(Object.keys(result).sort()).toEqual(['display_name', 'icon_mode', 'id', 'kind', 'version'])
   })
+
+  it('只有 HTTP 200 才算保存成功：201/202/203/206 都按结果未知处理', async () => {
+    // 后端同步 PUT 只返回 200；其它 2xx 不能证明本次写入已经提交。
+    for (const status of [201, 202, 203, 206]) {
+      const { fetchImpl } = recordingFetch(jsonResponse(siteReceipt({ version: 4 }), status))
+      await expect(
+        saveMetadata(
+          'site',
+          's1',
+          { expected_version: 3, display_name: '新名称' },
+          { fetchImpl },
+        ),
+      ).rejects.toMatchObject({ kind: 'invalid_response' })
+    }
+  })
+
+  it('回执版本倒退或跳跃都按结果未知处理', async () => {
+    for (const version of [2, 5]) {
+      const { fetchImpl } = recordingFetch(
+        jsonResponse(siteReceipt({ display_name: '新名称', version })),
+      )
+      await expect(
+        saveMetadata(
+          'site',
+          's1',
+          { expected_version: 3, display_name: '新名称' },
+          { fetchImpl },
+        ),
+      ).rejects.toMatchObject({ kind: 'invalid_response' })
+    }
+  })
+
+  it('分组与线路的回执同样核对版本关系', async () => {
+    const group = recordingFetch(
+      jsonResponse({ id: 'g1', kind: 'group', version: 9, display_name: '分组' }),
+    )
+    await expect(
+      saveMetadata('group', 'g1', { expected_version: 3, display_name: '分组' }, { fetchImpl: group.fetchImpl }),
+    ).rejects.toMatchObject({ kind: 'invalid_response' })
+
+    const line = recordingFetch(
+      jsonResponse({ id: 'l1', kind: 'line', version: 4, display_name: '线路' }),
+    )
+    await expect(
+      saveMetadata('line', 'l1', { expected_version: 3, display_name: '线路' }, { fetchImpl: line.fetchImpl }),
+    ).resolves.toMatchObject({ id: 'l1', version: 4 })
+  })
 })

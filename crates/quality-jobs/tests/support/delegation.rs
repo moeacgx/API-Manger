@@ -33,6 +33,13 @@ async fn setup_with_checks(
     periodic: bool,
     checks: Option<Vec<CheckSelection>>,
 ) -> (Fixture, Vault, Claim, Reference) {
+    setup_with_source(periodic, checks, Source::ProtocolFixture).await
+}
+async fn setup_with_source(
+    periodic: bool,
+    checks: Option<Vec<CheckSelection>>,
+    source: Source,
+) -> (Fixture, Vault, Claim, Reference) {
     let f = Fixture::new().await;
     let vault = Credentials::new(
         PostgresStore::new(f.pool.clone()),
@@ -70,6 +77,7 @@ async fn setup_with_checks(
     snapshot.upstream_target_id = Some(target);
     snapshot.credential_id = Some(reference.id);
     snapshot.credential_version = Some(reference.version);
+    snapshot.source = source;
     f.register(&snapshot).await;
     let mut spec = one(&[&line]);
     if let Some(checks) = checks {

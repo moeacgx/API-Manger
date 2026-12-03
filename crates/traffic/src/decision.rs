@@ -231,10 +231,18 @@ impl Engine {
             Ok(rates) => rates,
             Err(reason) => {
                 if let Some(track) = self.tracks.get_mut(&key) {
-                    track.failure_streak = 0;
-                    track.healthy_streak = 0;
-                    track.recovery_runs.clear();
-                    track.recovery_ends.clear();
+                    // 拒绝样本只打断自身的正式证据流；隔离夹具不参与任何序列。
+                    match evidence.kind {
+                        TrafficKind::Production => {
+                            track.failure_streak = 0;
+                            track.healthy_streak = 0;
+                        }
+                        TrafficKind::ActiveProbe { .. } => {
+                            track.recovery_runs.clear();
+                            track.recovery_ends.clear();
+                        }
+                        TrafficKind::IsolatedFixture => {}
+                    }
                 }
                 result.reason = reason;
                 return result;

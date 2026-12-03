@@ -725,6 +725,415 @@ fn probe_does_not_supply_or_break_production_window_streak() {
     );
 }
 
+// 所有样本均为本地合成的精确键；通过公开建议及原因检验序列，不读取内部计数。
+fn rejected_samples(kind: TrafficKind) -> Vec<(Evidence, Permit, Reason)> {
+    let mut cases = Vec::new();
+    for reason in [
+        Reason::MissingStatus,
+        Reason::InsufficientSamples,
+        Reason::Unlicensed,
+        Reason::AggregateOnly,
+        Reason::MissingCoverage,
+        Reason::DataLoss,
+        Reason::LegacyBackfill,
+        Reason::SharedScope,
+        Reason::Unattributable,
+        Reason::InvalidCounts,
+    ] {
+        let mut sample = evidence("rejected-stream", 110, 100);
+        sample.kind = kind;
+        let p = permit(&sample.key);
+        match reason {
+            Reason::MissingStatus => sample.counts.upstream_status_known = 99,
+            Reason::InsufficientSamples => sample.counts.quality_eligible = 0,
+            Reason::Unlicensed => sample.source = id("unlicensed-reader"),
+            Reason::AggregateOnly => sample.representation = Representation::Aggregate,
+            Reason::MissingCoverage => sample.coverage.complete = false,
+            Reason::DataLoss => sample.coverage.lost_events = 1,
+            Reason::LegacyBackfill => sample.origin = Origin::MixedOrUnknown,
+            Reason::SharedScope => sample.scope = Scope::Shared,
+            Reason::Unattributable => sample.scope = Scope::Unknown,
+            Reason::InvalidCounts => sample.counts.attempt_successes = 101,
+            _ => panic!("未覆盖的拒绝原因"),
+        }
+        // 低量仍须是自洽计数，避免更早被 InvalidCounts 拒绝。
+        if reason == Reason::InsufficientSamples {
+            sample.counts.quality_successes = 0;
+        }
+        cases.push((sample, p, reason));
+    }
+    for expired in [false, true] {
+        let mut sample = evidence("rejected-stream", 110, 100);
+        sample.kind = kind;
+        let mut p = permit(&sample.key);
+        if expired {
+            p.expires_at = 120;
+        } else {
+            match kind {
+                TrafficKind::Production => p.production_allowed = false,
+                TrafficKind::ActiveProbe { .. } => p.probes_allowed = false,
+                TrafficKind::IsolatedFixture => panic!("夹具不是正式流量"),
+            }
+        }
+        cases.push((sample, p, Reason::Unlicensed));
+    }
+    cases
+}
+
+fn evaluate_stream(engine: &mut Engine, sample: Evidence, rb: &Readback, p: &Permit) -> Assessment {
+    let c = capacity(&sample);
+    let now = sample.server_observed_at;
+    engine.evaluate(
+        sample,
+        Context {
+            permit: p,
+            readback: rb,
+            expected_manager: &id("manager-a"),
+            expected_version: 9,
+            capacity: Some(&c),
+            cost: Some(UnitCost {
+                micro_usd_per_million_tokens: 1,
+            }),
+            now,
+        },
+    )
+}
+
+fn assert_rejected_sample(result: Assessment, reason: Reason) {
+    assert_eq!(result.reason, reason);
+    assert!(result.rates.is_none(), "拒绝样本不能发布比例: {reason:?}");
+    assert!(
+        result.proposal.is_none(),
+        "拒绝样本不能提供建议: {reason:?}"
+    );
+}
+
+#[test]
+fn rejected_probes_do_not_break_production_failure_or_healthy_streaks() {
+    for success in [10, 100] {
+        for (sample, p, reason) in rejected_samples(TrafficKind::ActiveProbe { run: 1 }) {
+            let mut engine = Engine::new(2, Policy::default()).unwrap();
+            let rb = readback(&sample.key);
+            let valid_permit = permit(&sample.key);
+            let first = evaluate_stream(
+                &mut engine,
+                evidence("rejected-stream", 100, success),
+                &rb,
+                &valid_permit,
+            );
+            assert!(first.proposal.is_none());
+            assert_rejected_sample(evaluate_stream(&mut engine, sample, &rb, &p), reason);
+            let result = evaluate_stream(
+                &mut engine,
+                evidence("rejected-stream", 110, success),
+                &rb,
+                &valid_permit,
+            );
+            let (expected_reason, action) = if success == 10 {
+                (Reason::SustainedModelFailure, Action::PauseModel)
+            } else {
+                (
+                    Reason::StableLowCost,
+                    Action::IncreaseConcurrency { from: 8, to: 10 },
+                )
+            };
+            assert_eq!(result.reason, expected_reason, "复测拒绝原因: {reason:?}");
+            assert_eq!(result.proposal.unwrap().action, action);
+        }
+    }
+}
+
+#[test]
+fn rejected_production_does_not_erase_independent_retests() {
+    for (sample, p, reason) in rejected_samples(TrafficKind::Production) {
+        let mut engine = Engine::new(2, Policy::default()).unwrap();
+        let mut rb = readback(&sample.key);
+        rb.state = ModelState::ManagedPaused { paused_at: 1 };
+        let valid_permit = permit(&sample.key);
+        for run in 1..=3 {
+            let mut probe = evidence("rejected-stream", 90 + run * 10, 100);
+            probe.kind = TrafficKind::ActiveProbe { run };
+            let result = evaluate_stream(&mut engine, probe, &rb, &valid_permit);
+            if run < 3 {
+                assert_eq!(result.reason, Reason::IndependentRetestsRequired);
+                assert!(result.proposal.is_none());
+            } else {
+                assert_eq!(
+                    result.reason,
+                    Reason::RestoredByRetests,
+                    "生产拒绝原因: {reason:?}"
+                );
+                assert_eq!(result.proposal.unwrap().action, Action::ResumeModel);
+            }
+            if run == 1 {
+                assert_rejected_sample(
+                    evaluate_stream(&mut engine, sample.clone(), &rb, &p),
+                    reason,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_production_resets_its_own_failure_and_healthy_streaks() {
+    for success in [10, 100] {
+        for (sample, p, reason) in rejected_samples(TrafficKind::Production) {
+            let mut engine = Engine::new(2, Policy::default()).unwrap();
+            let rb = readback(&sample.key);
+            let valid_permit = permit(&sample.key);
+            evaluate_stream(
+                &mut engine,
+                evidence("rejected-stream", 100, success),
+                &rb,
+                &valid_permit,
+            );
+            assert_rejected_sample(evaluate_stream(&mut engine, sample, &rb, &p), reason);
+            let next = evaluate_stream(
+                &mut engine,
+                evidence("rejected-stream", 110, success),
+                &rb,
+                &valid_permit,
+            );
+            assert_eq!(
+                next.reason,
+                if success == 10 {
+                    Reason::AwaitingIndependentWindow
+                } else {
+                    Reason::NoChange
+                }
+            );
+            assert!(
+                next.proposal.is_none(),
+                "生产拒绝后必须重新累计: {reason:?}"
+            );
+            let result = evaluate_stream(
+                &mut engine,
+                evidence("rejected-stream", 120, success),
+                &rb,
+                &valid_permit,
+            );
+            assert_eq!(
+                result.reason,
+                if success == 10 {
+                    Reason::SustainedModelFailure
+                } else {
+                    Reason::StableLowCost
+                }
+            );
+            assert_eq!(
+                result.proposal.unwrap().action,
+                if success == 10 {
+                    Action::PauseModel
+                } else {
+                    Action::IncreaseConcurrency { from: 8, to: 10 }
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn rejected_probe_resets_its_own_retest_streak() {
+    for (sample, p, reason) in rejected_samples(TrafficKind::ActiveProbe { run: 2 }) {
+        let mut engine = Engine::new(2, Policy::default()).unwrap();
+        let mut rb = readback(&sample.key);
+        rb.state = ModelState::ManagedPaused { paused_at: 1 };
+        let valid_permit = permit(&sample.key);
+        for (run, start) in [(1, 100), (3, 110), (4, 120), (5, 130)] {
+            let mut probe = evidence("rejected-stream", start, 100);
+            probe.kind = TrafficKind::ActiveProbe { run };
+            let result = evaluate_stream(&mut engine, probe, &rb, &valid_permit);
+            if run == 5 {
+                assert_eq!(result.reason, Reason::RestoredByRetests);
+                assert_eq!(result.proposal.unwrap().action, Action::ResumeModel);
+            } else {
+                assert_eq!(
+                    result.reason,
+                    Reason::IndependentRetestsRequired,
+                    "复测拒绝后必须重新累计: {reason:?}"
+                );
+                assert!(result.proposal.is_none());
+            }
+            if run == 1 {
+                assert_rejected_sample(
+                    evaluate_stream(&mut engine, sample.clone(), &rb, &p),
+                    reason,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn isolated_fixtures_neither_advance_nor_break_either_stream() {
+    for paused in [false, true] {
+        for success in [10, 100] {
+            let mut engine = Engine::new(2, Policy::default()).unwrap();
+            let mut rb = readback(&key("rejected-stream"));
+            if paused {
+                rb.state = ModelState::ManagedPaused { paused_at: 1 };
+            }
+            let p = permit(&rb.key);
+            for run in 1..=3 {
+                let start = 90 + run * 10;
+                let mut sample =
+                    evidence("rejected-stream", start, if paused { 100 } else { success });
+                if paused {
+                    sample.kind = TrafficKind::ActiveProbe { run };
+                }
+                let result = evaluate_stream(&mut engine, sample, &rb, &p);
+                let final_run = if paused { 3 } else { 2 };
+                if run == final_run {
+                    let (reason, action) = if paused {
+                        (Reason::RestoredByRetests, Action::ResumeModel)
+                    } else if success == 10 {
+                        (Reason::SustainedModelFailure, Action::PauseModel)
+                    } else {
+                        (
+                            Reason::StableLowCost,
+                            Action::IncreaseConcurrency { from: 8, to: 10 },
+                        )
+                    };
+                    assert_eq!(result.reason, reason);
+                    assert_eq!(result.proposal.unwrap().action, action);
+                    break;
+                }
+                assert_eq!(
+                    result.reason,
+                    if paused {
+                        Reason::IndependentRetestsRequired
+                    } else if success == 10 {
+                        Reason::AwaitingIndependentWindow
+                    } else {
+                        Reason::NoChange
+                    }
+                );
+                assert!(result.proposal.is_none());
+                for malformed in [false, true] {
+                    let mut fixture = evidence("rejected-stream", start + 10, success);
+                    fixture.kind = TrafficKind::IsolatedFixture;
+                    if malformed {
+                        fixture.source = id("unlicensed-fixture");
+                        fixture.coverage.complete = false;
+                    }
+                    assert_rejected_sample(
+                        evaluate_stream(&mut engine, fixture, &rb, &p),
+                        if malformed {
+                            Reason::Unlicensed
+                        } else {
+                            Reason::IsolatedFixture
+                        },
+                    );
+                }
+                assert_eq!(
+                    engine
+                        .accepted_evidence(&rb.key, paused)
+                        .unwrap()
+                        .window
+                        .start,
+                    start
+                );
+                assert!(engine.accepted_evidence(&rb.key, !paused).is_none());
+                assert!(engine.pending(&rb.key).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn untrusted_context_still_resets_both_streams() {
+    for paused in [false, true] {
+        for reason in [
+            Reason::OtherInstance,
+            Reason::OldBinding,
+            Reason::Unattributable,
+            Reason::ManualOwnership,
+            Reason::UnknownOwnership,
+            Reason::OldReadback,
+            Reason::HumanDisabled,
+            Reason::UnsupportedModelOperation,
+            Reason::Unlicensed,
+        ] {
+            let mut engine = Engine::new(2, Policy::default()).unwrap();
+            let mut rb = readback(&key("rejected-stream"));
+            if paused {
+                rb.state = ModelState::ManagedPaused { paused_at: 1 };
+            }
+            let p = permit(&rb.key);
+            let mut first = evidence("rejected-stream", 100, if paused { 100 } else { 10 });
+            if paused {
+                first.kind = TrafficKind::ActiveProbe { run: 1 };
+            }
+            assert!(
+                evaluate_stream(&mut engine, first, &rb, &p)
+                    .proposal
+                    .is_none()
+            );
+            let mut blocked = rb.clone();
+            let mut blocked_permit = p.clone();
+            match reason {
+                Reason::OtherInstance => blocked.key.instance = id("other-instance"),
+                Reason::OldBinding => blocked.key.binding_generation = 3,
+                Reason::Unattributable => blocked.key.group_code = id("other-group"),
+                Reason::ManualOwnership => blocked.owner = Ownership::Manual,
+                Reason::UnknownOwnership => blocked.manager = id("other-manager"),
+                Reason::OldReadback => blocked.version = 8,
+                Reason::HumanDisabled => blocked.state = ModelState::HumanDisabled,
+                Reason::UnsupportedModelOperation => blocked.exact_model_operations = false,
+                Reason::Unlicensed => blocked_permit.key.group_code = id("other-group"),
+                _ => panic!("未覆盖的上下文门禁"),
+            }
+            // 对侧流量不能绕过上下文失效时的保守清空。
+            let mut sample = evidence("rejected-stream", 110, 100);
+            if !paused {
+                sample.kind = TrafficKind::ActiveProbe { run: 1 };
+            }
+            assert_rejected_sample(
+                evaluate_stream(&mut engine, sample, &blocked, &blocked_permit),
+                reason,
+            );
+            for (index, start) in [110, 120, 130].into_iter().enumerate() {
+                let mut sample = evidence("rejected-stream", start, if paused { 100 } else { 10 });
+                if paused {
+                    sample.kind = TrafficKind::ActiveProbe {
+                        run: index as u64 + 2,
+                    };
+                }
+                let result = evaluate_stream(&mut engine, sample, &rb, &p);
+                if index == if paused { 2 } else { 1 } {
+                    assert_eq!(
+                        result.reason,
+                        if paused {
+                            Reason::RestoredByRetests
+                        } else {
+                            Reason::SustainedModelFailure
+                        }
+                    );
+                    assert_eq!(
+                        result.proposal.unwrap().action,
+                        if paused {
+                            Action::ResumeModel
+                        } else {
+                            Action::PauseModel
+                        }
+                    );
+                    break;
+                }
+                assert_eq!(
+                    result.reason,
+                    if paused {
+                        Reason::IndependentRetestsRequired
+                    } else {
+                        Reason::AwaitingIndependentWindow
+                    }
+                );
+                assert!(result.proposal.is_none());
+            }
+        }
+    }
+}
+
 #[test]
 fn review_rejected_evidence_has_no_publishable_rates() {
     let mut engine = Engine::new(2, Policy::default()).unwrap();

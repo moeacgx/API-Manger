@@ -258,8 +258,9 @@ allow_periodic)`，返回绑定许可的 QualityJobs 和只用于撤销的 Autho
 
 HTTPS和非回环只是形状约束，不代替独立主机批准、登记证明或DNS/出站边界；本次没有
 选定提供商、接真实密钥或运行真实测项。Capabilities、试测算法、证据来源与入库门禁均
-保持原合同。apps/worker的Cargo和主程序未改，正式Worker仍Unconfigured；下一片必须
-显式接入受信安装登记，不得通过打开postgres-integration充当正式装配。
+保持原合同。apps/worker的Cargo和主程序未改，正式Worker仍Unconfigured；受信宿主可使用
+下述显式排程入口，标准包的受保护安装登记与密钥装配仍需下一步单独接入，
+不得通过打开postgres-integration充当正式装配。
 
 无库回归在仅产品特性下实际验证正式HTTPS对象构造、回环/协议源拒绝、缺持久许可拒绝、
 关闭数据库池不能发放授权、默认未配置与generic端口混接拒绝；外部调用形状测试编译
@@ -272,3 +273,66 @@ HTTPS和非回环只是形状约束，不代替独立主机批准、登记证明
 预留但零作品正文、摘要、元数据和可用引用。该工作站仅执行离线纯库测试，并对 PG 回归
 完成 `--no-run` 编译和 `--list` 枚举；未启动或连接数据库，不能据此声称 PostgreSQL
 事务行为已通过执行验收，仍需独立 CI 在真实隔离 schema 中运行这些回归。
+
+### 受信登记接入既有排程
+
+`trusted-model-test` 下新增 `worker::run_trusted(TrustedScheduler, shutdown)`。
+宿主先把当前服务方已批准的 `RegisteredEndpoint`、带版本的 ModelTest `Reference`
+和 `SchedulePermission` 交给 `ApprovedRegistration::new`，再把登记集合、既有
+`Credentials`、`QualityExecutor` 和普通 worker `QualityJobs` 交给
+`TrustedScheduler::new`。不存在默认加载环境、用户 DTO、任意 URL、显示名或 Claim
+来创建批准记录的路径；这个构造器是受信宿主边界，并非验证外部签名的登记服务。
+宿主必须先认证登记证据及其最新版本，不能把不可信配置直接转成批准对象。
+
+```mermaid
+flowchart TD
+    A[受信宿主：已批准的精确登记与服务方许可] --> B[TrustedScheduler]
+    C[共用 schedule 和 claim：公平、租约、并发限制] --> D{匹配当前 Claim}
+    B --> D
+    D -->|缺登记或确定拒绝| E[finish：blocked，不再高频领取]
+    D -->|唯一精确匹配| F[TrustedInstallation.issue：数据库复核与单次发放]
+    F --> G[同一 Claim 的 BackgroundTrial.execute]
+    G --> H[解密和逐样本 gate：当前权限、版本、期限、预算与意图]
+    H --> I[原执行器与逐样本出站限制]
+    I --> J[finish 对账并撤销许可，保留墓碑]
+```
+
+登记模板只允许申请许可；持久 gate 才决定当前租约能否解密或新增请求意图。
+
+每份许可必须显式给出非空且无重复的操作者名单、精确计划 key、闭区间计划版本范围、
+绝对截止时间和周期许可。同一计划同一线路只能有一份当前登记，即使实例、登记版本
+或许可范围不同也拒绝重复装配；不会遍历到第一个“恰好能用”的旧版本。
+领取后完整比较 ModelBinding 的五个字段、实例和上游目标 ID、登记版本、凭据 ID 与
+版本，以及操作者、计划版本和周期标志。所有构建模式都拒绝将 ProtocolFixture 或
+Simulation 装进此入口；全特性编译也不允许回退到合成端口。
+
+时间与版本的判定分三层：领取沿用数据库的当前计划和快照；匹配时用宿主 UTC 时间
+提前拒绝过期模板/快照；发放、解密、每个意图 INSERT 和事务结束前沿用数据库
+`clock_timestamp()` 复核当前用户、目录、登记、凭据、授权、活租约和预算。
+单次许可到期时间取模板绝对期限、Claim 快照期限和宿主当前时间加 59 分钟的最小值，
+以落在原 issue 的一小时上限内；取最小值只收紧期限，不续期模板或替代数据库时间。
+宿主时间偏移可能造成保守拒绝，不能据此绕过数据库的绝对期限检查。
+登记模板不缓存当前用户权限，不免除数据库对原始完整 Claim/spec 的复核。
+
+`TrustedScheduler::execute_claim` 是同一入口的单次派发方法，供已有领取循环的宿主
+使用；不会返回委托 QualityJobs、原始密钥或通用 AuthorizedTargetPort。匹配失败使用
+原 finish，分别记录 `not_configured` 或 `authorization_denied`；存储失败返回错误，
+不尝试 generic/fixture，也不把提交回执未知变成成功。发放成功后只执行对应 Claim 的
+`background_trial(...).execute(...)`，正常返回后撤销该许可但保留墓碑。
+已提交意图仍保守计费，未知结果维持 unknown/prior_unknown，不自动重发。
+
+两个 Worker 入口共享原 schedule/claim、公平游标、最多八个并行任务、任务完成计数及
+关停 abort/drain；受信入口的全部轮次共享宿主注入的同一个执行器。关停优先于新领取，
+已启动任务全部取消并等待回收。取消中断后的数据库许可不会伪称已撤销，也不会异步
+另起清理任务：原租约和绝对期限继续约束它，原请求意图/恢复门禁保持不变。
+重新领取仍需精确重新发放，旧轮未知则不能重发。普通 `worker::run` 仍只使用
+Unconfigured；单轮通过、指纹排名或本接口本身都不产生入库资格。
+
+离线纯回归覆盖完整匹配、错实例/目标/绑定/登记/凭据版本、操作者/计划范围、周期和
+到期边界、重复登记、默认未配置、共用循环的八任务上限、完成后释放计数及关停回收。
+全特性纯测试还实际调用关闭池上的 `execute_claim`，核对缺登记和发放存储失败均返回
+Unavailable，并执行受信入口的立即关停路径。既有 quality PG 测试模块新增同入口
+合成场景：未配置/错登记/撤权/旧租约零意图，精确授权的意图与持久证据对应，撤销后
+未知轮不新增意图。测试特性专用 `reserve_sample_for_test` 共用派发链，只走精确意图
+seam，随后以 unknown 结清本次尝试，不解密、不解析主机、不伪造正式 HTTPS 成功。
+本机 PG 仅预编译和列名；数据库行为执行证据仍由隔离 CI 提供。

@@ -610,20 +610,89 @@ pub async fn run(jobs: QualityJobs, shutdown: impl Future<Output = ()>) {
         return;
     };
     let executor = Arc::new(executor);
+    let execution_jobs = jobs.clone();
+    run_queue(
+        jobs,
+        move |claim| {
+            let jobs = execution_jobs.clone();
+            let executor = executor.clone();
+            async move {
+                let _ = jobs.execute(&claim, &executor, &Unconfigured).await;
+            }
+        },
+        shutdown,
+    )
+    .await;
+}
+
+/// 只有宿主显式注入受保护登记、凭据服务和执行器才启用；标准 Worker main 不调用它。
+#[cfg(feature = "trusted-model-test")]
+pub async fn run_trusted<S, V>(
+    scheduler: crate::credentials::background::TrustedScheduler<S, V>,
+    shutdown: impl Future<Output = ()>,
+) where
+    S: api_manger_access::credentials::CredentialStore + 'static,
+    V: api_manger_access::credentials::Validator + 'static,
+{
+    let jobs = scheduler.jobs.clone();
+    let scheduler = Arc::new(scheduler);
+    run_queue(
+        jobs,
+        move |claim| {
+            let scheduler = scheduler.clone();
+            async move {
+                let _ = scheduler.execute_claim(&claim).await;
+            }
+        },
+        shutdown,
+    )
+    .await;
+}
+
+async fn run_queue<F, Work>(jobs: QualityJobs, execute: F, shutdown: impl Future<Output = ()>)
+where
+    F: Fn(Claim) -> Work,
+    Work: Future<Output = ()> + Send + 'static,
+{
+    drive(
+        move |capacity| {
+            let jobs = jobs.clone();
+            async move {
+                // 周期调度失败不吞掉本轮手动任务领取；公平游标与数据库并发限制仍在原 claim。
+                let _ = jobs.schedule().await;
+                if capacity {
+                    jobs.claim().await.ok().flatten()
+                } else {
+                    None
+                }
+            }
+        },
+        execute,
+        shutdown,
+    )
+    .await;
+}
+
+// 默认与受信路径共享任务计数、时钟、并发上限和退出回收，纯测试替换的只有队列 I/O。
+async fn drive<T, P, Poll, F, Work>(poll: P, execute: F, shutdown: impl Future<Output = ()>)
+where
+    P: Fn(bool) -> Poll,
+    Poll: Future<Output = Option<T>>,
+    F: Fn(T) -> Work,
+    Work: Future<Output = ()> + Send + 'static,
+{
     let mut tasks = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            biased;
             _=&mut shutdown=>break,
             _=tasks.join_next(),if !tasks.is_empty()=>{},
             _=interval.tick()=>{
-                // 周期调度失败不吞掉本轮手动任务领取。
-                let _=jobs.schedule().await;
-                if tasks.len()<8 && let Ok(Some(claim))=jobs.claim().await {
-                    let jobs=jobs.clone();let executor=executor.clone();
-                    tasks.spawn(async move {let _=jobs.execute(&claim,&executor,&Unconfigured).await;});
+                if let Some(claim) = poll(tasks.len() < 8).await {
+                    tasks.spawn(execute(claim));
                 }
             }
         }
@@ -750,5 +819,104 @@ mod reconciliation_tests {
             s.reason = reason;
             assert!(!proved_outcome(&s));
         }
+    }
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn default_unconfigured_and_ready_shutdown_have_no_external_io() {
+        let binding = ModelBinding {
+            line_id: "line".into(),
+            group_id: "group".into(),
+            request_model: "alias".into(),
+            expected_model: "canonical".into(),
+            mapping_version: "1".into(),
+        };
+        assert!(matches!(
+            Unconfigured.authorize(&binding).await,
+            Err(Reason::CheckNotConfigured)
+        ));
+        drive(
+            |_| std::future::poll_fn(|_| panic!("退出后不得读取队列")),
+            |_: ()| async { panic!("退出后不得执行任务") },
+            std::future::ready(()),
+        )
+        .await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        pool.close().await;
+        run(QualityJobs::worker(pool), std::future::ready(())).await;
+    }
+
+    struct OnDrop(Arc<AtomicUsize>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_loop_limits_active_work_and_drains_every_cancelled_task() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(tokio::sync::Notify::new());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            drive(
+                |capacity| {
+                    if !capacity {
+                        stop.notify_one();
+                    }
+                    std::future::ready(capacity.then_some(()))
+                },
+                |_| {
+                    let started = started.clone();
+                    let dropped = dropped.clone();
+                    async move {
+                        let _guard = OnDrop(dropped);
+                        started.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                    }
+                },
+                stop.notified(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.load(Ordering::SeqCst), 8);
+        assert_eq!(dropped.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn completed_work_releases_capacity_in_the_shared_loop() {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(tokio::sync::Notify::new());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            drive(
+                |capacity| {
+                    assert!(capacity);
+                    std::future::ready(Some(()))
+                },
+                |_| {
+                    let completed = completed.clone();
+                    let stop = stop.clone();
+                    async move {
+                        if completed.fetch_add(1, Ordering::SeqCst) == 8 {
+                            stop.notify_one();
+                        }
+                    }
+                },
+                stop.notified(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed.load(Ordering::SeqCst), 9);
     }
 }

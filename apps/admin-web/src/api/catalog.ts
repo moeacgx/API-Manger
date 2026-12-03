@@ -212,6 +212,11 @@ export interface RequestOptions {
   base?: string
   /** 成功响应允许空正文（201/204 的写入）；其余情况空正文仍是 invalid_response。 */
   emptyOk?: boolean
+  /**
+   * 只接受这一个成功状态码。同步资料 PUT 只返回 200；202 等其它 2xx 不能证明写入已提交。
+   * 不设置时保持通用传输的原行为。
+   */
+  successStatus?: number
   signal?: AbortSignal
   timeoutMs?: number
   fetchImpl?: typeof fetch
@@ -259,6 +264,10 @@ async function request<T>(path: string, options: RequestOptions): Promise<T> {
     const message = response.status === 403 ? undefined : readErrorMessage(response.text)
     const code = response.status === 403 ? undefined : readErrorCode(response.text)
     throw new CatalogApiError(kindForStatus(response.status), response.status, message, code)
+  }
+  if (options.successStatus !== undefined && response.status !== options.successStatus) {
+    // 合同只允许一个成功状态码：其它 2xx 一律结果未知，不能按成功解析。
+    throw new CatalogApiError('invalid_response', response.status)
   }
   if (response.status === 204 || (options.emptyOk === true && response.text === '')) {
     return undefined as T
@@ -468,6 +477,8 @@ export function saveMetadata(
   return request<unknown>(metadataPath(kind, id), {
     method: 'PUT',
     body,
+    // 后端同步 PUT 合同只返回 200；202 等其它 2xx 都不算保存成功。
+    successStatus: 200,
     ...options,
   }).then((raw) =>
     acceptMetadata(raw, {
@@ -476,6 +487,7 @@ export function saveMetadata(
       submitted: {
         display_name: body.display_name,
         icon_mode: body.icon === undefined ? null : body.icon.mode,
+        expected_version: body.expected_version,
       },
     }),
   )

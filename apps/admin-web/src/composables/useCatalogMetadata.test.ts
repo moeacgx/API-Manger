@@ -387,6 +387,67 @@ describe('资料编辑：本机图标文件', () => {
     expect(editor.draftIconFile.value?.mediaType).toBe('image/jpeg')
   })
 
+  it('读取期间选择“保留当前”：迟到的文件不恢复自定义模式，也不留下加载状态', async () => {
+    const editor = useCatalogMetadata({ api: makeApi() })
+    await editor.open({ kind: 'site', id: 's1', name: '原名' })
+
+    const reading = editor.chooseIconFile(new File([PNG_BYTES], 'logo.png', { type: 'image/png' }))
+    expect(editor.fileReading.value).toBe(true)
+    editor.selectIconMode('keep')
+    // 失效的读取不能把“正在读取”留在界面上。
+    expect(editor.fileReading.value).toBe(false)
+    await reading
+
+    expect(editor.draftIconMode.value).toBe('keep')
+    expect(editor.draftIconFile.value).toBeNull()
+    expect(editor.fileError.value).toBeNull()
+  })
+
+  it('读取期间选择“恢复自动”：迟到的文件不覆盖后选的模式', async () => {
+    const editor = useCatalogMetadata({ api: makeApi() })
+    await editor.open({ kind: 'site', id: 's1', name: '原名' })
+
+    const reading = editor.chooseIconFile(new File([JPEG_BYTES], 'logo.jpg', { type: 'image/jpeg' }))
+    editor.selectIconMode('automatic')
+    await reading
+
+    expect(editor.draftIconMode.value).toBe('automatic')
+    expect(editor.draftIconFile.value).toBeNull()
+  })
+
+  it('切换模式后，迟到的解析失败文件不留下错误', async () => {
+    const editor = useCatalogMetadata({ api: makeApi() })
+    await editor.open({ kind: 'site', id: 's1', name: '原名' })
+
+    // 扩展名是 PNG，内容却是 GIF：读取完成后本来会被判为无效图片。
+    const reading = editor.chooseIconFile(
+      new File([new Uint8Array([0x47, 0x49, 0x46, 0x38])], 'fake.png', { type: 'image/png' }),
+    )
+    editor.selectIconMode('automatic')
+    await reading
+
+    expect(editor.fileError.value).toBeNull()
+    expect(editor.draftIconFile.value).toBeNull()
+  })
+
+  it('保存完成后的迟到文件不重新填入自定义图标草稿', async () => {
+    const editor = useCatalogMetadata({ api: makeApi() })
+    await editor.open({ kind: 'site', id: 's1', name: '原名' })
+    await editor.chooseIconFile(new File([PNG_BYTES], 'first.png', { type: 'image/png' }))
+    editor.draftName.value = '新名字'
+
+    // 又选了第二张，但没等读完就保存：本次提交用已落地的第一张。
+    const reading = editor.chooseIconFile(new File([JPEG_BYTES], 'second.jpg', { type: 'image/jpeg' }))
+    const saved = await editor.save()
+    expect(saved.ok).toBe(true)
+    await reading
+
+    // 保存回执已经清空草稿；被放弃的旧文件不能把图标模式改回自定义。
+    expect(editor.draftIconMode.value).toBe('keep')
+    expect(editor.draftIconFile.value).toBeNull()
+    expect(editor.fileReading.value).toBe(false)
+  })
+
   it('非站点对象不能选择本机图片', async () => {
     const editor = useCatalogMetadata({ api: makeApi() })
     await editor.open({ kind: 'group', id: 'g1', name: '分组' })

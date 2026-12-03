@@ -236,7 +236,7 @@ describe('目录资料：回执白名单与作用域', () => {
   })
 
   it('提交后的回执必须反映本次请求的名称与图标模式', () => {
-    const submitted = { display_name: '我的新名字', icon_mode: 'automatic' as const }
+    const submitted = { display_name: '我的新名字', icon_mode: 'automatic' as const, expected_version: 3 }
     expect(
       parseMetadataReceipt(receipt({ display_name: '我的新名字' }), {
         kind: 'site',
@@ -259,9 +259,63 @@ describe('目录资料：回执白名单与作用域', () => {
       parseMetadataReceipt(receipt({ display_name: '我的新名字', icon_mode: 'automatic' }), {
         kind: 'site',
         id: 's1',
-        submitted: { display_name: '我的新名字', icon_mode: 'custom' },
+        submitted: { display_name: '我的新名字', icon_mode: 'custom', expected_version: 3 },
       }),
     ).toEqual({ ok: false, message: expect.stringContaining('图标模式') })
+  })
+
+  it('提交回执的版本只能是本次 expected 或安全的 expected+1', () => {
+    const submitted = {
+      display_name: '我的新名字',
+      icon_mode: 'automatic' as const,
+      expected_version: 3,
+    }
+    const withVersion = (version: number) =>
+      parseMetadataReceipt(receipt({ display_name: '我的新名字', version }), {
+        kind: 'site',
+        id: 's1',
+        submitted,
+      })
+
+    // 无改动返回原版本，实际变更返回原版本加一；两者都可能是本次写入的回执。
+    expect(withVersion(3)).toMatchObject({ ok: true })
+    expect(withVersion(4)).toMatchObject({ ok: true })
+    // 版本倒退或跨版本跳跃都不能证明本次写入已经提交。
+    expect(withVersion(2)).toEqual({ ok: false, message: expect.stringContaining('版本') })
+    expect(withVersion(5)).toEqual({ ok: false, message: expect.stringContaining('版本') })
+  })
+
+  it('安全整数上限不再加一：expected 为上限时只接受同版本', () => {
+    const max = Number.MAX_SAFE_INTEGER
+    const submitted = {
+      display_name: '我的新名字',
+      icon_mode: 'automatic' as const,
+      expected_version: max,
+    }
+    expect(
+      parseMetadataReceipt(receipt({ display_name: '我的新名字', version: max }), {
+        kind: 'site',
+        id: 's1',
+        submitted,
+      }),
+    ).toMatchObject({ ok: true })
+    // expected+1 已不是安全整数，回执本身也不该被采信。
+    expect(
+      parseMetadataReceipt(receipt({ display_name: '我的新名字', version: max + 1 }), {
+        kind: 'site',
+        id: 's1',
+        submitted,
+      }),
+    ).toMatchObject({ ok: false })
+
+    const belowMax = { ...submitted, expected_version: max - 1 }
+    expect(
+      parseMetadataReceipt(receipt({ display_name: '我的新名字', version: max }), {
+        kind: 'site',
+        id: 's1',
+        submitted: belowMax,
+      }),
+    ).toMatchObject({ ok: true })
   })
 
   it('回执不是对象时直接拒绝', () => {

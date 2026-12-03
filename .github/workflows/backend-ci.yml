@@ -33,6 +33,7 @@ jobs:
     env:
       DATABASE_URL: postgres://api_manger_dev:local_dev_only@127.0.0.1:5432/api_manger_dev
       CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
       - name: 安装锁定的 Rust 工具链
@@ -40,19 +41,21 @@ jobs:
       - name: 格式检查
         run: cargo fmt --all -- --check
       - name: 静态检查
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy -j2 --workspace --all-targets --all-features --locked -- -D warnings
       - name: 编译测试（与执行超时分开）
-        run: cargo test --workspace --all-features --locked --no-run
+        run: |
+          cargo test -j2 --workspace --locked --no-run
+          cargo test -j2 --workspace --all-features --locked --no-run
       - name: 构建
-        run: cargo build --workspace --locked
+        run: cargo build -j2 --workspace --locked
       - name: 执行迁移并验证可重复运行
         run: |
           timeout 40s target/debug/api-server --migrate
           timeout 40s target/debug/api-server --migrate
       - name: 默认工作区测试（最多 60 秒）
-        run: timeout --signal=TERM --kill-after=5s 55s cargo test --locked --workspace
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test -j2 --locked --workspace
       - name: 单元与真实 PostgreSQL 集成测试（最多 60 秒）
-        run: timeout --signal=TERM --kill-after=5s 55s cargo test --workspace --all-features --locked
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test -j2 --workspace --all-features --locked
       - name: 验证两个运行角色正常退出
         shell: bash
         run: |

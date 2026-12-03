@@ -64,6 +64,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "api-manger-traffic-store"
+version = "0.1.0"
+dependencies = [
+ "api-manger-traffic",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "api-server"
 version = "0.1.0"
 dependencies = [

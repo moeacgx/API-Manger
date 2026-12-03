@@ -1,7 +1,7 @@
 // 字段逐项对应 NewAPI-Mao 16e54faa 的 dto/channel_analytics.go；缺少计数不得补零。
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct WindowMetrics {
     pub window_seconds: u64,
     pub start_timestamp: u64,
@@ -59,7 +59,7 @@ pub struct WindowMetrics {
     pub last_failure_bucket_ts: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Metadata {
     pub generated_at: u64,
     pub reliable_from_ts: u64,
@@ -83,7 +83,7 @@ pub struct Metadata {
     pub backfill: Option<BackfillMetadata>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct BackfillMetadata {
     pub status: BackfillStatus,
     pub backfill_start_ts: u64,
@@ -98,7 +98,7 @@ pub struct BackfillMetadata {
     pub completed_at: u64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BackfillStatus {
     Pending,

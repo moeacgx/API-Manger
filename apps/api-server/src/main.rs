@@ -7,6 +7,7 @@ use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool, http_addr};
 
 mod consultation_installation;
 mod startup;
+mod upstream_pat_installation;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -58,18 +59,27 @@ async fn run() -> Result<(), &'static str> {
     let auth = api_server::auth::AuthConfig::from_env(addr)?;
     // 只在 serve 分支读取安装配置；无效值必须在绑定监听端口之前拒绝。
     let consultation = consultation_installation::Installation::from_env()?;
+    let upstream_pat = upstream_pat_installation::Installation::from_env()?;
     let shutdown = Shutdown::install()?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|_| "HTTP 监听失败，请检查地址和端口")?;
     let pool = config.pool();
+    let router = match upstream_pat.router(pool.clone(), auth) {
+        Ok(router) => router,
+        Err(message) => {
+            close_pool(&pool).await?;
+            return Err(message);
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(_) => {
+            close_pool(&pool).await?;
+            return Err("HTTP 监听失败，请检查地址和端口");
+        }
+    };
     let activation_pool = pool.clone();
     let root = std::env::var_os("ADMIN_WEB_ROOT");
     let prepared = startup::prepare(
-        consultation.install(
-            api_server::router_with_auth(pool.clone(), auth),
-            pool.clone(),
-        ),
+        consultation.install(router, pool.clone()),
         root.as_deref().map(std::path::Path::new),
         move || {
             let pool = activation_pool.clone();

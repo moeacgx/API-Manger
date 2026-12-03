@@ -19,7 +19,7 @@ ERROR_CODES = frozenset("""PKG_ROOT PKG_LINK PKG_DIR PKG_SPECIAL PKG_ALLOWLIST P
 PKG_SHA PKG_RECIPE PKG_FILES PKG_REQUIRED PKG_HASH PKG_SUMS PKG_DUPLICATE
 CONFIG_PATH CONFIG_PERMISSIONS CONFIG_OUTSIDE_PACKAGE CONFIG_KEYS CONFIG_TYPES
 CONFIG_DATABASE CONFIG_DEDICATED_DATABASE CONFIG_BIND CONFIG_ORIGIN CONFIG_LOOPBACK
-CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED PLATFORM PLATFORM_RELEASE
+CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED CONFIG_UPSTREAM_PAT PLATFORM PLATFORM_RELEASE
 RUN_AS_DEDICATED_USER INIT_LOCAL_TERMINAL DATABASE_CLIENT_VERSION DATABASE_CHECK
 DATABASE_IDENTITY DATABASE_FOREIGN_TABLES SCHEMA_UNTRACKED SCHEMA_NEWER SCHEMA_DIVERGED
 SCHEMA_PENDING MIGRATION_FAILED PACKAGE_INPUT_OR_RUNTIME_ERROR""".split())
@@ -114,11 +114,46 @@ def _configuration_fields(config):
     keys = {"DATABASE_URL", "dedicated_database", "HTTP_ADDR", "AUTH_ORIGIN",
             "state_directory", "isolated_loopback"}
     require(isinstance(config, dict) and keys <= set(config)
-            and set(config) <= keys | {"operations_consultation_enabled"}, "CONFIG_KEYS")
+            and set(config) <= keys | {"operations_consultation_enabled", "upstream_pat_keys_file"}, "CONFIG_KEYS")
     require(all(isinstance(config[k], str) for k in keys - {"isolated_loopback"})
             and type(config["isolated_loopback"]) is bool
             and type(config.get("operations_consultation_enabled", False)) is bool, "CONFIG_TYPES")
+    if "upstream_pat_keys_file" in config:
+        _upstream_pat_path(config["upstream_pat_keys_file"])
     return config
+
+
+def _upstream_pat_path(value):
+    require(isinstance(value, str), "CONFIG_UPSTREAM_PAT")
+    try:
+        length = len(value.encode("utf-8"))
+    except UnicodeError:
+        raise Refused("CONFIG_UPSTREAM_PAT") from None
+    require(0 < length <= 4096
+            and not any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value), "CONFIG_UPSTREAM_PAT")
+    path = Path(value)
+    require(path.is_absolute() and ".." not in path.parts, "CONFIG_UPSTREAM_PAT")
+    return path
+
+
+def _upstream_pat_file(value, root):
+    # 仅检查元数据与可读性，不打开或读取密钥正文。Linux 是唯一安装包目标。
+    try:
+        path = _upstream_pat_path(value)
+        require(sys.platform == "linux", "CONFIG_UPSTREAM_PAT")
+        uid = os.geteuid()
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == uid
+                and not info.st_mode & 0o077 and info.st_mode & 0o400
+                and info.st_size <= 4096 and os.access(path, os.R_OK), "CONFIG_UPSTREAM_PAT")
+        for parent in path.parents:
+            info = parent.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid in {0, uid}
+                    and not info.st_mode & 0o022, "CONFIG_UPSTREAM_PAT")
+        resolved = path.resolve(strict=True)
+        require(not resolved.is_relative_to(root.resolve(strict=True)), "CONFIG_UPSTREAM_PAT")
+    except (OSError, ValueError, UnicodeError, RuntimeError):
+        raise Refused("CONFIG_UPSTREAM_PAT") from None
 
 
 def configuration(path, root):
@@ -128,6 +163,8 @@ def configuration(path, root):
             and not info.st_mode & 0o077, "CONFIG_PERMISSIONS")
     require(not path.resolve().is_relative_to(root.resolve()), "CONFIG_OUTSIDE_PACKAGE")
     config = _configuration_fields(json.loads(path.read_text(encoding="utf-8")))
+    if "upstream_pat_keys_file" in config:
+        _upstream_pat_file(config["upstream_pat_keys_file"], root)
     connection_fields(config)
     host, port = config["HTTP_ADDR"].rsplit(":", 1)
     host = host.strip("[]")
@@ -156,6 +193,8 @@ def environment(config, root, command=None):
         env["AUTH_INSECURE_LOOPBACK"] = "1"
     if command == "api" and config.get("operations_consultation_enabled", False) is True:
         env["API_MANGER_OPS_CONSULTATION_ENABLED"] = "true"
+    if command == "api" and "upstream_pat_keys_file" in config:
+        env["API_MANGER_UPSTREAM_PAT_KEYS_FILE"] = str(_upstream_pat_path(config["upstream_pat_keys_file"]))
     return env
 
 

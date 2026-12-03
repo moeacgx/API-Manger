@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import stat
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -173,7 +174,8 @@ class ConsultationInstallationTest(unittest.TestCase):
     def test_main_passes_flag_only_to_api_process(self):
         for command in ("api", "worker", "check", "migrate", "init-admin"):
             with self.subTest(command=command), ExitStack() as stack:
-                config = {**self.config, "operations_consultation_enabled": True}
+                config = {**self.config, "operations_consultation_enabled": True,
+                          "upstream_pat_keys_file": str(self.root / "only-a-synthetic-path")}
                 stack.enter_context(patch.dict(os.environ, {self.flag: "host-value"}))
                 stack.enter_context(patch.object(install, "verify", return_value={}))
                 stack.enter_context(patch.object(install, "configuration", return_value=config))
@@ -204,6 +206,7 @@ class ConsultationInstallationTest(unittest.TestCase):
                     run.assert_called_once()
                     self.assertEqual(run.call_args.args[0][-1], "--migrate")
                     self.assertNotIn(self.flag, run.call_args.kwargs["env"])
+                    self.assertNotIn("API_MANGER_UPSTREAM_PAT_KEYS_FILE", run.call_args.kwargs["env"])
                     schema.assert_called_with(config, self.root, complete=True)
                     change_directory.assert_not_called()
                     continue
@@ -215,8 +218,10 @@ class ConsultationInstallationTest(unittest.TestCase):
                 change_directory.assert_called_once_with(config["state_directory"])
                 if command == "api":
                     self.assertEqual(env[self.flag], "true")
+                    self.assertEqual(env["API_MANGER_UPSTREAM_PAT_KEYS_FILE"], config["upstream_pat_keys_file"])
                 else:
                     self.assertNotIn(self.flag, env)
+                    self.assertNotIn("API_MANGER_UPSTREAM_PAT_KEYS_FILE", env)
 
     def test_psql_version_and_query_do_not_receive_flag(self):
         # 只观察真实环境白名单；进程边界被拦截，不创建连接或测试口令。
@@ -229,6 +234,133 @@ class ConsultationInstallationTest(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         for call in run.call_args_list:
             self.assertNotIn(self.flag, call.kwargs["env"])
+
+
+class UpstreamPatInstallationTest(unittest.TestCase):
+    def setUp(self):
+        parent = Path(__file__).resolve().parent.parent / ".tmp/pat-package-unit"
+        parent.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=parent)
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.root = self.base / "package"
+        self.root.mkdir()
+        (self.root / "inside.keys").write_text("test-only", encoding="utf-8")
+        self.path = self.base / "synthetic.keys"
+        self.path.write_text("synthetic-never-read-by-installer", encoding="utf-8")
+        self.config = json.loads((Path(__file__).parent / "config.example.json").read_text(encoding="utf-8"))
+        self.config.update(DATABASE_URL="postgres://owner:offline@127.0.0.1/api_manger",
+                           AUTH_ORIGIN="https://admin.test")
+        self.flag = "API_MANGER_UPSTREAM_PAT_KEYS_FILE"
+
+    def test_exact_optional_path_and_default(self):
+        with patch.object(install, "_upstream_pat_file") as probe:
+            self.assertEqual(install._configuration_fields(self.config), self.config)
+            probe.assert_not_called()
+        for value in (None, "", False, 1, [], {}, "relative", "a" * 4097,
+                      str(self.path) + "\n", str(self.path) + "\0", "\ud800",
+                      str(self.base / ".." / "keys")):
+            with self.subTest(value_type=type(value).__name__), self.assertRaisesRegex(
+                    install.Refused, "^CONFIG_UPSTREAM_PAT$"):
+                install._configuration_fields({**self.config, "upstream_pat_keys_file": value})
+        prefix = str(self.base.anchor)
+        boundary = prefix + "a" * (4096 - len(prefix.encode("utf-8")))
+        self.assertTrue(install._upstream_pat_path(boundary).is_absolute())
+        with self.assertRaisesRegex(install.Refused, "^CONFIG_UPSTREAM_PAT$"):
+            install._upstream_pat_path(boundary + "a")
+        good = {**self.config, "upstream_pat_keys_file": str(self.path)}
+        self.assertEqual(install._configuration_fields(good), good)
+        for field in ("CREDENTIAL_STORE_KEYS", "CREDENTIAL_STORE_KEYS_FILE", self.flag):
+            with self.assertRaisesRegex(install.Refused, "^CONFIG_KEYS$"):
+                install._configuration_fields({**self.config, field: "forbidden"})
+        self.assertNotIn("upstream_pat_keys_file", self.config)
+
+    def test_host_pollution_and_api_only_whitelist(self):
+        forbidden = {self.flag: "host-path", "CREDENTIAL_STORE_KEYS": "host-secret",
+                     "CREDENTIAL_STORE_KEYS_FILE": "host-file"}
+        with patch.dict(os.environ, forbidden):
+            for enabled in (False, True):
+                config = dict(self.config)
+                if enabled:
+                    config["upstream_pat_keys_file"] = str(self.path)
+                for command in (None, "api", "worker", "check", "migrate", "init-admin", "psql", "verify", "version"):
+                    env = install.environment(config, self.root, command)
+                    self.assertNotIn("CREDENTIAL_STORE_KEYS", env)
+                    self.assertNotIn("CREDENTIAL_STORE_KEYS_FILE", env)
+                    if enabled and command == "api":
+                        self.assertEqual(env[self.flag], str(self.path))
+                    else:
+                        self.assertNotIn(self.flag, env)
+            for env in (install.client_environment(), install.connection_environment(self.config)):
+                for name in forbidden:
+                    self.assertNotIn(name, env)
+            for name, value in forbidden.items():
+                self.assertEqual(os.environ[name], value)
+
+    def metadata_check(self, *, target=None, mode=stat.S_IFREG | 0o600,
+                       owner=1000, size=72, parent_mode=stat.S_IFDIR | 0o755,
+                       parent_owner=0, readable=True, failure=None):
+        # 执行正式 Linux 判断分支；此处仅合成元数据，不声称 Windows ACL 已验证。
+        target = target or self.path
+        def info(path):
+            if failure:
+                raise failure
+            if path == target:
+                return SimpleNamespace(st_mode=mode, st_uid=owner, st_size=size)
+            return SimpleNamespace(st_mode=parent_mode, st_uid=parent_owner)
+        with patch.object(install.sys, "platform", "linux"), \
+                patch.object(install.os, "geteuid", return_value=1000, create=True), \
+                patch.object(install.Path, "lstat", new=info), \
+                patch.object(install.os, "access", return_value=readable), \
+                patch.object(install.Path, "open", side_effect=AssertionError("不得读取密钥正文")):
+            install._upstream_pat_file(str(target), self.root)
+
+    def test_formal_linux_metadata_policy_and_no_content_reads(self):
+        self.metadata_check()
+        self.metadata_check(mode=stat.S_IFREG | 0o400)
+        self.metadata_check(parent_owner=1000, parent_mode=stat.S_IFDIR | 0o700)
+        for options in ({"mode": stat.S_IFREG | 0o644}, {"mode": stat.S_IFREG | 0o200},
+                        {"mode": stat.S_IFDIR | 0o700}, {"mode": stat.S_IFLNK | 0o600},
+                        {"mode": stat.S_IFIFO | 0o600}, {"owner": 0}, {"owner": 2000},
+                        {"size": 4097}, {"parent_owner": 2000},
+                        {"parent_mode": stat.S_IFDIR | 0o777},
+                        {"parent_mode": stat.S_IFDIR | 0o1777},
+                        {"parent_mode": stat.S_IFLNK | 0o755}, {"readable": False},
+                        {"failure": OSError("sensitive-path")}, {"target": self.root / "inside.keys"}):
+            with self.subTest(options=list(options)), self.assertRaisesRegex(
+                    install.Refused, "^CONFIG_UPSTREAM_PAT$"):
+                self.metadata_check(**options)
+
+    @unittest.skipUnless(os.name == "posix", "本机 Windows 未执行 Linux chmod/符号链接证明")
+    def test_real_links_and_relaxed_modes_are_refused(self):
+        link = self.base / "link"
+        link.symlink_to(self.path)
+        with self.assertRaisesRegex(install.Refused, "^CONFIG_UPSTREAM_PAT$"):
+            install._upstream_pat_file(str(link), self.root)
+        self.path.chmod(0o644)
+        with self.assertRaisesRegex(install.Refused, "^CONFIG_UPSTREAM_PAT$"):
+            install._upstream_pat_file(str(self.path), self.root)
+
+    def test_configuration_runs_pat_check_after_existing_file_gate(self):
+        # 只替换既有配置文件的读取门禁，观察新增校验与配置字段精确传递。
+        config_path = self.base / "installation.json"
+        state = self.base / "state"
+        state.mkdir()
+        config = {**self.config, "state_directory": str(state),
+                  "upstream_pat_keys_file": str(self.path)}
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        actual_stat = Path.stat
+        def info(path, *args, **kwargs):
+            original = actual_stat(path, *args, **kwargs)
+            if path in (config_path, state):
+                return SimpleNamespace(st_mode=(stat.S_IFREG if path == config_path else stat.S_IFDIR) | 0o700,
+                                       st_uid=1000)
+            return original
+        with patch.object(install.os, "getuid", return_value=1000, create=True), \
+                patch.object(install.Path, "stat", new=info), \
+                patch.object(install, "_upstream_pat_file") as check:
+            self.assertEqual(install.configuration(config_path, self.root), config)
+            check.assert_called_once_with(str(self.path), self.root)
 
 
 class SchemaTest(unittest.TestCase):

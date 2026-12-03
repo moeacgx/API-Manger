@@ -18,6 +18,7 @@ pub mod auth;
 pub mod credential_commands;
 mod intake_http;
 pub mod static_assets;
+pub mod traffic_history;
 
 #[cfg(test)]
 mod classification_tests;
@@ -217,6 +218,11 @@ fn router_configured(
         .route("/api/v1/health/ready", get(ready))
         .merge(admin)
         .with_state(state)
+        .merge(traffic_history::router(
+            pool.clone(),
+            config.clone(),
+            traffic_history::TrafficHistoryConfig::from_env(),
+        ))
         .merge(auth::router(pool, config))
 }
 

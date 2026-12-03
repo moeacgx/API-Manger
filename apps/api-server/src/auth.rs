@@ -103,6 +103,26 @@ impl AuthConfig {
             Err(HttpError(Error::Forbidden))
         }
     }
+    /// GET 缺少 Origin 时只接受明确 same-origin，重复来源头一律拒绝。
+    pub(crate) fn check_read_origin(&self, headers: &HeaderMap) -> Result<(), HttpError> {
+        let origins: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
+        let sites: Vec<_> = headers.get_all("sec-fetch-site").iter().collect();
+        let source_ok = match origins.as_slice() {
+            [] => sites.as_slice() == [&HeaderValue::from_static("same-origin")],
+            [origin] => origin.to_str().ok() == Some(self.origin.as_str()),
+            _ => false,
+        };
+        let site_ok = match sites.as_slice() {
+            [] => true,
+            [site] => *site == "same-origin" || *site == "none",
+            _ => false,
+        };
+        if source_ok && site_ok {
+            Ok(())
+        } else {
+            Err(HttpError(Error::Forbidden))
+        }
+    }
     pub(crate) fn session(&self, headers: &HeaderMap) -> Result<Secret, HttpError> {
         let mut values = headers
             .get_all(header::COOKIE)
@@ -227,6 +247,37 @@ async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn read_origin_rejects_cross_site_absent_and_duplicate_headers() {
+        let auth = AuthConfig::parse(
+            "https://localhost",
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        assert!(auth.check_read_origin(&headers).is_err());
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(auth.check_read_origin(&headers).is_ok());
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://other.test"),
+        );
+        assert!(auth.check_read_origin(&headers).is_err());
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://localhost"),
+        );
+        assert!(auth.check_read_origin(&headers).is_ok());
+        headers.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://localhost"),
+        );
+        assert!(auth.check_read_origin(&headers).is_err());
+        headers.remove(header::ORIGIN);
+        headers.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(auth.check_read_origin(&headers).is_err());
+    }
     #[test]
     fn http_exception_is_explicit_and_loopback_only() {
         let bind = "127.0.0.1:8080".parse().unwrap();

@@ -96,6 +96,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "api-manger-traffic"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
+name = "api-manger-traffic-store"
+version = "0.1.0"
+dependencies = [
+ "api-manger-traffic",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "api-server"
 version = "0.1.0"
 dependencies = [
@@ -104,6 +126,8 @@ dependencies = [
  "api-manger-discovery",
  "api-manger-intake",
  "api-manger-runtime",
+ "api-manger-traffic",
+ "api-manger-traffic-store",
  "axum",
  "chrono",
  "rpassword",

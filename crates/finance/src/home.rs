@@ -1,5 +1,7 @@
 //! 有界运营首页/详情只读投影；可信端口在同一事务中锁定当前身份、登记及来源。
-use crate::{Evidence, Input, Provenance, Report, Scope, Side, Window, reconcile};
+use crate::{
+    BillingRule, Evidence, ExchangeRate, Input, Provenance, Report, Scope, Side, Window, reconcile,
+};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use sqlx::{PgConnection, PgPool};
@@ -13,6 +15,7 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Disabled,
+    Unauthenticated,
     Denied,
     Invalid,
     Limit,
@@ -60,6 +63,11 @@ pub struct Registration {
     pub namespaces: BTreeSet<Namespace>,
     pub provenance: Provenance,
     pub max_age_seconds: i64,
+    pub billing_rules: Vec<BillingRule>,
+    pub exchange_rates: Vec<ExchangeRate>,
+    pub low_margin: Decimal,
+    pub cache_deviation: Decimal,
+    pub minimum_samples: usize,
 }
 
 /// 来源端口对本次精确范围快照的声明，不是客户端上报的 complete 布尔值。
@@ -109,6 +117,7 @@ pub trait TrustedHomePorts: Send + Sync {
     ) -> impl Future<Output = Result<Snapshot, Error>> + Send;
 }
 
+#[derive(Clone)]
 pub struct HomeReader<P> {
     pool: PgPool,
     ports: Option<P>,
@@ -254,6 +263,15 @@ fn validate_registration(r: &Registration) -> Result<(), Error> {
         || r.max_age_seconds > 86_400
         || r.namespaces.is_empty()
         || r.namespaces.len() > 8
+        || r.billing_rules.is_empty()
+        || r.billing_rules.len() > 32
+        || r.exchange_rates.len() > 32
+        || r.minimum_samples == 0
+        || r.minimum_samples > 10_000
+        || r.low_margin < Decimal::ZERO
+        || r.low_margin > Decimal::ONE
+        || r.cache_deviation < Decimal::ZERO
+        || r.cache_deviation > Decimal::from(100)
         || r.basis.currency.len() != 3
         || !r.basis.currency.bytes().all(|b| b.is_ascii_uppercase())
         || r.namespaces.iter().any(|n| {
@@ -354,10 +372,11 @@ fn project(
             crate::CoverageState::NoBillableAttempts => {}
         }
     }
-    let stale = as_of
-        .checked_sub(snapshot.updated_at)
-        .ok_or(Error::Invalid)?
-        > r.max_age_seconds;
+    let stale = snapshot.updated_at > 0
+        && as_of
+            .checked_sub(snapshot.updated_at)
+            .ok_or(Error::Invalid)?
+            > r.max_age_seconds;
     let scope_complete =
         snapshot.scope_complete && snapshot.watermark >= r.basis.scope.window.end && !stale;
     let mut report = if input.requests.is_empty() {
@@ -386,10 +405,10 @@ fn project(
             row.gross_margin = None;
         }
     }
-    let state = if stale {
-        State::Stale
-    } else if report.is_none() {
+    let state = if report.is_none() {
         State::NoRecords
+    } else if stale {
+        State::Stale
     } else if scope_complete
         && report.as_ref().is_some_and(|p| {
             p.actual_cost.total.is_some()

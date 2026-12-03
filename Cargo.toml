@@ -19,11 +19,10 @@ api-manger-catalog = { path = "crates/catalog" }
 api-manger-intake = { path = "crates/intake" }
 api-manger-discovery = { path = "crates/discovery" }
 api-manger-access = { path = "crates/access" }
-api-manger-discovery = { path = "crates/discovery" }
+api-manger-finance = { path = "crates/finance" }
 serde_json = "1"
 rust_decimal = { version = "1", default-features = false, features = ["std", "serde-str"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-api-manger-access = { path = "crates/access" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

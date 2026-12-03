@@ -103,6 +103,26 @@ impl AuthConfig {
             Err(HttpError(Error::Forbidden))
         }
     }
+    pub(crate) fn check_read_origin(&self, headers: &HeaderMap) -> Result<(), HttpError> {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let origin = origins.next();
+        let origin_ok = match origin {
+            Some(value) => {
+                value.to_str().ok() == Some(self.origin.as_str()) && origins.next().is_none()
+            }
+            None => headers
+                .get("sec-fetch-site")
+                .is_some_and(|v| v == "same-origin"),
+        };
+        let same_site = headers
+            .get("sec-fetch-site")
+            .is_none_or(|v| v == "same-origin" || v == "none");
+        if origin_ok && same_site {
+            Ok(())
+        } else {
+            Err(HttpError(Error::Forbidden))
+        }
+    }
     pub(crate) fn session(&self, headers: &HeaderMap) -> Result<Secret, HttpError> {
         let mut values = headers
             .get_all(header::COOKIE)

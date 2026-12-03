@@ -248,3 +248,69 @@ NewAPI 的聚合 `charged_micro_usd`、缓存量、失败次数不进入财务 `
 schema 验证当前授权、只读服务调用、撤权后再次读取拒绝，成功/断言失败后均清理该 schema。
 该用例的财务源是合成端口，不冒充生产账本适配器；账本真实往返继续由独立
 `ledger_postgres` 用例验证。本机没有启动数据库、浏览器或服务。
+
+## 正式会话 Cookie 的财务只读 API（独立应用分支）
+
+建立在已验证正式会话/权限基线 `d5d988acdbe61204d88a4709f2a8a85f7a5de63c`。
+迁移 `202612070120_finance_read_targets.sql` 追加不可由应用更新或删除的目标及来源
+预登记，并用复合外键绑定 `access_instance_targets`。工作进程只读这些由受信运维/迁移
+装配的精确范围；本分支没有预登记写接口、账单摄取接口或 HTTP 传入财务 DTO。
+
+路由只提供：
+
+- `GET /api/v1/finance/home?target=<登记选择器>`：最多 20 个唯一 `target` 参数值，
+  返回按目标选择器排序的详情列表；未知 query 参数拒绝。
+- `GET /api/v1/finance/targets/{target}`：一个登记目标的详情。
+
+组合根默认 `API_MANGER_FINANCE_READ_ENABLED` 未设即关闭，返回 503/no-store；需要显式
+设为 `true`，或由可信 Rust 组合根调用 `router_with_auth_and_finance(..., true)`。
+生产默认 `router`、`router_with_auth` 不打开财务面。两条 GET 只接受正式 Cookie，拒绝
+Bearer；必须提供与配置 origin 精确相同的 `Origin`，或无 Origin 时带
+`Sec-Fetch-Site: same-origin`。任何其他/重复 Origin 和跨站 Fetch 都拒绝。所有成功及错误
+响应都带 `Cache-Control: no-store`。
+
+请求仅含一个登记选择器；服务端从 `finance_read_targets` 读取完整目标范围、规则、汇率、
+阈值和 revision，从 `finance_read_sources` 读取允许的证据来源。认证事务固定为
+用户 → 会话 → 实例（升序）→ grant → 目标登记 → 来源/账本 fence，沿用现有
+`RequestIdentity` 锁。先对不可变目标键做不加锁的内部 instance ID 定位，再在身份锁后
+取实例/授权锁，并以 share 锁重新核对目标及 instance 关联。目标未登记、跨实例选择、
+grant 撤销、任一来源缺失/撤权都拒绝；读许可及 fence 锁保持到账本投影和事务提交，故
+撤权与读取串行。没有缓存身份、授权或来源结果。
+
+预登记表为部署/迁移接线提供合同：目标选择器、正式 access instance ID、财务账本中的
+独立实例标识、渠道、组、请求/上游模型、用途、绑定代数、计费单位、币种、精确账期、
+授权 revision、新鲜度、provenance、已版本化计费规则、汇率、阈值；来源子表还区分
+downstream/upstream namespace。登记内容超出规则/汇率/来源数量上限或不能与账本精确对齐
+时拒绝。源于 SQLx 已验证账本的数据仍须命中精确实例、代数、渠道、组、模型、用途、
+单位、币种、账期和当前 fence。事件 payload 中的 evidence 经过去重投影，只保留稳定来源、
+实例、代数、side 和记录键，不返回账单原文、上游响应、密钥、用户或提示词。
+
+首页/详情 JSON 的稳定 DTO 沿用 `home::Home` / `home::Detail`：`basis` 描述精确比较
+范围；`authorization_revision`、`provenance`、`as_of`、`updated_at`、`frozen_at`、
+`watermark` 和 `scope_complete` 标明许可与证据时效；`report` 保留收入、预计、已知实付、
+已对账、覆盖、问题和换算；`evidence` 可回查账本；`traffic` 与 `suggestions` 是独立的
+观察/人工复核区。未知金额的 `total` 是 null，不能显示成零；已知小计也不参与虚假的
+完整毛利或实付倍率。账本 `watermark_end` 只是刷新水位，不是该请求总体的原生封窗证明，
+本适配器固定 `scope_complete=false`。NewAPI 聚合观察亦不进入 `Input.bills`。
+
+当前没有能与登记目标精确对齐的已授权目录读取投影，也没有权威待审批、待处理事项或
+最近上新分组的组合 API，所以本 DTO 不伪造最低报价、常用分组或待办。后续应在同一正式
+会话及实例/范围权限锁下，复用独立目录只读投影；Vue 可直接连接以上两个 GET，并显示
+口径、资料不足、更新时间和证据引用。新来源尚未接入时，低覆盖只建议人工复核；只有
+可确认的财务证据才能给亏损建议；试测通过永远不转成线上健康结论，线上错误只能引用
+同范围且未冲突/未过期的 #18 观察指标。所有建议都只读且要求人工处理。
+
+### HTTP 与 PostgreSQL 合成验收
+
+`apps/api-server/tests/finance.rs` 通过真实 API Router 完成登录取得 HttpOnly Cookie、
+再执行同源 finance GET；测试库使用独立 schema 和合成用户、scope、来源、规则及账单，
+完成后清理 schema。样本包含请求收入、缓存读、失败重试、成功尝试、完整覆盖集合与逐
+尝试最终账单；路由应可回查 bill 证据并显示 known subtotal，但由于无原生封窗证据，
+收入总额、成本总额、毛利仍为 null。测试覆盖默认关闭、缺 Cookie、Bearer 不被接受、
+跨源拒绝、未登记目标、跨实例/无 grant 拒绝、grant 撤销后立即拒绝以及 no-store。
+正式身份 Cookie/权限是在隔离 PostgreSQL 中实际校验，不使用本地模拟会话端口。
+
+分离验证步骤：先编译 `cargo test -p api-server --all-features --locked --no-run`；再在
+带隔离 PostgreSQL 的 CI 中用 55 秒上限执行 workspace/all-features 测试。默认财务单元
+测试不连数据库；all-features 才启用财务/API PostgreSQL 回归。因本机 D 盘剩余空间低于
+1 GiB，本次没有启动本机数据库或重复大型构建，必须以推送的完整 SHA CI 作为数据库验收。

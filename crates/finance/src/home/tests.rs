@@ -49,6 +49,31 @@ fn fixture() -> (Registration, Snapshot) {
         .into(),
         provenance: Provenance::Synthetic,
         max_age_seconds: 60,
+        billing_rules: vec![BillingRule {
+            version: Version {
+                id: "rule".into(),
+                revision: 1,
+            },
+            model: "model".into(),
+            purpose: "text".into(),
+            unit: Unit::MillionTokens,
+            valid: Window {
+                start: 100,
+                end: 200,
+            },
+            estimated: vec![Rate {
+                component: Component::InputMiss,
+                price: money(1),
+            }],
+            reference: vec![Rate {
+                component: Component::InputMiss,
+                price: money(1),
+            }],
+        }],
+        exchange_rates: vec![],
+        low_margin: Decimal::new(1, 1),
+        cache_deviation: Decimal::new(5, 1),
+        minimum_samples: 1,
     };
     let rule = Version {
         id: "rule".into(),

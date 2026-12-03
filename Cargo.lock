@@ -72,6 +72,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "api-manger-finance"
+version = "0.1.0"
+dependencies = [
+ "api-manger-runtime",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "api-manger-intake"
 version = "0.1.0"
 dependencies = [
@@ -102,6 +115,7 @@ dependencies = [
  "api-manger-access",
  "api-manger-catalog",
  "api-manger-discovery",
+ "api-manger-finance",
  "api-manger-intake",
  "api-manger-runtime",
  "axum",

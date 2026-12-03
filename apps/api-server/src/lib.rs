@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 pub mod auth;
 pub mod credential_commands;
+mod finance_http;
 mod intake_http;
 pub mod static_assets;
 
@@ -29,6 +30,7 @@ struct AppState {
     intake: api_manger_intake::Intake,
     discovery: api_manger_discovery::Discovery,
     discovery_sources: Arc<Vec<api_manger_discovery::SourceConfig>>,
+    finance: api_manger_finance::home::HomeReader<finance_http::FinancePorts>,
     auth: auth::AuthConfig,
     #[cfg(test)]
     admin_token: Option<Arc<str>>,
@@ -97,6 +99,19 @@ pub fn router(pool: PgPool) -> Router {
     )
 }
 pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
+    router_with_auth_and_finance(
+        pool,
+        config,
+        std::env::var("API_MANGER_FINANCE_READ_ENABLED").as_deref() == Ok("true"),
+    )
+}
+
+/// 由服务端组合根显式启用仅 Cookie 可读的财务 GET 接口。
+pub fn router_with_auth_and_finance(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    finance_enabled: bool,
+) -> Router {
     let sources = std::env::var("API_MANGER_DISCOVERY_SOURCES_JSON")
         .ok()
         .filter(|text| text.len() <= 32768)
@@ -115,6 +130,7 @@ pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
         pool,
         config,
         sources,
+        finance_enabled,
         #[cfg(test)]
         None,
     )
@@ -130,6 +146,7 @@ pub fn router_with_sources(
         pool,
         config,
         sources,
+        std::env::var("API_MANGER_FINANCE_READ_ENABLED").as_deref() == Ok("true"),
         #[cfg(test)]
         None,
     )
@@ -154,6 +171,7 @@ fn router_with_discovery(
         )
         .unwrap(),
         sources,
+        false,
         admin_token,
     )
 }
@@ -161,6 +179,7 @@ fn router_configured(
     pool: PgPool,
     config: auth::AuthConfig,
     sources: Vec<api_manger_discovery::SourceConfig>,
+    finance_enabled: bool,
     #[cfg(test)] admin_token: Option<Arc<str>>,
 ) -> Router {
     let state = AppState {
@@ -168,6 +187,10 @@ fn router_configured(
         intake: api_manger_intake::Intake::new(pool.clone()),
         discovery: api_manger_discovery::Discovery::new(pool.clone()),
         discovery_sources: Arc::new(sources),
+        finance: api_manger_finance::home::HomeReader::new(
+            pool.clone(),
+            finance_enabled.then_some(finance_http::FinancePorts),
+        ),
         pool: pool.clone(),
         auth: config.clone(),
         #[cfg(test)]
@@ -215,6 +238,11 @@ fn router_configured(
     Router::new()
         .route("/api/v1/health/live", get(live))
         .route("/api/v1/health/ready", get(ready))
+        .route("/api/v1/finance/home", get(finance_http::home))
+        .route(
+            "/api/v1/finance/targets/{target}",
+            get(finance_http::detail),
+        )
         .merge(admin)
         .with_state(state)
         .merge(auth::router(pool, config))

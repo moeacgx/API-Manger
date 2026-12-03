@@ -1,0 +1,316 @@
+//! 通过同源 Cookie GET 读取受权且有界的财务投影。
+use api_manger_access::{Permission, authorization::RequestIdentity};
+use api_manger_finance::ledger::FinanceEvent;
+use api_manger_finance::{
+    Attempt, AttemptCoverage, Bill, BillingRule, Input, Provenance, Request, Scope, Side, Unit,
+    Window,
+    home::{
+        self, Basis, Error as FinanceError, Namespace, Registration, Snapshot, TrustedHomePorts,
+    },
+};
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use sqlx::{PgConnection, Row};
+use std::collections::BTreeSet;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HomeQuery {
+    target: Vec<String>,
+}
+
+pub(super) async fn home(
+    State(state): State<super::AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HomeQuery>,
+) -> Response {
+    let response = async {
+        state
+            .auth
+            .check_read_origin(&headers)
+            .map_err(|e| e.into_response())?;
+        let identity = identity(&state, &headers).map_err(|e| e.into_response())?;
+        state
+            .finance
+            .home(&identity, &query.target)
+            .await
+            .map(Json)
+            .map(IntoResponse::into_response)
+            .map_err(http_error)
+    }
+    .await;
+    no_store(response.unwrap_or_else(|response| response))
+}
+
+pub(super) async fn detail(
+    State(state): State<super::AppState>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let response = async {
+        state
+            .auth
+            .check_read_origin(&headers)
+            .map_err(|e| e.into_response())?;
+        let identity = identity(&state, &headers).map_err(|e| e.into_response())?;
+        state
+            .finance
+            .detail(&identity, &target)
+            .await
+            .map(Json)
+            .map(IntoResponse::into_response)
+            .map_err(http_error)
+    }
+    .await;
+    no_store(response.unwrap_or_else(|response| response))
+}
+
+fn identity(
+    state: &super::AppState,
+    headers: &HeaderMap,
+) -> Result<RequestIdentity, super::Response> {
+    let token = state.auth.session(headers).map_err(|e| e.into_response())?;
+    RequestIdentity::from_cookie(&token).map_err(|e| access_error(e).into_response())
+}
+fn access_error(error: api_manger_access::Error) -> super::auth::HttpError {
+    super::auth::HttpError(error)
+}
+fn http_error(error: FinanceError) -> Response {
+    let status = match error {
+        FinanceError::Unauthenticated => StatusCode::UNAUTHORIZED,
+        FinanceError::Denied | FinanceError::ScopeMismatch | FinanceError::OverlappingScopes => {
+            StatusCode::FORBIDDEN
+        }
+        FinanceError::Disabled | FinanceError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        FinanceError::Invalid | FinanceError::Limit => StatusCode::UNPROCESSABLE_ENTITY,
+        FinanceError::Calculation(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    (status, Json(serde_json::json!({"error":{"code":"finance_unavailable","message":"财务数据暂不可用"}}))).into_response()
+}
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Clone)]
+pub(super) struct FinancePorts;
+
+impl TrustedHomePorts for FinancePorts {
+    type Subject = RequestIdentity;
+
+    fn now(&self) -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    async fn resolve(
+        &self,
+        tx: &mut PgConnection,
+        subject: &Self::Subject,
+        target: &str,
+    ) -> Result<Registration, FinanceError> {
+        // 先锁用户和会话。登记键不可变；此处只定位实例 ID，随后由权限端口依次锁实例和授权。
+        subject.lock(tx).await.map_err(map_access)?;
+        let instance: Option<i64> = sqlx::query_scalar(
+            "SELECT instance_id FROM access_instance_targets WHERE stable_key=$1",
+        )
+        .bind(target)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let instance = instance.ok_or(FinanceError::Denied)?;
+        subject
+            .instance(tx, instance, Permission::Read)
+            .await
+            .map_err(map_access)?;
+        let row = sqlx::query("SELECT t.target_key,t.instance_id,t.ledger_instance_id,t.channel_id,t.group_id,t.requested_model,t.upstream_model,t.purpose,t.binding_generation,t.billing_unit,t.currency,t.period_start,t.period_end,t.registration_revision,t.max_age_seconds,t.billing_rules,t.exchange_rates,t.low_margin,t.cache_deviation,t.minimum_samples,t.provenance FROM finance_read_targets t JOIN access_instance_targets a ON a.stable_key=t.target_key AND a.instance_id=t.instance_id WHERE t.target_key=$1 AND t.instance_id=$2 FOR SHARE OF t,a")
+            .bind(target).bind(instance).fetch_optional(&mut *tx).await?.ok_or(FinanceError::Denied)?;
+        let sources = sqlx::query("SELECT source_namespace,evidence_side FROM finance_read_sources WHERE target_key=$1 ORDER BY evidence_side,source_namespace FOR SHARE")
+            .bind(target).fetch_all(&mut *tx).await?;
+        if sources.is_empty() || sources.len() > 8 {
+            return Err(FinanceError::Denied);
+        }
+        let mut namespaces = BTreeSet::new();
+        for source in sources {
+            let side = match source.try_get::<&str, _>("evidence_side")? {
+                "downstream" => Side::Downstream,
+                "upstream" => Side::Upstream,
+                _ => return Err(FinanceError::Unavailable),
+            };
+            namespaces.insert(Namespace {
+                side,
+                source: source.try_get("source_namespace")?,
+                instance_id: row.try_get("ledger_instance_id")?,
+                binding_generation: u64::try_from(row.try_get::<i64, _>("binding_generation")?)
+                    .map_err(|_| FinanceError::Unavailable)?,
+            });
+        }
+        let unit = match row.try_get::<&str, _>("billing_unit")? {
+            "million_tokens" => Unit::MillionTokens,
+            "image" => Unit::Image,
+            _ => return Err(FinanceError::Unavailable),
+        };
+        let provenance = parse_provenance(row.try_get("provenance")?)?;
+        let rules: Vec<BillingRule> = serde_json::from_value(row.try_get("billing_rules")?)
+            .map_err(|_| FinanceError::Unavailable)?;
+        let rates: Vec<api_manger_finance::ExchangeRate> =
+            serde_json::from_value(row.try_get("exchange_rates")?)
+                .map_err(|_| FinanceError::Unavailable)?;
+        // HomeReader 会再次校验登记 JSON；表约束和目标行大小共同限制输入。
+        let ledger_instance: String = row.try_get("ledger_instance_id")?;
+        let binding_generation: i64 = row.try_get("binding_generation")?;
+        // 锁定每个精确来源的当前 fence，并保持到事务提交。
+        let fence_count: i64 = sqlx::query_scalar("SELECT count(*) FROM finance_ledger_source_fences WHERE instance_id=$1 AND binding_generation=$2 AND source_namespace=ANY($3)")
+            .bind(&ledger_instance).bind(binding_generation).bind(namespaces.iter().map(|n|n.source.clone()).collect::<Vec<_>>())
+            .fetch_one(&mut *tx).await?;
+        if fence_count
+            != namespaces
+                .iter()
+                .map(|n| &n.source)
+                .collect::<BTreeSet<_>>()
+                .len() as i64
+        {
+            return Err(FinanceError::Denied);
+        }
+        let locked: Vec<String> = sqlx::query_scalar("SELECT source_namespace FROM finance_ledger_source_fences WHERE instance_id=$1 AND binding_generation=$2 AND source_namespace=ANY($3) AND authorized ORDER BY source_namespace FOR SHARE")
+            .bind(&ledger_instance).bind(binding_generation).bind(namespaces.iter().map(|n|n.source.clone()).collect::<Vec<_>>())
+            .fetch_all(tx).await?;
+        if locked.into_iter().collect::<BTreeSet<_>>()
+            != namespaces.iter().map(|n| n.source.clone()).collect()
+        {
+            return Err(FinanceError::Denied);
+        }
+        Ok(Registration {
+            basis: Basis {
+                scope: Scope {
+                    instance_id: ledger_instance,
+                    binding_generation: u64::try_from(binding_generation)
+                        .map_err(|_| FinanceError::Unavailable)?,
+                    channel_id: row.try_get("channel_id")?,
+                    group_id: row.try_get("group_id")?,
+                    model: row.try_get("requested_model")?,
+                    purpose: row.try_get("purpose")?,
+                    unit,
+                    window: Window {
+                        start: row.try_get("period_start")?,
+                        end: row.try_get("period_end")?,
+                    },
+                },
+                upstream_model: row.try_get("upstream_model")?,
+                currency: row.try_get::<String, _>("currency")?.trim().into(),
+            },
+            revision: u64::try_from(row.try_get::<i64, _>("registration_revision")?)
+                .map_err(|_| FinanceError::Unavailable)?,
+            namespaces,
+            provenance,
+            max_age_seconds: row.try_get("max_age_seconds")?,
+            billing_rules: rules,
+            exchange_rates: rates,
+            low_margin: row.try_get("low_margin")?,
+            cache_deviation: row.try_get("cache_deviation")?,
+            minimum_samples: usize::try_from(row.try_get::<i32, _>("minimum_samples")?)
+                .map_err(|_| FinanceError::Unavailable)?,
+        })
+    }
+
+    async fn load(
+        &self,
+        tx: &mut PgConnection,
+        registration: &Registration,
+    ) -> Result<Snapshot, FinanceError> {
+        let scope = &registration.basis.scope;
+        let sources: Vec<String> = registration
+            .namespaces
+            .iter()
+            .map(|n| n.source.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let rows = sqlx::query("SELECT e.record_kind,e.source_namespace,e.provenance,e.payload,b.frozen_at,b.watermark_end,extract(epoch from b.created_at)::bigint AS updated_at FROM finance_ledger_events e JOIN finance_ledger_batches b ON b.id=e.batch_id JOIN finance_ledger_source_fences f ON f.source_namespace=e.source_namespace AND f.instance_id=e.instance_id AND f.binding_generation=e.binding_generation WHERE e.instance_id=$1 AND e.channel_id=$2 AND e.group_id=$3 AND e.requested_model=$4 AND e.upstream_model=$5 AND e.binding_generation=$6 AND e.currency=$7 AND e.billing_unit=$8 AND e.period_start=$9 AND e.period_end=$10 AND e.payload->'data'->'scope'->>'purpose'=$11 AND e.source_namespace=ANY($12) AND b.authorization_state='authorized' AND b.source_verification='verified' AND f.authorized ORDER BY e.occurred_at,e.source_namespace,e.stable_record_key LIMIT 5001")
+            .bind(&scope.instance_id).bind(&scope.channel_id).bind(&scope.group_id).bind(&scope.model).bind(&registration.basis.upstream_model)
+            .bind(i64::try_from(scope.binding_generation).map_err(|_| FinanceError::Invalid)?).bind(&registration.basis.currency).bind(unit(&scope.unit)).bind(scope.window.start).bind(scope.window.end).bind(&scope.purpose).bind(&sources).fetch_all(&mut *tx).await?;
+        if rows.len() > home::MAX_RECORDS {
+            return Err(FinanceError::Limit);
+        }
+        let mut requests: Vec<Request> = Vec::new();
+        let mut attempts: Vec<Attempt> = Vec::new();
+        let mut coverage: Vec<AttemptCoverage> = Vec::new();
+        let mut bills: Vec<Bill> = Vec::new();
+        let mut updated_at = 0_i64;
+        let mut frozen_at = 0_i64;
+        let mut watermark = 0_i64;
+        for row in rows {
+            if parse_provenance(row.try_get("provenance")?)? != registration.provenance {
+                return Err(FinanceError::ScopeMismatch);
+            }
+            let kind: String = row.try_get("record_kind")?;
+            let payload: serde_json::Value = row.try_get("payload")?;
+            match (
+                kind.as_str(),
+                serde_json::from_value::<FinanceEvent>(payload)
+                    .map_err(|_| FinanceError::Unavailable)?,
+            ) {
+                ("request", FinanceEvent::Request(v)) => requests.push(v),
+                ("attempt", FinanceEvent::Attempt(v)) => attempts.push(v),
+                ("coverage", FinanceEvent::Coverage(v)) => coverage.push(v),
+                ("bill", FinanceEvent::Bill(v)) => bills.push(v),
+                _ => return Err(FinanceError::Unavailable),
+            }
+            updated_at = updated_at.max(row.try_get("updated_at")?);
+            frozen_at = frozen_at.max(row.try_get("frozen_at")?);
+            watermark = watermark.max(row.try_get("watermark_end")?);
+        }
+        let input = Input {
+            provenance: registration.provenance.clone(),
+            currency: registration.basis.currency.clone(),
+            window: scope.window.clone(),
+            minimum_samples: registration.minimum_samples,
+            low_margin: registration.low_margin,
+            cache_deviation: registration.cache_deviation,
+            rules: registration.billing_rules.clone(),
+            exchange_rates: registration.exchange_rates.clone(),
+            requests,
+            attempts,
+            attempt_coverage: coverage,
+            bills,
+        };
+        // 账本水位只证明批次刷新，不是精确封窗证明，因此始终按部分覆盖返回。
+        Ok(Snapshot {
+            registration: registration.clone(),
+            input,
+            updated_at: if updated_at == 0 {
+                self.now()
+            } else {
+                updated_at
+            },
+            frozen_at,
+            watermark,
+            scope_complete: false,
+            traffic: None,
+        })
+    }
+}
+fn map_access(error: api_manger_access::Error) -> FinanceError {
+    match error {
+        api_manger_access::Error::Unauthenticated => FinanceError::Unauthenticated,
+        _ => FinanceError::Denied,
+    }
+}
+fn unit(unit: &Unit) -> &'static str {
+    match unit {
+        Unit::MillionTokens => "million_tokens",
+        Unit::Image => "image",
+    }
+}
+fn parse_provenance(value: &str) -> Result<Provenance, FinanceError> {
+    match value {
+        "synthetic" => Ok(Provenance::Synthetic),
+        "observed" => Ok(Provenance::Observed),
+        _ => Err(FinanceError::Unavailable),
+    }
+}

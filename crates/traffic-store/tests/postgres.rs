@@ -480,6 +480,7 @@ async fn protocol_errors_zero_samples_and_changed_identity_are_explicit(pool: Pg
         let metrics = body["data"]["items"][0]["windows"][0]
             .as_object_mut()
             .unwrap();
+        metrics.insert("sample_sufficient".into(), false.into());
         for (key, value) in metrics {
             if value.is_number()
                 && ![

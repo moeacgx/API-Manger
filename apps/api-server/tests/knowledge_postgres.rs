@@ -60,6 +60,29 @@ impl KnowledgeEnrollment for Fixture {
         Ok(self.target.clone())
     }
 }
+struct ExpiringEnrollment {
+    fixture: Fixture,
+    until: chrono::DateTime<chrono::Utc>,
+}
+impl KnowledgeEnrollment for ExpiringEnrollment {
+    async fn lock_target(
+        &self,
+        conn: &mut PgConnection,
+        identity: &RequestIdentity,
+        selector: &Id,
+    ) -> Result<Target, Error> {
+        let target = self.fixture.lock_target(conn, identity, selector).await?;
+        let active: bool = sqlx::query_scalar("SELECT clock_timestamp()<$1")
+            .bind(self.until)
+            .fetch_one(conn)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if !active {
+            return Err(Error::Forbidden);
+        }
+        Ok(target)
+    }
+}
 impl VerifiedEvidence for Fixture {
     async fn lock_snapshot(
         &self,
@@ -122,12 +145,24 @@ impl VerifiedEvidence for Fixture {
     }
     async fn lock_disclosure(
         &self,
-        _: &mut PgConnection,
+        conn: &mut PgConnection,
         target: &Target,
         access: &EvidenceAccess,
         refs: &[EvidenceRef],
     ) -> Result<bool, Error> {
         assert_eq!(access.purpose(), EvidencePurpose::DiscloseHistory);
+        // 合成来源端口使用另一实例的 Read 作为独立披露许可，不替代目标知识 Read。
+        if self.mode == 6 {
+            let Principal::Human(actor) = access.principal() else {
+                return Ok(false);
+            };
+            let grant: Option<i64> = sqlx::query_scalar("SELECT instance_id FROM access_grants WHERE actor_id=$1 AND instance_id=(SELECT instance_id FROM access_instance_targets WHERE stable_key='foreign') AND permission='read' FOR SHARE")
+                .bind(actor.as_str().parse::<i64>().map_err(|_| Error::Invalid)?)
+                .fetch_optional(conn).await.map_err(|_| Error::Unavailable)?;
+            if grant.is_none() {
+                return Ok(false);
+            }
+        }
         Ok(target == &self.target
             && refs
                 .iter()
@@ -184,6 +219,13 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64) {
 }
 #[tokio::test]
 async fn enrolled_cookie_knowledge_uses_candidate_transactions_and_durable_history() {
+    run_contract(false).await;
+}
+#[tokio::test]
+async fn enrolled_cookie_entry_index_scope_keyset_revocation_and_no_writes() {
+    run_contract(true).await;
+}
+async fn run_contract(index_only: bool) {
     assert!(
         cfg!(target_os = "linux") && std::env::var_os("CI").is_some(),
         "仅后续 Linux 隔离 CI 运行"
@@ -212,11 +254,12 @@ async fn enrolled_cookie_knowledge_uses_candidate_transactions_and_durable_histo
         .await
         .unwrap();
     let inner = pool.clone();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(50),
-        tokio::spawn(async move { contract(&inner).await }),
-    )
-    .await;
+    let mut handle = tokio::spawn(async move { contract(&inner, index_only).await });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(50), &mut handle).await;
+    if result.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    }
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&root)
@@ -225,7 +268,7 @@ async fn enrolled_cookie_knowledge_uses_candidate_transactions_and_durable_histo
     root.close().await;
     result.expect("执行不超过50秒").expect("合成事务回归");
 }
-async fn contract(pool: &PgPool) {
+async fn contract(pool: &PgPool, index_only: bool) {
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     let user:i64=sqlx::query_scalar("INSERT INTO access_users(login,password_hash,role) VALUES('knowledge-http','not-an-auth-secret','administrator') RETURNING id").fetch_one(pool).await.unwrap();
@@ -281,6 +324,10 @@ async fn contract(pool: &PgPool) {
         mode: 0,
         now: chrono::Utc::now().timestamp() as u64,
     };
+    if index_only {
+        entry_index_contract(pool, &fixture, user, &token, other).await;
+        return;
+    }
     let app = app(pool, &fixture);
     let body = json!({"expected_head":0,"lesson":"ReviewQuality","status":"Reviewed","reason":"UserConfirmation"});
     for key in ["absent", "foreign"] {
@@ -507,6 +554,413 @@ async fn contract(pool: &PgPool) {
 
 type SessionTimes = (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>);
 
+async fn domain_snapshot(pool: &PgPool) -> Vec<Value> {
+    let mut snapshot = Vec::new();
+    for table in [
+        "ops_knowledge_entries",
+        "ops_knowledge_revisions",
+        "ops_knowledge_audit",
+        "access_business_audit",
+        "quality_requests",
+        "traffic_observation_samples",
+        "finance_ledger_events",
+        "intake_jobs",
+    ] {
+        snapshot.push(sqlx::query_scalar::<_, Value>(&format!(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text),'[]'::jsonb) FROM {table} t"
+        )).fetch_one(pool).await.unwrap());
+    }
+    snapshot
+}
+
+async fn entry_index_contract(
+    pool: &PgPool,
+    fixture: &Fixture,
+    user: i64,
+    token: &str,
+    other: i64,
+) {
+    let app = app(pool, fixture);
+    let cookie = format!("__Host-api_manger_session={token}");
+    let digest = format!("{:x}", Sha256::digest(token));
+    let instance = fixture.target.instance.as_str().parse::<i64>().unwrap();
+    let index: String = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname='ops_knowledge_entry_scope_index'")
+        .fetch_one(pool).await.unwrap();
+    assert!(index.contains("instance_id, channel_id, group_id, model_id, id COLLATE \"C\""));
+    assert!(index.contains("WHERE (head > 0)"));
+    assert_eq!(
+        call(&app, &cookie, "GET", "enrolled/entries", None).await,
+        (StatusCode::OK, json!({"items":[],"next":null}))
+    );
+    let empty_cursor = call(&app, &cookie, "GET", "enrolled/entries?after=A", None).await;
+    assert_eq!(empty_cursor.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 使用正式写事务建立完整修订和审计，保留全部候选约束与触发器。
+    let keys = ["A", "B", "Z", "_", "a", "aa", "b", "c", "d", "e", "f", "z"];
+    let body = json!({"expected_head":0,"lesson":"ReviewQuality","status":"Reviewed","reason":"UserConfirmation"});
+    for key in keys {
+        assert_eq!(
+            call(
+                &app,
+                &cookie,
+                "POST",
+                &format!("enrolled/{key}/revisions"),
+                Some(body.clone())
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        call(
+            &app,
+            &cookie,
+            "POST",
+            "enrolled/A/rollback",
+            Some(json!({"expected_head":1,"source":1}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    sqlx::query("INSERT INTO catalog_lines(id,group_id,model_key,model_name) VALUES('line-other','group','model-other','same-name')")
+        .execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')")
+        .bind(user)
+        .bind(other)
+        .execute(pool)
+        .await
+        .unwrap();
+    for part in 0..4 {
+        let mut target = fixture.target.clone();
+        match part {
+            0 => target.instance = id(&other.to_string()),
+            1 => target.channel = id("line-other"),
+            2 => target.group = id("group-other"),
+            _ => target.model = id("model-other"),
+        }
+        // 合成组合根为每个种子明确授予写资格；查询仍只授权原登记。
+        for action in ["read", "confirm"] {
+            sqlx::query("INSERT INTO ops_knowledge_grants(actor_id,instance_id,channel_id,group_id,model_id,action,expires_at,enabled) VALUES($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '1 hour',true)")
+                .bind(user).bind(target.instance.as_str().parse::<i64>().unwrap())
+                .bind(target.channel.as_str()).bind(target.group.as_str()).bind(target.model.as_str()).bind(action)
+                .execute(pool).await.unwrap();
+        }
+        let mut source = fixture.clone();
+        source.target = target.clone();
+        KnowledgeStore::with_trusted_evidence(pool.clone(), source)
+            .write_human(
+                &RequestIdentity::from_cookie(token).unwrap(),
+                Write {
+                    id: id(&format!("A-foreign-{part}")),
+                    target: target.clone(),
+                    expected_head: 0,
+                    expected_business_version: 1,
+                    expected_evidence_version: 1,
+                    operation: Operation::Append(knowledge::Change {
+                        lesson: knowledge::Lesson::ReviewQuality,
+                        status: knowledge::Status::Reviewed,
+                        reason: knowledge::Reason::UserConfirmation,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let before = make_idle(pool, &digest).await;
+    let snapshot = domain_snapshot(pool).await;
+    let (status, first) = call(&app, &cookie, "GET", "enrolled/entries", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let without_evidence = TrustedKnowledge::new(pool.clone(), Unconfigured, fixture.clone())
+        .install(api_server::router(pool.clone()));
+    assert_eq!(
+        call(&without_evidence, &cookie, "GET", "enrolled/entries", None).await,
+        (StatusCode::OK, first.clone())
+    );
+    assert_eq!(
+        first,
+        json!({"items":keys[..10].iter().map(|key| json!({"entry":key,"head":if *key == "A" {2} else {1}})).collect::<Vec<_>>(),"next":"e"})
+    );
+    assert_eq!(
+        call(&app, &cookie, "GET", "enrolled/entries?after=e", None).await,
+        (
+            StatusCode::OK,
+            json!({"items":[{"entry":"f","head":1},{"entry":"z","head":1}],"next":null})
+        )
+    );
+    assert_eq!(
+        call(&app, &cookie, "GET", "enrolled/entries?after=z", None).await,
+        (StatusCode::OK, json!({"items":[],"next":null}))
+    );
+    let mut collected = Vec::new();
+    let mut after = None;
+    loop {
+        let key = after
+            .as_ref()
+            .map_or("enrolled/entries?limit=1".to_owned(), |key| {
+                format!("enrolled/entries?limit=1&after={key}")
+            });
+        let (status, page) = call(&app, &cookie, "GET", &key, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page.as_object().unwrap().len(), 2);
+        let item = &page["items"][0];
+        assert_eq!(item.as_object().unwrap().len(), 2);
+        assert!(item["head"].as_u64().unwrap() > 0);
+        let entry = item["entry"].as_str().unwrap().to_owned();
+        collected.push(entry.clone());
+        after = page["next"].as_str().map(str::to_owned);
+        if after.is_none() {
+            break;
+        }
+        assert_eq!(after.as_deref(), Some(entry.as_str()));
+        assert!(collected.len() < keys.len());
+    }
+    assert_eq!(collected, keys);
+    for key in [
+        "absent",
+        "A-foreign-0",
+        "A-foreign-1",
+        "A-foreign-2",
+        "A-foreign-3",
+    ] {
+        assert_eq!(
+            call(
+                &app,
+                &cookie,
+                "GET",
+                &format!("enrolled/entries?after={key}"),
+                None
+            )
+            .await,
+            empty_cursor
+        );
+    }
+    // 查询计划必须使用精确范围索引与 keyset，下一个隐藏条目不进入响应。
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan=off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let plan: Value = sqlx::query_scalar("EXPLAIN (FORMAT JSON) SELECT id,head FROM ops_knowledge_entries WHERE instance_id=$1 AND channel_id='line' AND group_id='group' AND model_id='model' AND head>0 AND id COLLATE \"C\">'A' ORDER BY id COLLATE \"C\" LIMIT 2 FOR SHARE")
+        .bind(instance).fetch_one(&mut *tx).await.unwrap();
+    let plan = plan.to_string();
+    for expected in [
+        "ops_knowledge_entry_scope_index",
+        "Index Cond",
+        "instance_id",
+        "channel_id",
+        "group_id",
+        "model_id",
+    ] {
+        assert!(plan.contains(expected), "{plan}");
+    }
+    tx.rollback().await.unwrap();
+
+    let followup = "enrolled/entries?limit=1&after=A";
+    for statement in [
+        "UPDATE ops_knowledge_grants SET enabled=false WHERE actor_id=$1 AND action='read'",
+        "UPDATE ops_knowledge_grants SET expires_at=clock_timestamp()-interval '1 second' WHERE actor_id=$1 AND action='read'",
+    ] {
+        sqlx::query(statement)
+            .bind(user)
+            .execute(pool)
+            .await
+            .unwrap();
+        for cursor in [
+            followup,
+            "enrolled/entries?after=absent",
+            "enrolled/entries?after=A-foreign-1",
+        ] {
+            assert_eq!(
+                call(&app, &cookie, "GET", cursor, None).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        sqlx::query("UPDATE ops_knowledge_grants SET enabled=true,expires_at=clock_timestamp()+interval '1 hour' WHERE actor_id=$1 AND action='read'")
+            .bind(user).execute(pool).await.unwrap();
+    }
+    sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2")
+        .bind(user)
+        .bind(instance)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&app, &cookie, "GET", followup, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')")
+        .bind(user)
+        .bind(instance)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE access_users SET role='agent' WHERE id=$1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&app, &cookie, "GET", followup, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE access_users SET role='administrator' WHERE id=$1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE catalog_lines SET model_key='model-altered' WHERE id='line'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&app, &cookie, "GET", followup, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE catalog_lines SET model_key='model' WHERE id='line'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(session_times(pool, &digest).await, before);
+    for column in ["last_seen_at", "created_at"] {
+        sqlx::query(&format!("UPDATE access_sessions SET {column}=clock_timestamp()-interval '13 hours' WHERE token_digest=$1"))
+            .bind(&digest).execute(pool).await.unwrap();
+        let expired = session_times(pool, &digest).await;
+        assert_eq!(
+            call(&app, &cookie, "GET", followup, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(session_times(pool, &digest).await, expired);
+        sqlx::query(
+            "UPDATE access_sessions SET created_at=$2,last_seen_at=$3 WHERE token_digest=$1",
+        )
+        .bind(&digest)
+        .bind(before.0)
+        .bind(before.1)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    // 来源披露单独撤销：列表仍只给定位键与头；历史原有整段隐藏语义保持不变。
+    let mut source = fixture.clone();
+    source.mode = 6;
+    let source_app = self::app(pool, &source);
+    let visible = call(&source_app, &cookie, "GET", "enrolled/A/history", None)
+        .await
+        .1;
+    assert!(visible["revisions"][0]["details"].is_object());
+    sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2")
+        .bind(user)
+        .bind(other)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&source_app, &cookie, "GET", "enrolled/entries", None).await,
+        (StatusCode::OK, first)
+    );
+    let hidden = call(&source_app, &cookie, "GET", "enrolled/A/history", None)
+        .await
+        .1;
+    assert_eq!(hidden["head"], visible["head"]);
+    assert_eq!(hidden["through"], visible["through"]);
+    for revision in hidden["revisions"].as_array().unwrap() {
+        assert!(revision["details"].is_null());
+        assert_eq!(revision.as_object().unwrap().len(), 4);
+    }
+    entry_index_checks_expiry_after_waiting(pool, fixture, &app, &cookie, user, &digest).await;
+    assert_eq!(session_times(pool, &digest).await, before);
+    assert_eq!(domain_snapshot(pool).await, snapshot);
+}
+
+async fn entry_index_checks_expiry_after_waiting(
+    pool: &PgPool,
+    fixture: &Fixture,
+    app: &Router,
+    cookie: &str,
+    user: i64,
+    digest: &str,
+) {
+    let original = session_times(pool, digest).await;
+    // 在条目读取处阻塞，使权限/会话在首次授权通过后、提交前到期。
+    for expiry in ["grant", "session", "enrollment"] {
+        let mut waiting_app = app.clone();
+        if expiry == "session" {
+            sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '29 minutes 59 seconds' WHERE token_digest=$1")
+                .bind(digest).execute(pool).await.unwrap();
+        } else if expiry == "grant" {
+            sqlx::query("UPDATE ops_knowledge_grants SET expires_at=clock_timestamp()+interval '1 second' WHERE actor_id=$1 AND action='read'")
+                .bind(user).execute(pool).await.unwrap();
+        } else {
+            let until = sqlx::query_scalar("SELECT clock_timestamp()+interval '1 second'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            waiting_app = TrustedKnowledge::new(
+                pool.clone(),
+                fixture.clone(),
+                ExpiringEnrollment {
+                    fixture: fixture.clone(),
+                    until,
+                },
+            )
+            .install(api_server::router(pool.clone()));
+        }
+        let times = session_times(pool, digest).await;
+        let mut locker = pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *locker)
+            .await
+            .unwrap();
+        sqlx::query("SELECT id FROM ops_knowledge_entries WHERE id='A' FOR UPDATE")
+            .fetch_one(&mut *locker)
+            .await
+            .unwrap();
+        let waiting_cookie = cookie.to_owned();
+        let request = tokio::spawn(async move {
+            call(
+                &waiting_app,
+                &waiting_cookie,
+                "GET",
+                "enrolled/entries?limit=1",
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+                    .bind(pid).fetch_one(pool).await.unwrap();
+                if blocked { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("确认读取已通过首次授权并阻塞在条目共享锁");
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        locker.rollback().await.unwrap();
+        let (status, response) = request.await.unwrap();
+        let (expected, code) = if expiry == "session" {
+            (StatusCode::UNAUTHORIZED, "unauthenticated")
+        } else {
+            (StatusCode::FORBIDDEN, "forbidden")
+        };
+        assert_eq!(status, expected);
+        assert_eq!(response["error"]["code"], code);
+        assert_eq!(session_times(pool, digest).await, times);
+        sqlx::query("UPDATE ops_knowledge_grants SET expires_at=clock_timestamp()+interval '1 hour' WHERE actor_id=$1 AND action='read'")
+            .bind(user).execute(pool).await.unwrap();
+        sqlx::query(
+            "UPDATE access_sessions SET created_at=$2,last_seen_at=$3 WHERE token_digest=$1",
+        )
+        .bind(digest)
+        .bind(original.0)
+        .bind(original.1)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn session_times(pool: &PgPool, digest: &str) -> SessionTimes {
     sqlx::query_as("SELECT created_at,last_seen_at FROM access_sessions WHERE token_digest=$1")
         .bind(digest)
@@ -521,6 +975,7 @@ async fn make_idle(pool: &PgPool, digest: &str) -> SessionTimes {
 }
 async fn assert_session_error(app: &Router, cookie: &str, expected: StatusCode, code: &str) {
     for (method, key, body) in [
+        ("GET", "enrolled/entries?limit=1&after=A", None),
         ("GET", "enrolled/activity/history", None),
         (
             "POST",

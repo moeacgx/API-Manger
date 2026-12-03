@@ -138,6 +138,22 @@ pub struct HistoryRange {
     pub through: Option<u64>,
     pub limit: u16,
 }
+/// 条目键仅用于定位；每一页都必须重新通过当前登记与许可核验。
+#[derive(Clone, Debug)]
+pub struct EntryRange {
+    pub after: Option<Id>,
+    pub limit: u16,
+}
+#[derive(Debug, serde::Serialize)]
+pub struct EntryHead {
+    pub entry: Id,
+    pub head: u64,
+}
+#[derive(Debug, serde::Serialize)]
+pub struct EntryPage {
+    pub items: Vec<EntryHead>,
+    pub next: Option<Id>,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedSnapshot {
     pub snapshot: Snapshot,
@@ -432,6 +448,82 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         }
         let target = enrollment.lock_target(&mut tx, identity, selector).await?;
         self.history_locked(identity, id, &target, range, tx).await
+    }
+    /// 只披露精确授权范围的定位键和版本头；不读取来源、详情或刷新活动。
+    pub async fn entries_enrolled(
+        &self,
+        identity: &RequestIdentity,
+        enrollment: &impl KnowledgeEnrollment,
+        selector: &Id,
+        range: EntryRange,
+    ) -> Result<EntryPage, Error> {
+        if !(1..=10).contains(&range.limit) {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        configure(&mut tx).await?;
+        if identity.lock(&mut tx).await.map_err(auth_error)?.role == Role::Agent {
+            return Err(Error::Forbidden);
+        }
+        let target = enrollment.lock_target(&mut tx, identity, selector).await?;
+        validate_target(&target)?;
+        authorize(identity, &mut tx, &target, "read").await?;
+        // 游标存在性在授权之后核验，异范围与不存在一律返回相同错误。
+        if let Some(after) = &range.after {
+            let cursor: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM ops_knowledge_entries WHERE instance_id=$1 AND channel_id=$2 AND group_id=$3 AND model_id=$4 AND head>0 AND id COLLATE \"C\"=$5 FOR SHARE",
+            )
+            .bind(instance(&target)?)
+            .bind(target.channel.as_str())
+            .bind(target.group.as_str())
+            .bind(target.model.as_str())
+            .bind(after.as_str())
+            .fetch_optional(&mut *tx).await.map_err(db)?;
+            if cursor.is_none() {
+                return Err(Error::Invalid);
+            }
+        }
+        // 空字符串小于所有合法 Id；避免可空 OR 条件使 keyset 退化为范围扫描。
+        let rows = sqlx::query(
+            "SELECT id,head FROM ops_knowledge_entries WHERE instance_id=$1 AND channel_id=$2 AND group_id=$3 AND model_id=$4 AND head>0 AND id COLLATE \"C\">$5 ORDER BY id COLLATE \"C\" LIMIT $6 FOR SHARE",
+        )
+        .bind(instance(&target)?)
+        .bind(target.channel.as_str())
+        .bind(target.group.as_str())
+        .bind(target.model.as_str())
+        .bind(range.after.as_ref().map_or("", Id::as_str))
+        .bind(i64::from(range.limit) + 1)
+        .fetch_all(&mut *tx).await.map_err(db)?;
+        let has_more = rows.len() > usize::from(range.limit);
+        let items = rows
+            .into_iter()
+            .take(usize::from(range.limit))
+            .map(|row| {
+                let head: i64 = row.try_get("head").map_err(db)?;
+                if head <= 0 {
+                    return Err(Error::Unavailable);
+                }
+                Ok(EntryHead {
+                    entry: Id::new(row.try_get::<&str, _>("id").map_err(db)?)?,
+                    head: head as u64,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let next = if has_more {
+            items.last().map(|item| item.entry.clone())
+        } else {
+            None
+        };
+        // 权限锁保持到提交；登记激活也可能到期，按原顺序重核全部当前资格。
+        if identity.lock(&mut tx).await.map_err(auth_error)?.role == Role::Agent {
+            return Err(Error::Forbidden);
+        }
+        if enrollment.lock_target(&mut tx, identity, selector).await? != target {
+            return Err(Error::Forbidden);
+        }
+        authorize(identity, &mut tx, &target, "read").await?;
+        tx.commit().await.map_err(db)?;
+        Ok(EntryPage { items, next })
     }
     pub async fn write_human(
         &self,

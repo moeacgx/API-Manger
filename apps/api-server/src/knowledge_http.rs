@@ -20,6 +20,12 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 type ResultFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 trait Service: Send + Sync {
+    fn entries<'a>(
+        &'a self,
+        identity: &'a RequestIdentity,
+        selector: &'a Id,
+        range: EntryRange,
+    ) -> ResultFuture<'a, EntryPage>;
     fn read<'a>(
         &'a self,
         identity: &'a RequestIdentity,
@@ -39,6 +45,17 @@ struct Enrolled<E, N> {
     enrollment: N,
 }
 impl<E: VerifiedEvidence, N: KnowledgeEnrollment> Service for Enrolled<E, N> {
+    fn entries<'a>(
+        &'a self,
+        identity: &'a RequestIdentity,
+        selector: &'a Id,
+        range: EntryRange,
+    ) -> ResultFuture<'a, EntryPage> {
+        Box::pin(
+            self.store
+                .entries_enrolled(identity, &self.enrollment, selector, range),
+        )
+    }
     fn read<'a>(
         &'a self,
         identity: &'a RequestIdentity,
@@ -84,6 +101,7 @@ impl TrustedKnowledge {
 }
 pub(crate) fn router(auth: AuthConfig) -> Router {
     Router::new()
+        .route("/api/v1/ops/knowledge/{selector}/entries", get(entries))
         .route(
             "/api/v1/ops/knowledge/{selector}/{entry}/history",
             get(history),
@@ -190,6 +208,82 @@ fn range(raw: Option<&str>) -> Result<HistoryRange, Error> {
         through,
         limit: limit.unwrap_or(10),
     })
+}
+fn entry_range(raw: Option<&str>) -> Result<EntryRange, Error> {
+    let raw = raw.unwrap_or("");
+    // 96 字节 Id 的全百分号编码加两个固定参数仍在此界限内。
+    if raw.len() > 320 {
+        return Err(Error::Invalid);
+    }
+    let (mut after, mut limit) = (None, None);
+    if !raw.is_empty() {
+        for pair in raw.split('&') {
+            let (key, value) = pair.split_once('=').ok_or(Error::Invalid)?;
+            match key {
+                "limit" if limit.is_none() => {
+                    let n = value.parse::<u16>().map_err(|_| Error::Invalid)?;
+                    if !(1..=10).contains(&n) || n.to_string() != value {
+                        return Err(Error::Invalid);
+                    }
+                    limit = Some(n);
+                }
+                "after" if after.is_none() => {
+                    // 表单解码默认宽容，先拒绝截断、非法十六进制和加号替换。
+                    let mut bytes = value.bytes();
+                    while let Some(byte) = bytes.next() {
+                        if byte == b'+'
+                            || (byte == b'%'
+                                && !(bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                                    && bytes.next().is_some_and(|b| b.is_ascii_hexdigit())))
+                        {
+                            return Err(Error::Invalid);
+                        }
+                    }
+                    let (_, decoded) = url::form_urlencoded::parse(pair.as_bytes())
+                        .next()
+                        .ok_or(Error::Invalid)?;
+                    // Id 只允许有界 ASCII，非法 UTF-8 替换字符与二次编码均被拒绝。
+                    after = Some(Id::new(&decoded)?);
+                }
+                _ => return Err(Error::Invalid),
+            }
+        }
+    }
+    Ok(EntryRange {
+        after,
+        limit: limit.unwrap_or(10),
+    })
+}
+
+async fn entries(
+    State(auth): State<AuthConfig>,
+    assembly: Option<Extension<TrustedKnowledge>>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    request: Request,
+) -> Response {
+    let result = async {
+        let identity = identity(&auth, request.headers(), false)?;
+        let Extension(assembly) = assembly
+            .ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "knowledge_not_configured"))?;
+        let Path(selector) = path.map_err(|_| error(Error::Invalid))?;
+        let selector = Id::new(&selector).map_err(error)?;
+        let range = entry_range(request.uri().query()).map_err(error)?;
+        if !to_bytes(request.into_body(), 1)
+            .await
+            .map_err(|_| error(Error::Invalid))?
+            .is_empty()
+        {
+            return Err(error(Error::Invalid));
+        }
+        let page = assembly
+            .0
+            .entries(&identity, &selector, range)
+            .await
+            .map_err(error)?;
+        Ok(json(page))
+    }
+    .await;
+    result.unwrap_or_else(|e| e)
 }
 #[derive(Serialize)]
 struct HistoryDto {
@@ -382,6 +476,153 @@ mod tests {
     use super::*;
 
     #[test]
+    fn entry_query_is_bounded_canonical_and_uses_knowledge_ids() {
+        assert_eq!(entry_range(None).unwrap().limit, 10);
+        assert!(entry_range(Some("")).unwrap().after.is_none());
+        for limit in 1..=10 {
+            assert_eq!(
+                entry_range(Some(&format!("limit={limit}"))).unwrap().limit,
+                limit
+            );
+        }
+        let range = entry_range(Some("after=A%3Az_9-&limit=1")).unwrap();
+        assert_eq!(range.after.unwrap().as_str(), "A:z_9-");
+        assert_eq!(range.limit, 1);
+        assert!(entry_range(Some(&format!("after={}", "%61".repeat(96)))).is_ok());
+        for query in [
+            "limit=0",
+            "limit=11",
+            "limit=01",
+            "limit=+1",
+            "limit=-1",
+            "limit=1.0",
+            "limit=%31",
+            "limit=65536",
+            "limit=1&limit=2",
+            "limit=",
+            "limit",
+            "after=",
+            "after=a&after=b",
+            "after=a&%61fter=b",
+            "after=%",
+            "after=%2",
+            "after=%GG",
+            "after=%FF",
+            "after=%C0%AF",
+            "after=%00",
+            "after=a+b",
+            "after=%252F",
+            "after=%2F",
+            "after=a=b",
+            "after=中文",
+            "limit=1&",
+            "&limit=1",
+            "through=1",
+            "instance=1",
+            "target=a",
+            "evidence=true",
+        ] {
+            assert!(
+                matches!(entry_range(Some(query)), Err(Error::Invalid)),
+                "{query}"
+            );
+        }
+        for query in [format!("after={}", "a".repeat(97)), "x".repeat(321)] {
+            assert!(matches!(entry_range(Some(&query)), Err(Error::Invalid)));
+        }
+    }
+
+    struct IndexFixture;
+    impl Service for IndexFixture {
+        fn entries<'a>(
+            &'a self,
+            _: &'a RequestIdentity,
+            selector: &'a Id,
+            range: EntryRange,
+        ) -> ResultFuture<'a, EntryPage> {
+            Box::pin(async move {
+                assert_eq!(range.limit, 10);
+                assert!(range.after.is_none());
+                Ok(if selector.as_str() == "empty" {
+                    EntryPage {
+                        items: vec![],
+                        next: None,
+                    }
+                } else {
+                    EntryPage {
+                        items: vec![EntryHead {
+                            entry: Id::new("A:1").unwrap(),
+                            head: 2,
+                        }],
+                        next: Some(Id::new("A:1").unwrap()),
+                    }
+                })
+            })
+        }
+        fn read<'a>(
+            &'a self,
+            _: &'a RequestIdentity,
+            _: &'a Id,
+            _: &'a Id,
+            _: HistoryRange,
+        ) -> ResultFuture<'a, Page> {
+            Box::pin(async { panic!("列表不得进入历史端口") })
+        }
+        fn command<'a>(
+            &'a self,
+            _: &'a RequestIdentity,
+            _: &'a Id,
+            _: HumanCommand,
+        ) -> ResultFuture<'a, WriteReceipt> {
+            Box::pin(async { panic!("列表不得进入命令端口") })
+        }
+    }
+
+    #[tokio::test]
+    async fn entry_response_is_exact_and_empty_is_a_success() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let auth = AuthConfig::parse(
+            "https://localhost",
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+        )
+        .unwrap();
+        let app = router(auth).layer(Extension(TrustedKnowledge(Arc::new(IndexFixture))));
+        for (selector, expected) in [
+            ("empty", serde_json::json!({"items":[],"next":null})),
+            (
+                "target",
+                serde_json::json!({"items":[{"entry":"A:1","head":2}],"next":"A:1"}),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/ops/knowledge/{selector}/entries"))
+                        .header("origin", "https://localhost")
+                        .header(
+                            "cookie",
+                            format!("__Host-api_manger_session={}", "a".repeat(64)),
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["vary"], "Cookie, Origin, Sec-Fetch-Site");
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn knowledge_authentication_and_authorization_errors_have_distinct_statuses() {
         assert_eq!(
             error(Error::Unauthenticated).status(),
@@ -393,6 +634,14 @@ mod tests {
 
     struct Rejected(Error);
     impl Service for Rejected {
+        fn entries<'a>(
+            &'a self,
+            _: &'a RequestIdentity,
+            _: &'a Id,
+            _: EntryRange,
+        ) -> ResultFuture<'a, EntryPage> {
+            Box::pin(async { Err(self.0) })
+        }
         fn read<'a>(
             &'a self,
             _: &'a RequestIdentity,
@@ -434,6 +683,7 @@ mod tests {
             .unwrap();
             let app = router(auth).layer(Extension(TrustedKnowledge(Arc::new(Rejected(failure)))));
             for (method, action, body) in [
+                ("GET", "entries", ""),
                 ("GET", "history", ""),
                 (
                     "POST",
@@ -448,7 +698,11 @@ mod tests {
                     .oneshot(
                         Request::builder()
                             .method(method)
-                            .uri(format!("/api/v1/ops/knowledge/target/entry/{action}"))
+                            .uri(if action == "entries" {
+                                "/api/v1/ops/knowledge/target/entries".to_owned()
+                            } else {
+                                format!("/api/v1/ops/knowledge/target/entry/{action}")
+                            })
                             .header("origin", "https://localhost")
                             .header("cookie", &cookie)
                             .header("content-type", "application/json")

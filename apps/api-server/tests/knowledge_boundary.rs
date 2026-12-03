@@ -36,6 +36,155 @@ async fn knowledge_routes_are_installed_and_disabled_without_trusted_assembly() 
 fn path(action: &str) -> String {
     format!("/api/v1/ops/knowledge/target/entry/{action}")
 }
+
+#[tokio::test]
+async fn entry_index_rejects_invalid_queries_bodies_paths_and_headers_before_database() {
+    let app = closed_app(true).await;
+    let base = "/api/v1/ops/knowledge/target/entries";
+    let cookie = format!("__Host-api_manger_session={}", "a".repeat(64));
+    for query in [
+        "limit=0",
+        "limit=11",
+        "limit=01",
+        "limit=+1",
+        "limit=1&limit=1",
+        "after=",
+        "after=a&after=b",
+        "after=%",
+        "after=%2",
+        "after=%GG",
+        "after=%FF",
+        "after=%C0%AF",
+        "after=%00",
+        "after=%252F",
+        "after=a+b",
+        "after=a=b",
+        "limit=%31",
+        "target=never-echo-input",
+        "limit=1&",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain([format!("after={}", "a".repeat(97)), "x".repeat(321)])
+    {
+        check(
+            &app,
+            Request::builder()
+                .uri(format!("{base}?{query}"))
+                .header("origin", "https://localhost")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
+    for body in ["x", "never-echo-input"] {
+        check(
+            &app,
+            Request::builder()
+                .uri(base)
+                .header("origin", "https://localhost")
+                .header("cookie", &cookie)
+                .body(Body::from(body))
+                .unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
+    for selector in ["%FF".to_owned(), "%252F".to_owned(), "a".repeat(97)] {
+        check(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/ops/knowledge/{selector}/entries"))
+                .header("origin", "https://localhost")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
+    for origin in [None, Some("null"), Some("https://foreign.invalid")] {
+        let mut req = Request::builder().uri(base).header("cookie", &cookie);
+        if let Some(origin) = origin {
+            req = req.header("origin", origin);
+        }
+        check(
+            &app,
+            req.body(Body::empty()).unwrap(),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+    for (header, value, status) in [
+        ("origin", "https://localhost", StatusCode::FORBIDDEN),
+        ("sec-fetch-site", "cross-site", StatusCode::FORBIDDEN),
+        (
+            "authorization",
+            "Bearer never-echo-input",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "cookie",
+            "__Host-api_manger_session=malformed",
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        check(
+            &app,
+            Request::builder()
+                .uri(base)
+                .header("origin", "https://localhost")
+                .header("cookie", &cookie)
+                .header(header, value)
+                .body(Body::empty())
+                .unwrap(),
+            status,
+        )
+        .await;
+    }
+    check(
+        &app,
+        Request::builder()
+            .uri(base)
+            .header("origin", "https://localhost")
+            .body(Body::empty())
+            .unwrap(),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    check(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(base)
+            .body(Body::empty())
+            .unwrap(),
+        StatusCode::METHOD_NOT_ALLOWED,
+    )
+    .await;
+    let disabled = closed_app(false).await;
+    let response = disabled
+        .oneshot(
+            Request::builder()
+                .uri(base)
+                .header("origin", "https://localhost")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["vary"], "Cookie, Origin, Sec-Fetch-Site");
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"]["code"],
+        "knowledge_not_configured"
+    );
+}
 async fn closed_app(enabled: bool) -> axum::Router {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://unused:unused@127.0.0.1/unused")

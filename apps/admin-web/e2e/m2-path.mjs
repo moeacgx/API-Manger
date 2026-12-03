@@ -123,14 +123,37 @@ try {
   await expect(page.getByText(/未绑定、未同步到任何下游实例/)).toBeVisible()
   await page.getByRole('button',{name:/展开.*simulation\/fail.*逐轮结果/}).click();await expect(page.getByText('simulation_expected_failure',{exact:true}).first()).toBeVisible()
   proved('真实 202、规则执行区域焦点与终态、同组通过第三轮/失败第二轮，只有通过者待确认')
-  stage='运营首页仅API精确范围'
-  const homeResponse=await context.request.get(`${origin}/api/v1/operations/home?category_key=codex&model_key=simulation%2Fpass`,{headers:{Origin:origin}})
+  stage='运营首页页面/打开菜单页';await page.getByRole('button',{name:'运营首页',exact:true}).click()
+  await expect(page.getByTestId('operations-home')).toBeVisible()
+  stage='运营首页页面/等待授权范围';const scopeList=page.getByTestId('ops-scope')
+  const passChoice=scopeList.locator('button[data-category="codex"][data-model="simulation/pass"]');await expect(passChoice).toBeVisible()
+  await expect(page.getByTestId('ops-select-prompt')).toBeVisible();await expect(page.getByTestId('ops-pending')).toHaveCount(0)
+  stage='运营首页页面/选择精确范围'
+  const isHomeGet=r=>{const u=new URL(r.url());const q=u.searchParams;return r.request().method()==='GET'&&u.origin===origin&&u.pathname==='/api/v1/operations/home'&&[...q.keys()].length===2&&q.getAll('category_key').length===1&&q.get('category_key')==='codex'&&q.getAll('model_key').length===1&&q.get('model_key')==='simulation/pass'}
+  const homeReply=page.waitForResponse(isHomeGet)
+  await passChoice.click()
+  await expect(passChoice).toHaveAttribute('aria-pressed','true')
+  const homeResponse=await homeReply
+  stage='运营首页页面/同源 GET 响应契约'
   assert.equal(homeResponse.status(),200);assert.equal(homeResponse.headers()['cache-control'],'no-store')
   const home=await homeResponse.json();assert.equal(home.schema_version,'operations.home.v1')
   assert.equal(home.recent_listing.state,'unavailable');assert.equal(home.recent_listing.reason,'verified_first_publication_source_missing');assert.equal(home.recent_listing.historic_coverage,'unknown')
   assert.equal(home.saved_site_groups.minimum_comparable.line_id,passLine.id);assert.equal(home.saved_site_groups.minimum_comparable.effective_multiplier,'0.2')
   assert.ok(home.pending_approvals.items.some(j=>j.job_id===passed.id))
-  proved('operations_home.api_only_exact_scope_unknown_recency')
+  proved('operations_home.page_get_exact_scope_http_contract')
+  stage='运营首页页面/DOM 三项独立事实'
+  const pendingPanel=page.getByTestId('ops-pending');await expect(pendingPanel).toBeVisible()
+  const pendingJob=pendingPanel.getByRole('listitem').filter({hasText:passed.id});await expect(pendingJob).toHaveCount(1);await expect(pendingJob).toContainText('模拟规则预检')
+  const pricePanel=page.getByTestId('ops-price');await expect(pricePanel.getByTestId('ops-price-identity')).toContainText('用途 codex · 模型 simulation/pass')
+  await expect(pricePanel).toContainText('0.2×');await expect(pricePanel).toContainText('目录报价');await expect(pricePanel).toContainText(`线路 ${passLine.id}`)
+  const recentPanel=page.getByTestId('ops-recent');await expect(recentPanel.locator('[data-state=unavailable]')).toBeVisible()
+  await expect(recentPanel).toContainText('服务端还没有可验证的来源，历史覆盖未知');await expect(recentPanel).toContainText('原因 verified_first_publication_source_missing')
+  await expect(recentPanel.getByTestId('ops-recent-items')).toHaveCount(0);await expect(recentPanel.getByTestId('ops-recent-classification')).toHaveCount(0)
+  proved('operations_home.dom_synthetic_pending_catalog_quote_real_listing_unverified')
+  stage='运营首页页面/前往渠道入库'
+  await page.getByTestId('ops-open-intake').click()
+  await expect(page.getByRole('heading',{level:1,name:'渠道入库',exact:true})).toBeVisible();await expect(page.getByTestId('job-approval')).toBeVisible()
+  proved('operations_home.page_navigates_back_to_intake_trial_flow')
   stage='失败任务不可审批'
   const failedPanel=page.getByTestId('job-approval');await failedPanel.getByRole('button',{name:'查看审批记录',exact:true}).click();await expect(failedPanel.getByRole('button',{name:'刷新审批记录',exact:true})).toBeVisible()
   const failedApproval=await api(`intake/jobs/${failed.id}/approval`);const rejectionCounts=approvalProof()

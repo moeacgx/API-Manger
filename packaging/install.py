@@ -19,7 +19,7 @@ ERROR_CODES = frozenset("""PKG_ROOT PKG_LINK PKG_DIR PKG_SPECIAL PKG_ALLOWLIST P
 PKG_CONTRACT PKG_SHA PKG_RECIPE PKG_FILES PKG_REQUIRED PKG_HASH PKG_SUMS PKG_DUPLICATE
 CONFIG_PATH CONFIG_PERMISSIONS CONFIG_OUTSIDE_PACKAGE CONFIG_KEYS CONFIG_TYPES
 CONFIG_DATABASE CONFIG_DEDICATED_DATABASE CONFIG_BIND CONFIG_ORIGIN CONFIG_LOOPBACK
-CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED CONFIG_UPSTREAM_PAT PLATFORM PLATFORM_RELEASE
+CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED CONFIG_UPSTREAM_PAT CONFIG_OPS_KNOWLEDGE_MODE PLATFORM PLATFORM_RELEASE
 RUN_AS_DEDICATED_USER INIT_LOCAL_TERMINAL DATABASE_CLIENT_VERSION DATABASE_CHECK
 DATABASE_IDENTITY DATABASE_FOREIGN_TABLES SCHEMA_UNTRACKED SCHEMA_NEWER SCHEMA_DIVERGED
 SCHEMA_PENDING MIGRATION_FAILED PACKAGE_INPUT_OR_RUNTIME_ERROR""".split())
@@ -128,13 +128,20 @@ def _configuration_fields(config):
     keys = {"DATABASE_URL", "dedicated_database", "HTTP_ADDR", "AUTH_ORIGIN",
             "state_directory", "isolated_loopback"}
     require(isinstance(config, dict) and keys <= set(config)
-            and set(config) <= keys | {"operations_consultation_enabled", "upstream_pat_keys_file"}, "CONFIG_KEYS")
+            and set(config) <= keys | {"operations_consultation_enabled", "upstream_pat_keys_file", "operations_knowledge_mode"}, "CONFIG_KEYS")
     require(all(isinstance(config[k], str) for k in keys - {"isolated_loopback"})
             and type(config["isolated_loopback"]) is bool
             and type(config.get("operations_consultation_enabled", False)) is bool, "CONFIG_TYPES")
+    _knowledge_mode(config)
     if "upstream_pat_keys_file" in config:
         _upstream_pat_path(config["upstream_pat_keys_file"])
     return config
+
+
+def _knowledge_mode(config):
+    value = config.get("operations_knowledge_mode", "off")
+    require(isinstance(value, str) and value in {"off", "read_only"}, "CONFIG_OPS_KNOWLEDGE_MODE")
+    return value
 
 
 def _upstream_pat_path(value):
@@ -205,6 +212,9 @@ def environment(config, root, command=None):
     env["ADMIN_WEB_ROOT"] = str(root / "web")
     if config["isolated_loopback"]:
         env["AUTH_INSECURE_LOOPBACK"] = "1"
+    knowledge_mode = _knowledge_mode(config)
+    if command == "api" and knowledge_mode == "read_only":
+        env["API_MANGER_OPS_KNOWLEDGE_MODE"] = "read_only"
     if command == "api" and config.get("operations_consultation_enabled", False) is True:
         env["API_MANGER_OPS_CONSULTATION_ENABLED"] = "true"
     if command == "api" and "upstream_pat_keys_file" in config:

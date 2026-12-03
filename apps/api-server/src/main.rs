@@ -6,6 +6,7 @@ use std::{
 use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool, http_addr};
 
 mod consultation_installation;
+mod knowledge_installation;
 mod startup;
 mod upstream_pat_installation;
 
@@ -60,6 +61,7 @@ async fn run() -> Result<(), &'static str> {
     // 只在 serve 分支读取安装配置；无效值必须在绑定监听端口之前拒绝。
     let consultation = consultation_installation::Installation::from_env()?;
     let upstream_pat = upstream_pat_installation::Installation::from_env()?;
+    let knowledge = knowledge_installation::Installation::from_env()?;
     let shutdown = Shutdown::install()?;
     let pool = config.pool();
     let router = match upstream_pat.router(pool.clone(), auth) {
@@ -79,7 +81,7 @@ async fn run() -> Result<(), &'static str> {
     let activation_pool = pool.clone();
     let root = std::env::var_os("ADMIN_WEB_ROOT");
     let prepared = startup::prepare(
-        consultation.install(router, pool.clone()),
+        knowledge.install(consultation.install(router, pool.clone()), pool.clone()),
         root.as_deref().map(std::path::Path::new),
         move || {
             let pool = activation_pool.clone();

@@ -345,13 +345,17 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
 }
 #[tokio::test]
 async fn registered_quality_schema_permissions_history_and_fences() {
-    run_contract(false).await;
+    run_contract(false, false).await;
 }
 #[tokio::test]
 async fn catalog_history_page_rechecks_disclose_after_late_wait() {
-    run_contract(true).await;
+    run_contract(true, false).await;
 }
-async fn run_contract(disclosure_only: bool) {
+#[tokio::test]
+async fn installed_read_only_catalog_reads_disclosure_revocation_and_no_command_writes() {
+    run_contract(false, true).await;
+}
+async fn run_contract(disclosure_only: bool, read_only: bool) {
     assert!(
         cfg!(target_os = "linux") && std::env::var_os("CI").is_some(),
         "仅后续 Linux 隔离运行"
@@ -391,7 +395,8 @@ async fn run_contract(disclosure_only: bool) {
         .unwrap();
     let p = pool.clone();
     let p2 = pool2.clone();
-    let mut handle = tokio::spawn(async move { contract(&p, &p2, disclosure_only).await });
+    let mut handle =
+        tokio::spawn(async move { contract(&p, &p2, disclosure_only, read_only).await });
     let result = tokio::time::timeout(std::time::Duration::from_secs(50), &mut handle).await;
     if result.is_err() {
         handle.abort();
@@ -406,7 +411,7 @@ async fn run_contract(disclosure_only: bool) {
     root.close().await;
     result.expect("最多50秒").expect("合成 schema 合同");
 }
-async fn contract(pool: &PgPool, second_pool: &PgPool, disclosure_only: bool) {
+async fn contract(pool: &PgPool, second_pool: &PgPool, disclosure_only: bool, read_only: bool) {
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     let mut users = Vec::new();
@@ -530,6 +535,10 @@ async fn contract(pool: &PgPool, second_pool: &PgPool, disclosure_only: bool) {
         StatusCode::SERVICE_UNAVAILABLE
     );
     let app = trusted_catalog_quality(pool.clone()).install(api_server::router(pool.clone()));
+    if read_only {
+        installed_read_only_contract(pool, &app, &users[0], instance).await;
+        return;
+    }
     if disclosure_only {
         history_page_disclosure_contract(pool, second_pool, &app, &users[0], instance).await;
         return;
@@ -1695,4 +1704,134 @@ async fn consultation_contract(
             .unwrap();
     assert_eq!(activity, unchanged);
     assert_eq!(before, counts(pool).await);
+}
+
+async fn installed_read_only_contract(
+    pool: &PgPool,
+    trusted: &Router,
+    user: &(i64, String),
+    instance: i64,
+) {
+    // 隔离夹具创建历史，标准只读装配不产生登记或知识。
+    assert_eq!(
+        call(
+            trusted,
+            &user.1,
+            SELECTOR,
+            "entry",
+            "POST",
+            "revisions",
+            Some(append(0))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    sqlx::query("DELETE FROM ops_knowledge_grants WHERE actor_id=$1 AND action<>'read'")
+        .bind(user.0)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM ops_knowledge_quality_grants WHERE actor_id=$1 AND purpose<>'disclose'",
+    )
+    .bind(user.0)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '5 minutes' WHERE actor_id=$1").bind(user.0).execute(pool).await.unwrap();
+    let before_install = disclosure_state(pool).await;
+    let app = trusted_catalog_quality(pool.clone())
+        .read_only()
+        .install(api_server::router(pool.clone()));
+    assert_eq!(before_install, disclosure_state(pool).await);
+    let (status, entries) = installed_entry_list(&app, &user.1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        entries,
+        json!({"items":[{"entry":"entry","head":1}],"next":null})
+    );
+    let (status, history) = call(&app, &user.1, SELECTOR, "entry", "GET", "history", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!history["revisions"][0]["details"].is_null());
+    assert_eq!(before_install, disclosure_state(pool).await);
+    sqlx::query("UPDATE ops_knowledge_quality_grants SET expires_at=clock_timestamp()-interval '1 second' WHERE actor_id=$1 AND purpose='disclose'").bind(user.0).execute(pool).await.unwrap();
+    let before = disclosure_state(pool).await;
+    let (status, hidden) = call(&app, &user.1, SELECTOR, "entry", "GET", "history", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut expected = history.clone();
+    expected["revisions"][0]["details"] = Value::Null;
+    assert_eq!(hidden, expected);
+    assert_eq!(
+        installed_entry_list(&app, &user.1).await,
+        (StatusCode::OK, entries)
+    );
+    for (action, body) in [
+        ("revisions", append(1)),
+        ("rollback", json!({"expected_head":1,"source":1})),
+        ("revisions", json!({"invalid":true})),
+        ("rollback", Value::Null),
+    ] {
+        let (status, body) =
+            call(&app, &user.1, SELECTOR, "entry", "POST", action, Some(body)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "knowledge_not_configured");
+    }
+    assert_eq!(before, disclosure_state(pool).await);
+    // 逐项撤销知识 Read、当前登记激活与实例 Read，两条 GET 都必须拒绝。
+    for revoke in [0, 1, 2] {
+        match revoke {
+            0 => {
+                sqlx::query("UPDATE ops_knowledge_grants SET enabled=false WHERE actor_id=$1 AND action='read'").bind(user.0).execute(pool).await.unwrap();
+            }
+            1 => {
+                sqlx::query("UPDATE ops_knowledge_catalog_activation SET enabled=false WHERE selector::text=$1").bind(SELECTOR).execute(pool).await.unwrap();
+            }
+            _ => {
+                sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='read'").bind(user.0).bind(instance).execute(pool).await.unwrap();
+            }
+        }
+        let before = disclosure_state(pool).await;
+        assert_eq!(
+            installed_entry_list(&app, &user.1).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, &user.1, SELECTOR, "entry", "GET", "history", None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(before, disclosure_state(pool).await);
+        match revoke {
+            0 => {
+                sqlx::query("UPDATE ops_knowledge_grants SET enabled=true WHERE actor_id=$1 AND action='read'").bind(user.0).execute(pool).await.unwrap();
+            }
+            1 => {
+                sqlx::query("UPDATE ops_knowledge_catalog_activation SET enabled=true WHERE selector::text=$1").bind(SELECTOR).execute(pool).await.unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn installed_entry_list(app: &Router, token: &str) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/ops/knowledge/{SELECTOR}/entries"))
+                .header("origin", "https://localhost")
+                .header("cookie", format!("__Host-api_manger_session={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(response.headers().get("set-cookie").is_none());
+    let value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
+    (status, value)
 }

@@ -94,3 +94,16 @@ no-default-features 配方构建的 `bin/api-manger-migration-plan` 和 `MIGRATI
 旧包禁止混入规划器和指南，仍按原 API/Worker 合同校验和恢复。
 先执行包内 verify/version 并核对获准 SHA，再按 `MIGRATION-PLAN.md` 的 stdin 示例运行
 `api-manger-migration-plan dry-run`。工具不读取数据库、不调用上下游、不应用变更。
+
+
+## 知识只读安装边界
+
+包外受保护 JSON 的 `operations_knowledge_mode` 缺省或精确字符串 `off` 保持知识关闭（示例为 `off`）；精确 `read_only` 仅开启现有授权条目列表和历史 GET。安装器对非字符串、空值、大小写或空白变体及所有其他值（包括 `human_commands`）返回固定 `CONFIG_OPS_KNOWLEDGE_MODE`，不降格继续运行。该字段不来自浏览器。只有 `install.py api` 显式注入 `API_MANGER_OPS_KNOWLEDGE_MODE=read_only`；所有角色均不继承宿主同名变量，worker、check、migrate、init-admin、psql 不接收该变量。
+
+独立 `api-server` 仅在 serve 分支、监听前解释该变量，接受未设置、精确 `off`、精确 `read_only`；非法系统字符串及 `human_commands` 均以固定 `OPS_KNOWLEDGE_CONFIG_INVALID` 拒绝，不回显输入。迁移、初始化不解释它。标准安装组合根只调用同一数据库池的正式登记/来源端口并收紧为只读；不创建、授予或刷新登记、来源许可、Agent 能力、密钥或业务写权，也不访问外部服务。受信登记由独立安装流程发放。原受信隔离装配仍保留已有命令权限和行为。
+
+只读模式保留既有 Cookie/Origin 拒绝顺序；追加及回退通过请求身份边界后固定返回原 `503 knowledge_not_configured`，在解析正文、调用命令端口和刷新会话前终止，有效、无效或超限正文都不改变该结果。读取继续核验当前实例 Read、知识 Read、精确当前登记/激活；历史详情还受独立披露许可约束，披露到期仅隐藏 `details`，撤权按既有合同拒绝。
+
+完整管理页面路径须同时显式设置 `operations_consultation_enabled: true` 和 `operations_knowledge_mode: "read_only"`，并已有当前目标登记及各自权限。页面先经咨询只读目标列表 `/api/v1/ops/targets` 取得 selector，再访问既有知识条目列表和历史；前端不得猜测目标。知识开关本身不启用咨询，两者及上游 PAT 配置可独立组合。全局冷启动门禁、退出、迁移和初始化语义不变。
+
+本片不允许启用人工命令，不表示真实安装、知识写入或完整 Issue 已完成。以后若另行批准人工命令，仍须逐项证明许可、版本冲突及回退仅追加审计和新修订。`knowledge-api` 现有矩阵内新增只读正式装配用例；本机只预编译、列名 PostgreSQL 测试，不执行数据库体，实际通过情况以本次交付证据为准。

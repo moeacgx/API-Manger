@@ -123,11 +123,57 @@ class PackageTest(unittest.TestCase):
             install.configuration(path, self.root)
 
 
+class KnowledgeInstallationTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).resolve().parent
+        self.config = json.loads((self.root / "config.example.json").read_text(encoding="utf-8"))
+        self.config.pop("operations_knowledge_mode", None)
+        self.flag = "API_MANGER_OPS_KNOWLEDGE_MODE"
+
+    def test_exact_modes_and_fixed_refusal(self):
+        for extra in ({}, {"operations_knowledge_mode": "off"}, {"operations_knowledge_mode": "read_only"}):
+            config = {**self.config, **extra}
+            self.assertEqual(install._configuration_fields(config), config)
+        for value in (None, True, False, 0, 1, [], {}, "", "OFF", "read_only ", " read_only", "human_commands", "true", "read_only\n"):
+            with self.subTest(value=value), self.assertRaisesRegex(install.Refused, "^CONFIG_OPS_KNOWLEDGE_MODE$"):
+                install._configuration_fields({**self.config, "operations_knowledge_mode": value})
+        self.assertIn("CONFIG_OPS_KNOWLEDGE_MODE", install.ERROR_CODES)
+
+    def test_host_is_never_inherited_and_options_are_independent(self):
+        for host in ("off", "read_only", "human_commands", "invalid"):
+            with patch.dict(os.environ, {self.flag: host}):
+                for mode in (None, "off", "read_only"):
+                    for consultation in (False, True):
+                        for pat in (False, True):
+                            config = {**self.config, "operations_consultation_enabled": consultation}
+                            if mode is not None:
+                                config["operations_knowledge_mode"] = mode
+                            if pat:
+                                config["upstream_pat_keys_file"] = str(self.root / "only-a-test-path")
+                            for role in (None, "api", "worker", "check", "migrate", "init-admin", "psql", "verify", "version"):
+                                env = install.environment(config, self.root, role)
+                                self.assertEqual(env.get(self.flag), "read_only" if role == "api" and mode == "read_only" else None)
+                                self.assertEqual(env.get("API_MANGER_OPS_CONSULTATION_ENABLED"), "true" if role == "api" and consultation else None)
+                                self.assertEqual("API_MANGER_UPSTREAM_PAT_KEYS_FILE" in env, role == "api" and pat)
+                self.assertNotIn(self.flag, install.client_environment())
+                self.assertEqual(os.environ[self.flag], host)
+
+    def test_human_commands_cannot_silently_downgrade_for_any_role(self):
+        for role in (None, "api", "worker", "check", "migrate", "init-admin", "psql"):
+            with self.subTest(role=role), self.assertRaisesRegex(install.Refused, "^CONFIG_OPS_KNOWLEDGE_MODE$"):
+                install.environment({**self.config, "operations_knowledge_mode": "human_commands"}, self.root, role)
+
+    def test_example_is_explicitly_off(self):
+        example = json.loads((self.root / "config.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(example["operations_knowledge_mode"], "off")
+
+
 class ConsultationInstallationTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(__file__).resolve().parent
         self.config = json.loads((self.root / "config.example.json").read_text(encoding="utf-8"))
         self.config.pop("operations_consultation_enabled", None)
+        self.config.pop("operations_knowledge_mode", None)
         self.flag = "API_MANGER_OPS_CONSULTATION_ENABLED"
 
     def test_configuration_accepts_only_optional_boolean(self):
@@ -175,6 +221,7 @@ class ConsultationInstallationTest(unittest.TestCase):
         for command in ("api", "worker", "check", "migrate", "init-admin"):
             with self.subTest(command=command), ExitStack() as stack:
                 config = {**self.config, "operations_consultation_enabled": True,
+                          "operations_knowledge_mode": "read_only",
                           "upstream_pat_keys_file": str(self.root / "only-a-synthetic-path")}
                 stack.enter_context(patch.dict(os.environ, {self.flag: "host-value"}))
                 stack.enter_context(patch.object(install, "verify", return_value={}))
@@ -206,6 +253,7 @@ class ConsultationInstallationTest(unittest.TestCase):
                     run.assert_called_once()
                     self.assertEqual(run.call_args.args[0][-1], "--migrate")
                     self.assertNotIn(self.flag, run.call_args.kwargs["env"])
+                    self.assertNotIn("API_MANGER_OPS_KNOWLEDGE_MODE", run.call_args.kwargs["env"])
                     self.assertNotIn("API_MANGER_UPSTREAM_PAT_KEYS_FILE", run.call_args.kwargs["env"])
                     schema.assert_called_with(config, self.root, complete=True)
                     change_directory.assert_not_called()
@@ -218,9 +266,11 @@ class ConsultationInstallationTest(unittest.TestCase):
                 change_directory.assert_called_once_with(config["state_directory"])
                 if command == "api":
                     self.assertEqual(env[self.flag], "true")
+                    self.assertEqual(env["API_MANGER_OPS_KNOWLEDGE_MODE"], "read_only")
                     self.assertEqual(env["API_MANGER_UPSTREAM_PAT_KEYS_FILE"], config["upstream_pat_keys_file"])
                 else:
                     self.assertNotIn(self.flag, env)
+                    self.assertNotIn("API_MANGER_OPS_KNOWLEDGE_MODE", env)
                     self.assertNotIn("API_MANGER_UPSTREAM_PAT_KEYS_FILE", env)
 
     def test_psql_version_and_query_do_not_receive_flag(self):

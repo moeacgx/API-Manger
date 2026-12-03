@@ -5,5 +5,6 @@
   "AUTH_ORIGIN": "https://admin.example.invalid",
   "state_directory": "/var/lib/api-manger",
   "isolated_loopback": false,
-  "operations_consultation_enabled": false
+  "operations_consultation_enabled": false,
+  "operations_knowledge_mode": "off"
 }

@@ -82,17 +82,28 @@ impl<E: VerifiedEvidence, N: KnowledgeEnrollment> Service for Enrolled<E, N> {
 }
 /// 只能由进程组合根安装；不存在 HTTP grant、配置或 Agent Cookie 入口。
 #[derive(Clone)]
-pub struct TrustedKnowledge(Arc<dyn Service>);
+pub struct TrustedKnowledge {
+    service: Arc<dyn Service>,
+    human_commands: bool,
+}
 impl TrustedKnowledge {
     pub fn new<E: VerifiedEvidence + 'static, N: KnowledgeEnrollment + 'static>(
         pool: sqlx::PgPool,
         evidence: E,
         enrollment: N,
     ) -> Self {
-        Self(Arc::new(Enrolled {
-            store: KnowledgeStore::with_trusted_evidence(pool, evidence),
-            enrollment,
-        }))
+        Self {
+            service: Arc::new(Enrolled {
+                store: KnowledgeStore::with_trusted_evidence(pool, evidence),
+                enrollment,
+            }),
+            human_commands: true,
+        }
+    }
+    /// 安装方只能收紧为只读；不改变登记、来源许可或会话。
+    pub fn read_only(mut self) -> Self {
+        self.human_commands = false;
+        self
     }
     /// 加到现有完整候选路由上，不替换已有业务路由或中间件。
     pub fn install(self, router: Router) -> Router {
@@ -276,7 +287,7 @@ async fn entries(
             return Err(error(Error::Invalid));
         }
         let page = assembly
-            .0
+            .service
             .entries(&identity, &selector, range)
             .await
             .map_err(error)?;
@@ -352,7 +363,7 @@ async fn history(
             return Err(error(Error::Invalid));
         }
         let page = assembly
-            .0
+            .service
             .read(&identity, &selector, &id, range)
             .await
             .map_err(error)?;
@@ -423,6 +434,13 @@ async fn mutate(
         let identity = identity(&auth, request.headers(), true)?;
         let Extension(assembly) = assembly
             .ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "knowledge_not_configured"))?;
+        // Cookie/Origin 边界之后，命令正文和事务端口之前固定拒绝。
+        if !assembly.human_commands {
+            return Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "knowledge_not_configured",
+            ));
+        }
         let Path((selector, id)) = path.map_err(|_| error(Error::Invalid))?;
         let selector = Id::new(&selector).map_err(error)?;
         let id = Id::new(&id).map_err(error)?;
@@ -445,7 +463,7 @@ async fn mutate(
             .map_err(|_| fail(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"))?;
         let command = command(&bytes, id, is_rollback).map_err(error)?;
         let receipt = assembly
-            .0
+            .service
             .command(&identity, &selector, command)
             .await
             .map_err(error)?;
@@ -474,6 +492,168 @@ async fn rollback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct ReadOnlyProbe {
+        entries: std::sync::atomic::AtomicUsize,
+        history: std::sync::atomic::AtomicUsize,
+    }
+    impl Service for ReadOnlyProbe {
+        fn entries<'a>(
+            &'a self,
+            _: &'a RequestIdentity,
+            _: &'a Id,
+            _: EntryRange,
+        ) -> ResultFuture<'a, EntryPage> {
+            self.entries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(EntryPage {
+                    items: vec![],
+                    next: None,
+                })
+            })
+        }
+        fn read<'a>(
+            &'a self,
+            _: &'a RequestIdentity,
+            _: &'a Id,
+            _: &'a Id,
+            _: HistoryRange,
+        ) -> ResultFuture<'a, Page> {
+            self.history
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(Page {
+                    head: 0,
+                    through: 0,
+                    revisions: vec![],
+                })
+            })
+        }
+        fn command<'a>(
+            &'a self,
+            _: &'a RequestIdentity,
+            _: &'a Id,
+            _: HumanCommand,
+        ) -> ResultFuture<'a, WriteReceipt> {
+            panic!("只读装配不得触达命令端口或会话刷新事务")
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_routes_call_reads_but_never_poll_command_body_or_port() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let auth = AuthConfig::parse(
+            "https://localhost",
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+        )
+        .unwrap();
+        let probe = Arc::new(ReadOnlyProbe::default());
+        let app = TrustedKnowledge {
+            service: probe.clone(),
+            human_commands: true,
+        }
+        .read_only()
+        .install(router(auth));
+        for (method, path) in [
+            ("GET", "entries"),
+            ("GET", "entry/history"),
+            ("POST", "entry/revisions"),
+            ("POST", "entry/rollback"),
+        ] {
+            for (cookie, origin, expected) in [
+                (
+                    false,
+                    Some("https://elsewhere.invalid"),
+                    StatusCode::FORBIDDEN,
+                ),
+                (false, Some("https://localhost"), StatusCode::UNAUTHORIZED),
+                (
+                    true,
+                    Some("https://elsewhere.invalid"),
+                    StatusCode::FORBIDDEN,
+                ),
+                (true, None, StatusCode::FORBIDDEN),
+                (
+                    true,
+                    Some("https://localhost"),
+                    if method == "GET" {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                ),
+            ] {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(format!("/api/v1/ops/knowledge/target/{path}"));
+                if cookie {
+                    request = request.header(
+                        "cookie",
+                        format!("__Host-api_manger_session={}", "a".repeat(64)),
+                    );
+                }
+                if let Some(origin) = origin {
+                    request = request.header("origin", origin);
+                }
+                let body = if method == "GET" {
+                    Body::empty()
+                } else {
+                    Body::from_stream(futures_util::stream::once(std::future::poll_fn(
+                        |_| -> std::task::Poll<Result<&'static str, std::io::Error>> {
+                            panic!("命令正文不得被读取")
+                        },
+                    )))
+                };
+                let response = app
+                    .clone()
+                    .oneshot(request.body(body).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected);
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                assert_eq!(response.headers()["vary"], "Cookie, Origin, Sec-Fetch-Site");
+                assert!(response.headers().get("set-cookie").is_none());
+            }
+        }
+        assert_eq!(probe.entries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(probe.history.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for action in ["revisions", "rollback"] {
+            for body in [
+                r#"{"expected_head":0,"lesson":"ReviewQuality","status":"Reviewed","reason":"UserConfirmation"}"#,
+                r#"{"expected_head":1,"source":1}"#,
+                "{",
+                "",
+                &"x".repeat(4096),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/v1/ops/knowledge/target/entry/{action}"))
+                            .header("origin", "https://localhost")
+                            .header(
+                                "cookie",
+                                format!("__Host-api_manger_session={}", "a".repeat(64)),
+                            )
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_owned()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap())
+                        .unwrap();
+                assert_eq!(body["error"]["code"], "knowledge_not_configured");
+            }
+        }
+    }
 
     #[test]
     fn entry_query_is_bounded_canonical_and_uses_knowledge_ids() {
@@ -588,7 +768,10 @@ mod tests {
             "127.0.0.1:8080".parse().unwrap(),
         )
         .unwrap();
-        let app = router(auth).layer(Extension(TrustedKnowledge(Arc::new(IndexFixture))));
+        let app = router(auth).layer(Extension(TrustedKnowledge {
+            service: Arc::new(IndexFixture),
+            human_commands: true,
+        }));
         for (selector, expected) in [
             ("empty", serde_json::json!({"items":[],"next":null})),
             (
@@ -681,7 +864,10 @@ mod tests {
                 "127.0.0.1:8080".parse().unwrap(),
             )
             .unwrap();
-            let app = router(auth).layer(Extension(TrustedKnowledge(Arc::new(Rejected(failure)))));
+            let app = router(auth).layer(Extension(TrustedKnowledge {
+                service: Arc::new(Rejected(failure)),
+                human_commands: true,
+            }));
             for (method, action, body) in [
                 ("GET", "entries", ""),
                 ("GET", "history", ""),

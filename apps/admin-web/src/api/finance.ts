@@ -346,6 +346,17 @@ const SUGGESTION_KINDS: ReadonlySet<string> = new Set([
   'TrialIsNotOnlineHealth',
 ])
 
+/** 后端 home.rs 的 TRAFFIC_SOURCE_PREFIX：#18 观察来源独立于账单 namespace。 */
+const TRAFFIC_SOURCE_PREFIX = 'traffic-observation:'
+/** 只由观察派生的建议；必须能在附属段里核实同一来源与窗口时才显示。 */
+const OBSERVATION_SUGGESTION_KINDS: ReadonlySet<string> = new Set([
+  'ReviewObservation',
+  'ReviewOnlineErrors',
+  'TrialIsNotOnlineHealth',
+])
+/** 后端 TrafficView 恒为该值，不是客户端可选的健康分级。 */
+const TRAFFIC_SUITABILITY = 'aggregate_only'
+
 function fail(): never {
   throw new FinanceApiError('invalid_response')
 }
@@ -663,24 +674,125 @@ function trafficView(value: unknown): FinanceTrafficView {
   }
 }
 
+function sameWindow(a: FinanceWindow, b: FinanceWindow): boolean {
+  return a.start === b.start && a.end === b.end
+}
+
+function sameScope(a: FinanceScope, b: FinanceScope): boolean {
+  return (
+    a.instance_id === b.instance_id &&
+    a.binding_generation === b.binding_generation &&
+    a.channel_id === b.channel_id &&
+    a.group_id === b.group_id &&
+    a.model === b.model &&
+    a.purpose === b.purpose &&
+    a.unit === b.unit &&
+    sameWindow(a.window, b.window)
+  )
+}
+
+function sameBasis(a: FinanceBasis, b: FinanceBasis): boolean {
+  return sameScope(a.scope, b.scope) && a.upstream_model === b.upstream_model && a.currency === b.currency
+}
+
+function identifier(value: string): boolean {
+  return TARGET.test(value) && !value.includes('://')
+}
+
+/**
+ * 附属段只接收与当前详情同一个 Basis（完整 Scope/窗口、上游模型、币种与计费单位）
+ * 以及同一窗口的观察；来源必须是独立的下游 `traffic-observation:` namespace。
+ * 任何不符都置空整个观察，绝不影响已通过校验的财务金额与来源。
+ */
+function bindTraffic(
+  value: unknown,
+  detailBasis: FinanceBasis,
+  asOf: number,
+  financeSources: ReadonlySet<string>,
+): FinanceTrafficView | null {
+  if (value === null || value === undefined) return null
+  let view: FinanceTrafficView
+  try {
+    view = trafficView(value)
+  } catch {
+    // 可选段的形状错误只丢弃该段；财务明细本身仍然有效。
+    return null
+  }
+  if (view.complete !== false || view.stable_sample !== false || view.suitability !== TRAFFIC_SUITABILITY) {
+    return null
+  }
+  const observation = view.observation
+  const evidence = observation.evidence
+  if (!sameBasis(observation.basis, detailBasis) || !sameWindow(observation.window, detailBasis.scope.window)) {
+    return null
+  }
+  if (
+    evidence.side !== 'downstream' ||
+    !evidence.source.startsWith(TRAFFIC_SOURCE_PREFIX) ||
+    !identifier(evidence.source.slice(TRAFFIC_SOURCE_PREFIX.length)) ||
+    financeSources.has(evidence.source) ||
+    evidence.instance_id !== detailBasis.scope.instance_id ||
+    evidence.binding_generation !== detailBasis.scope.binding_generation ||
+    !identifier(evidence.record_id)
+  ) {
+    return null
+  }
+  if (
+    observation.received_at > asOf ||
+    observation.upstream_status_samples > observation.upstream_calls ||
+    observation.upstream_429 > observation.upstream_status_samples ||
+    observation.failed_attempts > observation.channel_attempts ||
+    observation.trial_passed
+  ) {
+    return null
+  }
+  return view
+}
+
+/** 观察专用建议必须引用附属段中同一来源与窗口，否则不显示该结论。 */
+function suggestionIsBound(
+  suggestion: FinanceSuggestion,
+  observation: FinanceTrafficObservation | null,
+): boolean {
+  if (!OBSERVATION_SUGGESTION_KINDS.has(suggestion.kind)) return true
+  if (observation === null) return false
+  if (!sameWindow(suggestion.window, observation.window)) return false
+  if (suggestion.evidence.length === 0) return false
+  return suggestion.evidence.every(
+    (entry) =>
+      entry.side === observation.evidence.side &&
+      entry.source === observation.evidence.source &&
+      entry.instance_id === observation.evidence.instance_id &&
+      entry.binding_generation === observation.evidence.binding_generation,
+  )
+}
+
 export function parseDetail(value: unknown): FinanceDetail {
   const row = obj(value)
   const state = oneOf(row.state, STATES) as FinanceState
+  const detailBasis = basis(row.basis)
+  const asOf = integer(row.as_of)
+  const evidenceList = arrayOf(row.evidence, MAX_EVIDENCE_ITEMS, evidence)
+  const financeSources = new Set(evidenceList.map((entry) => entry.source))
+  const traffic = bindTraffic(row.traffic, detailBasis, asOf, financeSources)
+  const observation = traffic?.observation ?? null
   return {
     target: targetSelector(row.target),
-    basis: basis(row.basis),
+    basis: detailBasis,
     authorization_revision: integer(row.authorization_revision),
     provenance: provenance(row.provenance),
-    as_of: integer(row.as_of),
+    as_of: asOf,
     updated_at: integer(row.updated_at),
     frozen_at: integer(row.frozen_at),
     watermark: integer(row.watermark),
     scope_complete: boolean(row.scope_complete),
     state,
     report: row.report === null || row.report === undefined ? null : report(row.report),
-    evidence: arrayOf(row.evidence, MAX_EVIDENCE_ITEMS, evidence),
-    traffic: row.traffic === null || row.traffic === undefined ? null : trafficView(row.traffic),
-    suggestions: arrayOf(row.suggestions, MAX_SUGGESTIONS, suggestion),
+    evidence: evidenceList,
+    traffic,
+    suggestions: arrayOf(row.suggestions, MAX_SUGGESTIONS, suggestion).filter((entry) =>
+      suggestionIsBound(entry, observation),
+    ),
   }
 }
 

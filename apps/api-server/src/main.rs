@@ -5,6 +5,8 @@ use std::{
 
 use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool, http_addr};
 
+mod startup;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
@@ -58,21 +60,41 @@ async fn run() -> Result<(), &'static str> {
         .await
         .map_err(|_| "HTTP 监听失败，请检查地址和端口")?;
     let pool = config.pool();
-    if api_server::activate_discovery_fetch_config(&pool)
-        .await
-        .is_err()
-    {
-        close_pool(&pool).await?;
-        return Err("公开来源授权配置无法安全激活");
-    }
+    let activation_pool = pool.clone();
+    let root = std::env::var_os("ADMIN_WEB_ROOT");
+    let prepared = startup::prepare(
+        api_server::router_with_auth(pool.clone(), auth),
+        root.as_deref().map(std::path::Path::new),
+        move || {
+            let pool = activation_pool.clone();
+            async move {
+                api_server::activate_discovery_fetch_config(&pool)
+                    .await
+                    .map_err(|_| ())
+            }
+        },
+    )
+    .await;
+    let startup::Prepared {
+        app,
+        mut activation,
+    } = match prepared {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            close_pool(&pool).await?;
+            return Err(message);
+        }
+    };
     println!("管理 API 已监听 {addr}");
-    let mut app = api_server::router_with_auth(pool.clone(), auth);
-    if let Some(root) = std::env::var_os("ADMIN_WEB_ROOT") {
-        app = api_server::static_assets::mount(app, std::path::Path::new(&root))?;
-    }
+    let activation_abort = activation.abort_handle();
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown.wait())
+        .with_graceful_shutdown(async move {
+            shutdown.wait().await;
+            activation_abort.abort();
+        })
         .await;
+    // 正常信号和 HTTP 异常结束都必须等待激活任务退出，再关闭数据库池。
+    activation.stop().await;
     close_pool(&pool).await?;
     result.map_err(|_| "HTTP 服务异常退出")
 }

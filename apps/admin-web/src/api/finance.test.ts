@@ -12,6 +12,7 @@ import { onSessionUnauthorized, rotateSessionEpoch, sessionEpoch } from '@/api/s
 import {
   choice,
   completeDetail,
+  ev,
   homePayload,
   insufficientDetail,
   noRecordsDetail,
@@ -19,6 +20,8 @@ import {
   requestResult,
   targetPage,
   total,
+  trafficView,
+  type Json,
 } from '@/components/finance/finance-fixtures'
 
 // 契约来自后端固定提交 21b6815 的 finance_http.rs / home.rs / model.rs，
@@ -288,6 +291,212 @@ describe('请求绑定的目标集合：缺失、重复、额外或错配都是 
     expect(() => parseHome(homePayload([insufficientDetail('t-a'), insufficientDetail('t-a')]))).toThrowError(
       FinanceApiError,
     )
+  })
+})
+
+describe('聚合观察：只在同一 Basis、同窗口与独立来源下展示', () => {
+  const OBS_SOURCE = 'traffic-observation:fixture'
+
+  function withTraffic(observation: Json = {}, view: Json = {}): Json {
+    return insufficientDetail('t', { traffic: trafficView(observation, view) })
+  }
+
+  function observationHandler(record: string | null = 'observation-1') {
+    return {
+      kind: 'ReviewObservation',
+      reason: 'aggregate_observation_stale_or_conflicting',
+      evidence:
+        record === null
+          ? [ev('request-1')]
+          : [
+              {
+                side: 'downstream',
+                source: OBS_SOURCE,
+                instance_id: 'ledger-instance',
+                binding_generation: 1,
+                record_id: record,
+              },
+            ],
+      window: { start: 100, end: 200 },
+      requires_human_review: true,
+    }
+  }
+
+  it('有效观察原样保留：来源、记录、窗口、计数都可回查，且不改动金额', () => {
+    const detail = parseDetail(withTraffic())
+    expect(detail.traffic).not.toBeNull()
+    expect(detail.traffic!.observation).toMatchObject({
+      received_at: 1_799_999_500,
+      upstream_calls: 10,
+      upstream_status_samples: 8,
+      upstream_429: 2,
+      failed_attempts: 1,
+      channel_attempts: 12,
+      conflicting: false,
+      stale: false,
+      trial_passed: false,
+    })
+    expect(detail.traffic!.observation.evidence).toMatchObject({
+      side: 'downstream',
+      source: OBS_SOURCE,
+      instance_id: 'ledger-instance',
+      binding_generation: 1,
+      record_id: 'observation-1',
+    })
+    expect(detail.traffic).toMatchObject({ complete: false, stable_sample: false, suitability: 'aggregate_only' })
+    // 财务金额与来源完全不受观察影响。
+    expect(detail.report!.actual_cost.known_amount).toBe('4')
+    expect(detail.evidence.map((entry) => entry.record_id)).toEqual([
+      'request-1',
+      'attempt-failed',
+      'attempt-success',
+      'bill-0',
+      'bill-1',
+    ])
+  })
+
+  it('异目标/异实例/异代数/异渠道/异组/异用途/异性模/异上游/异币种/异单位一律置空', () => {
+    const cases: Array<[string, Json]> = [
+      ['异模型', { basis: { ...(insufficientDetail().basis as Json), scope: { ...(insufficientDetail().basis as { scope: Json }).scope, model: 'other-model' } } }],
+      ['异实例', { basis: { ...(insufficientDetail().basis as Json), scope: { ...(insufficientDetail().basis as { scope: Json }).scope, instance_id: 'other-instance' } } }],
+      ['异代数', { basis: { ...(insufficientDetail().basis as Json), scope: { ...(insufficientDetail().basis as { scope: Json }).scope, binding_generation: 2 } } }],
+      ['规范十进制别名渠道 07', { basis: { ...(insufficientDetail().basis as Json), scope: { ...(insufficientDetail().basis as { scope: Json }).scope, channel_id: '07' } } }],
+      ['异组', { basis: { ...(insufficientDetail().basis as Json), scope: { ...(insufficientDetail().basis as { scope: Json }).scope, group_id: 'group-5' } } }],
+      ['异用途', { basis: { ...(insufficientDetail().basis as Json), scope: { ...(insufficientDetail().basis as { scope: Json }).scope, purpose: 'embedding' } } }],
+      ['异单位', { basis: { ...(insufficientDetail().basis as Json), scope: { ...(insufficientDetail().basis as { scope: Json }).scope, unit: 'image' } } }],
+      ['异上游模型', { basis: { ...(insufficientDetail().basis as Json), upstream_model: 'other-upstream' } }],
+      ['异币种', { basis: { ...(insufficientDetail().basis as Json), currency: 'USD' } }],
+      ['证据异实例', { evidence: { side: 'downstream', source: OBS_SOURCE, instance_id: 'other-instance', binding_generation: 1, record_id: 'observation-1' } }],
+      ['证据异代数', { evidence: { side: 'downstream', source: OBS_SOURCE, instance_id: 'ledger-instance', binding_generation: 2, record_id: 'observation-1' } }],
+    ]
+    for (const [name, override] of cases) {
+      const detail = parseDetail(withTraffic(override))
+      expect(detail.traffic, name).toBeNull()
+      expect(detail.report!.actual_cost.known_amount, name).toBe('4')
+    }
+  })
+
+  it('窗口不一致、邻接时窗或观察窗口越界一律置空', () => {
+    for (const window of [
+      { start: 100, end: 201 },
+      { start: 101, end: 200 },
+      { start: 0, end: 200 },
+      { start: 100, end: 200.5 },
+    ]) {
+      expect(parseDetail(withTraffic({ window })).traffic).toBeNull()
+    }
+  })
+
+  it('伪完整、伪稳定样本、未知适用性或伪试测通过一律置空', () => {
+    const views: Json[] = [
+      { complete: true },
+      { stable_sample: true },
+      { suitability: 'healthy' },
+      { suitability: 'aggregate_only ' },
+      { suitability: '' },
+    ]
+    for (const view of views) {
+      expect(parseDetail(withTraffic({}, view)).traffic, JSON.stringify(view)).toBeNull()
+    }
+    expect(parseDetail(withTraffic({ trial_passed: true })).traffic).toBeNull()
+  })
+
+  it('计数不满足后端子集关系时置空：429 ≤ 状态样本 ≤ 上游调用，失败 ≤ 渠道尝试', () => {
+    for (const counts of [
+      { upstream_429: 9, upstream_status_samples: 8 },
+      { upstream_status_samples: 11, upstream_calls: 10 },
+      { upstream_429: 3, upstream_status_samples: 2 },
+      { failed_attempts: 13, channel_attempts: 12 },
+      { upstream_calls: -1 },
+    ]) {
+      expect(parseDetail(withTraffic(counts)).traffic, JSON.stringify(counts)).toBeNull()
+    }
+  })
+
+  it('来源必须是下游侧独立的 traffic-observation:，且不与财务来源同名', () => {
+    for (const evidence of [
+      { side: 'upstream', source: OBS_SOURCE, instance_id: 'ledger-instance', binding_generation: 1, record_id: 'observation-1' },
+      { side: 'downstream', source: 'finance-fixture', instance_id: 'ledger-instance', binding_generation: 1, record_id: 'observation-1' },
+      { side: 'downstream', source: 'traffic-observation:', instance_id: 'ledger-instance', binding_generation: 1, record_id: 'observation-1' },
+      { side: 'downstream', source: 'traffic-observation:has space', instance_id: 'ledger-instance', binding_generation: 1, record_id: 'observation-1' },
+      { side: 'downstream', source: OBS_SOURCE, instance_id: 'ledger-instance', binding_generation: 1, record_id: '' },
+      { side: 'downstream', source: OBS_SOURCE, instance_id: 'ledger-instance', binding_generation: 1, record_id: 'has space' },
+    ]) {
+      expect(parseDetail(withTraffic({ evidence })).traffic, JSON.stringify(evidence)).toBeNull()
+    }
+  })
+
+  it('接收时间必须落在 [0, as_of]', () => {
+    for (const received_at of [-1, 1_800_000_001]) {
+      expect(parseDetail(withTraffic({ received_at })).traffic).toBeNull()
+    }
+    expect(parseDetail(withTraffic({ received_at: 1_800_000_000 })).traffic).not.toBeNull()
+    expect(parseDetail(withTraffic({ received_at: 0 })).traffic).not.toBeNull()
+  })
+
+  it('来自后端的过期/冲突观察保留，但只按待核对的历史记录显示', () => {
+    const stale = parseDetail(withTraffic({ stale: true, conflicting: true }))
+    expect(stale.traffic!.observation.stale).toBe(true)
+    expect(stale.traffic!.observation.conflicting).toBe(true)
+    // 过期/冲突不会改变财务金额，也不产生“当前健康”结论。
+    expect(stale.report!.actual_cost.known_amount).toBe('4')
+    expect(stale.traffic).toMatchObject({ complete: false, stable_sample: false, suitability: 'aggregate_only' })
+  })
+
+  it('观察专用建议只在同源同窗可核时保留；账单建议与金额不受影响', () => {
+    const payload = withTraffic({}, {}) as Json
+    const coverage = {
+      kind: 'ReviewCoverage',
+      reason: 'missing_stale_or_unclosed_financial_evidence',
+      evidence: [ev('request-1')],
+      window: { start: 100, end: 200 },
+      requires_human_review: true,
+    }
+    const bound = parseDetail({
+      ...payload,
+      suggestions: [coverage, observationHandler(), observationHandler('observation-9')],
+    })
+    // 与观察证据同一命名空间的建议保留。
+    expect(bound.suggestions.map((entry) => entry.kind)).toEqual(['ReviewCoverage', 'ReviewObservation', 'ReviewObservation'])
+    expect(bound.report!.actual_cost.known_amount).toBe('4')
+
+    const mismatched = parseDetail({ ...payload, suggestions: [coverage, observationHandler(null)] })
+    expect(mismatched.suggestions.map((entry) => entry.kind)).toEqual(['ReviewCoverage'])
+
+    const otherWindow = parseDetail({
+      ...payload,
+      suggestions: [coverage, { ...observationHandler(), window: { start: 101, end: 200 } }],
+    })
+    expect(otherWindow.suggestions.map((entry) => entry.kind)).toEqual(['ReviewCoverage'])
+
+    for (const kind of ['ReviewOnlineErrors', 'TrialIsNotOnlineHealth']) {
+      const kept = parseDetail({ ...payload, suggestions: [{ ...observationHandler(), kind }] })
+      expect(kept.suggestions.map((entry) => entry.kind)).toEqual([kind])
+      const dropped = parseDetail({
+        ...payload,
+        traffic: null,
+        suggestions: [{ ...observationHandler(), kind }],
+      })
+      expect(dropped.suggestions).toEqual([])
+    }
+  })
+
+  it('观察无效时，依赖它的建议也一并丢弃，但账单建议保留', () => {
+    const coverage = {
+      kind: 'ReviewCoverage',
+      reason: 'missing_stale_or_unclosed_financial_evidence',
+      evidence: [ev('request-1')],
+      window: { start: 100, end: 200 },
+      requires_human_review: true,
+    }
+    const detail = parseDetail({
+      ...insufficientDetail('t'),
+      traffic: trafficView({ trial_passed: true }),
+      suggestions: [coverage, observationHandler()],
+    })
+    expect(detail.traffic).toBeNull()
+    expect(detail.suggestions.map((entry) => entry.kind)).toEqual(['ReviewCoverage'])
+    expect(detail.report!.actual_cost.known_amount).toBe('4')
   })
 })
 

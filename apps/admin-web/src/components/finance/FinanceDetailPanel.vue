@@ -504,6 +504,7 @@ function scopeWindowText(): string {
       <p class="mt-1 text-xs text-muted-foreground">
         #18 观察投影恒为 complete=false、stable_sample=false、suitability={{ detail.traffic.suitability }}；
         它不能证明实付、完整覆盖或线上健康。0 观察不等于健康结论。
+        来源、实例、代数与窗口必须与当前详情同一 Basis，不符的观察整体不显示。
       </p>
       <dl class="mt-2 grid gap-1 text-xs sm:grid-cols-2">
         <div>
@@ -525,14 +526,30 @@ function scopeWindowText(): string {
           <dd>{{ formatRecordedAt(detail.traffic.observation.received_at) }} · {{ formatWindow(detail.traffic.observation.window) }}</dd>
         </div>
         <div>
-          <dt class="text-muted-foreground">冲突 / 过期 / 试测通过</dt>
+          <dt class="text-muted-foreground">冲突 / 过期 / 试测结论</dt>
           <dd>
             {{ detail.traffic.observation.conflicting ? '冲突' : '未冲突' }} ·
             {{ detail.traffic.observation.stale ? '过期' : '未过期' }} ·
-            {{ detail.traffic.observation.trial_passed ? '试测通过' : '无试测结论' }}
+            无试测结论
+          </dd>
+        </div>
+        <div class="sm:col-span-2">
+          <dt class="text-muted-foreground">来源 / 记录标识 / 实例与代数</dt>
+          <dd class="font-mono break-all">
+            {{ detail.traffic.observation.evidence.source }} ·
+            {{ detail.traffic.observation.evidence.record_id }} ·
+            {{ detail.traffic.observation.evidence.instance_id }} ·
+            g{{ detail.traffic.observation.evidence.binding_generation }}
           </dd>
         </div>
       </dl>
+      <p
+        v-if="detail.traffic.observation.stale || detail.traffic.observation.conflicting"
+        class="mt-2 text-xs font-medium text-warning"
+        data-testid="finance-traffic-attention"
+      >
+        该观察已过期或存在冲突：只作为待人工核对的观察历史显示，不构成当前线上健康结论。
+      </p>
     </section>
 
     <section v-if="suggestions.length > 0" class="rounded-md border p-3" data-testid="finance-suggestions">

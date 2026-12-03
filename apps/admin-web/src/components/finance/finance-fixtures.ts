@@ -109,6 +109,40 @@ export function report(overrides: Json = {}): Json {
 }
 
 /** 与 apps/api-server/tests/finance.rs 的真实 HTTP 结果同形：未封窗，只有已知小计。 */
+/**
+ * #18 本地观察投影：Basis/窗口与 insufficientDetail 精确同源，来源独立命名。
+ * 只含上游/渠道聚合计数，没有金额、账单或试测结论。
+ */
+export function trafficView(observation: Json = {}, view: Json = {}): Json {
+  return {
+    observation: {
+      basis: basis(),
+      evidence: {
+        side: 'downstream',
+        source: 'traffic-observation:fixture',
+        instance_id: 'ledger-instance',
+        binding_generation: 1,
+        record_id: 'observation-1',
+      },
+      received_at: 1_799_999_500,
+      window: { start: 100, end: 200 },
+      upstream_calls: 10,
+      upstream_status_samples: 8,
+      upstream_429: 2,
+      failed_attempts: 1,
+      channel_attempts: 12,
+      conflicting: false,
+      stale: false,
+      trial_passed: false,
+      ...observation,
+    },
+    complete: false,
+    stable_sample: false,
+    suitability: 'aggregate_only',
+    ...view,
+  }
+}
+
 export function insufficientDetail(target = 'finance-target', overrides: Json = {}): Json {
   return {
     target,

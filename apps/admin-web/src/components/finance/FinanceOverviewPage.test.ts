@@ -13,7 +13,6 @@ import { reportUnauthorized, rotateSessionEpoch, sessionEpoch } from '@/api/sess
 import FinanceOverviewPage from '@/components/finance/FinanceOverviewPage.vue'
 import {
   completeDetail,
-  ev,
   homePayload,
   insufficientDetail,
   noRecordsDetail,
@@ -21,6 +20,7 @@ import {
   requestResult,
   targetPage,
   total,
+  trafficView,
   type Json,
 } from '@/components/finance/finance-fixtures'
 
@@ -323,26 +323,8 @@ describe('详情口径：已知小计不等于完整总额', () => {
     expect(text).toContain('授权 revision')
   })
 
-  it('观察指标只作提示：不计入账单，也不改变成本口径', async () => {
-    const traffic = {
-      observation: {
-        basis: insufficientDetail().basis,
-        evidence: ev('obs-1'),
-        received_at: 1_799_999_500,
-        window: { start: 100, end: 200 },
-        upstream_calls: 10,
-        upstream_status_samples: 8,
-        upstream_429: 2,
-        failed_attempts: 1,
-        channel_attempts: 12,
-        conflicting: false,
-        stale: false,
-        trial_passed: true,
-      },
-      complete: false,
-      stable_sample: false,
-      suitability: 'aggregate_only',
-    }
+  it('观察指标只作提示：来源、记录与窗口可回查，不计入账单，也不改变成本口径', async () => {
+    const traffic = trafficView()
     const payload = insufficientDetail('t-a', { traffic })
     const wrapper = track(mountPage(makeApi({ fetchDetail: vi.fn().mockResolvedValue(detail(payload)) })))
     await settle()
@@ -351,7 +333,56 @@ describe('详情口径：已知小计不等于完整总额', () => {
     expect(view).toContain('不计费用 / 账单')
     expect(view).toContain('aggregate_only')
     expect(view).toContain('10 / 8 / 2')
+    // 来源引用、记录标识、实例与代数都能和附属段对上。
+    expect(view).toContain('traffic-observation:fixture')
+    expect(view).toContain('observation-1')
+    expect(view).toContain('ledger-instance')
+    expect(view).toContain('g1')
+    expect(view).toContain('无试测结论')
+    expect(view).not.toContain('试测通过')
     expect(plain(wrapper)).not.toMatch(/完整总额\s*\d/)
+  })
+
+  it('异目标或伪完整的观察整体不显示，财务金额保持有效', async () => {
+    const payload = insufficientDetail('t-a', {
+      traffic: trafficView({
+        basis: {
+          ...(insufficientDetail().basis as Json),
+          scope: { ...(insufficientDetail().basis as { scope: Json }).scope, model: 'other-model' },
+        },
+      }),
+    })
+    const wrapper = track(mountPage(makeApi({ fetchDetail: vi.fn().mockResolvedValue(detail(payload)) })))
+    await settle()
+    await pick(wrapper, 0)
+    expect(wrapper.find('[data-testid="finance-traffic"]').exists()).toBe(false)
+    const text = plain(wrapper)
+    expect(text).not.toContain('observation-1')
+    expect(text).not.toContain('上游调用')
+    // 金额与已知小计不受观察缺失影响。
+    expect(plain(wrapper.find('[data-testid="finance-totals"]') as unknown as VueWrapper)).toContain('4 已知小计')
+
+    const pseudo = insufficientDetail('t-a', { traffic: trafficView({}, { complete: true }) })
+    const second = track(mountPage(makeApi({ fetchDetail: vi.fn().mockResolvedValue(detail(pseudo)) })))
+    await settle()
+    await pick(second, 0)
+    expect(second.find('[data-testid="finance-traffic"]').exists()).toBe(false)
+  })
+
+  it('过期或冲突的观察只按待人工核对的历史显示，不构成当前健康结论', async () => {
+    const payload = insufficientDetail('t-a', { traffic: trafficView({ stale: true, conflicting: true }) })
+    const wrapper = track(mountPage(makeApi({ fetchDetail: vi.fn().mockResolvedValue(detail(payload)) })))
+    await settle()
+    await pick(wrapper, 0)
+    const section = wrapper.find('[data-testid="finance-traffic"]')
+    expect(section.exists()).toBe(true)
+    const text = plain(section as unknown as VueWrapper)
+    expect(text).toContain('过期')
+    expect(text).toContain('冲突')
+    expect(wrapper.find('[data-testid="finance-traffic-attention"]').exists()).toBe(true)
+    expect(text).toContain('不构成当前线上健康结论')
+    expect(text).toContain('无试测结论')
+    expect(text).not.toContain('试测通过')
   })
 
   it('多目标各自独立：不出现跨目标合计、全站毛利或拼接倍率', async () => {

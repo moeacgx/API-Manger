@@ -266,12 +266,15 @@ Home 后续同时合入224时，才将纯清单数量窄同步为34。没有修�
 撤权/到期不携带原历史；快照变化或窗口截止后出现匹配新审计返回409 context_changed。
 内部行号与许可截止栅栏不序列化，不能作为客户端凭证。
 
-只接既存 quality_audit 写入：手动 enqueue 在成功命令及幂等重放时都记录 operation ID，
-cancel 成功状态变更记录 job ID，定时 schedule 调用 enqueue_on 不写 enqueue 审计。
+只接真实 quality_audit 写入：手动 enqueue 在成功命令及幂等重放时都记录 operation ID，
+cancel 成功状态变更记录 job ID。定时 schedule 仅对新建操作写一条 enqueue 审计，
+使用真实 operation ID、精确计划/版本及原计划 owner；操作、作业、审计和 next_due_at
+在同一事务提交。同操作键复用、无到期任务或事务失败不追加审计，不回填历史操作。
 读取必须通过当前精确单线路 plan/spec/scope/version、目录/model/registration 和注册 job
 完整核验，并确认 operation 属于同一计划版本且只有该作业。排除 plan 级 save、其他作业、
 同名模型、错误资源类型或版本、多线路计划，以及任何外部确认或路由记录。
-排队审计仅证明命令被接受；作业可能被阻断，不能据此宣称实际发送、运行、完成或实测通过。
+排队审计仅证明排队命令及作业记录已提交；作业可能被阻断，也不能推断人为发起，
+不能据此宣称实际发送、运行、完成或实测通过。
 取消缺审计时不由 status 生成事件。重复 enqueue 只显示同一条排队命令，不当成新建多次作业。
 
 首次读以数据库时间确定最近30天闭区间；等待后沿用相同微秒窗口。按 occurred_at、内部 id
@@ -296,8 +299,10 @@ cancel 成功状态变更记录 job ID，定时 schedule 调用 enqueue_on 不�
 ```
 
 status 固定为 available / partial / no_matching_events / not_authorized / unavailable。
-available 表示本窗口内已核验的命令记录，不保证完整生命周期；partial 表示原始行超限、
-定时排队无此审计或已见取消但缺排队审计；no_matching_events 仅表示获准范围与窗口内无记录，
+available 表示本窗口内有精确 enqueue 审计且未超读取上限，手动与定时采用相同判据，
+不保证完整生命周期；partial 表示原始行超限或已见取消但缺少窗口内可靠排队审计。
+旧定时作业没有排队审计时不会由周期标记、状态、计数或计划时间猜造事件；
+no_matching_events 仅表示获准范围与窗口内没有核实记录（包括审计落在旧窗的情况），
 不是“从未发生”。not_authorized/unavailable 的 window=null、events=[]，UI 必须保留状态差异。
 History 意图使用服务器固定中文解释，Provider 不接收该片段，也不能生成事件或执行命令。
 
@@ -313,6 +318,7 @@ History 意图使用服务器固定中文解释，Provider 不接收该片段，
 空记录、取消、超限、第二池撤权/时限/新事件，以及现有Cookie和无活动/无业务写入检查；
 本轮仅编译及列名，未启动PostgreSQL，不能作为数据库执行通过或生产验收。
 
-下一条事实依赖是隔离 PostgreSQL 执行这些门禁及可信安装方的独立许可发放；定时排队若需
-完整命令历史，须由质量写入模块另行建立真实不可变事件。下游路由/清理、流量、已对账财务
+定时排队增补的回归包括同事务写审计、固定操作键重放不追加、失败回滚，以及读取窗口内
+定时审计、旧窗缺记录和原始行上限；数据库用例本地仅编译及列名，未执行数据库验收。
+下一条事实依赖是隔离 PostgreSQL 执行这些门禁及可信安装方的独立许可发放。下游路由/清理、流量、已对账财务
 仍须独立精确映射与授权，不能用本目录审计替代；真实 Provider、审批命令和 Vue 对话不在本片。

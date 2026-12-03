@@ -1,10 +1,12 @@
 """本机仅执行无数据库的归档、配置和 schema 决策回归。"""
 
 import copy
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -118,6 +120,115 @@ class PackageTest(unittest.TestCase):
         path.chmod(0o644)
         with self.assertRaisesRegex(install.Refused, "CONFIG_PERMISSIONS"):
             install.configuration(path, self.root)
+
+
+class ConsultationInstallationTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).resolve().parent
+        self.config = json.loads((self.root / "config.example.json").read_text(encoding="utf-8"))
+        self.config.pop("operations_consultation_enabled", None)
+        self.flag = "API_MANGER_OPS_CONSULTATION_ENABLED"
+
+    def test_configuration_accepts_only_optional_boolean(self):
+        for extra in ({}, {"operations_consultation_enabled": False},
+                      {"operations_consultation_enabled": True}):
+            with self.subTest(extra=extra):
+                config = {**self.config, **extra}
+                self.assertEqual(install._configuration_fields(config), config)
+        for value in (0, 1, -1, 0.0, 1.0, "true", "false", "", None, [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(install.Refused, "^CONFIG_TYPES$"):
+                install._configuration_fields({**self.config, "operations_consultation_enabled": value})
+
+    def test_configuration_keeps_required_fields_and_rejects_unknown_fields(self):
+        for extra in ({"operations_consultation_url": "https://example.invalid"},
+                      {"provider": "arbitrary"}, {"knowledge_write_enabled": True}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(install.Refused, "^CONFIG_KEYS$"):
+                install._configuration_fields({**self.config, **extra})
+        for key in self.config:
+            config = dict(self.config)
+            del config[key]
+            with self.subTest(missing=key), self.assertRaisesRegex(install.Refused, "^CONFIG_KEYS$"):
+                install._configuration_fields(config)
+
+    def test_example_stays_explicitly_disabled(self):
+        example = json.loads((self.root / "config.example.json").read_text(encoding="utf-8"))
+        self.assertIs(example.get("operations_consultation_enabled"), False)
+
+    def test_environment_never_inherits_flag_and_only_api_can_receive_true(self):
+        for host in ("true", "false", "invalid"):
+            with patch.dict(os.environ, {self.flag: host}):
+                for enabled in (None, False, True):
+                    config = dict(self.config)
+                    if enabled is not None:
+                        config["operations_consultation_enabled"] = enabled
+                    for command in (None, "api", "worker", "check", "migrate", "init-admin", "psql"):
+                        with self.subTest(host=host, enabled=enabled, command=command):
+                            env = install.environment(config, self.root, command)
+                            if enabled is True and command == "api":
+                                self.assertEqual(env[self.flag], "true")
+                            else:
+                                self.assertNotIn(self.flag, env)
+                    self.assertEqual(os.environ[self.flag], host)
+
+    def test_main_passes_flag_only_to_api_process(self):
+        for command in ("api", "worker", "check", "migrate", "init-admin"):
+            with self.subTest(command=command), ExitStack() as stack:
+                config = {**self.config, "operations_consultation_enabled": True}
+                stack.enter_context(patch.dict(os.environ, {self.flag: "host-value"}))
+                stack.enter_context(patch.object(install, "verify", return_value={}))
+                stack.enter_context(patch.object(install, "configuration", return_value=config))
+                schema = stack.enter_context(patch.object(install, "schema"))
+                stack.enter_context(patch.object(install.sys, "argv",
+                                               ["install.py", command, "--config", "unused.json"]))
+                stack.enter_context(patch.object(install.sys, "platform", "linux"))
+                stack.enter_context(patch.object(install.os, "uname",
+                                               return_value=SimpleNamespace(machine="x86_64"), create=True))
+                stack.enter_context(patch.object(install.os, "geteuid", return_value=1000, create=True))
+                stack.enter_context(patch.object(install.Path, "read_text",
+                                               return_value='ID=ubuntu\nVERSION_ID="24.04"\n'))
+                stack.enter_context(patch.object(install.sys.stdin, "isatty", return_value=True))
+                stack.enter_context(patch.object(install.sys.stderr, "isatty", return_value=True))
+                change_directory = stack.enter_context(patch.object(install.os, "chdir"))
+                execute = stack.enter_context(patch.object(install.os, "execve"))
+                run = stack.enter_context(patch.object(install.subprocess, "run",
+                                                     return_value=SimpleNamespace(returncode=0)))
+                install.main()
+                schema.assert_any_call(config, self.root, complete=command != "migrate")
+                if command == "check":
+                    execute.assert_not_called()
+                    run.assert_not_called()
+                    change_directory.assert_not_called()
+                    continue
+                if command == "migrate":
+                    execute.assert_not_called()
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0][-1], "--migrate")
+                    self.assertNotIn(self.flag, run.call_args.kwargs["env"])
+                    schema.assert_called_with(config, self.root, complete=True)
+                    change_directory.assert_not_called()
+                    continue
+                run.assert_not_called()
+                execute.assert_called_once()
+                binary, args, env = execute.call_args.args
+                self.assertEqual(binary.name, "worker" if command == "worker" else "api-server")
+                self.assertEqual(args[1:], ["--init-admin"] if command == "init-admin" else [])
+                change_directory.assert_called_once_with(config["state_directory"])
+                if command == "api":
+                    self.assertEqual(env[self.flag], "true")
+                else:
+                    self.assertNotIn(self.flag, env)
+
+    def test_psql_version_and_query_do_not_receive_flag(self):
+        # 只观察真实环境白名单；进程边界被拦截，不创建连接或测试口令。
+        replies = [SimpleNamespace(returncode=0, stdout="psql (PostgreSQL) 18.1\n"),
+                   SimpleNamespace(returncode=0, stdout="1\n")]
+        with patch.dict(os.environ, {self.flag: "true"}), \
+                patch.object(install, "connection_fields", return_value={}), \
+                patch.object(install.subprocess, "run", side_effect=replies) as run:
+            self.assertEqual(install.sql({}, "SELECT 1"), "1")
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertNotIn(self.flag, call.kwargs["env"])
 
 
 class SchemaTest(unittest.TestCase):

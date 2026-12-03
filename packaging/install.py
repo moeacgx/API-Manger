@@ -110,18 +110,24 @@ def verify(root):
     return manifest
 
 
+def _configuration_fields(config):
+    keys = {"DATABASE_URL", "dedicated_database", "HTTP_ADDR", "AUTH_ORIGIN",
+            "state_directory", "isolated_loopback"}
+    require(isinstance(config, dict) and keys <= set(config)
+            and set(config) <= keys | {"operations_consultation_enabled"}, "CONFIG_KEYS")
+    require(all(isinstance(config[k], str) for k in keys - {"isolated_loopback"})
+            and type(config["isolated_loopback"]) is bool
+            and type(config.get("operations_consultation_enabled", False)) is bool, "CONFIG_TYPES")
+    return config
+
+
 def configuration(path, root):
     require(path.is_absolute() and not path.is_symlink(), "CONFIG_PATH")
     info = path.stat()
     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
             and not info.st_mode & 0o077, "CONFIG_PERMISSIONS")
     require(not path.resolve().is_relative_to(root.resolve()), "CONFIG_OUTSIDE_PACKAGE")
-    config = json.loads(path.read_text(encoding="utf-8"))
-    keys = {"DATABASE_URL", "dedicated_database", "HTTP_ADDR", "AUTH_ORIGIN",
-            "state_directory", "isolated_loopback"}
-    require(set(config) == keys, "CONFIG_KEYS")
-    require(all(isinstance(config[k], str) for k in keys - {"isolated_loopback"})
-            and type(config["isolated_loopback"]) is bool, "CONFIG_TYPES")
+    config = _configuration_fields(json.loads(path.read_text(encoding="utf-8")))
     connection_fields(config)
     host, port = config["HTTP_ADDR"].rsplit(":", 1)
     host = host.strip("[]")
@@ -141,13 +147,15 @@ def configuration(path, root):
     return config
 
 
-def environment(config, root):
+def environment(config, root, command=None):
     # 不继承开发令牌、夹具标志、PGOPTIONS 或其他未经校验的角色配置。
     env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "TERM") if key in os.environ}
     env.update({key: config[key] for key in ("DATABASE_URL", "HTTP_ADDR", "AUTH_ORIGIN")})
     env["ADMIN_WEB_ROOT"] = str(root / "web")
     if config["isolated_loopback"]:
         env["AUTH_INSECURE_LOOPBACK"] = "1"
+    if command == "api" and config.get("operations_consultation_enabled", False) is True:
+        env["API_MANGER_OPS_CONSULTATION_ENABLED"] = "true"
     return env
 
 
@@ -220,7 +228,7 @@ def main():
     if args.command == "check":
         print("PACKAGE_SCHEMA_CONFIG_OK")
         return
-    env = environment(config, root)
+    env = environment(config, root, args.command)
     binary = root / "bin" / ("worker" if args.command == "worker" else "api-server")
     command = [str(binary)]
     if args.command in {"migrate", "init-admin"}:

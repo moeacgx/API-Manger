@@ -44,6 +44,10 @@ python3 -B install.py worker --config /etc/api-manger/installation.json
 
 两者为前台进程；用 SIGTERM 正常关闭并等待退出。入口不会后台化或安装 systemd。服务管理器需单独审批，以同一专用运行账号、包的绝对路径启动；不要直接启动包内二进制跳过检查。`ADMIN_WEB_ROOT` 由入口固定到当前包的 `web`，同一 API 进程发布 `/`、`/assets/` 和 `/api/v1/`，不另开 Vite/开发代理。
 
+包外、专用运行账号持有且权限受限的 JSON 可省略 `operations_consultation_enabled`，或设为布尔 `false`（示例值），均保持咨询读取关闭；只有布尔 `true` 才由 `install.py api` 向 API 子进程白名单注入 `API_MANGER_OPS_CONSULTATION_ENABLED=true`，不继承宿主同名变量。数字、字符串和 `null` 返回固定 `CONFIG_TYPES`，未知字段返回 `CONFIG_KEYS`；旧配置及包配方无需补此字段。Worker、check、migrate、init-admin 与 psql 均不接收此开关。独立二进制的 serve 入口只接受未设置、精确 `false` 或精确 `true`，其他值含无效系统字符串在监听前以固定 `OPS_CONSULTATION_CONFIG_INVALID` 拒绝，不回显输入；迁移和初始化不解释该开关。
+
+开启仅在同一正式数据库池和既有同源 Cookie 路由上安装固定 `Registered + LocalResponder` 只读咨询层，并继续受全局冷启动门禁约束。它不表示已登记、已获准或已验收；真实实例 Read、知识 Read、精确目录试测登记/激活、质量披露和操作历史的独立授权仍分别从数据库核验，未登记、许可失败或撤销沿用现有合同，管理员会话不会生成目标。有权的正式目标须由另经批准的登记流程提供；此项不创建许可，不接受 URL、任意 Provider 或外部工具，也不启用知识写入、Agent 身份、动作预览/执行或其他来源。配置仅供安装方受控编辑，不向普通用户提供开关；本次接线不执行真实安装或启用现有环境。
+
 ## PostgreSQL 连接子集与固定诊断
 
 安装器明确只支持 `postgres://` 或 `postgresql://` 的以下子集，原有 Rust 二进制接收同一未经改写的 URI。这是 Rust 支持范围的收紧，不是扩大初始化边界：

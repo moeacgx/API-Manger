@@ -1019,6 +1019,7 @@ async fn operation_history_contract(
             .as_i64()
             .is_some()
     );
+    periodic_operation_history_contract(pool, &app, allowed, actor, &body).await;
     // 同模型、同计划的另一作业，以及 save、错误版本、错误资源均不能混入。
     sqlx::query("INSERT INTO quality_operations(id,plan_key,plan_version,operation_key,actor_id,periodic) VALUES('history-other','plan',1,'history-other',$1,false)").bind(actor).execute(pool).await.unwrap();
     sqlx::query("INSERT INTO quality_jobs(id,operation_id,plan_key,plan_version,line_id,target_version,snapshot,status,reason) SELECT 'history-other-job','history-other',plan_key,plan_version,line_id,target_version,snapshot,'queued','scheduled' FROM quality_jobs WHERE id='job'").execute(pool).await.unwrap();
@@ -1180,6 +1181,58 @@ async fn operation_history_contract(
     );
     sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) SELECT $1,instance_id,'read' FROM ops_knowledge_catalog_targets WHERE selector='11111111-1111-4111-8111-111111111111'::uuid")
         .bind(actor)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+// 仅合成读取夹具：周期标记不生成事件；窗口内精确审计才决定覆盖状态。
+async fn periodic_operation_history_contract(
+    pool: &PgPool,
+    app: &Router,
+    allowed: &str,
+    actor: i64,
+    body: &Value,
+) {
+    sqlx::query("UPDATE quality_operations SET periodic=true WHERE id='operation'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut fixture_ids = Vec::<i64>::new();
+    for (action, resource, old, status, count) in [
+        ("enqueue", "operation", true, "no_matching_events", 0),
+        ("cancel", "job", false, "partial", 1),
+        ("enqueue", "operation", false, "available", 2),
+    ] {
+        let id = sqlx::query_scalar("INSERT INTO quality_audit(actor_id,plan_key,version,operation,resource_id,occurred_at) VALUES($1,'plan',1,$2,$3,clock_timestamp()-CASE WHEN $4 THEN interval '31 days' ELSE interval '0 seconds' END) RETURNING id")
+            .bind(actor).bind(action).bind(resource).bind(old).fetch_one(pool).await.unwrap();
+        fixture_ids.push(id);
+        let before = history_counts(pool).await;
+        let (http, answer) =
+            consultation_call(app, allowed, "/api/v1/ops/consultation", Some(body.clone())).await;
+        assert_eq!(http, StatusCode::OK);
+        let history = &answer["operation_history"];
+        assert_eq!(history["status"], status);
+        assert_eq!(history["events"].as_array().unwrap().len(), count);
+        assert_eq!(history_counts(pool).await, before);
+        for hidden in [
+            "actor",
+            "resource_id",
+            "plan_key",
+            "operation_key",
+            "checked_rows",
+            "valid_until",
+        ] {
+            assert!(!history.to_string().contains(hidden));
+        }
+        assert!(answer["preview"].is_null());
+    }
+    // 只移除本段合成审计，恢复原手动夹具以继续既有重放与冲突栅栏回归。
+    sqlx::query("DELETE FROM quality_audit WHERE id=ANY($1)")
+        .bind(fixture_ids)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE quality_operations SET periodic=false WHERE id='operation'")
         .execute(pool)
         .await
         .unwrap();

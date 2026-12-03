@@ -45,7 +45,7 @@ flowchart TB
 - 财务 `API_MANGER_FINANCE_READ_ENABLED=true` 和流量历史 `API_MANGER_TRAFFIC_HISTORY_ENABLED=true` 只打开只读面，仍需当前会话、明确实例 Read 和受信目标/来源登记；缺省关闭，不能由客户端开启。
 - 公开来源通过 `API_MANGER_DISCOVERY_SOURCES_JSON` / `API_MANGER_DISCOVERY_FETCH_GRANTS_JSON` 的受信配置与许可激活；默认空配置不会产生外部采集。原站刷新仍须逐项核验许可、版本、截止时间及固定端点，不允许通用 URL 抓取。
 - 默认凭据接口可报告元数据和 `validator_unconfigured`，没有正文读取 HTTP；未配置验证器时创建/轮换失败，撤销仍按合同执行。`router_with_trusted_credentials` 或 `router_with_installed_upstream_pat` 必须由受信组合根显式使用，当前 `main` 不调用它们。
-- 知识的 `TrustedKnowledge::install`、咨询的 `TrustedConsultation::install` 与真实证据/许可端口必须显式装配。默认知识返回固定不可用，不能用 UI 可见或普通 Cookie 代替登记。
+- 知识的 `TrustedKnowledge::install` 与真实证据/许可端口仍须显式装配，默认知识返回固定不可用。咨询默认关闭；安装方包外受限 JSON 的唯一可选布尔 `operations_consultation_enabled` 仅为 `true` 时，由 `install.py api` 白名单注入 `API_MANGER_OPS_CONSULTATION_ENABLED=true`。独立 serve 入口在监听前只解释未设置/精确 `false`/精确 `true`，其他值以固定 `OPS_CONSULTATION_CONFIG_INVALID` 拒绝。启用只在全局冷启动门禁之前向同一正式池的 `router_with_auth` 安装固定 `TrustedConsultation::registered_quality`（`Registered + LocalResponder`）；不创建许可，不接受 URL/任意 Provider/外部工具，不启用知识写入、Agent、动作预览/执行或其他来源。此配置不表示已登记、已获准或已验收；真实实例 Read、知识 Read、精确目录试测登记/激活、质量披露及操作历史的独立授权仍分别核验，未登记和撤权沿用现有合同，正式目标只能另经批准的登记流程提供，管理员会话不能造目标。
 - `router_with_migration_control` 还要求 `migration-control-test`，执行服务要求隔离条件；默认主程序不调用。`isolated-fixture` / `m2-seed` 是内部合成夹具，不属于初始化路径。
 
 这些边界依据代码与合同核对，未在本次文档工作中执行。后续实际交付必须报告默认入口、明确开关、真实许可与测试夹具分别是什么，不把全特性测试组装冒充默认发布行为。

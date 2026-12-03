@@ -4,5 +4,6 @@
   "HTTP_ADDR": "127.0.0.1:8080",
   "AUTH_ORIGIN": "https://admin.example.invalid",
   "state_directory": "/var/lib/api-manger",
-  "isolated_loopback": false
+  "isolated_loopback": false,
+  "operations_consultation_enabled": false
 }

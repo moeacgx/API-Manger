@@ -1151,6 +1151,166 @@ async fn saturated_and_line_contended_plans_do_not_starve_other_plans() {
 }
 
 #[tokio::test]
+async fn schedule_audits_exact_new_operation_owner_and_version_even_with_blocked_jobs() {
+    let f = Fixture::new().await;
+    f.line("audit-ready").await;
+    let mut blocked = f.line("audit-blocked").await;
+    blocked.registration_version = 2;
+    blocked.periodic_allowed = false;
+    f.register(&blocked).await;
+    let mut spec = one(&["audit-ready", "audit-blocked"]);
+    spec.periodic_seconds = Some(60);
+    for expected_version in [0, 1] {
+        f.admin
+            .save(
+                "audit-periodic",
+                SavePlan {
+                    expected_version,
+                    spec: spec.clone(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // 原计划 owner 与当前保存者不同；调度审计必须采用原 owner。
+    let owner: i64 = sqlx::query_scalar("INSERT INTO access_users(login,password_hash,role) SELECT 'original-owner',password_hash,role FROM access_users WHERE id=$1 RETURNING id")
+        .bind(f.actor).fetch_one(&f.pool).await.unwrap();
+    sqlx::query("UPDATE quality_plans SET owner_id=$1 WHERE key='audit-periodic'")
+        .bind(owner)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.worker.schedule().await.unwrap();
+    let operations: Vec<(String, i64, i64, bool)> = sqlx::query_as("SELECT id,plan_version,actor_id,periodic FROM quality_operations WHERE plan_key='audit-periodic'")
+        .fetch_all(&f.pool).await.unwrap();
+    assert_eq!(operations.len(), 1);
+    let (id, version, actor, periodic) = &operations[0];
+    assert_eq!((*version, *actor, *periodic), (2, owner, true));
+    let audits: Vec<(i64, String, i64, String)> = sqlx::query_as(
+        "SELECT actor_id,plan_key,version,resource_id FROM quality_audit WHERE operation='enqueue'",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audits,
+        vec![(owner, "audit-periodic".into(), 2, id.clone())]
+    );
+    let states: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM quality_jobs WHERE operation_id=$1 ORDER BY line_id",
+    )
+    .bind(id)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(states, ["blocked", "queued"]);
+    let advanced: bool = sqlx::query_scalar("SELECT next_due_at>o.created_at FROM quality_plans p JOIN quality_operations o ON o.plan_key=p.key WHERE o.id=$1")
+        .bind(id).fetch_one(&f.pool).await.unwrap();
+    assert!(advanced);
+    // 明确排除到期候选，不依赖两次调用恰好落在同一时钟桶。
+    sqlx::query("UPDATE quality_plans SET next_due_at='infinity' WHERE key='audit-periodic'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let before = scheduler_state(&f.pool).await;
+    f.worker.schedule().await.unwrap();
+    assert_eq!(scheduler_state(&f.pool).await, before);
+    f.cleanup().await;
+}
+
+async fn scheduler_state(pool: &PgPool) -> (i64, i64, i64, i64, i64, Vec<String>) {
+    let (operations, jobs, audits, requests, rounds): (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM quality_operations),(SELECT count(*) FROM quality_jobs),(SELECT count(*) FROM quality_audit),(SELECT count(*) FROM quality_requests),(SELECT count(*) FROM quality_rounds)",
+    ).fetch_one(pool).await.unwrap();
+    let due = sqlx::query_scalar("SELECT next_due_at::text FROM quality_plans ORDER BY key")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    (operations, jobs, audits, requests, rounds, due)
+}
+
+#[tokio::test]
+async fn schedule_audit_write_and_commit_failures_roll_back_jobs_operations_and_due_time() {
+    let f = Fixture::new().await;
+    f.line("rollback").await;
+    let mut spec = one(&["rollback"]);
+    spec.periodic_seconds = Some(60);
+    f.admin
+        .save(
+            "rollback",
+            SavePlan {
+                expected_version: 0,
+                spec,
+            },
+        )
+        .await
+        .unwrap();
+    let before = scheduler_state(&f.pool).await;
+    // 两种故障分别位于审计写入和提交阶段；触发器先证实作业确实已经写入。
+    sqlx::raw_sql("CREATE FUNCTION fixture_audit_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.operation='enqueue' THEN IF NOT EXISTS(SELECT 1 FROM quality_jobs WHERE operation_id=NEW.resource_id) THEN RAISE EXCEPTION 'fixture missing job'; END IF; RAISE EXCEPTION 'fixture audit failure after jobs'; END IF; RETURN NEW; END; $$;
+        CREATE TRIGGER fixture_audit_failure BEFORE INSERT ON quality_audit FOR EACH ROW EXECUTE FUNCTION fixture_audit_failure();")
+        .execute(&f.pool).await.unwrap();
+    assert_eq!(f.worker.schedule().await, Err(Error::Unavailable));
+    assert_eq!(scheduler_state(&f.pool).await, before);
+    sqlx::raw_sql("DROP TRIGGER fixture_audit_failure ON quality_audit;
+        CREATE CONSTRAINT TRIGGER fixture_audit_failure AFTER INSERT ON quality_audit DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_audit_failure();")
+        .execute(&f.pool).await.unwrap();
+    assert_eq!(f.worker.schedule().await, Err(Error::Unavailable));
+    assert_eq!(scheduler_state(&f.pool).await, before);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn periodic_audit_change_preserves_manual_replay_and_cancel_audits() {
+    let f = Fixture::new().await;
+    f.line("manual-audit").await;
+    let first = f.enqueue("manual-audit", one(&["manual-audit"])).await;
+    let replay = f
+        .admin
+        .enqueue(
+            "manual-audit",
+            Enqueue {
+                expected_version: 1,
+                operation_key: "manual-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first, replay);
+    let id = job_id(&first, 0);
+    f.admin
+        .cancel(&id, Cancel { expected_fence: 0 })
+        .await
+        .unwrap();
+    let before = scheduler_state(&f.pool).await;
+    assert!(
+        f.admin
+            .cancel(&id, Cancel { expected_fence: 0 })
+            .await
+            .is_err()
+    );
+    f.worker.schedule().await.unwrap();
+    assert_eq!(scheduler_state(&f.pool).await, before);
+    let audits: Vec<(String, String)> = sqlx::query_as(
+        "SELECT operation,resource_id FROM quality_audit WHERE operation<>'save' ORDER BY id",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    let operation = first["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        audits,
+        vec![
+            ("enqueue".into(), operation.clone()),
+            ("enqueue".into(), operation),
+            ("cancel".into(), id)
+        ]
+    );
+    assert_eq!((before.0, before.1, before.3, before.4), (1, 1, 0, 0));
+    f.cleanup().await;
+}
+
+#[tokio::test]
 async fn failing_periodic_schedule_does_not_skip_manual_claims() {
     let f = Fixture::new().await;
     f.line("scheduled").await;
@@ -1169,7 +1329,9 @@ async fn failing_periodic_schedule_does_not_skip_manual_claims() {
         .unwrap();
     let manual = f.enqueue("manual", one(&["manual"])).await;
     sqlx::raw_sql("CREATE FUNCTION fixture_periodic_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.periodic THEN RAISE EXCEPTION 'fixture scheduler failure'; END IF; RETURN NEW; END; $$; CREATE TRIGGER fixture_periodic_failure BEFORE INSERT ON quality_operations FOR EACH ROW EXECUTE FUNCTION fixture_periodic_failure();").execute(&f.pool).await.unwrap();
+    let before = scheduler_state(&f.pool).await;
     assert!(f.worker.schedule().await.is_err());
+    assert_eq!(scheduler_state(&f.pool).await, before);
     api_manger_quality_jobs::worker::run(
         f.worker.clone(),
         tokio::time::sleep(Duration::from_millis(800)),

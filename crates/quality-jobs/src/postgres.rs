@@ -488,6 +488,11 @@ pub(crate) async fn enqueue_on(
             .bind(&id).bind(key).bind(version).bind(&selection.line_id).bind(snapshot.as_ref().map(|s|s.registration_version)).bind(snapshot.as_ref().map(encode).transpose()?)
             .bind(if block.is_some(){"blocked"}else{"queued"}).bind(block.unwrap_or("scheduled")).execute(&mut *conn).await?;
     }
+    // 仅新定时操作记录排队命令，与作业及调度到期更新同事务；阻断回执不代表出站。
+    // 同键复用已在上方返回，不能回填旧操作；手动入口保留原有命令重放审计。
+    if periodic {
+        audit(conn, actor, key, version, "enqueue", &id).await?;
+    }
     Ok(id)
 }
 pub(crate) async fn load_target(
@@ -692,4 +697,96 @@ async fn audit(
 ) -> Result<(), Error> {
     sqlx::query("INSERT INTO quality_audit(actor_id,plan_key,version,operation,resource_id) VALUES($1,$2,$3,$4,$5)").bind(actor).bind(key).bind(version).bind(operation).bind(resource).execute(conn).await?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "postgres-integration"))]
+mod periodic_audit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn same_periodic_operation_key_replay_does_not_append_audit_or_jobs() {
+        let pool = api_manger_runtime::DatabaseConfig::from_env()
+            .expect("仅隔离 PostgreSQL 执行；本地只编译和列名")
+            .pool();
+        let mut tx = transaction(&pool).await.unwrap();
+        let schema = format!("periodic_audit_replay_{}", std::process::id());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(&format!("SET LOCAL search_path TO {schema}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::migrate!("../../migrations")
+            .run(&mut *tx)
+            .await
+            .unwrap();
+        let actor: i64 = sqlx::query_scalar("INSERT INTO access_users(login,password_hash,role) VALUES('replay-owner','fixture-only','administrator') RETURNING id")
+            .fetch_one(&mut *tx).await.unwrap();
+        sqlx::raw_sql("INSERT INTO catalog_sites(id,name,entry_url,collected,authorization_state) VALUES('site','合成站点','https://fixture.invalid',true,'authorized');
+            INSERT INTO catalog_groups(id,site_id,upstream_key,name,listed,category_key) VALUES('group','site','group','合成组',true,'codex');
+            INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) VALUES('line','group','model','合成模型',true);")
+            .execute(&mut *tx).await.unwrap();
+        let spec: PlanSpec = decode(json!({
+            "name":"固定键重放", "enabled":true,
+            "selections":[{"line_id":"line", "group_id":"group", "checks":[{
+                "kind":"availability", "required":true, "samples":1, "minimum_samples":1
+            }]}],
+            "rounds":1, "interval_seconds":1, "minimum_observation_seconds":0,
+            "sample_observation_ms":0, "periodic_seconds":60, "maximum_concurrency":1,
+            "round_requests":1, "round_timeout_seconds":5, "request_timeout_seconds":1,
+            "line_budget":{"requests":1,"tokens":4096,"cost_micros_cny":1},
+            "plan_budget":{"requests":1,"tokens":4096,"cost_micros_cny":1},
+            "cache_policy":null
+        }))
+        .unwrap();
+        spec.validate().unwrap();
+        sqlx::query("INSERT INTO quality_plans(key,current_version,owner_id) VALUES('plan',1,$1)")
+            .bind(actor)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO quality_plan_versions(plan_key,version,spec) VALUES('plan',1,$1)")
+            .bind(encode(&spec).unwrap())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        lock_plan(&mut tx, "plan").await.unwrap();
+        // 直接复用调度所调用的事务函数与固定键，不受系统时钟换桶影响。
+        let id = enqueue_on(&mut tx, "plan", 1, &spec, "periodic:1:42", actor, true)
+            .await
+            .unwrap();
+        let replay = enqueue_on(&mut tx, "plan", 1, &spec, "periodic:1:42", actor, true)
+            .await
+            .unwrap();
+        assert_eq!(id, replay);
+        let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM quality_operations),(SELECT count(*) FROM quality_jobs),(SELECT count(*) FROM quality_audit)")
+            .fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(counts, (1, 1, 1));
+        let audit: (i64, String, i64, String, String) = sqlx::query_as(
+            "SELECT actor_id,plan_key,version,operation,resource_id FROM quality_audit",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(audit, (actor, "plan".into(), 1, "enqueue".into(), id));
+        // 模拟没有可靠排队审计的历史定时操作；复用也不能替旧命令补造事件。
+        sqlx::query("INSERT INTO quality_operations(id,plan_key,plan_version,operation_key,actor_id,periodic) VALUES('old-operation','plan',1,'periodic:1:41',$1,true)")
+            .bind(actor).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO quality_jobs(operation_id,plan_key,plan_version,line_id,status,reason) VALUES('old-operation','plan',1,'line','blocked','target_not_registered')")
+            .execute(&mut *tx).await.unwrap();
+        assert_eq!(
+            enqueue_on(&mut tx, "plan", 1, &spec, "periodic:1:41", actor, true)
+                .await
+                .unwrap(),
+            "old-operation"
+        );
+        let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM quality_operations),(SELECT count(*) FROM quality_jobs),(SELECT count(*) FROM quality_audit)")
+            .fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(counts, (2, 2, 1));
+        // 整个 schema、迁移及夹具都随外层事务回滚。
+        tx.rollback().await.unwrap();
+        pool.close().await;
+    }
 }

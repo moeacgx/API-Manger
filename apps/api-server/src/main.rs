@@ -5,6 +5,7 @@ use std::{
 
 use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool, http_addr};
 
+mod consultation_installation;
 mod startup;
 
 #[tokio::main]
@@ -55,6 +56,8 @@ async fn run() -> Result<(), &'static str> {
     }
     let addr = http_addr()?;
     let auth = api_server::auth::AuthConfig::from_env(addr)?;
+    // 只在 serve 分支读取安装配置；无效值必须在绑定监听端口之前拒绝。
+    let consultation = consultation_installation::Installation::from_env()?;
     let shutdown = Shutdown::install()?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -63,7 +66,10 @@ async fn run() -> Result<(), &'static str> {
     let activation_pool = pool.clone();
     let root = std::env::var_os("ADMIN_WEB_ROOT");
     let prepared = startup::prepare(
-        api_server::router_with_auth(pool.clone(), auth),
+        consultation.install(
+            api_server::router_with_auth(pool.clone(), auth),
+            pool.clone(),
+        ),
         root.as_deref().map(std::path::Path::new),
         move || {
             let pool = activation_pool.clone();

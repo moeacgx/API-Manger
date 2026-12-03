@@ -357,13 +357,13 @@ fn explanation(assessment: &Assessment, wanted: Intent) -> &'static str {
 fn history_explanation(history: &OperationHistory) -> &'static str {
     match history.status {
         OperationHistoryStatus::Available => {
-            "已核实本登记单作业的排队命令或取消记录；重复排队审计合并，不代表多次创建或实测成功。下游路由、清理历史仍未接线。"
+            "已核实本登记单作业在所示时间窗内的排队命令及可能的取消记录；重复排队审计合并，作业记录可能被阻断，不代表人为发起、实际出站、运行、完成或实测通过。下游路由、清理历史仍未接线。"
         }
         OperationHistoryStatus::Partial => {
-            "目录试测命令审计仅部分覆盖：达到读取上限、定时排队无对应审计或缺少排队记录；不能推断完整作业创建历史或实测结果。"
+            "目录试测命令审计在所示时间窗内仅部分覆盖：达到读取上限或缺少可靠排队审计；旧定时作业可能没有排队审计，不能推断完整作业创建历史、实际出站或实测结果。"
         }
         OperationHistoryStatus::NoMatchingEvents => {
-            "已获准核对该登记作业在所示时间窗内的排队与取消审计，没有匹配记录；不表示作业从未发生，定时排队尚无此审计来源。"
+            "已获准核对该登记作业在所示时间窗内的排队与取消审计，窗口内没有核实记录；不表示作业从未发生，旧定时作业可能没有可靠排队审计。"
         }
         OperationHistoryStatus::NotAuthorized => {
             "本次没有目录试测操作历史的独立披露许可，未读取审计，不能解释为空历史；下游操作历史仍未接线。"
@@ -684,6 +684,11 @@ mod tests {
         assert!(h.window.is_none() && h.events.is_empty());
         h.status = OperationHistoryStatus::NoMatchingEvents;
         assert!(history_explanation(&h).contains("不表示"));
+        assert!(history_explanation(&h).contains("窗口内没有核实记录"));
+        assert!(!history_explanation(&h).contains("尚无此审计来源"));
+        h.status = OperationHistoryStatus::Available;
+        assert!(history_explanation(&h).contains("作业记录可能被阻断"));
+        assert!(history_explanation(&h).contains("不代表人为发起、实际出站、运行、完成或实测通过"));
     }
     #[tokio::test]
     async fn checked_quality_explains_without_action_or_question_echo() {

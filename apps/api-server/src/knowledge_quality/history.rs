@@ -50,7 +50,7 @@ pub(super) async fn read(
     };
     // 仅许可成立后查操作；作业的完整目录/计划/快照关系已由 lock_consultation 核验。
     let row = sqlx::query(
-        "SELECT o.id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id
+        "SELECT o.id FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id
          WHERE j.id=$1 AND j.plan_key=$2 AND j.plan_version=$3 AND j.line_id=$4 AND j.target_version=$5
            AND o.plan_key=j.plan_key AND o.plan_version=j.plan_version
            AND (SELECT count(*) FROM (SELECT 1 FROM quality_jobs peer WHERE peer.operation_id=o.id LIMIT 2) bounded)=1
@@ -58,7 +58,6 @@ pub(super) async fn read(
     ).bind(&r.job_id).bind(&r.plan_key).bind(r.plan_version).bind(&r.line_id).bind(r.target_version)
         .fetch_optional(&mut *conn).await.map_err(db)?.ok_or(Error::Conflict)?;
     let operation: String = row.try_get("id").map_err(db)?;
-    let periodic: bool = row.try_get("periodic").map_err(db)?;
     let now: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint")
             .fetch_one(&mut *conn)
@@ -133,13 +132,12 @@ pub(super) async fn read(
     if permission(conn, &r, actor).await? != Some(until) {
         return Err(Error::Forbidden);
     }
-    Ok(project(items, window, periodic, until))
+    Ok(project(items, window, until))
 }
 
 fn project(
     items: Vec<(i64, OperationEvent)>,
     window: OperationWindow,
-    periodic: bool,
     until: i64,
 ) -> OperationHistory {
     let overflow = items.len() > MAX_ROWS;
@@ -155,7 +153,7 @@ fn project(
         OperationHistoryStatus::Partial
     } else if events.is_empty() {
         OperationHistoryStatus::NoMatchingEvents
-    } else if periodic || !events.iter().any(|e| e.action == QualityOperation::Enqueue) {
+    } else if !events.iter().any(|e| e.action == QualityOperation::Enqueue) {
         OperationHistoryStatus::Partial
     } else {
         OperationHistoryStatus::Available
@@ -201,7 +199,6 @@ mod tests {
                 event(3, QualityOperation::Cancel),
             ],
             window(),
-            false,
             100,
         );
         assert_eq!(h.status, OperationHistoryStatus::Available);
@@ -212,33 +209,53 @@ mod tests {
                 .map(|n| event(n, QualityOperation::Enqueue))
                 .collect(),
             window(),
-            false,
             100,
         );
         assert_eq!(h.status, OperationHistoryStatus::Partial);
         assert_eq!(h.events.len(), 1);
     }
     #[test]
+    fn audited_periodic_enqueue_is_available_within_the_read_limit() {
+        // 手动与定时都只投影精确审计，周期标记不是覆盖证明或降级理由。
+        let h = project(vec![event(1, QualityOperation::Enqueue)], window(), 100);
+        assert_eq!(h.status, OperationHistoryStatus::Available);
+        assert_eq!(h.events.len(), 1);
+        assert_eq!(h.checked_rows.len(), 1);
+        for count in [20, 21] {
+            let h = project(
+                (1..=count)
+                    .map(|n| event(n, QualityOperation::Enqueue))
+                    .collect(),
+                window(),
+                100,
+            );
+            assert_eq!(
+                h.status,
+                if count == 20 {
+                    OperationHistoryStatus::Available
+                } else {
+                    OperationHistoryStatus::Partial
+                }
+            );
+            assert_eq!(h.events.len(), 1);
+            assert_eq!(h.checked_rows.len(), count as usize);
+        }
+    }
+    #[test]
     fn missing_periodic_and_partial_never_infer_creation() {
+        // 无审计的旧定时作业、旧窗口都不会向投影补造 enqueue。
         assert_eq!(
-            project(vec![], window(), false, 100).status,
+            project(vec![], window(), 100).status,
             OperationHistoryStatus::NoMatchingEvents
         );
         assert_eq!(
-            project(
-                vec![event(1, QualityOperation::Cancel)],
-                window(),
-                true,
-                100
-            )
-            .status,
+            project(vec![event(1, QualityOperation::Cancel)], window(), 100).status,
             OperationHistoryStatus::Partial
         );
         assert_eq!(OperationHistory::unavailable().window, None);
         let json = serde_json::to_value(project(
             vec![event(1, QualityOperation::Enqueue)],
             window(),
-            false,
             100,
         ))
         .unwrap();

@@ -49,7 +49,8 @@ struct ComparisonWindow {
 
 #[derive(Clone)]
 struct TargetPosition {
-    target_key: String,
+    anchor: Option<String>,
+    skipped_after_anchor: i64,
 }
 
 fn target_page_query(query: Option<&str>) -> Result<(usize, Option<TargetPosition>), FinanceError> {
@@ -79,26 +80,71 @@ fn target_page_query(query: Option<&str>) -> Result<(usize, Option<TargetPositio
 }
 
 fn encode_target_cursor(position: &TargetPosition) -> String {
-    let key_hex = position
-        .target_key
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("v1:{key_hex}")
+    let anchor = position
+        .anchor
+        .as_deref()
+        .map(encode_selector)
+        .unwrap_or_else(|| "-".into());
+    format!("v2:{anchor}:{}", position.skipped_after_anchor)
 }
 
 fn decode_target_cursor(value: &str) -> Result<TargetPosition, FinanceError> {
     if value.len() > 600 {
         return Err(FinanceError::Limit);
     }
-    let (version, key_hex) = value.split_once(':').ok_or(FinanceError::Invalid)?;
-    if version != "v1" {
+    let mut parts = value.split(':');
+    let version = parts.next().ok_or(FinanceError::Invalid)?;
+    if version == "v1" {
+        let key_hex = parts.next().ok_or(FinanceError::Invalid)?;
+        if parts.next().is_some() {
+            return Err(FinanceError::Invalid);
+        }
+        return Ok(TargetPosition {
+            anchor: Some(decode_selector(key_hex)?),
+            skipped_after_anchor: 0,
+        });
+    }
+    if version != "v2" {
         return Err(FinanceError::Invalid);
     }
+    let anchor = parts.next().ok_or(FinanceError::Invalid)?;
+    let skipped = parts.next().ok_or(FinanceError::Invalid)?;
+    if parts.next().is_some()
+        || skipped.is_empty()
+        || !skipped.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(FinanceError::Invalid);
+    }
+    let skipped_after_anchor = skipped.parse::<i64>().map_err(|_| FinanceError::Invalid)?;
+    if skipped_after_anchor < 0 || skipped_after_anchor.to_string() != skipped {
+        return Err(FinanceError::Invalid);
+    }
+    let anchor = if anchor == "-" {
+        None
+    } else {
+        Some(decode_selector(anchor)?)
+    };
+    if anchor.is_none() && skipped_after_anchor == 0 {
+        return Err(FinanceError::Invalid);
+    }
+    Ok(TargetPosition {
+        anchor,
+        skipped_after_anchor,
+    })
+}
+
+fn encode_selector(selector: &str) -> String {
+    selector
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn decode_selector(key_hex: &str) -> Result<String, FinanceError> {
     if key_hex.is_empty()
         || key_hex.len() > 400
-        || key_hex.len() % 2 != 0
+        || !key_hex.len().is_multiple_of(2)
         || !key_hex
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
@@ -119,7 +165,7 @@ fn decode_target_cursor(value: &str) -> Result<TargetPosition, FinanceError> {
     if !safe_target_key(&target_key) {
         return Err(FinanceError::Invalid);
     }
-    Ok(TargetPosition { target_key })
+    Ok(target_key)
 }
 
 fn safe_target_key(value: &str) -> bool {
@@ -159,7 +205,7 @@ async fn list_targets(
     state: &super::AppState,
     identity: &RequestIdentity,
     limit: usize,
-    mut cursor: Option<TargetPosition>,
+    cursor: Option<TargetPosition>,
 ) -> Result<TargetPage, FinanceError> {
     tokio::time::timeout(api_manger_finance::home::READ_TIMEOUT, async {
         let mut tx = state.pool.begin().await?;
@@ -172,21 +218,24 @@ async fn list_targets(
             .await
             .map_err(map_access)?;
         let mut items = Vec::with_capacity(limit);
-        let mut item_positions = Vec::with_capacity(limit);
-        let mut last_scanned = None;
+        let mut item_positions: Vec<String> = Vec::with_capacity(limit);
         let mut more_visible = false;
         let mut scanned = 0;
         let mut exhausted = readable_instances.is_empty();
+        let mut anchor = cursor.as_ref().and_then(|position| position.anchor.clone());
+        let mut skipped_after_anchor = cursor
+            .as_ref()
+            .map_or(0, |position| position.skipped_after_anchor);
 
         while scanned < TARGET_SCAN_MAX && !exhausted {
             let fetch = (TARGET_SCAN_CHUNK).min(TARGET_SCAN_MAX - scanned);
-            let rows = if let Some(position) = cursor.as_ref() {
-                sqlx::query("SELECT t.target_key,t.instance_id,a.display_name,t.group_id,t.requested_model,t.purpose,t.billing_unit,t.currency,t.period_start,t.period_end FROM finance_read_targets t JOIN access_instance_targets at ON at.stable_key=t.target_key AND at.instance_id=t.instance_id JOIN access_instances a ON a.id=t.instance_id AND a.enabled WHERE t.instance_id=ANY($1) AND t.target_key>$2 ORDER BY t.target_key LIMIT $3")
-                    .bind(&readable_instances).bind(&position.target_key).bind(fetch as i64)
+            let rows = if let Some(anchor_key) = anchor.as_ref() {
+                sqlx::query("SELECT t.target_key,t.instance_id,a.display_name,t.group_id,t.requested_model,t.purpose,t.billing_unit,t.currency,t.period_start,t.period_end FROM finance_read_targets t JOIN access_instance_targets at ON at.stable_key=t.target_key AND at.instance_id=t.instance_id JOIN access_instances a ON a.id=t.instance_id AND a.enabled WHERE t.instance_id=ANY($1) AND t.target_key>$2 ORDER BY t.target_key LIMIT $3 OFFSET $4")
+                    .bind(&readable_instances).bind(anchor_key).bind(fetch as i64).bind(skipped_after_anchor)
                     .fetch_all(&mut *tx).await?
             } else {
-                sqlx::query("SELECT t.target_key,t.instance_id,a.display_name,t.group_id,t.requested_model,t.purpose,t.billing_unit,t.currency,t.period_start,t.period_end FROM finance_read_targets t JOIN access_instance_targets at ON at.stable_key=t.target_key AND at.instance_id=t.instance_id JOIN access_instances a ON a.id=t.instance_id AND a.enabled WHERE t.instance_id=ANY($1) ORDER BY t.target_key LIMIT $2")
-                    .bind(&readable_instances).bind(fetch as i64)
+                sqlx::query("SELECT t.target_key,t.instance_id,a.display_name,t.group_id,t.requested_model,t.purpose,t.billing_unit,t.currency,t.period_start,t.period_end FROM finance_read_targets t JOIN access_instance_targets at ON at.stable_key=t.target_key AND at.instance_id=t.instance_id JOIN access_instances a ON a.id=t.instance_id AND a.enabled WHERE t.instance_id=ANY($1) ORDER BY t.target_key LIMIT $2 OFFSET $3")
+                    .bind(&readable_instances).bind(fetch as i64).bind(skipped_after_anchor)
                     .fetch_all(&mut *tx).await?
             };
             exhausted = rows.len() < fetch;
@@ -194,17 +243,14 @@ async fn list_targets(
                 break;
             }
             for row in rows {
-                let position = TargetPosition {
-                    target_key: row.try_get("target_key")?,
-                };
-                last_scanned = Some(position.clone());
-                cursor = Some(position.clone());
+                let target_key: String = row.try_get("target_key")?;
                 scanned += 1;
-                if !safe_target_key(&position.target_key) {
+                if !safe_target_key(&target_key) {
+                    skipped_after_anchor = skipped_after_anchor.checked_add(1).ok_or(FinanceError::Limit)?;
                     continue;
                 }
                 match FinancePorts
-                    .resolve(&mut tx, identity, &position.target_key)
+                    .resolve(&mut tx, identity, &target_key)
                     .await
                 {
                     Ok(registration) if home::registration_is_valid(&registration) => {
@@ -213,7 +259,7 @@ async fn list_targets(
                             break;
                         }
                         items.push(TargetChoice {
-                            selector: position.target_key.clone(),
+                            selector: target_key.clone(),
                             instance_label: row.try_get("display_name")?,
                             group_label: row.try_get("group_id")?,
                             requested_model_label: row.try_get("requested_model")?,
@@ -225,10 +271,15 @@ async fn list_targets(
                                 end: row.try_get("period_end")?,
                             },
                         });
-                        item_positions.push(position);
+                        anchor = Some(target_key.clone());
+                        skipped_after_anchor = 0;
+                        item_positions.push(target_key);
                     }
-                    Ok(_) => {}
-                    Err(FinanceError::Denied) => {}
+                    Ok(_) | Err(FinanceError::Denied) => {
+                        skipped_after_anchor = skipped_after_anchor
+                            .checked_add(1)
+                            .ok_or(FinanceError::Limit)?;
+                    }
                     Err(error) => return Err(error),
                 }
                 if scanned >= TARGET_SCAN_MAX {
@@ -241,9 +292,15 @@ async fn list_targets(
         }
 
         let next = if more_visible {
-            item_positions.last().cloned()
+            item_positions.last().map(|target_key| TargetPosition {
+                anchor: Some(target_key.clone()),
+                skipped_after_anchor: 0,
+            })
         } else if scanned >= TARGET_SCAN_MAX && !exhausted {
-            last_scanned
+            Some(TargetPosition {
+                anchor,
+                skipped_after_anchor,
+            })
         } else {
             None
         };

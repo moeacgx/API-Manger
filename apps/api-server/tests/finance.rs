@@ -231,6 +231,15 @@ async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_prov
             .execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO finance_read_sources(target_key,source_namespace,evidence_side) VALUES('missing-source-target','missing-fixture','downstream'),('missing-source-target','missing-fixture','upstream')")
             .execute(&pool).await.unwrap();
+        for index in 0..60 {
+            let target = format!("finance-target-hidden-{index:03}");
+            sqlx::query("INSERT INTO access_instance_targets(stable_key,instance_id) VALUES($1,$2)")
+                .bind(&target).bind(instance_id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO finance_read_targets(target_key,instance_id,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules) SELECT $1,instance_id,ledger_instance_id,channel_id,group_id,requested_model,upstream_model,purpose,binding_generation,billing_unit,currency,period_start,period_end,registration_revision,provenance,max_age_seconds,billing_rules FROM finance_read_targets WHERE target_key='finance-target'")
+                .bind(&target).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO finance_read_sources(target_key,source_namespace,evidence_side) VALUES($1,'hidden-fixture','downstream'),($1,'hidden-fixture','upstream')")
+                .bind(&target).execute(&pool).await.unwrap();
+        }
 
         let config = api_server::auth::AuthConfig::parse("https://localhost", false, "127.0.0.1:8080".parse().unwrap()).unwrap();
         let app = api_server::router_with_auth_and_finance(pool.clone(), config.clone(), false);
@@ -264,6 +273,9 @@ async fn cookie_finance_gets_recheck_instance_permission_and_return_partial_prov
         assert!(first["items"][0].get("amount").is_none());
         assert!(first["items"][0].get("source_namespace").is_none());
         let next_cursor = first["next_cursor"].as_str().unwrap();
+        assert!(next_cursor.starts_with("v2:"));
+        let hidden_key_hex = "66696e616e63652d7461726765742d68696464656e2d303438";
+        assert!(!next_cursor.contains(hidden_key_hex), "cursor leaked hidden selector: {next_cursor}");
         let second_page = enabled.clone().oneshot(selector_request(format!("/api/v1/finance/targets?limit=1&cursor={next_cursor}"))).await.unwrap();
         assert_eq!(second_page.status(), StatusCode::OK);
         let second: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(second_page.into_body(), 32_000).await.unwrap()).unwrap();

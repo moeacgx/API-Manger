@@ -1,5 +1,8 @@
-//! 显式受信安装适配器的内存委托，仅 postgres-integration 编译开启。
+//! 显式受信安装适配器，仅 postgres-integration 编译开启。
 //! 无 HTTP DTO、Cookie、后台全局密钥读取器；重启丢失委托并回到未配置。
+mod durable;
+pub use durable::{AuthorityId, TrustedInstallation};
+
 use crate::{
     Error, QualityJobs,
     domain::{Source, TargetSnapshot},
@@ -93,6 +96,7 @@ pub struct Delegation {
     expires: DateTime<Utc>,
     allow_periodic: bool,
     active: Arc<RwLock<bool>>,
+    durable_id: Option<i64>,
 }
 pub struct Withdrawal(Arc<RwLock<bool>>);
 impl Withdrawal {
@@ -138,7 +142,14 @@ impl Delegation {
             .bind(self.expires)
             .fetch_one(&mut *conn)
             .await?;
-        Ok(live && stamp(conn, claim, self.reference.scope).await? == self.stamp)
+        if !live || stamp(conn, claim, self.reference.scope).await? != self.stamp {
+            return Ok(false);
+        }
+        match self.durable_id {
+            Some(id) => self.durable_current(conn, id).await,
+            // 内存委托永远不能充当真实试运行的持久权威。
+            None => Ok(self.endpoint.source == Source::ProtocolFixture),
+        }
     }
 }
 fn reference_matches(reference: Reference, snapshot: &TargetSnapshot) -> bool {
@@ -180,7 +191,7 @@ async fn model_test_authority(
     Ok(target.is_some() && grant.is_some() && credential == Some(reference.version))
 }
 impl QualityJobs {
-    /// 仅受信安装适配器可调用，不能由后台任务自授；actor 从已存在操作核验。
+    /// 仅既有隔离协议夹具可调用；真实试运行必须经过 TrustedInstallation。
     /// 委托限定这一次活租约；恢复、换轮、换凭据或重启均需重新显式登记。
     pub async fn delegate_background_trial(
         &self,
@@ -190,7 +201,8 @@ impl QualityJobs {
         expires: DateTime<Utc>,
         allow_periodic: bool,
     ) -> Result<(Self, Withdrawal), Error> {
-        if self.identity.is_some()
+        if endpoint.source != Source::ProtocolFixture
+            || self.identity.is_some()
             || self.delegation.is_some()
             || !endpoint.matches(&claim.snapshot)
             || !reference_matches(reference, &claim.snapshot)
@@ -226,6 +238,7 @@ impl QualityJobs {
             expires,
             allow_periodic,
             active: active.clone(),
+            durable_id: None,
         };
         let mut jobs = self.clone();
         jobs.delegation = Some(Arc::new(delegation));
@@ -415,7 +428,7 @@ mod tests {
             snapshot: snapshot(),
         }
     }
-    fn delegation() -> Delegation {
+    pub(super) fn delegation() -> Delegation {
         Delegation {
             endpoint: RegisteredEndpoint::trusted(
                 reference().scope,
@@ -431,6 +444,7 @@ mod tests {
             expires: Utc::now() + chrono::Duration::minutes(5),
             allow_periodic: false,
             active: Arc::new(RwLock::new(true)),
+            durable_id: None,
         }
     }
     #[test]

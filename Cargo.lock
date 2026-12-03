@@ -3141,7 +3141,15 @@ dependencies = [
  "api-manger-intake",
  "api-manger-quality-jobs",
  "api-manger-runtime",
+ "api-manger-traffic",
+ "api-manger-traffic-store",
+ "chrono",
+ "reqwest",
+ "serde_json",
+ "sqlx",
  "tokio",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,0 +1,460 @@
+//! 只编译/列出；真实 PostgreSQL 执行由独立 CI 完成，无 HTTP 请求。
+use super::*;
+use api_manger_quality_jobs::credentials::background::{AuthorityId, TrustedInstallation};
+
+async fn independent_pool(f: &Fixture) -> PgPool {
+    let search = format!("SET search_path TO {}", f.schema);
+    PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let search = search.clone();
+            Box::pin(async move {
+                sqlx::query(&search).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*f.root.connect_options()).clone())
+        .await
+        .unwrap()
+}
+async fn issue(f: &Fixture, c: &Claim, r: Reference) -> (QualityJobs, AuthorityId) {
+    TrustedInstallation::new(f.pool.clone())
+        .issue(
+            c,
+            r,
+            endpoint(c, r),
+            Utc::now() + chrono::Duration::minutes(5),
+            c.periodic,
+        )
+        .await
+        .unwrap()
+}
+async fn deny(jobs: &QualityJobs, c: &Claim, vault: &Vault) {
+    let trial = jobs.background_trial(c, vault);
+    assert!(
+        trial
+            .check_authorization(&c.snapshot.binding)
+            .await
+            .is_err()
+    );
+    assert!(
+        trial
+            .reserve_sample(&c.snapshot.binding, "Availability-1")
+            .await
+            .is_err()
+    );
+}
+// 只观察具体后端的等待关系，不重试业务操作，不以睡眠猜测锁已获得。
+async fn blockers(pool: &PgPool, pid: i32) -> Vec<i32> {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let pids: Vec<i32> = sqlx::query_scalar("SELECT pg_blocking_pids($1)")
+                .bind(pid)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if !pids.is_empty() {
+                return pids;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("应观察到准确数据库锁等待")
+}
+#[tokio::test]
+async fn durable_independent_revocation_prevents_decrypt_and_regrant_of_same_lease() {
+    let (f, vault, c, r) = setup(false).await;
+    let (jobs, id) = issue(&f, &c, r).await;
+    assert!(
+        jobs.background_trial(&c, &vault)
+            .check_authorization(&c.snapshot.binding)
+            .await
+            .is_ok()
+    );
+    let separate = independent_pool(&f).await;
+    let installation = TrustedInstallation::new(separate.clone());
+    installation
+        .revoke(AuthorityId::for_revocation(id.value()).unwrap())
+        .await
+        .unwrap();
+    installation.revoke(id).await.unwrap();
+    deny(&jobs, &c, &vault).await;
+    assert_reserved(&f, 0).await;
+    assert!(
+        installation
+            .issue(
+                &c,
+                r,
+                endpoint(&c, r),
+                Utc::now() + chrono::Duration::minutes(5),
+                false
+            )
+            .await
+            .is_err()
+    );
+    let restarted = QualityJobs::worker(separate.clone());
+    assert!(matches!(
+        restarted
+            .background_trial(&c, &vault)
+            .check_authorization(&c.snapshot.binding)
+            .await,
+        Err(Reason::CheckNotConfigured)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM quality_model_test_authorities WHERE revoked_at IS NOT NULL"
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap(),
+        1
+    );
+    // 数据库也不允许误更新或清理墓碑使旧租约重新生效。
+    for sql in [
+        "UPDATE quality_model_test_authorities SET revoked_at=NULL",
+        "DELETE FROM quality_model_test_authorities",
+    ] {
+        assert!(sqlx::query(sql).execute(&f.pool).await.is_err());
+    }
+    separate.close().await;
+    f.cleanup().await;
+}
+#[tokio::test]
+async fn durable_current_versions_expiry_and_same_claim_endpoint_mismatch_fail_closed() {
+    for change in [
+        "expiry",
+        "permission_regrant",
+        "registration",
+        "credential",
+        "lease",
+        "endpoint",
+    ] {
+        let (f, vault, c, r) = setup(false).await;
+        let installation = TrustedInstallation::new(f.pool.clone());
+        let expires =
+            Utc::now() + chrono::Duration::seconds(if change == "expiry" { 1 } else { 300 });
+        let (jobs, _) = installation
+            .issue(&c, r, endpoint(&c, r), expires, false)
+            .await
+            .unwrap();
+        assert!(
+            jobs.background_trial(&c, &vault)
+                .check_authorization(&c.snapshot.binding)
+                .await
+                .is_ok()
+        );
+        match change {
+            "expiry" => tokio::time::sleep(Duration::from_millis(1100)).await,
+            "permission_regrant" => {
+                vault
+                    .set_grant(&"a".repeat(64), f.actor, r.scope, Purpose::ModelTest, false)
+                    .await
+                    .unwrap();
+                vault
+                    .set_grant(&"a".repeat(64), f.actor, r.scope, Purpose::ModelTest, true)
+                    .await
+                    .unwrap();
+            }
+            "registration" => {
+                let mut snapshot = c.snapshot.clone();
+                snapshot.registration_version += 1;
+                f.register(&snapshot).await;
+            }
+            "credential" => {
+                vault
+                    .rotate(
+                        &"a".repeat(64),
+                        r,
+                        Secret::new("synthetic-durable-rotated".into()),
+                    )
+                    .await
+                    .unwrap();
+            }
+            "lease" => {
+                sqlx::query("UPDATE quality_jobs SET fence=fence+1 WHERE id=$1")
+                    .bind(&c.id)
+                    .execute(&f.pool)
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                let changed = RegisteredEndpoint::trusted(
+                    r.scope,
+                    c.snapshot.binding.clone(),
+                    c.snapshot.registration_version,
+                    Source::ProtocolFixture,
+                    "http://127.0.0.1:2/v1".into(),
+                )
+                .unwrap();
+                assert!(
+                    installation
+                        .issue(&c, r, changed, expires, false)
+                        .await
+                        .is_err()
+                );
+                // 原登记仍有效；替换请求被拒绝不应破坏已有合法句柄。
+                assert!(
+                    jobs.background_trial(&c, &vault)
+                        .check_authorization(&c.snapshot.binding)
+                        .await
+                        .is_ok()
+                );
+                assert_reserved(&f, 0).await;
+                f.cleanup().await;
+                continue;
+            }
+        }
+        deny(&jobs, &c, &vault).await;
+        assert_reserved(&f, 0).await;
+        assert!(
+            installation
+                .issue(
+                    &c,
+                    r,
+                    endpoint(&c, r),
+                    Utc::now() + chrono::Duration::minutes(5),
+                    false
+                )
+                .await
+                .is_err()
+        );
+        f.cleanup().await;
+    }
+}
+#[tokio::test]
+async fn durable_claim_mutations_and_periodic_permission_have_no_effects() {
+    let (f, vault, c, r) = setup(true).await;
+    let installation = TrustedInstallation::new(f.pool.clone());
+    assert!(
+        installation
+            .issue(
+                &c,
+                r,
+                endpoint(&c, r),
+                Utc::now() + chrono::Duration::minutes(5),
+                false
+            )
+            .await
+            .is_err()
+    );
+    let (jobs, _) = issue(&f, &c, r).await;
+    for field in 0..13 {
+        let mut other = c.clone();
+        match field {
+            0 => other.actor += 1,
+            1 => other.snapshot.instance_id = Some(f.instance + 1),
+            2 => other.snapshot.upstream_target_id = Some(r.scope.upstream_target_id.unwrap() + 1),
+            3 => other.snapshot.binding.line_id.push('x'),
+            4 => other.snapshot.binding.request_model.push('x'),
+            5 => other.snapshot.binding.expected_model.push('x'),
+            6 => other.snapshot.binding.mapping_version.push('x'),
+            7 => other.snapshot.registration_version += 1,
+            8 => other.snapshot.credential_version = Some(r.version + 1),
+            9 => other.key.push('x'),
+            10 => other.version += 1,
+            11 => other.round += 1,
+            _ => other.fence += 1,
+        }
+        deny(&jobs, &other, &vault).await;
+        assert_reserved(&f, 0).await;
+    }
+    jobs.background_trial(&c, &vault)
+        .reserve_sample(&c.snapshot.binding, "Availability-1")
+        .await
+        .unwrap();
+    assert_reserved(&f, 1).await;
+    assert!(
+        jobs.background_trial(&c, &vault)
+            .reserve_sample(&c.snapshot.binding, "Availability-1")
+            .await
+            .is_err()
+    );
+    assert_reserved(&f, 1).await;
+    let status: String = sqlx::query_scalar("SELECT status FROM quality_jobs WHERE id=$1")
+        .bind(&c.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "unknown");
+    f.cleanup().await;
+}
+#[tokio::test]
+async fn durable_shared_authority_lock_orders_budget_commit_before_independent_revoke() {
+    let (f, vault, c, r) = setup(false).await;
+    let requester = independent_pool(&f).await;
+    let (jobs, id) = TrustedInstallation::new(requester.clone())
+        .issue(
+            &c,
+            r,
+            endpoint(&c, r),
+            Utc::now() + chrono::Duration::minutes(5),
+            false,
+        )
+        .await
+        .unwrap();
+    let request_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&requester)
+        .await
+        .unwrap();
+    let revoker = independent_pool(&f).await;
+    let revoke_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&revoker)
+        .await
+        .unwrap();
+    assert_ne!(request_pid, revoke_pid);
+    sqlx::query(
+        "INSERT INTO quality_line_budgets(plan_key,line_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
+    )
+    .bind(&c.key)
+    .bind(&c.snapshot.binding.line_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut budget = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT plan_key FROM quality_line_budgets WHERE plan_key=$1 AND line_id=$2 FOR UPDATE",
+    )
+    .bind(&c.key)
+    .bind(&c.snapshot.binding.line_id)
+    .execute(&mut *budget)
+    .await
+    .unwrap();
+    let vault = Arc::new(vault);
+    let send = {
+        let jobs = jobs.clone();
+        let c = c.clone();
+        let vault = vault.clone();
+        tokio::spawn(async move {
+            jobs.background_trial(&c, &*vault)
+                .reserve_sample(&c.snapshot.binding, "Availability-1")
+                .await
+        })
+    };
+    blockers(&f.pool, request_pid).await;
+    let revoke = {
+        let revoker = revoker.clone();
+        tokio::spawn(async move { TrustedInstallation::new(revoker).revoke(id).await })
+    };
+    assert!(blockers(&f.pool, revoke_pid).await.contains(&request_pid));
+    budget.commit().await.unwrap();
+    send.await.unwrap().unwrap();
+    revoke.await.unwrap().unwrap();
+    deny(&jobs, &c, &vault).await;
+    assert_reserved(&f, 1).await;
+    jobs.finish(&c, Err(Reason::Timeout)).await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM quality_jobs WHERE id=$1")
+        .bind(&c.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "unknown");
+    requester.close().await;
+    revoker.close().await;
+    f.cleanup().await;
+}
+#[tokio::test]
+async fn durable_revoke_committing_first_denies_waiting_intent_without_budget() {
+    let (f, vault, c, r) = setup(false).await;
+    let requester = independent_pool(&f).await;
+    let (jobs, id) = TrustedInstallation::new(requester.clone())
+        .issue(
+            &c,
+            r,
+            endpoint(&c, r),
+            Utc::now() + chrono::Duration::minutes(5),
+            false,
+        )
+        .await
+        .unwrap();
+    let request_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&requester)
+        .await
+        .unwrap();
+    let revoker = independent_pool(&f).await;
+    let mut tx = revoker.begin().await.unwrap();
+    let revoke_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE quality_model_test_authorities SET revoked_at=clock_timestamp() WHERE id=$1",
+    )
+    .bind(id.value())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let send = tokio::spawn(async move {
+        jobs.background_trial(&c, &vault)
+            .reserve_sample(&c.snapshot.binding, "Availability-1")
+            .await
+    });
+    assert!(blockers(&f.pool, request_pid).await.contains(&revoke_pid));
+    assert_reserved(&f, 0).await;
+    tx.commit().await.unwrap();
+    assert!(send.await.unwrap().is_err());
+    assert_reserved(&f, 0).await;
+    requester.close().await;
+    revoker.close().await;
+    f.cleanup().await;
+}
+#[tokio::test]
+async fn durable_revocation_does_not_revoke_an_unrelated_target() {
+    let (f, vault, c, r) = setup(false).await;
+    let target = vault
+        .register_upstream_target(&"a".repeat(64), f.instance)
+        .await
+        .unwrap();
+    let scope = Scope {
+        instance_id: f.instance,
+        upstream_target_id: Some(target),
+    };
+    vault
+        .set_grant(&"a".repeat(64), f.actor, scope, Purpose::ModelTest, true)
+        .await
+        .unwrap();
+    let other_ref = vault
+        .create(
+            &"a".repeat(64),
+            scope,
+            Purpose::ModelTest,
+            Secret::new("synthetic-durable-unrelated".into()),
+        )
+        .await
+        .unwrap()
+        .reference;
+    let line = fixture_line(&f, "durable_other");
+    let mut snapshot = f.line(&line).await;
+    snapshot.registration_version += 1;
+    snapshot.upstream_target_id = Some(target);
+    snapshot.credential_id = Some(other_ref.id);
+    snapshot.credential_version = Some(other_ref.version);
+    f.register(&snapshot).await;
+    f.enqueue("durable_other", one(&[&line])).await;
+    let other = f.worker.claim().await.unwrap().unwrap();
+    assert_eq!(other.snapshot.binding.line_id, line);
+    // 所有授权变更完成后才分别发放，避免把 actor 版本变化误判为目标间干扰。
+    let (jobs, id) = issue(&f, &c, r).await;
+    let (allowed, _) = issue(&f, &other, other_ref).await;
+    let separate = independent_pool(&f).await;
+    TrustedInstallation::new(separate.clone())
+        .revoke(id)
+        .await
+        .unwrap();
+    deny(&jobs, &c, &vault).await;
+    assert!(
+        allowed
+            .background_trial(&other, &vault)
+            .check_authorization(&other.snapshot.binding)
+            .await
+            .is_ok()
+    );
+    allowed
+        .background_trial(&other, &vault)
+        .reserve_sample(&other.snapshot.binding, "Availability-1")
+        .await
+        .unwrap();
+    assert_reserved(&f, 1).await;
+    separate.close().await;
+    f.cleanup().await;
+}

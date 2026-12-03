@@ -775,3 +775,6 @@ async fn fixture_line_keys_do_not_contend_with_the_same_line_in_another_schema()
     blocker.rollback().await.unwrap();
     f.cleanup().await;
 }
+
+#[path = "persistent.rs"]
+mod persistent;

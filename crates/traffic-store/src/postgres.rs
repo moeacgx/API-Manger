@@ -21,12 +21,14 @@ impl<P: TrustedPorts> ObservationStore<P> {
     /// 目标只是登记选择器；主体、实例、来源、窗口和许可均通过受信端口解析。
     pub async fn collect(&self, subject: &P::Subject, target: &Id) -> Result<Receipt, Error> {
         let ports = self.ports()?;
+        let authority = ports.lock_authority().await?;
         let mut tx = begin(&self.pool).await?;
         let before = ports.resolve(&mut tx, subject, target).await?;
         before.validate(ports.now())?;
         fence(&mut tx, target, &before).await?;
         check_evicted(&mut tx, target, &before).await?;
         tx.commit().await?;
+        drop(authority);
         let now = ports.now();
         before.validate(now)?;
         if now.saturating_sub(before.window.end) > RETENTION_SECONDS {
@@ -55,6 +57,7 @@ impl<P: TrustedPorts> ObservationStore<P> {
                 ],
             },
         };
+        let authority = ports.lock_authority().await?;
         let mut tx = begin(&self.pool).await?;
         let current = ports.resolve(&mut tx, subject, target).await?;
         let now = ports.now();
@@ -114,6 +117,7 @@ impl<P: TrustedPorts> ObservationStore<P> {
         sqlx::query("WITH removed AS (DELETE FROM traffic_observation_samples WHERE id IN (SELECT id FROM traffic_observation_samples WHERE instance_id=$1 AND target_id=$2 ORDER BY window_end DESC,window_start DESC,id DESC OFFSET $3 LIMIT 1) RETURNING window_end) UPDATE traffic_observation_fences SET evicted_through_end=GREATEST(evicted_through_end,(SELECT max(window_end) FROM removed)) WHERE instance_id=$1 AND target_id=$2")
             .bind(instance).bind(target.as_str()).bind(MAX_ROWS_PER_TARGET).execute(&mut *tx).await?;
         tx.commit().await?;
+        drop(authority);
         Ok(Receipt {
             disposition: if conflicting {
                 Disposition::WindowChanged

@@ -94,6 +94,17 @@ pub trait VerifiedEvidence: Send + Sync {
     ) -> impl Future<Output = Result<bool, Error>> + Send {
         async { Ok(false) }
     }
+    /// 全页来源读取及最终身份/登记/Read 复核后，在原事务内最后核对披露许可。
+    /// 只证明同一 target、principal 下已有候选详情的当前许可；不可补读新证据，
+    /// 也不可替代逐修订旧引用验证。复用已持锁，不延长许可，默认无证明则隐藏。
+    fn recheck_history_disclosure(
+        &self,
+        _conn: &mut PgConnection,
+        _target: &Target,
+        _access: &EvidenceAccess,
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        async { Ok(false) }
+    }
     /// 回退写入只能引用明确选中的旧版本；不以本次快照中的新引用替代。
     fn lock_historical_use(
         &self,
@@ -251,6 +262,23 @@ pub struct Page {
     pub head: u64,
     pub through: u64,
     pub revisions: Vec<RevisionView>,
+}
+async fn finalize_history_disclosure(
+    mut page: Page,
+    proof: impl Future<Output = Result<bool, Error>>,
+) -> Result<Page, Error> {
+    // 无候选材料不再读来源；仅能删去详情，不能复活早先隐藏的修订。
+    if page
+        .revisions
+        .iter()
+        .any(|revision| revision.details.is_some())
+        && !proof.await?
+    {
+        for revision in &mut page.revisions {
+            revision.details = None;
+        }
+    }
+    Ok(page)
 }
 /// 命令回执只确认提交版本，不包含证据、来源版本或派生结论。
 #[derive(Debug, serde::Serialize)]
@@ -447,7 +475,28 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
             return Err(Error::Forbidden);
         }
         let target = enrollment.lock_target(&mut tx, identity, selector).await?;
-        self.history_locked(identity, id, &target, range, tx).await
+        let (page, access) = self
+            .history_locked(identity, id, &target, range, &mut tx)
+            .await?;
+        // 行锁不冻结有效期；沿初始锁序复核身份、原选择键登记及精确 Read。
+        if identity.lock(&mut tx).await.map_err(auth_error)?.role == Role::Agent {
+            return Err(Error::Forbidden);
+        }
+        if enrollment.lock_target(&mut tx, identity, selector).await? != target {
+            return Err(Error::Forbidden);
+        }
+        let principal = authorize(identity, &mut tx, &target, "read").await?;
+        if access.principal != Principal::Human(principal) {
+            return Err(Error::Forbidden);
+        }
+        let page = finalize_history_disclosure(
+            page,
+            self.evidence
+                .recheck_history_disclosure(&mut tx, &target, &access),
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(page)
     }
     /// 只披露精确授权范围的定位键和版本头；不读取来源、详情或刷新活动。
     pub async fn entries_enrolled(
@@ -754,18 +803,31 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
     ) -> Result<Page, Error> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         configure(&mut tx).await?;
-        self.history_locked(
-            identity,
-            id,
-            target,
-            HistoryRange {
-                after,
-                through,
-                limit,
-            },
-            tx,
+        let (page, access) = self
+            .history_locked(
+                identity,
+                id,
+                target,
+                HistoryRange {
+                    after,
+                    through,
+                    limit,
+                },
+                &mut tx,
+            )
+            .await?;
+        let principal = authorize(identity, &mut tx, target, "read").await?;
+        if access.principal != Principal::Human(principal) {
+            return Err(Error::Forbidden);
+        }
+        let page = finalize_history_disclosure(
+            page,
+            self.evidence
+                .recheck_history_disclosure(&mut tx, target, &access),
         )
-        .await
+        .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(page)
     }
     async fn history_locked(
         &self,
@@ -773,8 +835,8 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         id: &Id,
         target: &Target,
         range: HistoryRange,
-        mut tx: Transaction<'_, Postgres>,
-    ) -> Result<Page, Error> {
+        tx: &mut PgConnection,
+    ) -> Result<(Page, EvidenceAccess), Error> {
         let HistoryRange {
             after,
             through,
@@ -784,8 +846,8 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
             return Err(Error::Invalid);
         }
         validate_target(target)?;
-        let principal = authorize(identity, &mut tx, target, "read").await?;
-        let head = lock_head(&mut tx, id, target, false).await?;
+        let principal = authorize(identity, tx, target, "read").await?;
+        let head = lock_head(tx, id, target, false).await?;
         let through = through.unwrap_or(head);
         if through > head || after > through {
             return Err(Error::Conflict);
@@ -802,11 +864,11 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         };
         let mut revisions = Vec::with_capacity(stored.len());
         for archive in stored {
-            let refs = load_disclosure_refs(&mut tx, id, archive.revision.number).await?;
+            let refs = load_disclosure_refs(tx, id, archive.revision.number).await?;
             let visible = match refs {
                 Some(refs) => {
                     self.evidence
-                        .lock_disclosure(&mut tx, target, &access, &refs)
+                        .lock_disclosure(tx, target, &access, &refs)
                         .await?
                 }
                 None => false,
@@ -818,13 +880,14 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
                 details: visible.then_some(archive),
             });
         }
-        authorize(identity, &mut tx, target, "read").await?;
-        tx.commit().await.map_err(db)?;
-        Ok(Page {
-            head,
-            through,
-            revisions,
-        })
+        Ok((
+            Page {
+                head,
+                through,
+                revisions,
+            },
+            access,
+        ))
     }
 }
 fn operation_kind(operation: Operation) -> OperationKind {
@@ -1146,5 +1209,112 @@ mod tests {
             auth_error(api_manger_access::Error::Unavailable),
             Error::Unavailable
         );
+    }
+}
+
+#[cfg(test)]
+mod history_page_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn candidates() -> Page {
+        Page {
+            head: 4,
+            through: 3,
+            revisions: (1..=3)
+                .map(|number| RevisionView {
+                    number,
+                    business_version: 7,
+                    created_at: 100 + number,
+                    details: (number < 3).then(|| StoredRevision {
+                        revision: Revision {
+                            number,
+                            change: crate::knowledge::RevisionChange {
+                                lesson: crate::knowledge::Lesson::ReviewQuality,
+                                status: Status::Reviewed,
+                                reason: crate::knowledge::Reason::UserConfirmation,
+                            },
+                            actor: Actor::User(Id::new("reader").unwrap()),
+                            evidence: evidence::Assessment {
+                                evidence: vec![],
+                                flags: vec![evidence::Flag::Stale],
+                            },
+                            created_at: 100 + number,
+                            rollback_of: None,
+                        },
+                        business_version: 7,
+                        evidence_version: 8,
+                        qualified_refs: vec![EvidenceRef {
+                            id: Id::new("frozen-ref").unwrap(),
+                            version: 9,
+                        }],
+                    }),
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn late_expiry_hides_even_the_earliest_visible_revision() {
+        let now = AtomicU64::new(5);
+        let until = 10;
+        assert!(now.load(Ordering::SeqCst) < until);
+        let page = candidates();
+        assert!(page.revisions[0].details.is_some());
+        // 模拟其它来源读取或最后授权阶段推进时间，早期候选不能沿用 true。
+        now.store(until, Ordering::SeqCst);
+        let page =
+            finalize_history_disclosure(page, async { Ok(now.load(Ordering::SeqCst) < until) })
+                .await
+                .unwrap();
+        assert_eq!((page.head, page.through), (4, 3));
+        for (index, revision) in page.revisions.iter().enumerate() {
+            assert_eq!(revision.number, index as u64 + 1);
+            assert_eq!(revision.business_version, 7);
+            assert_eq!(revision.created_at, 101 + index as u64);
+            let value = serde_json::to_value(revision).unwrap();
+            assert!(value["details"].is_null());
+            assert_eq!(value.as_object().unwrap().len(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_final_proof_preserves_candidates_but_never_reveals_hidden_details() {
+        let page = candidates();
+        let before = serde_json::to_value(&page.revisions).unwrap();
+        let page = finalize_history_disclosure(page, async { Ok(9 < 10) })
+            .await
+            .unwrap();
+        assert_eq!((page.head, page.through), (4, 3));
+        assert_eq!(serde_json::to_value(&page.revisions).unwrap(), before);
+        assert!(page.revisions[2].details.is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_and_initially_hidden_pages_never_poll_source_proof() {
+        for empty in [false, true] {
+            let mut page = candidates();
+            for revision in &mut page.revisions {
+                revision.details = None;
+            }
+            if empty {
+                page.revisions.clear();
+            }
+            let before = serde_json::to_value(&page.revisions).unwrap();
+            let page = finalize_history_disclosure(page, async {
+                panic!("无候选材料不得读取来源")
+            })
+            .await
+            .unwrap();
+            assert_eq!((page.head, page.through), (4, 3));
+            assert_eq!(serde_json::to_value(&page.revisions).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_final_proof_is_an_error_not_an_authorized_page() {
+        let result =
+            finalize_history_disclosure(candidates(), async { Err(Error::Unavailable) }).await;
+        assert_eq!(result.unwrap_err(), Error::Unavailable);
     }
 }

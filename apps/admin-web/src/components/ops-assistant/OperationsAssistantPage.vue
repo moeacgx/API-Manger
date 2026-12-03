@@ -2,14 +2,17 @@
 import { computed, onActivated, onDeactivated, ref, watch } from 'vue'
 import { LoaderCircle, MessageSquare, Send, ShieldAlert, TriangleAlert } from '@lucide/vue'
 import { isValidQuestion, MAX_QUESTION_CHARS, type ConsultationApi } from '@/api/consultation'
+import type { KnowledgeApi } from '@/api/knowledge'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { useConsultation } from '@/composables/useConsultation'
+import { useKnowledgeHistory } from '@/composables/useKnowledgeHistory'
 import AssistantEvidence from './AssistantEvidence.vue'
 import AssistantHistory from './AssistantHistory.vue'
+import AssistantKnowledge from './AssistantKnowledge.vue'
 import AssistantTargetPicker from './AssistantTargetPicker.vue'
 import { INTENT_LABEL, PROVIDER_COPY, describeConsultationError } from './format'
 
@@ -17,10 +20,21 @@ import { INTENT_LABEL, PROVIDER_COPY, describeConsultationError } from './format
 // - 回合只在当前登录/目标的内存中；目标切换、离开页面（KeepAlive 停用）、退出与 401/403/409 后清除。
 // - 点击示例问题只是提问，不触发任何写入；没有审批、回退或路由操作。
 
-const props = withDefaults(defineProps<{ api?: ConsultationApi; autoLoad?: boolean }>(), { autoLoad: true })
+const props = withDefaults(
+  defineProps<{ api?: ConsultationApi; autoLoad?: boolean; knowledgeApi?: KnowledgeApi }>(),
+  { autoLoad: true },
+)
 
 const c = useConsultation({ api: props.api, autoLoad: props.autoLoad })
 const { targets, chat } = c
+// 知识条目与版本历史接在运营助手内：只读、显式打开；与咨询回合、目标选择共用当前目标 selector。
+const knowledge = useKnowledgeHistory({ api: props.knowledgeApi })
+const { entries: knowledgeEntries, history: knowledgeHistory } = knowledge
+
+function openKnowledge() {
+  const target = chat.value.target
+  if (target !== null) void knowledge.open(target.selector)
+}
 
 const question = ref('')
 const QUICK = [
@@ -31,11 +45,12 @@ const QUICK = [
   '我能预览路由复核建议吗？',
 ]
 
-// 目标变化或被清除时，草稿一并清除，避免把旧目标的问题带到新目标。
+// 目标变化或被清除时，草稿与知识条目/历史一并清除，避免把旧目标的问题或条目带到新目标。
 watch(
   () => chat.value.target,
   () => {
     question.value = ''
+    knowledge.reset()
   },
 )
 
@@ -43,6 +58,7 @@ let deactivatedOnce = false
 onDeactivated(() => {
   deactivatedOnce = true
   c.deactivate()
+  knowledge.deactivate()
   question.value = ''
 })
 onActivated(() => {
@@ -85,7 +101,7 @@ function retry() {
         <p class="mt-1 leading-relaxed text-muted-foreground">
           先选一个获准的目录试测目标，再提问。答复只来自已核验的结构化证据，并附稳定引用、时间窗和样本数。
           目前仅支持已登记的目录试测：真实流量、已对账财务与下游操作历史尚未接入，本页不会预览或执行任何业务操作。
-          问题只用于本次解释，不保存；离开页面、切换目标或退出登录后，本页的问答会清除。知识版本历史需要服务提供权威条目键，目前不读取，也不提供回退或审批。
+          问题只用于本次解释，不保存；离开页面、切换目标或退出登录后，本页的问答会清除。选择目标后可显式打开知识条目与版本历史（只读）；只读取本次列表实际返回的条目，且不写入、不审批、不回退。
         </p>
       </div>
     </div>
@@ -193,5 +209,17 @@ function retry() {
         </template>
       </section>
     </div>
+
+    <AssistantKnowledge
+      :selector="chat.target?.selector ?? null"
+      :entries="knowledgeEntries"
+      :history="knowledgeHistory"
+      @open="openKnowledge"
+      @refresh="knowledge.refreshEntries()"
+      @load-more="knowledge.loadMoreEntries()"
+      @select="knowledge.selectEntry($event)"
+      @more-history="knowledge.loadMoreHistory()"
+      @retry-history="knowledge.retryHistory()"
+    />
   </div>
 </template>

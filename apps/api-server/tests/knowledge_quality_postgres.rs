@@ -1,11 +1,16 @@
 #![cfg(feature = "postgres-integration")]
 //! 真实候选 schema 合成夹具；本机只编译/列名，后续 Linux 隔离运行。
+use api_manger_access::authorization::RequestIdentity;
 use api_manger_ops_assistant::{
     Error as KnowledgeError, Id, Target,
+    evidence::EvidenceRef,
     knowledge::{Change, Lesson, Reason, Status},
-    store::{Operation, Write},
+    store::{
+        EvidenceAccess, HistoryRange, KnowledgeStore, Operation, VerifiedEvidence,
+        VerifiedSnapshot, Write,
+    },
 };
-use api_server::knowledge_quality::trusted_catalog_quality;
+use api_server::knowledge_quality::{CatalogQuality, trusted_catalog_quality};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -13,10 +18,284 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions};
+use std::sync::{
+    Arc,
+    atomic::{AtomicI32, AtomicUsize, Ordering},
+};
 use tower::ServiceExt;
 const SELECTOR: &str = "11111111-1111-4111-8111-111111111111";
 const SECOND: &str = "22222222-2222-4222-8222-222222222222";
+
+#[derive(Default)]
+struct DisclosureProbe {
+    calls: AtomicUsize,
+    visible: AtomicUsize,
+    final_checks: AtomicUsize,
+    pid: AtomicI32,
+}
+struct LateCatalogDisclosure {
+    probe: Arc<DisclosureProbe>,
+    barrier: Option<i32>,
+}
+impl VerifiedEvidence for LateCatalogDisclosure {
+    async fn lock_snapshot(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<VerifiedSnapshot, KnowledgeError> {
+        CatalogQuality.lock_snapshot(conn, target, access).await
+    }
+    async fn lock_disclosure(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+        refs: &[EvidenceRef],
+    ) -> Result<bool, KnowledgeError> {
+        let call = self.probe.calls.fetch_add(1, Ordering::SeqCst);
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| KnowledgeError::Unavailable)?;
+        if call == 0 {
+            self.probe.pid.store(pid, Ordering::SeqCst);
+        } else {
+            assert_eq!(self.probe.pid.load(Ordering::SeqCst), pid);
+            if let Some(barrier) = self.barrier {
+                // 只模拟第二条来源的晚一步等待；授权与旧引用核验仍委托正式适配器。
+                sqlx::query("SELECT pg_advisory_xact_lock(20261220,$1)")
+                    .bind(barrier)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|_| KnowledgeError::Unavailable)?;
+            }
+        }
+        let visible = CatalogQuality
+            .lock_disclosure(conn, target, access, refs)
+            .await?;
+        if visible {
+            self.probe.visible.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(visible)
+    }
+    async fn recheck_history_disclosure(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, KnowledgeError> {
+        self.probe.final_checks.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(self.probe.calls.load(Ordering::SeqCst), 2);
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| KnowledgeError::Unavailable)?;
+        assert_eq!(self.probe.pid.load(Ordering::SeqCst), pid);
+        CatalogQuality
+            .recheck_history_disclosure(conn, target, access)
+            .await
+    }
+}
+
+async fn disclosure_state(pool: &PgPool) -> Vec<Value> {
+    let mut values = Vec::new();
+    for table in [
+        "ops_knowledge_entries",
+        "ops_knowledge_revisions",
+        "ops_knowledge_audit",
+        "ops_knowledge_quality_grants",
+        "ops_knowledge_catalog_activation",
+        "access_sessions",
+        "access_business_audit",
+        "quality_requests",
+        "quality_jobs",
+    ] {
+        values.push(sqlx::query_scalar::<_, Value>(&format!(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text),'[]'::jsonb) FROM {table} t"
+        )).fetch_one(pool).await.unwrap());
+    }
+    values
+}
+
+async fn history_page_disclosure_contract(
+    pool: &PgPool,
+    observer: &PgPool,
+    app: &Router,
+    user: &(i64, String),
+    instance: i64,
+) {
+    for (action, body) in [
+        ("revisions", append(0)),
+        ("rollback", json!({"expected_head":1,"source":1})),
+    ] {
+        assert_eq!(
+            call(
+                app,
+                &user.1,
+                SELECTOR,
+                "page-disclosure",
+                "POST",
+                action,
+                Some(body)
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    // 原始材料不做 SQL 改写；两种历史入口都必须绑定同一目标、操作者与正式披露许可。
+    for enrolled in [true, false] {
+        for scenario in [
+            "active",
+            "late-expiry",
+            "disabled",
+            "missing",
+            "already-expired",
+            "empty",
+        ] {
+            let mut locker = observer.begin().await.unwrap();
+            let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *locker)
+                .await
+                .unwrap();
+            let wait = matches!(scenario, "active" | "late-expiry");
+            if wait {
+                sqlx::query("SELECT pg_advisory_xact_lock(20261220,$1)")
+                    .bind(blocker)
+                    .execute(&mut *locker)
+                    .await
+                    .unwrap();
+            }
+            let deadline: chrono::DateTime<chrono::Utc> =
+                sqlx::query_scalar("SELECT clock_timestamp()+interval '1 second'")
+                    .fetch_one(observer)
+                    .await
+                    .unwrap();
+            let until = match scenario {
+                "late-expiry" => deadline,
+                "already-expired" => deadline - chrono::Duration::hours(1),
+                _ => deadline + chrono::Duration::hours(1),
+            };
+            sqlx::query("INSERT INTO ops_knowledge_quality_grants(selector,actor_id,purpose,enabled,expires_at) VALUES($1::text::uuid,$2,'disclose',$3,$4) ON CONFLICT(selector,actor_id,purpose) DO UPDATE SET enabled=EXCLUDED.enabled,expires_at=EXCLUDED.expires_at")
+                .bind(SELECTOR).bind(user.0).bind(scenario != "disabled").bind(until)
+                .execute(pool).await.unwrap();
+            if scenario == "missing" {
+                sqlx::query("DELETE FROM ops_knowledge_quality_grants WHERE selector=$1::text::uuid AND actor_id=$2 AND purpose='disclose'")
+                    .bind(SELECTOR).bind(user.0).execute(pool).await.unwrap();
+            }
+            let before = disclosure_state(pool).await;
+            let probe = Arc::new(DisclosureProbe::default());
+            let store = KnowledgeStore::with_trusted_evidence(
+                pool.clone(),
+                LateCatalogDisclosure {
+                    probe: probe.clone(),
+                    barrier: wait.then_some(blocker),
+                },
+            );
+            let identity = RequestIdentity::from_cookie(&user.1).unwrap();
+            let request = tokio::spawn(async move {
+                let range = HistoryRange {
+                    after: if scenario == "empty" { 2 } else { 0 },
+                    through: Some(2),
+                    limit: 2,
+                };
+                if enrolled {
+                    store
+                        .history_enrolled(
+                            &identity,
+                            &CatalogQuality,
+                            &Id::new(SELECTOR).unwrap(),
+                            &Id::new("page-disclosure").unwrap(),
+                            range,
+                        )
+                        .await
+                } else {
+                    store
+                        .history(
+                            &identity,
+                            &Id::new("page-disclosure").unwrap(),
+                            &target(instance),
+                            range.after,
+                            range.through,
+                            range.limit,
+                        )
+                        .await
+                }
+            });
+            if wait {
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND $2=ANY(pg_blocking_pids(pid)))")
+                            .bind(probe.pid.load(Ordering::SeqCst)).bind(blocker)
+                            .fetch_one(observer).await.unwrap();
+                        if blocked { break; }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }).await.expect("精确请求 PID 必须在第二条来源等待");
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    probe.visible.load(Ordering::SeqCst),
+                    1,
+                    "第一条真实来源及许可已验证可见"
+                );
+                assert_eq!(probe.final_checks.load(Ordering::SeqCst), 0);
+                if scenario == "late-expiry" {
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        loop {
+                            let expired: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
+                                .bind(deadline)
+                                .fetch_one(observer)
+                                .await
+                                .unwrap();
+                            if expired {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("数据库时钟到达 disclose 固定期限");
+                }
+            }
+            locker.rollback().await.unwrap();
+            let page = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+                .await
+                .expect("释放屏障后历史请求结束")
+                .unwrap()
+                .unwrap();
+            assert_eq!((page.head, page.through), (2, 2));
+            assert_eq!(
+                page.revisions.len(),
+                if scenario == "empty" { 0 } else { 2 }
+            );
+            assert_eq!(
+                probe.calls.load(Ordering::SeqCst),
+                if scenario == "empty" { 0 } else { 2 }
+            );
+            assert_eq!(probe.final_checks.load(Ordering::SeqCst), usize::from(wait));
+            for revision in &page.revisions {
+                assert_eq!(
+                    revision.details.is_some(),
+                    scenario == "active",
+                    "{enrolled}/{scenario}"
+                );
+                let value = serde_json::to_value(revision).unwrap();
+                assert_eq!(value.as_object().unwrap().len(), 4);
+                if scenario != "active" {
+                    assert!(value["details"].is_null());
+                }
+            }
+            assert_eq!(
+                disclosure_state(pool).await,
+                before,
+                "历史不续会话、不改许可、不写材料或审计"
+            );
+        }
+    }
+}
+
 fn target(instance: i64) -> Target {
     Target {
         instance: Id::new(&instance.to_string()).unwrap(),
@@ -66,6 +345,13 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
 }
 #[tokio::test]
 async fn registered_quality_schema_permissions_history_and_fences() {
+    run_contract(false).await;
+}
+#[tokio::test]
+async fn catalog_history_page_rechecks_disclose_after_late_wait() {
+    run_contract(true).await;
+}
+async fn run_contract(disclosure_only: bool) {
     assert!(
         cfg!(target_os = "linux") && std::env::var_os("CI").is_some(),
         "仅后续 Linux 隔离运行"
@@ -105,7 +391,7 @@ async fn registered_quality_schema_permissions_history_and_fences() {
         .unwrap();
     let p = pool.clone();
     let p2 = pool2.clone();
-    let mut handle = tokio::spawn(async move { contract(&p, &p2).await });
+    let mut handle = tokio::spawn(async move { contract(&p, &p2, disclosure_only).await });
     let result = tokio::time::timeout(std::time::Duration::from_secs(50), &mut handle).await;
     if result.is_err() {
         handle.abort();
@@ -120,7 +406,7 @@ async fn registered_quality_schema_permissions_history_and_fences() {
     root.close().await;
     result.expect("最多50秒").expect("合成 schema 合同");
 }
-async fn contract(pool: &PgPool, second_pool: &PgPool) {
+async fn contract(pool: &PgPool, second_pool: &PgPool, disclosure_only: bool) {
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     let mut users = Vec::new();
@@ -244,6 +530,10 @@ async fn contract(pool: &PgPool, second_pool: &PgPool) {
         StatusCode::SERVICE_UNAVAILABLE
     );
     let app = trusted_catalog_quality(pool.clone()).install(api_server::router(pool.clone()));
+    if disclosure_only {
+        history_page_disclosure_contract(pool, second_pool, &app, &users[0], instance).await;
+        return;
+    }
     agent_hypothesis_contract(pool, second_pool, instance, other).await;
     let before = counts(pool).await;
     assert_eq!(

@@ -11,6 +11,10 @@ use axum::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions};
+use std::sync::{
+    Arc,
+    atomic::{AtomicI32, AtomicUsize, Ordering},
+};
 use tower::ServiceExt;
 
 fn id(s: &str) -> Id {
@@ -64,6 +68,74 @@ struct ExpiringEnrollment {
     fixture: Fixture,
     until: chrono::DateTime<chrono::Utc>,
 }
+// 仅观测合成登记的调用与数据库连接；有效期仍由数据库时钟判定。
+struct HistoryEnrollment {
+    inner: ExpiringEnrollment,
+    calls: Arc<AtomicUsize>,
+    pid: Arc<AtomicI32>,
+    remap: bool,
+}
+impl KnowledgeEnrollment for HistoryEnrollment {
+    async fn lock_target(
+        &self,
+        conn: &mut PgConnection,
+        identity: &RequestIdentity,
+        selector: &Id,
+    ) -> Result<Target, Error> {
+        assert_eq!(selector, &id("enrolled"));
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut target = self.inner.lock_target(conn, identity, selector).await?;
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(conn)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if call == 0 {
+            self.pid.store(pid, Ordering::SeqCst);
+        } else {
+            assert_eq!(self.pid.load(Ordering::SeqCst), pid);
+            if self.remap {
+                target.model = id("changed-model");
+            }
+        }
+        Ok(target)
+    }
+}
+struct HistoryEvidence {
+    fixture: Fixture,
+    calls: Arc<AtomicUsize>,
+}
+impl VerifiedEvidence for HistoryEvidence {
+    async fn recheck_history_disclosure(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, Error> {
+        self.fixture
+            .recheck_history_disclosure(conn, target, access)
+            .await
+    }
+    async fn lock_snapshot(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<VerifiedSnapshot, Error> {
+        self.fixture.lock_snapshot(conn, target, access).await
+    }
+    async fn lock_disclosure(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+        refs: &[EvidenceRef],
+    ) -> Result<bool, Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.fixture
+            .lock_disclosure(conn, target, access, refs)
+            .await
+    }
+}
 impl KnowledgeEnrollment for ExpiringEnrollment {
     async fn lock_target(
         &self,
@@ -84,6 +156,16 @@ impl KnowledgeEnrollment for ExpiringEnrollment {
     }
 }
 impl VerifiedEvidence for Fixture {
+    async fn recheck_history_disclosure(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, Error> {
+        // 此合成端口的独立许可只依赖目标及实例 Read；无有效期，锁持有至提交。
+        // 空引用仅用于复核许可，不能替代逐修订已完成的历史引用验证。
+        self.lock_disclosure(conn, target, access, &[]).await
+    }
     async fn lock_snapshot(
         &self,
         conn: &mut PgConnection,
@@ -219,13 +301,23 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64) {
 }
 #[tokio::test]
 async fn enrolled_cookie_knowledge_uses_candidate_transactions_and_durable_history() {
-    run_contract(false).await;
+    run_contract(ContractCase::History).await;
 }
 #[tokio::test]
 async fn enrolled_cookie_entry_index_scope_keyset_revocation_and_no_writes() {
-    run_contract(true).await;
+    run_contract(ContractCase::EntryIndex).await;
 }
-async fn run_contract(index_only: bool) {
+#[tokio::test]
+async fn enrolled_history_rechecks_registration_read_and_identity_after_exact_lock_wait() {
+    run_contract(ContractCase::HistoryFinalCheck).await;
+}
+#[derive(Clone, Copy)]
+enum ContractCase {
+    History,
+    EntryIndex,
+    HistoryFinalCheck,
+}
+async fn run_contract(case: ContractCase) {
     assert!(
         cfg!(target_os = "linux") && std::env::var_os("CI").is_some(),
         "仅后续 Linux 隔离 CI 运行"
@@ -254,7 +346,7 @@ async fn run_contract(index_only: bool) {
         .await
         .unwrap();
     let inner = pool.clone();
-    let mut handle = tokio::spawn(async move { contract(&inner, index_only).await });
+    let mut handle = tokio::spawn(async move { contract(&inner, case).await });
     let result = tokio::time::timeout(std::time::Duration::from_secs(50), &mut handle).await;
     if result.is_err() {
         handle.abort();
@@ -268,7 +360,7 @@ async fn run_contract(index_only: bool) {
     root.close().await;
     result.expect("执行不超过50秒").expect("合成事务回归");
 }
-async fn contract(pool: &PgPool, index_only: bool) {
+async fn contract(pool: &PgPool, case: ContractCase) {
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     let user:i64=sqlx::query_scalar("INSERT INTO access_users(login,password_hash,role) VALUES('knowledge-http','not-an-auth-secret','administrator') RETURNING id").fetch_one(pool).await.unwrap();
@@ -324,9 +416,16 @@ async fn contract(pool: &PgPool, index_only: bool) {
         mode: 0,
         now: chrono::Utc::now().timestamp() as u64,
     };
-    if index_only {
-        entry_index_contract(pool, &fixture, user, &token, other).await;
-        return;
+    match case {
+        ContractCase::EntryIndex => {
+            entry_index_contract(pool, &fixture, user, &token, other).await;
+            return;
+        }
+        ContractCase::HistoryFinalCheck => {
+            history_final_check_contract(pool, &fixture, user, &token).await;
+            return;
+        }
+        ContractCase::History => {}
     }
     let app = app(pool, &fixture);
     let body = json!({"expected_head":0,"lesson":"ReviewQuality","status":"Reviewed","reason":"UserConfirmation"});
@@ -553,6 +652,206 @@ async fn contract(pool: &PgPool, index_only: bool) {
 }
 
 type SessionTimes = (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>);
+
+async fn history_final_check_contract(pool: &PgPool, fixture: &Fixture, user: i64, token: &str) {
+    let app = app(pool, fixture);
+    let cookie = format!("__Host-api_manger_session={token}");
+    let digest = format!("{:x}", Sha256::digest(token));
+    assert_eq!(
+        call(&app, &cookie, "POST", "enrolled/history-check/revisions", Some(json!({
+            "expected_head":0,"lesson":"ReviewQuality","status":"Reviewed","reason":"UserConfirmation"
+        }))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &app,
+            &cookie,
+            "POST",
+            "enrolled/history-check/rollback",
+            Some(json!({
+                "expected_head":1,"source":1
+            }))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let original = make_idle(pool, &digest).await;
+    // 普通内部路径只持显式目标，不依赖 selector；仍保持固定历史边界与无写入。
+    let snapshot = domain_snapshot(pool).await;
+    let store = KnowledgeStore::with_trusted_evidence(pool.clone(), fixture.clone());
+    let identity = RequestIdentity::from_cookie(token).unwrap();
+    let page = store
+        .history(
+            &identity,
+            &id("history-check"),
+            &fixture.target,
+            0,
+            Some(1),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!((page.head, page.through, page.revisions.len()), (2, 1, 1));
+    assert!(page.revisions[0].details.is_some());
+    assert_eq!(session_times(pool, &digest).await, original);
+    assert_eq!(domain_snapshot(pool).await, snapshot);
+    // 每条修订都经过既有披露端口；隐藏来源与空页均不能代替最终登记复核。
+    for disclosure in ["visible", "hidden", "empty"] {
+        for expiry in ["active", "enrollment", "grant", "session", "remap"] {
+            let mut locker = pool.begin().await.unwrap();
+            let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *locker)
+                .await
+                .unwrap();
+            sqlx::query("SELECT id FROM ops_knowledge_entries WHERE id='history-check' FOR UPDATE")
+                .fetch_one(&mut *locker)
+                .await
+                .unwrap();
+            let until: chrono::DateTime<chrono::Utc> =
+                sqlx::query_scalar("SELECT clock_timestamp()+interval '1 second'")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            let long_until = until + chrono::Duration::hours(1);
+            sqlx::query(
+                "UPDATE ops_knowledge_grants SET expires_at=$2 WHERE actor_id=$1 AND action='read'",
+            )
+            .bind(user)
+            .bind(if expiry == "grant" { until } else { long_until })
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE access_sessions SET created_at=$2,last_seen_at=$3 WHERE token_digest=$1",
+            )
+            .bind(&digest)
+            .bind(original.0)
+            .bind(if expiry == "session" {
+                until - chrono::Duration::minutes(30)
+            } else {
+                original.1
+            })
+            .execute(pool)
+            .await
+            .unwrap();
+            let before = session_times(pool, &digest).await;
+            let snapshot = domain_snapshot(pool).await;
+            let enrollment_calls = Arc::new(AtomicUsize::new(0));
+            let pid = Arc::new(AtomicI32::new(0));
+            let disclosure_calls = Arc::new(AtomicUsize::new(0));
+            let mut source = fixture.clone();
+            if disclosure == "hidden" {
+                source.mode = 6;
+            }
+            let waiting_app = TrustedKnowledge::new(
+                pool.clone(),
+                HistoryEvidence {
+                    fixture: source,
+                    calls: disclosure_calls.clone(),
+                },
+                HistoryEnrollment {
+                    inner: ExpiringEnrollment {
+                        fixture: fixture.clone(),
+                        until: if expiry == "enrollment" {
+                            until
+                        } else {
+                            long_until
+                        },
+                    },
+                    calls: enrollment_calls.clone(),
+                    pid: pid.clone(),
+                    remap: expiry == "remap",
+                },
+            )
+            .install(api_server::router(pool.clone()));
+            let waiting_cookie = cookie.clone();
+            let key = if disclosure == "empty" {
+                "enrolled/history-check/history?after=2&through=2&limit=2"
+            } else {
+                "enrolled/history-check/history?through=2&limit=2"
+            };
+            let request =
+                tokio::spawn(
+                    async move { call(&waiting_app, &waiting_cookie, "GET", key, None).await },
+                );
+            // 精确观察本请求的 PID 被本事务阻塞，证明首次登记与 Read 已通过。
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND $2=ANY(pg_blocking_pids(pid)))")
+                        .bind(pid.load(Ordering::SeqCst)).bind(blocker)
+                        .fetch_one(pool).await.unwrap();
+                    if blocked { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("历史请求必须通过初始登记后等待知识头共享锁");
+            assert_eq!(enrollment_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(disclosure_calls.load(Ordering::SeqCst), 0);
+            if matches!(expiry, "enrollment" | "grant" | "session") {
+                // 等待可核验的数据库期限，不用固定 sleep 推测已到期。
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let expired: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
+                            .bind(until)
+                            .fetch_one(pool)
+                            .await
+                            .unwrap();
+                        if expired {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("数据库时钟必须到达本场景的固定有效期");
+            }
+            locker.rollback().await.unwrap();
+            let (status, response) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), request)
+                    .await
+                    .expect("释放知识头锁后请求必须结束")
+                    .unwrap();
+            assert_eq!(
+                disclosure_calls.load(Ordering::SeqCst),
+                if disclosure == "empty" { 0 } else { 2 }
+            );
+            assert_eq!(
+                enrollment_calls.load(Ordering::SeqCst),
+                if expiry == "session" { 1 } else { 2 }
+            );
+            if expiry == "active" {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(response["head"], 2);
+                assert_eq!(response["through"], 2);
+                let revisions = response["revisions"].as_array().unwrap();
+                assert_eq!(revisions.len(), if disclosure == "empty" { 0 } else { 2 });
+                for (index, revision) in revisions.iter().enumerate() {
+                    assert_eq!(revision["number"], index + 1);
+                    assert_eq!(revision.as_object().unwrap().len(), 4);
+                    if disclosure == "hidden" {
+                        assert!(revision["details"].is_null());
+                    } else {
+                        assert!(revision["details"].is_object());
+                    }
+                }
+            } else {
+                let (expected, code) = if expiry == "session" {
+                    (StatusCode::UNAUTHORIZED, "unauthenticated")
+                } else {
+                    (StatusCode::FORBIDDEN, "forbidden")
+                };
+                assert_eq!(status, expected, "{disclosure}/{expiry}");
+                assert_eq!(response["error"]["code"], code);
+                assert_eq!(response.as_object().unwrap().len(), 1);
+                assert!(response.get("revisions").is_none());
+                assert!(response.get("head").is_none());
+            }
+            assert_eq!(session_times(pool, &digest).await, before);
+            assert_eq!(domain_snapshot(pool).await, snapshot);
+        }
+    }
+}
 
 async fn domain_snapshot(pool: &PgPool) -> Vec<Value> {
     let mut snapshot = Vec::new();

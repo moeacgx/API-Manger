@@ -13,6 +13,16 @@ fn id(s: &str) -> Id {
 }
 struct FixtureEvidence;
 impl VerifiedEvidence for FixtureEvidence {
+    async fn recheck_history_disclosure(
+        &self,
+        _: &mut PgConnection,
+        _: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, Error> {
+        // 仅本合成 ACL 无有效期；候选引用的精确许可锁已经逐条持有到提交。
+        Ok(access.purpose() == EvidencePurpose::DiscloseHistory
+            && matches!(access.principal(), Principal::Human(_)))
+    }
     async fn lock_snapshot(
         &self,
         conn: &mut PgConnection,

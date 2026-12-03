@@ -572,6 +572,30 @@ impl VerifiedEvidence for CatalogQuality {
         }
         historical(conn, target, access, refs, "rollback").await
     }
+    async fn recheck_history_disclosure(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, Error> {
+        if access.purpose() != EvidencePurpose::DiscloseHistory {
+            return Ok(false);
+        }
+        let Principal::Human(actor) = access.principal() else {
+            return Ok(false);
+        };
+        let actor: i64 = actor.as_str().parse().map_err(|_| Error::Forbidden)?;
+        // 只重核本事务已锁定的登记和许可；不读取最新事实或重新验证旧引用。
+        // 登记失效仍拒绝整页，不能与独立披露许可失效混为隐藏材料。
+        let r = registration(conn, target_selector(target)?).await?;
+        if r.target()? != *target {
+            return Err(Error::Forbidden);
+        }
+        // 本页所有候选详情共用 selector、目标、actor 和 disclose，统一以此刻判定。
+        let allowed: Option<bool> = sqlx::query_scalar("SELECT enabled AND expires_at>clock_timestamp() FROM ops_knowledge_quality_grants WHERE selector::text=$1 AND actor_id=$2 AND purpose='disclose' FOR SHARE")
+            .bind(&r.selector).bind(actor).fetch_optional(conn).await.map_err(db)?;
+        Ok(allowed == Some(true))
+    }
 }
 async fn historical(
     conn: &mut PgConnection,

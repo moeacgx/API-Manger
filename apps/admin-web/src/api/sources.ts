@@ -53,6 +53,13 @@ export type ReceiptStatus =
   | 'invalid_data'
   | 'failed'
 
+/** 成功快照的不可变标识；只有成功回执才带快照。 */
+export interface SnapshotReceipt {
+  site_id: string
+  snapshot_id: string
+  review_required: boolean
+}
+
 export interface SourceReceipt {
   source_id: string
   operation_id: string
@@ -62,12 +69,116 @@ export interface SourceReceipt {
   permission: string
   permission_reference: string
   acquisition: string
-  snapshots: unknown[]
+  snapshots: SnapshotReceipt[]
 }
 
 export interface SourceReceipts {
   latest: SourceReceipt | null
   last_success: SourceReceipt | null
+}
+
+export interface ImportDeclaredModel {
+  name: string
+  price?: string | null
+  model_ratio?: string | null
+  completion_ratio?: string | null
+  billing_unit?: string | null
+  currency?: string | null
+  groups?: string[] | null
+}
+
+export interface ImportGroup {
+  key: string
+  name?: string | null
+  multiplier?: string | null
+}
+
+export interface ImportRecharge {
+  paid?: string | null
+  paid_currency?: string | null
+  credited?: string | null
+  credited_currency?: string | null
+}
+
+/** facts 在服务端是带默认值的具体结构，不能传 null；缺省时整个字段省略。 */
+export interface ImportFacts {
+  category?: string | null
+  declared_models?: ImportDeclaredModel[] | null
+  groups?: ImportGroup[] | null
+  recharge?: ImportRecharge | null
+}
+
+/**
+ * NewAPI 定价来源：服务端解析时会丢弃扩展字段。
+ * 金额与倍率是 JSON 数字（不是十进制字符串），缺值保持 null/省略。
+ */
+export interface NewApiModelInput {
+  model_name: string
+  quota_type?: number | null
+  model_price?: number | null
+  model_ratio?: number | null
+  completion_ratio?: number | null
+  model_price_unit?: string | null
+  enable_groups?: string[] | null
+}
+
+export interface NewApiPricingInput {
+  success: boolean
+  data?: NewApiModelInput[] | null
+  group_ratio?: Record<string, number> | null
+  group_names?: Record<string, string> | null
+}
+
+export type ImportRecord =
+  | {
+      kind: 'price_ai'
+      name: string
+      website_url?: string
+      api_url?: string
+      pricing_url?: string
+      ambiguous?: boolean
+      facts?: ImportFacts
+    }
+  | {
+      kind: 'veridrop'
+      label: string
+      homepage?: string
+      endpoint?: string
+      ambiguous?: boolean
+      detected_models?: string[]
+      facts?: ImportFacts
+    }
+  | {
+      kind: 'original_new_api'
+      name: string
+      website_url?: string
+      api_url?: string
+      pricing_url?: string
+      ambiguous?: boolean
+      pricing: NewApiPricingInput
+    }
+  | {
+      kind: 'administrator'
+      name: string
+      website_url?: string
+      api_url?: string
+      pricing_url?: string
+      ambiguous?: boolean
+      facts?: ImportFacts
+    }
+
+export interface ImportItem {
+  stable_id: string
+  detail_url: string
+  record: ImportRecord
+}
+
+/** 结构化授权导入；操作指纹只含 status 与 items，观察时间不参与。 */
+export interface ImportRequest {
+  operation_id: string
+  captured_at: string
+  status: ReceiptStatus
+  items?: ImportItem[]
 }
 
 export type FetchState =
@@ -157,6 +268,24 @@ export function fetchReceipts(
     `/sources/${encodeURIComponent(sourceId)}/receipts`,
     discovery(options),
   )
+}
+
+/**
+ * 结构化导入：请求体已由本地检查整理为契约形状。
+ * 超时给服务端 20 秒处理留出余量；服务端返回 200 也只是回执，成功与否看 status。
+ * 同一操作号与相同内容重放会返回原回执；内容不同返回 409，不会被覆盖。
+ */
+export function importSource(
+  sourceId: string,
+  request: ImportRequest,
+  options: CatalogRequestOptions = {},
+): Promise<SourceReceipt> {
+  return catalogRequest<SourceReceipt>(`/sources/${encodeURIComponent(sourceId)}/imports`, {
+    ...discovery(options),
+    method: 'POST',
+    body: request,
+    timeoutMs: options.timeoutMs ?? 25_000,
+  })
 }
 
 /**

@@ -174,6 +174,12 @@ async function onSaveClassification(payload: {
     expected_version: payload.expectedVersion,
   })
 }
+
+/** 结构化导入成功：重新读取当前站点详情与目录列表，避免继续展示旧证据。 */
+function onSourceImported() {
+  if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+  void reload()
+}
 </script>
 
 <template>
@@ -361,6 +367,7 @@ async function onSaveClassification(payload: {
       @favorite-add="addFavorite"
       @favorite-remove="removeFavorite"
       @manual-intake="onDrawerManualIntake"
+      @imported="onSourceImported"
       @close="closeDetail"
       @show-model="showModel"
       @back-to-site="backToSite"

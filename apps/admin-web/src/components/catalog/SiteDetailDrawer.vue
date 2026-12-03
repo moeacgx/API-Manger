@@ -79,6 +79,8 @@ const emit = defineEmits<{
   'favorite-add': [id: string]
   'favorite-remove': [id: string]
   'manual-intake': [line: ModelLine]
+  /** 结构化导入成功：目录需要重新读取当前站点与列表。 */
+  imported: []
 }>()
 
 const editing = ref<string | null>(null)
@@ -292,7 +294,12 @@ function errorCopy() {
             <p v-else class="mt-2 text-sm text-muted-foreground">没有记录来源。</p>
           </section>
 
-          <SourcesPanel v-if="sources" :site-id="site.id" :sources="sources" />
+          <SourcesPanel
+            v-if="sources"
+            :site-id="site.id"
+            :sources="sources"
+            @imported="emit('imported')"
+          />
 
           <LowRatePanel :lines="rateLines" />
 

@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   DiscoverySource,
   FetchOperation,
@@ -8,7 +8,12 @@ import type {
   SourceReceipt,
 } from '@/api/sources'
 import { useSources, type SourcesApi } from '@/composables/useSources'
+import SourceImportDialog from './SourceImportDialog.vue'
 import SourcesPanel from './SourcesPanel.vue'
+
+afterEach(() => {
+  document.body.innerHTML = ''
+})
 
 function source(over: Partial<DiscoverySource> = {}): DiscoverySource {
   return {
@@ -136,5 +141,51 @@ describe('来源面板', () => {
     await flushPromises()
     expect(api.fetchSiteSources.mock.calls[1]![1]).toMatchObject({ cursor: '9-1' })
     expect(wrapper.find('button[data-action=more-history]').exists()).toBe(false)
+  })
+
+  it('只有启用的 administrator_import 来源提供结构化导入入口', async () => {
+    const { wrapper } = await setup([source({ acquisition: 'administrator_import' })])
+    expect(wrapper.find('button[data-action=import]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('server_fetch 与未启用或缺许可的来源不提供导入入口，并写明原因', async () => {
+    const { wrapper } = await setup([
+      source({ id: 'refresh_only', acquisition: 'server_fetch' }),
+      source({ id: 'disabled', acquisition: 'administrator_import', enabled: false }),
+      source({ id: 'no_permission', acquisition: 'administrator_import', permission_configured: false }),
+    ])
+    expect(wrapper.find('button[data-action=import]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('不能提交结构化导入')
+    wrapper.unmount()
+  })
+
+  it('导入成功后向目录冒泡 imported', async () => {
+    const api = {
+      fetchDiscoverySources: vi.fn().mockResolvedValue({
+        providers: [],
+        sources: [source({ acquisition: 'administrator_import' })],
+      }),
+      fetchReceipts: vi.fn().mockResolvedValue({ latest: null, last_success: null }),
+      refreshSource: vi.fn(),
+      fetchFetchOperation: vi.fn(),
+      fetchSiteSources: vi.fn().mockResolvedValue(historyPage),
+    }
+    const controller = useSources({ api: api as unknown as SourcesApi, autoLoad: false })
+    await controller.loadCapabilities()
+    const wrapper = mount(SourcesPanel, {
+      props: { siteId: 's1', sources: controller },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    await wrapper.get('button[data-action=import]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.findComponent(SourceImportDialog)
+    expect(dialog.exists()).toBe(true)
+    dialog.vm.$emit('imported')
+    expect(wrapper.emitted('imported')).toHaveLength(1)
+
+    wrapper.unmount()
   })
 })

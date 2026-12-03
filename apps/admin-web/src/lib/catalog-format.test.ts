@@ -120,6 +120,68 @@ describe('排序与计数', () => {
     expect(ranked[1]!.id).toBe('unknown')
   })
 
+  it('接近的大倍率按十进制精确比较，较贵输入在前也排到后面', () => {
+    const items = [
+      { id: 'dear', quote: quote({ effective_multiplier: '100000000000.000001' }) },
+      { id: 'cheap', quote: quote({ effective_multiplier: '100000000000' }) },
+    ]
+    expect(rankLines(items).map((item) => item.id)).toEqual(['cheap', 'dear'])
+  })
+
+  it('数值相同的 0.20 与 0.2 是真正的并列，保留原相对顺序且不改写显示值', () => {
+    const items = [
+      { id: 'first', quote: quote({ effective_multiplier: '0.20' }) },
+      { id: 'second', quote: quote({ effective_multiplier: '0.2' }) },
+      { id: 'third', quote: quote({ effective_multiplier: '0.200' }) },
+    ]
+    const ranked = rankLines(items)
+    expect(ranked.map((item) => item.id)).toEqual(['first', 'second', 'third'])
+    expect(ranked.map((item) => item.quote.effective_multiplier)).toEqual(['0.20', '0.2', '0.200'])
+  })
+
+  it('位数不同、小数长度不同的倍率按数值而不是字符串顺序比较，并列保序', () => {
+    const ids = ['10', '9', '0.3', '0.25', '0.1', '0.09', '0.30']
+    const items = ids.map((id) => ({ id, quote: quote({ effective_multiplier: id }) }))
+    expect(rankLines(items).map((item) => item.id)).toEqual([
+      '0.09',
+      '0.1',
+      '0.25',
+      '0.3',
+      '0.30',
+      '9',
+      '10',
+    ])
+  })
+
+  it('后端 Decimal 的边界：整数 29 位、小数 28 位可比，零、负数、指数和超界值不参与排序', () => {
+    const maxInt = '9'.repeat(29)
+    const tiny = `0.${'0'.repeat(27)}1`
+    const items = [
+      { id: 'neg', quote: quote({ effective_multiplier: '-0.5' }) },
+      { id: 'zero', quote: quote({ effective_multiplier: '0' }) },
+      { id: 'zero-dec', quote: quote({ effective_multiplier: '0.00' }) },
+      { id: 'exp', quote: quote({ effective_multiplier: '1e-3' }) },
+      { id: 'wide', quote: quote({ effective_multiplier: `1${'0'.repeat(29)}` }) },
+      { id: 'deep', quote: quote({ effective_multiplier: `0.${'0'.repeat(28)}1` }) },
+      { id: 'max', quote: quote({ effective_multiplier: maxInt }) },
+      { id: 'half', quote: quote({ effective_multiplier: '0.5' }) },
+      { id: 'tiny', quote: quote({ effective_multiplier: tiny }) },
+      { id: 'stale', quote: quote({ state: 'stale', effective_multiplier: '0.001' }) },
+    ]
+    expect(rankLines(items).map((item) => item.id)).toEqual([
+      'tiny',
+      'half',
+      'max',
+      'neg',
+      'zero',
+      'zero-dec',
+      'exp',
+      'wide',
+      'deep',
+      'stale',
+    ])
+  })
+
   it('已上架线路单独统计，收录与授权不参与推断', () => {
     expect(listingCounts([{ listed: true }, { listed: false }, { listed: true }])).toEqual({
       listed: 2,

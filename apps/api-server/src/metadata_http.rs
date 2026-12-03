@@ -1,4 +1,5 @@
 //! 精确资料路由独立 Cookie 门禁，不经过测试 Bearer 或提前活动续期分支。
+mod manual_create;
 use super::*;
 use api_manger_catalog::{MetadataIcon, MetadataKind};
 use axum::{
@@ -44,6 +45,7 @@ pub(super) fn routes(state: AppState) -> Router<AppState> {
             get(read_line).put(write_line),
         )
         .layer(DefaultBodyLimit::max(393_216))
+        .merge(manual_create::routes())
         .route_layer(middleware::from_fn_with_state(
             state,
             require_metadata_admin,
@@ -196,6 +198,24 @@ mod tests {
                         .unwrap();
                 assert_eq!(value["error"]["code"], "unauthenticated");
             }
+        }
+    }
+    #[tokio::test]
+    async fn manual_create_bearer_fixture_cannot_bypass_cookie() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let app = router_with_admin(pool, Some("fixture-only".into()));
+        for path in [
+            "/api/v1/catalog/sites/stable/groups/manual",
+            "/api/v1/catalog/groups/stable/lines/manual",
+        ] {
+            let response = app.clone().oneshot(Request::builder().method("POST").uri(path)
+                .header("authorization", "Bearer fixture-only")
+                .header("origin", "https://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"expected_parent_version":1,"stable_key":"vendor/model-v2","display_name":"model"}"#)).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.headers()["cache-control"], "no-store");
         }
     }
     #[test]

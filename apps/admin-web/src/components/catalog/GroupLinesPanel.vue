@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { CircleCheck, CircleHelp, CircleX, FlaskConical, ListFilter, LoaderCircle, PackageCheck, PackageX } from '@lucide/vue'
+import { CircleCheck, CircleHelp, CircleX, FlaskConical, ListFilter, LoaderCircle, PackageCheck, PackageX, SquarePen } from '@lucide/vue'
 import type { ModelLine } from '@/api/catalog'
 import type { TestPlan } from '@/api/intake'
 import { Button } from '@/components/ui/button'
@@ -28,11 +28,14 @@ const props = defineProps<{
   site: GateSite
   intake: ReturnType<typeof useGroupIntake>
   plan?: TestPlan
+  /** 只有服务端确认当前管理员时才显示这条线路的资料编辑入口。 */
+  canEditMetadata?: boolean
 }>()
 
 const emit = defineEmits<{
   'manual-intake': [line: ModelLine]
   'show-model': [modelKey: string]
+  'edit-metadata': [line: ModelLine]
 }>()
 
 const ranked = computed(() => rankLines(props.lines))
@@ -141,6 +144,16 @@ function submit() {
               >
                 <ListFilter class="size-4" aria-hidden="true" />
                 全部线路
+              </button>
+              <button
+                v-if="canEditMetadata"
+                type="button"
+                class="inline-flex min-h-9 items-center gap-1 underline underline-offset-4"
+                :aria-label="`编辑线路资料：${line.model_name}`"
+                @click="emit('edit-metadata', line)"
+              >
+                <SquarePen class="size-4" aria-hidden="true" />
+                编辑线路资料
               </button>
             </div>
           </div>

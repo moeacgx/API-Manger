@@ -1,5 +1,7 @@
 #![cfg(feature = "postgres-integration")]
 //! 只在后端隔离 PostgreSQL CI 执行；不构造真实网络传输。
+#[path = "support/catalog_manual_create.rs"]
+mod catalog_manual_create;
 #[path = "support/catalog_metadata.rs"]
 mod catalog_metadata;
 use api_manger_access::{Access, Secret, authorization::RequestIdentity, postgres::PostgresStore};

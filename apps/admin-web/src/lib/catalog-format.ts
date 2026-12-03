@@ -7,6 +7,7 @@ import type {
   TagSuggestion,
   TagVerdict,
 } from '@/api/catalog'
+import { compareDecimal, parsePositiveDecimal, type PositiveDecimal } from './decimal-multiplier'
 
 // 目录展示规则：倍率优先，其次单价与口径；缺项显示“待核对”，
 // 绝不把未知、过期或不可比的值补成 0，也不让它们参与最低价排序。
@@ -116,21 +117,23 @@ export function formatTimestamp(value: string | null | undefined): string {
 }
 
 /**
- * 展示排序：只有可比且有有效折算倍率的线路参与数值比较，
- * 其余保持服务端返回的相对顺序排在后面。任何缺项都不会被当成 0 排到最低。
+ * 展示排序：只有可比且折算倍率是有界正十进制的线路参与比较，按十进制精确升序，不转浮点。
+ * 数值相同（如 0.20 与 0.2）是真正的并列，保持原相对顺序，显示值也不改写。
+ * 其余（缺项、零、负数、超出后端 Decimal 范围）保持服务端返回的相对顺序排在后面，
+ * 任何缺项都不会被当成 0 排到最低。
  */
 export function rankLines<T extends { quote: Quote }>(items: readonly T[]): T[] {
-  const comparable: { item: T; value: number }[] = []
+  const comparable: { item: T; value: PositiveDecimal }[] = []
   const rest: T[] = []
 
   for (const item of items) {
     const text = item.quote.state === 'comparable' ? item.quote.effective_multiplier : null
-    const value = text && MULTIPLIER_PATTERN.test(text) ? Number(text) : Number.NaN
-    if (Number.isFinite(value)) comparable.push({ item, value })
+    const value = text ? parsePositiveDecimal(text) : null
+    if (value) comparable.push({ item, value })
     else rest.push(item)
   }
 
-  comparable.sort((a, b) => a.value - b.value)
+  comparable.sort((a, b) => compareDecimal(a.value, b.value))
   return [...comparable.map((entry) => entry.item), ...rest]
 }
 

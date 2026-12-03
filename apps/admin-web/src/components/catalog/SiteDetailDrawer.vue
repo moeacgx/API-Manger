@@ -6,11 +6,12 @@ import {
   LoaderCircle,
   PackageCheck,
   PackageX,
+  Plus,
   SquarePen,
   TriangleAlert,
   X,
 } from '@lucide/vue'
-import type { GroupInfo, TagItem } from '@/api/catalog'
+import type { GroupInfo, MetadataKind, TagItem } from '@/api/catalog'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -59,6 +60,8 @@ const props = defineProps<{
   sources?: ReturnType<typeof useSources>
   /** 分类政策版本，显式分析要带上；未读到时为 null。 */
   policyVersion?: number | null
+  /** 只有服务端确认当前管理员时显示展示资料编辑入口；写权限仍由服务端裁决。 */
+  canEditMetadata?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -81,6 +84,10 @@ const emit = defineEmits<{
   'manual-intake': [line: ModelLine]
   /** 结构化导入成功：目录需要重新读取当前站点与列表。 */
   imported: []
+  /** 打开展示资料编辑：只改名称（站点另可改图标），不改入口、授权或上架。 */
+  'edit-metadata': [target: { kind: MetadataKind; id: string; name: string }]
+  /** 打开手动新增：分组挂在当前站点下，线路挂在所选分组下；只给管理员。 */
+  'add-manual': [target: { kind: 'group' | 'line'; parentId: string; parentName: string }]
 }>()
 
 const editing = ref<string | null>(null)
@@ -204,6 +211,17 @@ function errorCopy() {
               @add="emit('favorite-add', site.id)"
               @remove="emit('favorite-remove', site.id)"
             />
+            <div v-if="site && canEditMetadata" class="mt-2">
+              <Button
+                variant="outline"
+                size="sm"
+                :aria-label="`编辑站点资料：${site.name}`"
+                @click="emit('edit-metadata', { kind: 'site', id: site.id, name: site.name })"
+              >
+                <SquarePen aria-hidden="true" />
+                编辑站点资料
+              </Button>
+            </div>
           </div>
         </div>
         <DialogClose as-child>
@@ -310,6 +328,17 @@ function errorCopy() {
               </h3>
               <span class="text-xs text-muted-foreground">原站名称与描述保持原样</span>
             </div>
+            <div v-if="canEditMetadata" class="mt-2">
+              <Button
+                variant="outline"
+                size="sm"
+                :aria-label="`在站点下新增分组：${site.name}`"
+                @click="emit('add-manual', { kind: 'group', parentId: site.id, parentName: site.name })"
+              >
+                <Plus aria-hidden="true" />
+                新增分组
+              </Button>
+            </div>
 
             <ul v-if="groups.length" class="mt-2 space-y-3">
               <li v-for="group in groups" :key="group.id" class="rounded-lg border bg-background p-3">
@@ -334,10 +363,34 @@ function errorCopy() {
 
                 <GroupClassificationSummary :group="group" :tags="tags" />
 
-                <Button variant="outline" size="sm" class="mt-3" @click="toggleEditor(group.id)">
-                  <SquarePen aria-hidden="true" />
-                  {{ editing === group.id ? '收起分类编辑' : '确认 / 修订分类' }}
-                </Button>
+                <div class="mt-3 flex flex-wrap gap-2">
+                  <Button variant="outline" size="sm" @click="toggleEditor(group.id)">
+                    <SquarePen aria-hidden="true" />
+                    {{ editing === group.id ? '收起分类编辑' : '确认 / 修订分类' }}
+                  </Button>
+                  <Button
+                    v-if="canEditMetadata"
+                    variant="outline"
+                    size="sm"
+                    :aria-label="`编辑分组资料：${group.name}`"
+                    @click="
+                      emit('edit-metadata', { kind: 'group', id: group.id, name: group.name })
+                    "
+                  >
+                    <SquarePen aria-hidden="true" />
+                    编辑分组资料
+                  </Button>
+                  <Button
+                    v-if="canEditMetadata"
+                    variant="outline"
+                    size="sm"
+                    :aria-label="`在分组下新增模型线路：${group.name}`"
+                    @click="emit('add-manual', { kind: 'line', parentId: group.id, parentName: group.name })"
+                  >
+                    <Plus aria-hidden="true" />
+                    新增模型线路
+                  </Button>
+                </div>
 
                 <ClassificationEditor
                   v-if="editing === group.id"
@@ -357,8 +410,12 @@ function errorCopy() {
                   :lines="group.lines"
                   :site="gate"
                   :intake="intake"
+                  :can-edit-metadata="canEditMetadata"
                   @manual-intake="emit('manual-intake', $event)"
                   @show-model="emit('show-model', $event)"
+                  @edit-metadata="
+                    (line) => emit('edit-metadata', { kind: 'line', id: line.id, name: line.model_name })
+                  "
                 />
 
                 <div class="mt-3">

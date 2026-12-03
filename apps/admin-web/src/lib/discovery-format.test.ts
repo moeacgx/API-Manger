@@ -70,6 +70,60 @@ describe('低倍率比较', () => {
     expect(groups.map((entry) => entry.modelKey)).toEqual(['gpt-5'])
   })
 
+  it('接近的大倍率按十进制精确比较，较贵输入在前也排到后面', () => {
+    const groups = lowRateComparisons([
+      line('dear', 'gpt-5', quote('100000000000.000001')),
+      line('cheap', 'gpt-5', quote('100000000000')),
+    ])
+    expect(groups).toHaveLength(1)
+    expect(groups[0]!.lines.map((entry) => entry.id)).toEqual(['cheap', 'dear'])
+  })
+
+  it('数值相同的 0.20 与 0.2 是真正的并列，保留原相对顺序且不改写显示值', () => {
+    const groups = lowRateComparisons([
+      line('x', 'gpt-5', quote('0.20')),
+      line('y', 'gpt-5', quote('0.2')),
+      line('z', 'gpt-5', quote('0.1')),
+    ])
+    expect(groups[0]!.lines.map((entry) => entry.id)).toEqual(['z', 'x', 'y'])
+    expect(groups[0]!.lines.map((entry) => entry.quote.effective_multiplier)).toEqual([
+      '0.1',
+      '0.20',
+      '0.2',
+    ])
+  })
+
+  it('位数不同的倍率按数值比较：9 在 10 之前，0.09 在 0.1 之前', () => {
+    const ids = ['10', '9', '0.1', '0.09']
+    const groups = lowRateComparisons(ids.map((id) => line(id, 'gpt-5', quote(id))))
+    expect(groups[0]!.lines.map((entry) => entry.id)).toEqual(['0.09', '0.1', '9', '10'])
+  })
+
+  it('零、负数、指数和超出后端 Decimal 范围的值不参与，边界内的极值仍可比', () => {
+    const groups = lowRateComparisons([
+      line('max', 'gpt-5', quote('9'.repeat(29))),
+      line('zero', 'gpt-5', quote('0')),
+      line('zero-dec', 'gpt-5', quote('0.000')),
+      line('neg', 'gpt-5', quote('-0.1')),
+      line('exp', 'gpt-5', quote('1e-3')),
+      line('wide', 'gpt-5', quote(`1${'0'.repeat(29)}`)),
+      line('deep', 'gpt-5', quote(`0.${'0'.repeat(28)}1`)),
+      line('tiny', 'gpt-5', quote(`0.${'0'.repeat(27)}1`)),
+    ])
+    expect(groups).toHaveLength(1)
+    expect(groups[0]!.lines.map((entry) => entry.id)).toEqual(['tiny', 'max'])
+  })
+
+  it('过滤掉的线路让一个口径只剩一条时，不出比较结果', () => {
+    expect(
+      lowRateComparisons([
+        line('a', 'gpt-5', quote('0.6')),
+        line('b', 'gpt-5', quote('0')),
+        line('c', 'gpt-5', quote('-1')),
+      ]),
+    ).toEqual([])
+  })
+
   it('没有真实下游样本，不生成稳定性排行', () => {
     expect(STABLE_RANKING_NOTICE).toContain('没有')
     expect(STABLE_RANKING_NOTICE).toContain('稳定')

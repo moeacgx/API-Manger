@@ -64,7 +64,7 @@ pub fn metadata_name(value: &str) -> Result<String, Error> {
     Ok(value.to_owned())
 }
 
-async fn lock_metadata(
+pub(crate) async fn lock_metadata(
     conn: &mut PgConnection,
     kind: MetadataKind,
     id: &str,
@@ -149,7 +149,9 @@ async fn lock_metadata(
 }
 
 impl Catalog {
-    async fn metadata_transaction(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
+    pub(crate) async fn metadata_transaction(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
         let identity = self.identity.as_ref().ok_or(Error::Unauthenticated)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL lock_timeout='2s'")

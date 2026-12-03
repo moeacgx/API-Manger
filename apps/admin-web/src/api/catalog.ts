@@ -10,6 +10,16 @@
 //   不做浮点折算，避免把未知值补成 0。
 // - 错误体为 {"error":{"code","message"}}；只取 code/message，不展示驱动详情。
 
+import {
+  METADATA_REQUEST_MAX_BYTES,
+  buildIconPayload,
+  displayNameMessage,
+  metadataBodyBytes,
+  normalizeDisplayName,
+  parseMetadataReceipt,
+  type IconMediaType,
+  type MetadataExpectation,
+} from '@/lib/catalog-metadata'
 import { readErrorCode, readErrorMessage, sendProtected, TransportError } from './http'
 
 export const CATALOG_BASE = '/api/v1/catalog'
@@ -170,6 +180,8 @@ export type CatalogErrorKind =
   | 'not_found'
   | 'conflict'
   | 'invalid'
+  | 'too_large'
+  | 'unsupported_media'
   | 'failed'
   | 'network'
   | 'timeout'
@@ -220,6 +232,8 @@ function kindForStatus(status: number): CatalogErrorKind {
   if (status === 403) return 'forbidden'
   if (status === 404) return 'not_found'
   if (status === 409) return 'conflict'
+  if (status === 413) return 'too_large'
+  if (status === 415) return 'unsupported_media'
   if (status === 422) return 'invalid'
   return 'failed'
 }
@@ -348,6 +362,132 @@ export function saveClassification(
     ...options,
   })
 }
+
+/** 目录资料编辑的实体作用域：回执必须与请求的类型和 ID 是同一个对象。 */
+export type MetadataKind = 'site' | 'group' | 'line'
+
+/** 只有站点有图标模式：automatic 走来源图标或站名首字，custom 是管理员指定图片。 */
+export type IconMode = 'automatic' | 'custom'
+
+/** GET/PUT 成功都是同一个 DTO；分组和线路不含 icon_mode。 */
+export interface CatalogMetadata {
+  id: string
+  kind: MetadataKind
+  version: number
+  display_name: string
+  icon_mode?: IconMode
+}
+
+export type MetadataIconInput =
+  | { mode: 'automatic' }
+  | { mode: 'custom'; media_type: IconMediaType; content_base64: string }
+
+/** PUT 严格字段：只有 expected_version、display_name 和站点可选的 icon。 */
+export interface SaveMetadataInput {
+  expected_version: number
+  display_name: string
+  icon?: MetadataIconInput
+}
+
+export interface MetadataBody {
+  expected_version: number
+  display_name: string
+  icon?: MetadataIconInput
+}
+
+const METADATA_SEGMENT: Record<MetadataKind, string> = {
+  site: 'sites',
+  group: 'groups',
+  line: 'lines',
+}
+
+function metadataPath(kind: MetadataKind, id: string): string {
+  return `/${METADATA_SEGMENT[kind]}/${encodeURIComponent(id)}/metadata`
+}
+
+function acceptMetadata(raw: unknown, expected: MetadataExpectation): CatalogMetadata {
+  const parsed = parseMetadataReceipt(raw, expected)
+  if (!parsed.ok) throw new CatalogApiError('invalid_response', 200, parsed.message)
+  return parsed.value
+}
+
+/**
+ * 组装 PUT 请求体：版本必须是正整数，名称按契约归一化，图标只允许站点。
+ * 任一项不合格都不发请求——宁可不写，也不把含糊的值交给服务端。
+ */
+export function buildMetadataBody(kind: MetadataKind, input: SaveMetadataInput): MetadataBody {
+  if (!isUsableVersion(input.expected_version)) {
+    throw new CatalogApiError('invalid', undefined, '缺少可用的资料版本，已阻止保存；请重新读取后再试。')
+  }
+  const name = normalizeDisplayName(input.display_name)
+  if (!name.ok) throw new CatalogApiError('invalid', undefined, displayNameMessage(name.reason))
+  const icon = buildIconPayload(kind, input.icon)
+  if (!icon.ok) throw new CatalogApiError('invalid', undefined, icon.message)
+
+  const body: MetadataBody = {
+    expected_version: input.expected_version,
+    display_name: name.value,
+  }
+  if (icon.payload) body.icon = icon.payload
+  if (metadataBodyBytes(body) > METADATA_REQUEST_MAX_BYTES) {
+    throw new CatalogApiError(
+      'too_large',
+      413,
+      `保存内容超过 ${METADATA_REQUEST_MAX_BYTES} 字节上限，已阻止发送。`,
+    )
+  }
+  return body
+}
+
+export function fetchMetadata(
+  kind: MetadataKind,
+  id: string,
+  options: CatalogRequestOptions = {},
+): Promise<CatalogMetadata> {
+  return request<unknown>(metadataPath(kind, id), { ...options }).then((raw) =>
+    acceptMetadata(raw, { kind, id }),
+  )
+}
+
+/**
+ * 保存展示资料。只接受本次请求对象的回执：ID、类型、版本、名称与图标模式
+ * 有任何一项对不上，都按 invalid_response 返回，调用方必须重读后才能再提交。
+ */
+export function saveMetadata(
+  kind: MetadataKind,
+  id: string,
+  input: SaveMetadataInput,
+  options: CatalogRequestOptions = {},
+): Promise<CatalogMetadata> {
+  let body: MetadataBody
+  try {
+    body = buildMetadataBody(kind, input)
+  } catch (error) {
+    return Promise.reject(error)
+  }
+  return request<unknown>(metadataPath(kind, id), {
+    method: 'PUT',
+    body,
+    ...options,
+  }).then((raw) =>
+    acceptMetadata(raw, {
+      kind,
+      id,
+      submitted: {
+        display_name: body.display_name,
+        icon_mode: body.icon === undefined ? null : body.icon.mode,
+      },
+    }),
+  )
+}
+
+/** 资料编辑客户端；组合式函数注入同形状的桩进行测试。 */
+export interface MetadataApi {
+  fetchMetadata: typeof fetchMetadata
+  saveMetadata: typeof saveMetadata
+}
+
+export const metadataApi: MetadataApi = { fetchMetadata, saveMetadata }
 
 /** 供组合式函数注入的目录接口集合；测试用同样形状的桩替换。 */
 export interface CatalogApi {

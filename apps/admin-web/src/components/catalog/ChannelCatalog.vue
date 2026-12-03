@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Database, Globe, KeyRound, ListChecks, Plus, Settings, ShieldCheck, Star, Tags, TriangleAlert, X } from '@lucide/vue'
-import type { CreateSiteInput, CreateTagInput, LineItem, ModelLine } from '@/api/catalog'
+import type { CatalogMetadata, CreateSiteInput, CreateTagInput, LineItem, ModelLine } from '@/api/catalog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -18,10 +18,16 @@ import SiteDetailDrawer from './SiteDetailDrawer.vue'
 import SiteList from './SiteList.vue'
 import TagManagerDialog from './TagManagerDialog.vue'
 import FavoritesDialog from './FavoritesDialog.vue'
+import MetadataEditorDialog from './MetadataEditorDialog.vue'
+import ManualCreateDialog from './ManualCreateDialog.vue'
 import TaxonomyManagerDialog from './TaxonomyManagerDialog.vue'
 import { useFavorites } from '@/composables/useFavorites'
 import { useTaxonomy } from '@/composables/useTaxonomy'
 import { useSources } from '@/composables/useSources'
+import { useAdminRole } from '@/composables/useAdminRole'
+import type { MetadataTarget } from '@/composables/useCatalogMetadata'
+import type { ManualTarget } from '@/composables/useCatalogManualCreate'
+import { bumpSiteIcon } from '@/lib/site-icon-refresh'
 
 const {
   view,
@@ -108,6 +114,35 @@ watch(
   },
 )
 
+// 展示资料编辑入口只给管理员：角色只读 GET /auth/session，读不到时隐藏入口。
+// 隐藏只是显示层，写权限仍由服务端按角色与 Origin 裁决。
+// 只在打开站点详情时读一次，普通浏览目录不额外查询会话。
+const adminRole = useAdminRole({ autoLoad: false })
+const { canEdit: canEditMetadata } = adminRole
+watch(
+  () => detail.value.phase,
+  (phase) => {
+    if (phase === 'ready') void adminRole.load()
+  },
+)
+
+/** 正在编辑展示资料的对象；为 null 时对话框关闭。 */
+const metadataTarget = ref<MetadataTarget | null>(null)
+
+function onEditMetadata(target: MetadataTarget) {
+  metadataTarget.value = target
+}
+
+/**
+ * 保存成功后的刷新：站点图标立刻换一个同源地址重新请求，名称与当前详情按服务端重读。
+ * 只刷新已打开的对象与当前列表，不改变已选站点、页签或筛选。
+ */
+function onMetadataSaved(metadata: CatalogMetadata) {
+  if (metadata.kind === 'site') bumpSiteIcon(metadata.id)
+  if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+  void reload()
+}
+
 /** 抽屉里“单独试测”复用页面已有的手动试测对话框。 */
 function onDrawerManualIntake(line: ModelLine) {
   manualLine.value = {
@@ -119,6 +154,36 @@ function onDrawerManualIntake(line: ModelLine) {
     category_key: '',
     confirmed_tag_keys: [],
   }
+}
+
+/**
+ * 手动新增的目标：分组挂在当前站点下，线路挂在所选分组下；为 null 时对话框关闭。
+ * 入口只给管理员；换站点、关闭详情或失去管理员角色时清空，迟到结果由对话框内部丢弃。
+ */
+const manualTarget = ref<ManualTarget | null>(null)
+
+function onAddManual(target: ManualTarget) {
+  if (!canEditMetadata.value) return
+  manualTarget.value = target
+}
+
+watch(
+  () => (detail.value.phase === 'closed' ? null : detail.value.id),
+  () => {
+    manualTarget.value = null
+  },
+)
+watch(canEditMetadata, (can) => {
+  if (!can) manualTarget.value = null
+})
+
+/**
+ * 只有 201 且回执白名单全部对上才会走到这里：重读当前详情与列表，
+ * 不改变已选站点、页签、筛选或分页，也不自动上架。
+ */
+function onManualCreated() {
+  if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+  void reload()
 }
 
 const addOpen = ref(false)
@@ -364,8 +429,11 @@ function onSourceImported() {
       :favorite-pending="favoritePending"
       :sources="sources"
       :policy-version="taxonomy.policyVersion.value"
+      :can-edit-metadata="canEditMetadata"
       @favorite-add="addFavorite"
       @favorite-remove="removeFavorite"
+      @edit-metadata="onEditMetadata"
+      @add-manual="onAddManual"
       @manual-intake="onDrawerManualIntake"
       @imported="onSourceImported"
       @close="closeDetail"
@@ -382,6 +450,22 @@ function onSourceImported() {
       :submitting="mutating"
       :error-text="addError"
       @submit="submitAddSite"
+    />
+
+    <MetadataEditorDialog
+      v-if="metadataTarget"
+      :open="true"
+      :target="metadataTarget"
+      @update:open="!$event && (metadataTarget = null)"
+      @saved="onMetadataSaved"
+    />
+
+    <ManualCreateDialog
+      v-if="manualTarget"
+      :open="true"
+      :target="manualTarget"
+      @update:open="!$event && (manualTarget = null)"
+      @created="onManualCreated"
     />
 
     <TagManagerDialog

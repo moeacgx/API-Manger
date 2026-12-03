@@ -1,5 +1,6 @@
 import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
+import { bumpSiteIcon, resetSiteIconRevisions } from '@/lib/site-icon-refresh'
 import SiteIcon from './SiteIcon.vue'
 
 describe('站点图标', () => {
@@ -31,4 +32,23 @@ describe('站点图标', () => {
     await wrapper.get('img').trigger('error')
     expect(wrapper.text()).toBe('?')
   })
+
+  it('管理员保存图标后只换这个站点的同源地址，并重新尝试加载', async () => {
+    resetSiteIconRevisions()
+    const wrapper = mount(SiteIcon, { props: { siteId: 's1', name: 'Alpha' } })
+    await wrapper.get('img').trigger('error')
+    expect(wrapper.find('img').exists()).toBe(false)
+
+    bumpSiteIcon('s1')
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.get('img').attributes('src')).toBe('/api/v1/catalog/sites/s1/icon?v=1')
+    // 其它站点保持原地址，不受这次保存影响。
+    const other = mount(SiteIcon, { props: { siteId: 's2', name: 'Beta' } })
+    expect(other.get('img').attributes('src')).toBe('/api/v1/catalog/sites/s2/icon')
+  })
+})
+
+afterEach(() => {
+  resetSiteIconRevisions()
 })

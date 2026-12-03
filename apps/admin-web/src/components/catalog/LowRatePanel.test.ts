@@ -39,6 +39,23 @@ describe('同模型低倍率对比', () => {
     expect(wrapper.text()).toContain('CNY · token_reference')
   })
 
+  it('接近的大倍率按十进制精确比较，「最低」标在真正更便宜的一条', () => {
+    const wrapper = mount(LowRatePanel, {
+      props: {
+        lines: [
+          entry('dear', 'gpt-5', '分组贵', quote('100000000000.000001')),
+          entry('cheap', 'gpt-5', '分组省', quote('100000000000')),
+        ],
+      },
+    })
+    const items = wrapper.findAll('li')
+    expect(items).toHaveLength(2)
+    expect(items[0]!.text()).toContain('分组省')
+    expect(items[0]!.text()).toContain('最低')
+    expect(items[1]!.text()).toContain('分组贵')
+    expect(items[1]!.text()).not.toContain('最低')
+  })
+
   it('待核对、过期或口径不同的线路不参与，没有可比较对象时说明原因而不是排出榜单', () => {
     const wrapper = mount(LowRatePanel, {
       props: {

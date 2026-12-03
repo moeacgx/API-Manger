@@ -35,6 +35,18 @@ export function describeCatalogError(error: unknown): CatalogErrorCopy {
           title: '提交的内容不完整或不合法',
           detail: error.message?.trim() || '请检查必填项、稳定键格式和分类关系后重试。',
         }
+      case 'too_large':
+        return {
+          title: '提交的内容超过大小上限',
+          detail:
+            error.message?.trim() ||
+            '请求体或图片超过服务端允许的大小。请压缩图片或缩短内容后重试。',
+        }
+      case 'unsupported_media':
+        return {
+          title: '不支持的图片格式',
+          detail: error.message?.trim() || '服务端只接受 PNG 或 JPEG 图片，请重新选择本机文件。',
+        }
       case 'invalid_response':
         return {
           title: '后端返回的内容不符合约定',
@@ -71,5 +83,25 @@ export function describeCatalogError(error: unknown): CatalogErrorCopy {
 /** 401、403 与取消之外的可重试错误；会话失效或无权限时重复请求没有意义。 */
 export function isRetryable(error: unknown): boolean {
   if (!(error instanceof CatalogApiError)) return true
-  return error.kind !== 'unauthorized' && error.kind !== 'forbidden' && error.kind !== 'cancelled'
+  return (
+    error.kind !== 'unauthorized' &&
+    error.kind !== 'forbidden' &&
+    error.kind !== 'cancelled' &&
+    error.kind !== 'too_large' &&
+    error.kind !== 'unsupported_media'
+  )
+}
+
+/**
+ * 写操作结果未知：服务不可用、网络中断、超时、5xx 或回执与请求对不上。
+ * 这些情况下不能宣称上一次保存成功，也不能直接重发；必须先重新读取当前资料。
+ */
+export function isUnknownSaveResult(error: unknown): boolean {
+  if (!(error instanceof CatalogApiError)) return true
+  return (
+    error.kind === 'network' ||
+    error.kind === 'timeout' ||
+    error.kind === 'failed' ||
+    error.kind === 'invalid_response'
+  )
 }

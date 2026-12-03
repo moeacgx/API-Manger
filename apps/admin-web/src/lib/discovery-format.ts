@@ -2,14 +2,13 @@ import type { Quote } from '@/api/catalog'
 import type { FetchState, ReceiptStatus, SourceField } from '@/api/sources'
 import type { AnalysisDecision } from '@/api/taxonomy'
 import { formatConfidence, formatRawValue, verdictStatus, type StatusCopy } from './catalog-format'
+import { compareDecimal, parsePositiveDecimal, type PositiveDecimal } from './decimal-multiplier'
 
 // 发现与分类相关的展示规则：状态同时给文字和图标语义，不靠颜色；缺项不补 0。
 
 /** 没有来自下游的真实样本时，不生成稳定性排行，也不用离线夹具拼装。 */
 export const STABLE_RANKING_NOTICE =
   '没有足够且及时的下游样本，暂不提供稳定性排行；离线分类夹具与主动试测都不能替代下游观测。'
-
-const DECIMAL = /^[0-9]+(?:\.[0-9]+)?$/
 
 interface RateLine {
   id: string
@@ -29,18 +28,20 @@ export interface LowRateGroup<T extends RateLine> {
  * 低倍率只在同模型、同币种与计费口径、报价可比且有效的线路之间比较。
  * 缺币种或口径、待核对、过期、无可比口径的线路不参与，更不会被当成 0；
  * 一个口径下少于两条线路时没有可比较的对象，不出结果。
+ * 倍率按十进制字符串精确比较，不转浮点；数值相同的线路保持原相对顺序，
+ * 零、负数和超出后端 Decimal 范围的值同样不参与。
  */
 export function lowRateComparisons<T extends RateLine>(lines: readonly T[]): LowRateGroup<T>[] {
-  const buckets = new Map<string, { modelKey: string; basis: string; items: { line: T; value: number }[] }>()
+  const buckets = new Map<string, { modelKey: string; basis: string; items: { line: T; value: PositiveDecimal }[] }>()
   for (const line of lines) {
     const quote = line.quote
     if (quote.state !== 'comparable') continue
     const text = quote.effective_multiplier?.trim() ?? ''
     const currency = quote.currency?.trim() ?? ''
     const unit = quote.billing_unit?.trim() ?? ''
-    if (!DECIMAL.test(text) || !currency || !unit) continue
-    const value = Number(text)
-    if (!Number.isFinite(value) || value <= 0) continue
+    if (!currency || !unit) continue
+    const value = parsePositiveDecimal(text)
+    if (!value) continue
     const basis = `${currency} · ${unit}`
     const key = `${line.model_key}\u0000${basis}`
     const bucket = buckets.get(key) ?? { modelKey: line.model_key, basis, items: [] }
@@ -50,7 +51,7 @@ export function lowRateComparisons<T extends RateLine>(lines: readonly T[]): Low
   const result: LowRateGroup<T>[] = []
   for (const bucket of buckets.values()) {
     if (bucket.items.length < 2) continue
-    bucket.items.sort((a, b) => a.value - b.value)
+    bucket.items.sort((a, b) => compareDecimal(a.value, b.value))
     result.push({
       modelKey: bucket.modelKey,
       basis: bucket.basis,

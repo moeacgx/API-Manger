@@ -1,6 +1,8 @@
 //! 渠道目录公开应用入口；HTTP 只做鉴权、解析和状态码映射。
 pub mod domain;
+mod manual_create;
 mod metadata;
+pub use manual_create::*;
 #[cfg(feature = "isolated-migration")]
 pub mod migration;
 mod postgres;

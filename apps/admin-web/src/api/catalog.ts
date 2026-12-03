@@ -10,7 +10,7 @@
 //   不做浮点折算，避免把未知值补成 0。
 // - 错误体为 {"error":{"code","message"}}；只取 code/message，不展示驱动详情。
 
-import { readErrorMessage, sendProtected, TransportError } from './http'
+import { readErrorCode, readErrorMessage, sendProtected, TransportError } from './http'
 
 export const CATALOG_BASE = '/api/v1/catalog'
 export const DEFAULT_CATALOG_TIMEOUT_MS = 8000
@@ -178,18 +178,27 @@ export type CatalogErrorKind =
 export class CatalogApiError extends Error {
   readonly kind: CatalogErrorKind
   readonly status?: number
+  /** 服务端稳定错误码（如 conflict、stale_context、provider_timeout）；没有则为 undefined。 */
+  readonly code?: string
 
-  constructor(kind: CatalogErrorKind, status?: number, message?: string) {
+  constructor(kind: CatalogErrorKind, status?: number, message?: string, code?: string) {
     super(message ?? kind)
     this.name = 'CatalogApiError'
     this.kind = kind
     this.status = status
+    this.code = code
   }
 }
 
-interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PUT'
+export interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
   body?: unknown
+  /** 额外请求头（如 Idempotency-Key）；传输层会丢弃 Authorization 与 Cookie。 */
+  headers?: Record<string, string>
+  /** 请求前缀，默认 /api/v1/catalog；来源与发现接口使用 /api/v1/discovery。 */
+  base?: string
+  /** 成功响应允许空正文（201/204 的写入）；其余情况空正文仍是 invalid_response。 */
+  emptyOk?: boolean
   signal?: AbortSignal
   timeoutMs?: number
   fetchImpl?: typeof fetch
@@ -217,9 +226,10 @@ function kindForStatus(status: number): CatalogErrorKind {
 async function request<T>(path: string, options: RequestOptions): Promise<T> {
   let response
   try {
-    response = await sendProtected(`${CATALOG_BASE}${path}`, {
+    response = await sendProtected(`${options.base ?? CATALOG_BASE}${path}`, {
       method: options.method,
       body: options.body,
+      headers: options.headers,
       signal: options.signal,
       timeoutMs: options.timeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS,
       fetchImpl: options.fetchImpl,
@@ -232,15 +242,21 @@ async function request<T>(path: string, options: RequestOptions): Promise<T> {
   if (!response.ok) {
     // 403 只给固定文案，不回显服务端正文。
     const message = response.status === 403 ? undefined : readErrorMessage(response.text)
-    throw new CatalogApiError(kindForStatus(response.status), response.status, message)
+    const code = response.status === 403 ? undefined : readErrorCode(response.text)
+    throw new CatalogApiError(kindForStatus(response.status), response.status, message, code)
   }
-  if (response.status === 204) return undefined as T
+  if (response.status === 204 || (options.emptyOk === true && response.text === '')) {
+    return undefined as T
+  }
   try {
     return JSON.parse(response.text) as T
   } catch {
     throw new CatalogApiError('invalid_response', response.status)
   }
 }
+
+/** 分类、收藏、来源等同域客户端共用同一条受保护请求通道。 */
+export { request as catalogRequest }
 
 export interface CatalogRequestOptions {
   signal?: AbortSignal

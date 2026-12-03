@@ -6,6 +6,9 @@ import { Button } from '@/components/ui/button'
 import type { CatalogTab, ListState } from '@/composables/useCatalog'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import { authorizationStatus, collectionStatus } from '@/lib/catalog-format'
+import type { FavoriteStatus } from '@/composables/useFavorites'
+import FavoriteButton from './FavoriteButton.vue'
+import SiteIcon from './SiteIcon.vue'
 import StatusBadge from './StatusBadge.vue'
 
 const props = defineProps<{
@@ -14,11 +17,16 @@ const props = defineProps<{
   hasFilters: boolean
   busy?: boolean
   collectingId?: string | null
+  /** 个人收藏状态；不传时不显示收藏按钮。 */
+  favoriteStatus?: (siteId: string) => FavoriteStatus
+  favoritePending?: ReadonlySet<string>
 }>()
 
 const emit = defineEmits<{
   open: [id: string]
   collect: [id: string]
+  'favorite-add': [id: string]
+  'favorite-remove': [id: string]
   'add-site': []
   'clear-filters': []
   retry: []
@@ -30,10 +38,6 @@ function hostnameOf(url: string): string {
   } catch {
     return url
   }
-}
-
-function initialOf(name: string): string {
-  return name.trim().charAt(0).toUpperCase() || '?'
 }
 
 function errorCopy() {
@@ -97,12 +101,7 @@ function errorCopy() {
         <li v-for="site in state.items" :key="site.id" class="p-4">
           <div class="flex flex-wrap items-start justify-between gap-3">
             <div class="flex min-w-0 items-start gap-3">
-              <span
-                class="grid size-10 shrink-0 place-items-center rounded-md border bg-muted text-sm font-semibold text-foreground"
-                aria-hidden="true"
-              >
-                {{ initialOf(site.name) }}
-              </span>
+              <SiteIcon :site-id="site.id" :name="site.name" />
               <div class="min-w-0">
                 <p class="font-medium text-foreground">{{ site.name }}</p>
                 <p class="break-all text-xs text-muted-foreground">
@@ -132,6 +131,14 @@ function errorCopy() {
             </div>
 
             <div class="flex flex-wrap gap-2">
+              <FavoriteButton
+                v-if="favoriteStatus"
+                :site-name="site.name"
+                :status="favoriteStatus(site.id)"
+                :pending="favoritePending?.has(site.id)"
+                @add="emit('favorite-add', site.id)"
+                @remove="emit('favorite-remove', site.id)"
+              />
               <Button variant="outline" size="sm" @click="emit('open', site.id)">打开分组</Button>
               <Button
                 v-if="tab === 'uncollected'"

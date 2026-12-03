@@ -345,6 +345,22 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     assert_eq!(fetch_audit, 1);
     assert_eq!(icon_audit, 1);
 
+    let before_replay = fingerprint(&pool).await;
+    let replay = app
+        .clone()
+        .oneshot(post(
+            &http_config.id,
+            Some("https://localhost"),
+            r#"{"operation_id":"refresh_real_route"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay_body: Value =
+        serde_json::from_slice(&to_bytes(replay.into_body(), 100_000).await.unwrap()).unwrap();
+    assert_eq!(replay_body, fetch_body);
+    assert_eq!(fingerprint(&pool).await, before_replay);
+
     let fallback = Catalog::new(pool.clone())
         .record_snapshot(Snapshot {
             source: "fallback_fixture".into(),

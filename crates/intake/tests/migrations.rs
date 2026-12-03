@@ -51,6 +51,15 @@ async fn empty_and_catalog_only_upgrade_repeat_without_version_collision() {
                     .collect(),
             );
             old.run(&mut *conn).await.unwrap();
+            if base == 202612070113 {
+                let quality_absent: bool = sqlx::query_scalar(
+                    "SELECT to_regclass('quality_jobs') IS NULL AND to_regclass('quality_artifacts') IS NULL",
+                )
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+                assert!(quality_absent, "d121070 起点不能预装新增质量表");
+            }
             sqlx::raw_sql("INSERT INTO catalog_sites(id,name,entry_url,collected,authorization_state) VALUES('legacy-site','旧目录','https://legacy.example.test',true,'authorized'); INSERT INTO catalog_groups(id,site_id,upstream_key,name,listed) VALUES('legacy-group','legacy-site','g','旧分组',true); INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) VALUES('legacy-line','legacy-group','simulation/pass','旧线路',true);")
                 .execute(&mut *conn).await.unwrap();
         }
@@ -72,6 +81,13 @@ async fn empty_and_catalog_only_upgrade_repeat_without_version_collision() {
         }
         all.run(&mut *conn).await.unwrap();
         all.run(&mut *conn).await.unwrap();
+        let quality_present: bool = sqlx::query_scalar(
+            "SELECT to_regclass('quality_jobs') IS NOT NULL AND to_regclass('quality_artifacts') IS NOT NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert!(quality_present, "空库与所有增量起点都必须创建质量表");
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success")
             .fetch_one(&mut *conn)
             .await

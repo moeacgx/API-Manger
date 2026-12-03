@@ -1,0 +1,710 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+import type {
+  EvidenceItem,
+  VisibleEvidenceItem,
+  Operation,
+  PlanDetail,
+  PlanSpec,
+  QualityApi,
+  QualityJob,
+  PublicTargetSnapshot,
+} from '@/api/quality'
+import { QualityApiError } from '@/api/quality'
+import QualityPage from '@/components/quality/QualityPage.vue'
+
+// DOM 回归：同组一过一不过、缺证据不显示资格、版本冲突保留草稿、
+// 重放不造第二次执行、只读/无权限与窄屏可读结构。
+
+function spec(): PlanSpec {
+  return {
+    name: '文本可用性与缓存',
+    enabled: true,
+    selections: [
+      {
+        line_id: 'l1',
+        group_id: 'g1',
+        checks: [{ kind: 'availability', required: true, samples: 1, minimum_samples: 1 }],
+      },
+      {
+        line_id: 'l2',
+        group_id: 'g1',
+        checks: [{ kind: 'availability', required: true, samples: 1, minimum_samples: 1 }],
+      },
+    ],
+    rounds: 3,
+    interval_seconds: 60,
+    minimum_observation_seconds: 120,
+    sample_observation_ms: 500,
+    periodic_seconds: null,
+    maximum_concurrency: 2,
+    round_requests: 8,
+    round_timeout_seconds: 10,
+    request_timeout_seconds: 3,
+    line_budget: { requests: 30, tokens: 122880, cost_micros_cny: 300000 },
+    plan_budget: { requests: 300, tokens: 1228800, cost_micros_cny: 3000000 },
+    cache_policy: null,
+  }
+}
+
+function detail(version = 2, name = '文本可用性与缓存'): PlanDetail {
+  return {
+    key: 'p1',
+    version,
+    spec: { ...spec(), name },
+    reserved: { requests: 4, tokens: 8192, cost_micros_cny: 40 },
+  }
+}
+
+function snapshot(lineId: string, model: string): PublicTargetSnapshot {
+  // 与后端 presentation::snapshot 白名单一致：只有这四个字段。
+  return {
+    binding: {
+      line_id: lineId,
+      group_id: 'g1',
+      request_model: model,
+      expected_model: `${model}-2026`,
+      mapping_version: 'm1',
+    },
+    source: 'authorized_trial',
+    registration_version: 3,
+    expires_at: '2026-12-31T00:00:00Z',
+  }
+}
+
+function job(overrides: Partial<QualityJob> & Pick<QualityJob, 'id' | 'line_id'>): QualityJob {
+  return {
+    plan_key: 'p1',
+    plan_version: 2,
+    round: 4,
+    status: 'completed',
+    reason: 'checks_not_passed',
+    fence: 7,
+    snapshot: null,
+    reserved: { requests: 3, tokens: 6144, cost_micros_cny: 30 },
+    ...overrides,
+  }
+}
+
+function operation(items: QualityJob[]): Operation {
+  return { id: 'op1', type: 'formal_quality', items }
+}
+
+function evidenceItem(overrides: Partial<VisibleEvidenceItem> = {}): VisibleEvidenceItem {
+  const snap = snapshot('l1', 'GPT X')
+  return {
+    id: 1,
+    job_id: 'j1',
+    line_id: 'l1',
+    round: 1,
+    source: 'authorized_trial',
+    outcome: 'passed',
+    snapshot: snap,
+    evidence: {
+      binding: snap.binding,
+      source: 'authorized_trial',
+      executor_version: 'exec-1',
+      plan_key: 'p1',
+      plan_version: '2',
+      round: 1,
+      started_at_ms: Date.parse('2026-12-01T10:00:00Z'),
+      ended_at_ms: Date.parse('2026-12-01T10:00:02Z'),
+      duration_ms: 2000,
+      maximum_duration_ms: 10000,
+      outcome: 'passed',
+      checks: [
+        {
+          kind: 'availability',
+          check_version: '1',
+          sample_bank_version: 'fixed-v1',
+          required: true,
+          outcome: 'passed',
+          reason: 'measured',
+          samples: [
+            {
+              sample_id: 'sample-1',
+              started_at_ms: 1,
+              ended_at_ms: 2,
+              latency_ms: 120,
+              request_attempted: true,
+              request_started_at_ms: 1,
+              request_ended_at_ms: 2,
+              outcome: 'passed',
+              reason: 'measured',
+              http_status: 200,
+              response_sha256: 'abcdef0123456789',
+              cached_tokens: 0,
+              prompt_tokens: 12,
+              score: null,
+            },
+          ],
+          statistics: {
+            attempted: 1,
+            successful: 1,
+            cache_fields_present: 1,
+            cache_hits: 0,
+            minimum_latency_ms: 120,
+            maximum_latency_ms: 120,
+            observation_ms: 500,
+          },
+        },
+      ],
+      requests_used: 1,
+      qualifies_for_intake: false,
+    },
+    recorded_at: '2026-12-01T10:00:00Z',
+    ...overrides,
+  }
+}
+
+function makeApi(overrides: Partial<Record<keyof QualityApi, ReturnType<typeof vi.fn>>> = {}) {
+  return {
+    fetchPlans: vi.fn().mockResolvedValue({
+      items: [{ key: 'p1', version: 2 }],
+      next_after: 'p1',
+      limit: 100,
+    }),
+    fetchPlan: vi.fn().mockResolvedValue(detail()),
+    savePlan: vi.fn(),
+    enqueuePlan: vi.fn(),
+    fetchOperation: vi.fn(),
+    fetchJob: vi.fn(),
+    cancelJob: vi.fn(),
+    fetchEvidence: vi.fn().mockResolvedValue({ items: [], next_after: null, limit: 50 }),
+    fetchCandidate: vi.fn(),
+    ...overrides,
+  }
+}
+
+function asApi(api: ReturnType<typeof makeApi>): QualityApi {
+  return api as unknown as QualityApi
+}
+
+async function settle() {
+  await flushPromises()
+  await flushPromises()
+}
+
+function dialogText(): string {
+  return Array.from(document.querySelectorAll('[data-slot="dialog-content"]'))
+    .map((element) => element.textContent ?? '')
+    .join('\n')
+}
+
+function buttonByText(text: string, root: ParentNode = document): HTMLButtonElement | undefined {
+  return Array.from(root.querySelectorAll('button')).find(
+    (button) => (button.textContent ?? '').trim() === text,
+  )
+}
+
+async function mountPage(api: ReturnType<typeof makeApi>) {
+  const wrapper = mount(QualityPage, {
+    props: { api: asApi(api) },
+    attachTo: document.body,
+  })
+  await settle()
+  return wrapper
+}
+
+describe('模型测试页：同组线路各自独立', () => {
+  it('一条通过一条未通过时分开显示，候选只出现在服务端返回的那条线路', async () => {
+    const passed = job({
+      id: 'j1',
+      line_id: 'l1',
+      reason: 'rounds_completed',
+      snapshot: snapshot('l1', 'GPT X'),
+    })
+    const failed = job({
+      id: 'j2',
+      line_id: 'l2',
+      reason: 'checks_not_passed',
+      snapshot: snapshot('l2', 'GPT Y'),
+    })
+    const op = operation([passed, failed])
+    const api = makeApi({
+      enqueuePlan: vi.fn().mockResolvedValue(op),
+      fetchOperation: vi.fn().mockResolvedValue(op),
+      fetchCandidate: vi.fn((jobId: string) =>
+        jobId === 'j1'
+          ? Promise.resolve({
+              status: 'pending_confirmation',
+              candidate: {
+                job_id: 'j1',
+                line_id: 'l1',
+                plan_key: 'p1',
+                plan_version: 2,
+                rule_version: 'quality-candidate-v1',
+                evidence_ids: [11, 12, 13],
+                snapshot: snapshot('l1', 'GPT X'),
+                automatic_sync: false,
+              },
+              automatic_sync: false,
+            })
+          : Promise.resolve({
+              status: 'insufficient_evidence',
+              candidate: null,
+              automatic_sync: false,
+            }),
+      ),
+    })
+    const wrapper = await mountPage(api)
+
+    expect(wrapper.text()).toContain('文本可用性与缓存')
+    expect(wrapper.text()).toContain('已启用')
+
+    const execute = wrapper
+      .findAll('button')
+      .find((button) => button.text().trim() === '手动执行')
+    expect(execute).toBeTruthy()
+    await execute!.trigger('click')
+    await settle()
+
+    expect(api.enqueuePlan).toHaveBeenCalledTimes(1)
+    const enqueueArgs = api.enqueuePlan.mock.calls[0]![1] as {
+      expected_version: number
+      operation_key: string
+    }
+    expect(enqueueArgs.expected_version).toBe(2)
+    expect(enqueueArgs.operation_key.startsWith('manual:')).toBe(true)
+
+    const table = wrapper.find('[data-testid="execution-table"]')
+    expect(table.exists()).toBe(true)
+    const rows = table.findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.text()).toContain('GPT X')
+    expect(rows[0]!.text()).toContain('全部轮次已通过')
+    expect(rows[1]!.text()).toContain('GPT Y')
+    expect(rows[1]!.text()).toContain('有测项未通过')
+
+    // 窄屏也有一份可读的行列表，主动作不依赖横向滚动。
+    expect(wrapper.find('[data-testid="execution-list"]').exists()).toBe(true)
+
+    const candidateButton = (row: (typeof rows)[number]) =>
+      row.findAll('button').find((button) => button.text().trim() === '候选')
+
+    await candidateButton(rows[0]!)!.trigger('click')
+    await settle()
+    expect(dialogText()).toContain('待管理员确认')
+    expect(dialogText()).toContain('单线路候选证明')
+    expect(dialogText()).toContain('否（服务端恒为 false）')
+
+    buttonByText('关闭候选详情')?.click()
+    await settle()
+    expect(dialogText()).not.toContain('单线路候选证明')
+
+    await candidateButton(rows[1]!)!.trigger('click')
+    await settle()
+    expect(dialogText()).toContain('证据不足')
+    expect(dialogText()).toContain('同一线路同一冻结快照至少需要两轮连续通过')
+    expect(dialogText()).not.toContain('单线路候选证明')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('缺证据的任务不会显示为待确认', async () => {
+    const op = operation([
+      job({ id: 'j1', line_id: 'l1', reason: 'checks_not_passed', snapshot: snapshot('l1', 'GPT X') }),
+    ])
+    const api = makeApi({
+      enqueuePlan: vi.fn().mockResolvedValue(op),
+      fetchOperation: vi.fn().mockResolvedValue(op),
+      fetchCandidate: vi.fn().mockResolvedValue({
+        status: 'insufficient_evidence',
+        candidate: null,
+        automatic_sync: false,
+      }),
+    })
+    const wrapper = await mountPage(api)
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().trim() === '手动执行')!
+      .trigger('click')
+    await settle()
+
+    const row = wrapper.find('[data-testid="execution-table"] tbody tr')
+    await row.findAll('button').find((button) => button.text().trim() === '候选')!.trigger('click')
+    await settle()
+
+    expect(dialogText()).toContain('证据不足')
+    expect(dialogText()).not.toContain('待管理员确认')
+    expect(dialogText()).toContain('服务端没有返回候选证明')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('模型测试页：版本冲突', () => {
+  it('保存 409 时保留草稿；读取服务端版本后才按新版本重提，且不产生执行', async () => {
+    const api = makeApi({
+      savePlan: vi
+        .fn()
+        .mockRejectedValueOnce(new QualityApiError('conflict', 409))
+        .mockResolvedValueOnce({ key: 'p1', version: 6, spec: { ...spec(), name: '草稿新名字' } }),
+    })
+    const wrapper = await mountPage(api)
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().trim() === '编辑')
+      ?.trigger('click')
+    await settle()
+
+    const input = document.getElementById('quality-plan-name') as HTMLInputElement | null
+    expect(input).toBeTruthy()
+    input!.value = '草稿新名字'
+    input!.dispatchEvent(new Event('input'))
+    await settle()
+
+    buttonByText('保存为新版本')?.click()
+    await settle()
+
+    expect(dialogText()).toContain('版本冲突：草稿未被覆盖')
+    expect((document.getElementById('quality-plan-name') as HTMLInputElement).value).toBe(
+      '草稿新名字',
+    )
+    expect(api.enqueuePlan).not.toHaveBeenCalled()
+
+    api.fetchPlan.mockResolvedValueOnce(detail(5, '服务端方案'))
+    buttonByText('读取服务端版本')?.click()
+    await settle()
+    expect(dialogText()).toContain('服务端现为 v5')
+
+    buttonByText('保存为新版本')?.click()
+    await settle()
+
+    const lastSave = api.savePlan.mock.calls.at(-1) as [
+      string,
+      { expected_version: number; spec: PlanSpec },
+    ]
+    expect(lastSave[0]).toBe('p1')
+    expect(lastSave[1].expected_version).toBe(5)
+    expect(lastSave[1].spec.name).toBe('草稿新名字')
+    expect(api.savePlan).toHaveBeenCalledTimes(2)
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('模型测试页：执行回执', () => {
+  it('回执未确认时按原操作键重放，不换键', async () => {
+    const op = operation([
+      job({ id: 'j1', line_id: 'l1', status: 'completed', reason: 'rounds_completed' }),
+    ])
+    const api = makeApi({
+      enqueuePlan: vi
+        .fn()
+        .mockRejectedValueOnce(new QualityApiError('network'))
+        .mockResolvedValueOnce(op),
+      fetchOperation: vi.fn().mockResolvedValue(op),
+    })
+    const wrapper = await mountPage(api)
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().trim() === '手动执行')!
+      .trigger('click')
+    await settle()
+    expect(wrapper.text()).toContain('执行回执未确认')
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().trim() === '按原操作键重放')!
+      .trigger('click')
+    await settle()
+
+    const calls = api.enqueuePlan.mock.calls
+    expect(calls).toHaveLength(2)
+    const first = calls[0]![1] as { operation_key: string }
+    const second = calls[1]![1] as { operation_key: string }
+    expect(second.operation_key).toBe(first.operation_key)
+    expect(wrapper.find('[data-testid="execution-table"]').exists()).toBe(true)
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('未配置的线路显示“已阻止”，不伪装成失败或通过', async () => {
+    const op = operation([
+      job({ id: 'j1', line_id: 'l1', status: 'blocked', reason: 'not_configured', round: 1 }),
+    ])
+    const api = makeApi({
+      enqueuePlan: vi.fn().mockResolvedValue(op),
+      fetchOperation: vi.fn().mockResolvedValue(op),
+    })
+    const wrapper = await mountPage(api)
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().trim() === '手动执行')!
+      .trigger('click')
+    await settle()
+
+    const row = wrapper.find('[data-testid="execution-table"] tbody tr')
+    expect(row.text()).toContain('已阻止')
+    expect(row.text()).toContain('验证器或测项未配置')
+    expect(row.text()).not.toContain('通过')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('登录失效时显示会话错误，不提供无意义的重试', async () => {
+    const api = makeApi({
+      fetchPlan: vi.fn().mockRejectedValue(new QualityApiError('unauthorized', 401)),
+    })
+    const wrapper = await mountPage(api)
+
+    expect(wrapper.text()).toContain('登录已失效')
+    expect(wrapper.findAll('button').some((button) => button.text().trim() === '重试')).toBe(
+      false,
+    )
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('无权限时只显示范围问题，不提供执行入口', async () => {
+    const api = makeApi({
+      fetchPlan: vi.fn().mockRejectedValue(new QualityApiError('forbidden', 403)),
+    })
+    const wrapper = await mountPage(api)
+
+    expect(wrapper.text()).toContain('没有这个方案的范围权限')
+    expect(
+      wrapper.findAll('button').some((button) => button.text().trim() === '手动执行'),
+    ).toBe(false)
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('模型测试页：证据', () => {
+  it('夹具证据明确标注非实测；证据行可按窄屏阅读', async () => {
+    const fixture = evidenceItem({
+      source: 'protocol_fixture',
+      snapshot: snapshot('l1', 'GPT X'),
+    })
+    const api = makeApi({
+      fetchEvidence: vi.fn().mockResolvedValue({
+        items: [fixture],
+        next_after: 1,
+        limit: 50,
+      }),
+    })
+    const wrapper = await mountPage(api)
+
+    const table = wrapper.find('[data-testid="evidence-table"]')
+    expect(table.exists()).toBe(true)
+    expect(table.text()).toContain('协议夹具 · 非实测')
+    expect(wrapper.find('[data-testid="evidence-list"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('仅当前已加载的分页证据')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('没有证据时给出可辨认的空态，而不是零样本结论', async () => {
+    const wrapper = await mountPage(makeApi())
+
+    expect(wrapper.text()).toContain('当前没有证据')
+    expect(wrapper.text()).toContain('执行被阻止时不会产生轮次')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('模型测试页：公开白名单回执', () => {
+  it('只有四个快照字段的任务不显示未授权，也不虚构版本或计费数值', async () => {
+    const op = operation([
+      job({
+        id: 'j1',
+        line_id: 'l1',
+        status: 'running',
+        reason: 'claimed',
+        round: 2,
+        snapshot: snapshot('l1', 'GPT X'),
+      }),
+    ])
+    const api = makeApi({
+      enqueuePlan: vi.fn().mockResolvedValue(op),
+      fetchOperation: vi.fn().mockResolvedValue(op),
+    })
+    const wrapper = await mountPage(api)
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().trim() === '手动执行')!
+      .trigger('click')
+    await settle()
+
+    await wrapper
+      .find('[data-testid="execution-table"] tbody tr button[aria-expanded]')
+      .trigger('click')
+    await settle()
+
+    const detailText = wrapper.find('[data-testid="job-detail"]').text()
+    expect(detailText).toContain('正式授权实测')
+    expect(detailText).toContain('GPT X-2026')
+    expect(detailText).toContain('登记版本 3')
+    expect(detailText).toContain('3 次')
+    expect(detailText).toContain('栅栏')
+    for (const bad of ['未授权', '未记录', 'NaN', 'undefined', '目录线路', '计费与令牌上界', '分类 ', '微元']) {
+      expect(detailText, bad).not.toContain(bad)
+    }
+    // 回执里没有“授权”字段：来源标签只解释来源，不推断当前是否有权。
+    expect(detailText).not.toContain('已授权')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('没有快照的任务按服务端原因展示，不统称未登记', async () => {
+    const op = operation([
+      job({ id: 'j1', line_id: 'l1', status: 'blocked', reason: 'scope_changed', snapshot: null, round: 1 }),
+      job({ id: 'j2', line_id: 'l2', status: 'blocked', reason: 'target_not_registered', snapshot: null, round: 1 }),
+    ])
+    const api = makeApi({
+      enqueuePlan: vi.fn().mockResolvedValue(op),
+      fetchOperation: vi.fn().mockResolvedValue(op),
+    })
+    const wrapper = await mountPage(api)
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().trim() === '手动执行')!
+      .trigger('click')
+    await settle()
+
+    const toggles = wrapper.findAll('[data-testid="execution-table"] tbody tr button[aria-expanded]')
+    await toggles[0]!.trigger('click')
+    await settle()
+    let text = wrapper.find('[data-testid="job-detail"]').text()
+    expect(text).toContain('登记范围已变化')
+    expect(text).not.toContain('线路未登记为受信目标')
+
+    await toggles[0]!.trigger('click')
+    await wrapper
+      .findAll('[data-testid="execution-table"] tbody tr button[aria-expanded]')[1]!
+      .trigger('click')
+    await settle()
+    text = wrapper.find('[data-testid="job-detail"]').text()
+    expect(text).toContain('线路未登记为受信目标')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('scope_changed 候选要求重新核对范围并改版，且没有自动同步', async () => {
+    const op = operation([
+      job({ id: 'j1', line_id: 'l1', status: 'completed', reason: 'rounds_completed', snapshot: null }),
+    ])
+    const api = makeApi({
+      enqueuePlan: vi.fn().mockResolvedValue(op),
+      fetchOperation: vi.fn().mockResolvedValue(op),
+      fetchCandidate: vi
+        .fn()
+        .mockResolvedValue({ status: 'scope_changed', candidate: null, automatic_sync: false }),
+    })
+    const wrapper = await mountPage(api)
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().trim() === '手动执行')!
+      .trigger('click')
+    await settle()
+    await wrapper
+      .find('[data-testid="execution-table"] tbody tr')
+      .findAll('button')
+      .find((button) => button.text().trim() === '候选')!
+      .trigger('click')
+    await settle()
+
+    const text = dialogText()
+    expect(text).toContain('登记范围已变化')
+    expect(text).toContain('重新核对线路、分组与实例范围')
+    expect(text).toContain('显式改版')
+    expect(text).toContain('没有自动同步')
+    expect(text).not.toContain('待管理员确认')
+    expect(text).not.toContain('单线路候选证明')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('一页里含可见与隐藏历史证据：列表、趋势、详情与分页都正常，隐藏行不计入统计', async () => {
+    const visible = evidenceItem({ id: 1 })
+    // 后端越界历史回执：source/snapshot/evidence 全部 null，outcome 固定 insufficient_evidence。
+    const hidden: EvidenceItem = {
+      id: 2,
+      job_id: 'j-hidden',
+      line_id: 'l-hidden',
+      round: 1,
+      source: null,
+      outcome: 'insufficient_evidence',
+      snapshot: null,
+      evidence: null,
+      recorded_at: '2026-12-01T10:05:00Z',
+    }
+    const later = evidenceItem({ id: 3, recorded_at: '2026-12-01T10:10:00Z' })
+    const api = makeApi({
+      fetchEvidence: vi
+        .fn()
+        .mockResolvedValueOnce({ items: [visible, hidden], next_after: 2, limit: 2 })
+        .mockResolvedValueOnce({ items: [later], next_after: 3, limit: 2 }),
+    })
+    const wrapper = await mountPage(api)
+
+    const table = wrapper.find('[data-testid="evidence-table"]')
+    expect(table.exists()).toBe(true)
+    const rows = table.findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[1]!.text()).toContain('无可展示证据')
+    expect(rows[1]!.text()).not.toContain('0 / 0')
+    expect(rows[1]!.text()).not.toContain('正式授权实测')
+    expect(rows[1]!.text()).toContain('l-hidden')
+
+    // 趋势只统计可见行：1 轮、1 次请求；隐藏行单独说明。
+    const text = wrapper.text()
+    expect(text).toContain('共 1 条证据参与统计')
+    expect(wrapper.find('[data-testid="hidden-evidence-note"]').text()).toContain('1 条记录无可展示证据')
+    const footer = wrapper.find('tfoot')
+    expect(footer.text()).toContain('正式授权实测')
+    expect(footer.findAll('tr')).toHaveLength(1)
+
+    // 隐藏行详情：明确无可展示证据，不从行 ID 反推来源。
+    await rows[1]!.findAll('button').find((button) => button.text().trim() === '详情')!.trigger('click')
+    await settle()
+    let drawer = dialogText()
+    expect(drawer).toContain('没有可展示的证据')
+    expect(drawer).not.toContain('正式授权实测')
+    buttonByText('关闭证据详情')?.click()
+    await settle()
+
+    // 可见行详情照常。
+    await rows[0]!.findAll('button').find((button) => button.text().trim() === '详情')!.trigger('click')
+    await settle()
+    drawer = dialogText()
+    expect(drawer).toContain('正式授权实测')
+    expect(drawer).toContain('sample-1')
+    expect(drawer).not.toContain('排队')
+    buttonByText('关闭证据详情')?.click()
+    await settle()
+
+    // 分页：后续页照常合入，游标沿用隐藏行 id。
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('加载更晚的证据'))!
+      .trigger('click')
+    await settle()
+    expect(api.fetchEvidence.mock.calls[1]![1]).toMatchObject({ after: 2 })
+    expect(wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr')).toHaveLength(3)
+    expect(wrapper.text()).toContain('共 2 条证据参与统计')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})

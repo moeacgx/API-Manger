@@ -6,6 +6,9 @@ import {
   CircleSlash,
   CircleX,
   Clock,
+  Code,
+  ClipboardCheck,
+  Image,
   FlaskConical,
   Hourglass,
   LoaderCircle,
@@ -15,6 +18,8 @@ import {
   Wallet,
 } from '@lucide/vue'
 import type {
+  ArtifactCategory,
+  ArtifactServerState,
   Budget,
   CandidateStatus,
   CheckKind,
@@ -461,3 +466,57 @@ export function formatCoverage(successful: number, attempted: number): string {
 }
 
 export type { StatusTone }
+
+// ---- 受限作品展示 ----
+// 状态只翻译服务端的三个封闭码；没有任何“已通过/可入库”的说法。
+
+export function artifactStateCopy(state: ArtifactServerState): CopyWithIcon {
+  switch (state) {
+    case 'manual_review_required':
+      return { text: '待人工复核', tone: 'warning', icon: ClipboardCheck }
+    case 'unavailable':
+      return { text: '暂不可用（尚未存储）', tone: 'neutral', icon: CircleSlash }
+    case 'expired':
+      return { text: '已过期（正文已清除）', tone: 'neutral', icon: Hourglass }
+  }
+}
+
+export function artifactCategoryCopy(category: ArtifactCategory): {
+  text: string
+  icon: Component
+  fileHint: string
+} {
+  return category === 'html_drawing'
+    ? { text: 'HTML 绘画', icon: Code, fileHint: 'HTML 附件' }
+    : { text: '生图', icon: Image, fileHint: 'PNG 图片附件' }
+}
+
+/** 尺寸缺失就显示“—”，不补 0×0。 */
+export function formatDimensions(width: number | null, height: number | null): string {
+  return width !== null && height !== null ? `${width} × ${height} px` : '—'
+}
+
+/** 后端复核判据（scene-review-v1）：四项都需要人工逐项给出，当前没有受信提交接口。 */
+export const ARTIFACT_REVIEW_CRITERIA: readonly string[] = [
+  '物体与颜色',
+  '空间关系',
+  '视觉清晰度',
+  '静态安全呈现',
+]
+
+export function describeRejectedArtifact(reason: string): string {
+  switch (reason) {
+    case 'bad_reference':
+      return '作品引用格式异常，已拒绝并禁用下载'
+    case 'bad_digest':
+      return '作品摘要格式异常，已拒绝并禁用下载'
+    case 'bad_media':
+      return '作品媒体类型与样本类别不一致，已拒绝并禁用下载'
+    case 'bad_sample':
+      return '样本标识异常，已拒绝'
+    case 'bad_state':
+      return '作品状态不是已知值，已拒绝'
+    default:
+      return '作品条目结构异常，已拒绝'
+  }
+}

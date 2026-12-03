@@ -10,6 +10,9 @@ import {
   type PlanSpec,
   type QualityApi,
   type QualityJob,
+  type ArtifactFile,
+  type ArtifactItem,
+  type ArtifactList,
   type SavePlanResult,
   type Source,
 } from '@/api/quality'
@@ -126,7 +129,39 @@ export interface Notice {
 
 export type ActionResult<T> = { ok: true; value: T } | { ok: false; error: unknown }
 
+/** 单个任务的作品读取状态；按任务 ID 分开保存，互不覆盖。 */
+export interface ArtifactState {
+  phase: 'idle' | 'loading' | 'ready' | 'error'
+  list: ArtifactList | null
+  error: unknown
+  /** 正在下载的引用；同一时间只允许一个下载。 */
+  downloading: string | null
+  downloadError: { reference: string; error: unknown } | null
+  /** 本会话内已触发保存的引用；只说明“已交给浏览器下载”，不代表复核或通过。 */
+  saved: string[]
+}
+
+function idleArtifacts(): ArtifactState {
+  return { phase: 'idle', list: null, error: null, downloading: null, downloadError: null, saved: [] }
+}
+
+/** 把 Blob 交给浏览器保存：对象 URL 只用于这一次下载，立即回收，不渲染、不打开。 */
+export function saveBlobAsDownload(file: ArtifactFile): void {
+  const url = URL.createObjectURL(file.blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = file.filename
+  anchor.rel = 'noopener'
+  anchor.style.display = 'none'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
 export interface UseQualityOptions {
+  /** 仅测试注入：替换浏览器保存动作。 */
+  saveFile?: (file: ArtifactFile) => void
   api?: QualityApi
   limit?: number
   autoLoad?: boolean
@@ -234,6 +269,13 @@ export function useQuality(options: UseQualityOptions = {}) {
 
   let candidateController: AbortController | null = null
   let candidateSeq = 0
+
+  // 作品：按任务分开保存；方案切换/会话结束会整体作废，晚到响应不会落到别的任务或新方案上。
+  const artifacts = shallowRef<Record<string, ArtifactState>>({})
+  const artifactControllers = new Map<string, AbortController>()
+  const artifactSeqs = new Map<string, number>()
+  let artifactEpoch = 0
+  const saveFile = options.saveFile ?? saveBlobAsDownload
 
   const operationControllers = new Map<string, AbortController>()
   const operationSeqs = new Map<string, number>()
@@ -382,6 +424,7 @@ export function useQuality(options: UseQualityOptions = {}) {
     if (previous) pausePolling(previous)
     selectedKey.value = key
     candidate.value = idleCandidate()
+    resetArtifacts()
     saveConflict.value = null
     resetEvidence(key)
 
@@ -859,6 +902,77 @@ export function useQuality(options: UseQualityOptions = {}) {
     candidate.value = idleCandidate()
   }
 
+  // ---- 受限作品（只读；正文只能作为不透明附件下载） ----
+
+  function setArtifact(jobId: string, patch: Partial<ArtifactState>) {
+    const current = artifacts.value[jobId] ?? idleArtifacts()
+    artifacts.value = { ...artifacts.value, [jobId]: { ...current, ...patch } }
+  }
+
+  function resetArtifacts() {
+    for (const controller of artifactControllers.values()) controller.abort()
+    artifactControllers.clear()
+    artifactSeqs.clear()
+    artifactEpoch += 1
+    artifacts.value = {}
+  }
+
+  async function loadArtifacts(jobId: string) {
+    if (stopped) return
+    const epoch = artifactEpoch
+    const controller = new AbortController()
+    artifactControllers.get(jobId)?.abort()
+    artifactControllers.set(jobId, controller)
+    const seq = (artifactSeqs.get(jobId) ?? 0) + 1
+    artifactSeqs.set(jobId, seq)
+    setArtifact(jobId, { phase: 'loading', error: null })
+    try {
+      const list = await api.fetchArtifacts(jobId, { signal: controller.signal })
+      if (stopped || epoch !== artifactEpoch || artifactSeqs.get(jobId) !== seq) return
+      setArtifact(jobId, { phase: 'ready', list, error: null })
+    } catch (error) {
+      if (stopped || epoch !== artifactEpoch || artifactSeqs.get(jobId) !== seq) return
+      if (isCancelled(error)) return
+      setArtifact(jobId, { phase: 'error', error })
+    }
+  }
+
+  async function downloadArtifactFile(jobId: string, item: ArtifactItem) {
+    if (stopped) return
+    const state = artifacts.value[jobId]
+    // 只下载当前列表里、服务端标明仍可读取的作品；过期/不可用/异常引用没有入口。
+    const listed = state?.list?.items.find(
+      (entry) =>
+        entry.reference !== null &&
+        entry.reference === item.reference &&
+        entry.state === 'manual_review_required',
+    )
+    if (!state || !listed || state.downloading) return
+    const epoch = artifactEpoch
+    const reference = listed.reference as string
+    const controller = new AbortController()
+    artifactControllers.get(`${jobId}:download`)?.abort()
+    artifactControllers.set(`${jobId}:download`, controller)
+    setArtifact(jobId, { downloading: reference, downloadError: null })
+    try {
+      const file = await api.downloadArtifact(jobId, listed, { signal: controller.signal })
+      if (stopped || epoch !== artifactEpoch) return
+      saveFile(file)
+      const latest = artifacts.value[jobId]
+      setArtifact(jobId, {
+        downloading: null,
+        saved: latest?.saved.includes(reference) ? latest.saved : [...(latest?.saved ?? []), reference],
+      })
+    } catch (error) {
+      if (stopped || epoch !== artifactEpoch) return
+      if (isCancelled(error)) {
+        setArtifact(jobId, { downloading: null })
+        return
+      }
+      setArtifact(jobId, { downloading: null, downloadError: { reference, error } })
+    }
+  }
+
   // ---- 展示辅助 ----
 
   const selectedRow = computed<PlanRow | null>(
@@ -895,6 +1009,9 @@ export function useQuality(options: UseQualityOptions = {}) {
     planControllers.clear()
     evidenceController?.abort()
     candidateController?.abort()
+    for (const controller of artifactControllers.values()) controller.abort()
+    artifactControllers.clear()
+    artifactEpoch += 1
     for (const controller of operationControllers.values()) controller.abort()
     operationControllers.clear()
     for (const key of Object.keys(pollTimers)) clearPollTimer(key)
@@ -919,6 +1036,7 @@ export function useQuality(options: UseQualityOptions = {}) {
     cancelState,
     evidence,
     candidate,
+    artifacts,
     saveConflict,
     notice,
     mutating,
@@ -950,6 +1068,8 @@ export function useQuality(options: UseQualityOptions = {}) {
     refreshEvidence,
     loadCandidate,
     closeCandidate,
+    loadArtifacts,
+    downloadArtifactFile,
     rememberLineNames,
     dismissNotice,
     stop,

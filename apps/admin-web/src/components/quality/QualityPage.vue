@@ -2,7 +2,7 @@
 import { computed, onDeactivated, ref } from 'vue'
 import { FlaskConical, Info, X } from '@lucide/vue'
 import type { fetchLines } from '@/api/catalog'
-import type { PlanSpec, QualityApi, QualityJob } from '@/api/quality'
+import type { ArtifactFile, PlanSpec, QualityApi, QualityJob } from '@/api/quality'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { hasLiveJobs, useQuality } from '@/composables/useQuality'
@@ -24,12 +24,18 @@ const props = withDefaults(
     /** 仅测试注入目录检索。 */
     search?: typeof fetchLines
     autoLoad?: boolean
+    /** 仅测试注入：替换浏览器保存动作。 */
+    saveFile?: (file: ArtifactFile) => void
   }>(),
   // 布尔 prop 缺省会被 Vue 解析成 false；默认开启自动载入。
   { autoLoad: true },
 )
 
-const quality = useQuality({ api: props.api, autoLoad: props.autoLoad })
+const quality = useQuality({
+  api: props.api,
+  autoLoad: props.autoLoad,
+  saveFile: props.saveFile,
+})
 
 const {
   plans,
@@ -40,6 +46,7 @@ const {
   currentCancel,
   evidence,
   candidate,
+  artifacts,
   saveConflict,
   notice,
   mutating,
@@ -64,6 +71,8 @@ const {
   refreshEvidence,
   loadCandidate,
   closeCandidate,
+  loadArtifacts,
+  downloadArtifactFile,
   rememberLineNames,
   dismissNotice,
 } = quality
@@ -219,6 +228,7 @@ onDeactivated(() => {
             :busy="mutating"
             :cancel-busy-job-id="currentCancel.busyJobId"
             :line-names="mergedNames"
+            :artifacts="artifacts"
             @execute="execute"
             @replay="replayExecution()"
             @new-execution="startNewExecution()"
@@ -227,6 +237,8 @@ onDeactivated(() => {
             @resume="resumePolling()"
             @cancel="onCancel"
             @candidate="onCandidate"
+            @load-artifacts="loadArtifacts($event)"
+            @download-artifact="(jobId, item) => downloadArtifactFile(jobId, item)"
             @dismiss-attempt="dismissAttempt()"
           />
 

@@ -15,6 +15,7 @@
 // - 浏览器不能提交来源、实例作用域、证据或执行器；DTO 里也没有这些字段。
 
 import { readErrorMessage, sendProtected, TransportError } from './http'
+import { reportUnauthorized, sessionEpoch, sessionSignal } from './session-guard'
 
 export const QUALITY_BASE = '/api/v1/quality'
 export const DEFAULT_QUALITY_TIMEOUT_MS = 8000
@@ -515,6 +516,252 @@ function defaultRandomUUID(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
 }
 
+// ---- 受限作品（后端 artifacts.rs / quality_http.rs） ----
+//
+// 浏览器只拿到安全白名单元数据与一个任务内引用；作品正文（HTML / PNG）永远是
+// 不透明附件：不内嵌、不注入 DOM、不当站外 URL、不进 iframe，只能经同源授权下载。
+// 后端没有评分/复核写接口，也没有受信的复核提交合同，所以这里没有任何写操作；
+// qualifies_for_intake 恒为 false，状态不会变成“已通过”或“可入库”。
+
+export type ArtifactMedia = 'text/html' | 'image/png'
+export type ArtifactCategory = 'html_drawing' | 'image_generation'
+export type ArtifactServerState = 'manual_review_required' | 'unavailable' | 'expired'
+
+export const ARTIFACT_REFERENCE_PATTERN = /^qa-[0-9a-f]{64}$/
+const ARTIFACT_SAMPLE_PATTERN = /^(HtmlDrawing|ImageGeneration)-([1-9][0-9]?)$/
+const SHA256_PATTERN = /^[0-9a-f]{64}$/
+export const MAX_ARTIFACT_ITEMS = 128
+/** PNG 至多 4 MiB；下载超过这个体积的响应一律拒绝。 */
+export const MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
+
+/** 通过校验、可以展示的作品元数据。 */
+export interface ArtifactItem {
+  job_id: string
+  round: number
+  sample_id: string
+  category: ArtifactCategory
+  /** 样本序号（HtmlDrawing-2 → 2）。 */
+  sample_index: number
+  state: ArtifactServerState
+  expires_at: string
+  /** 恒为 false：本界面不会也不能把作品标成可入库。 */
+  qualifies_for_intake: false
+  /** 仅 manual_review_required 才有；不合规的引用不会出现在这里。 */
+  reference: string | null
+  sha256: string | null
+  media_type: ArtifactMedia | null
+  width: number | null
+  height: number | null
+  rule_version: string | null
+  sample_bank_version: string | null
+  check_version: string | null
+}
+
+/** 引用/摘要/媒体类型异常的条目：只显示“异常”，不提供下载，也不展示可疑字符串。 */
+export interface RejectedArtifact {
+  round: number | null
+  sample_id: string | null
+  reason: 'bad_reference' | 'bad_digest' | 'bad_media' | 'bad_sample' | 'bad_state' | 'bad_shape'
+}
+
+export interface ArtifactList {
+  items: ArtifactItem[]
+  rejected: RejectedArtifact[]
+}
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 ? value : null
+}
+
+function dimensionOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 1024
+    ? value
+    : null
+}
+
+/**
+ * 严格解析作品列表。整体结构不对、条数超限、任何条目的 job_id 与请求的任务不一致
+ * （越范围）都抛 invalid_response；单个条目的引用/摘要/媒体类型异常只拒绝该条目。
+ */
+export function parseArtifactList(value: unknown, jobId: string): ArtifactList {
+  if (typeof value !== 'object' || value === null) throw new QualityApiError('invalid_response')
+  const raw = (value as { items?: unknown }).items
+  if (!Array.isArray(raw) || raw.length > MAX_ARTIFACT_ITEMS) {
+    throw new QualityApiError('invalid_response')
+  }
+  const items: ArtifactItem[] = []
+  const rejected: RejectedArtifact[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null) {
+      rejected.push({ round: null, sample_id: null, reason: 'bad_shape' })
+      continue
+    }
+    const row = entry as Record<string, unknown>
+    if (row.job_id !== jobId) throw new QualityApiError('invalid_response')
+    const round =
+      typeof row.round === 'number' && Number.isSafeInteger(row.round) && row.round >= 1
+        ? row.round
+        : null
+    const sampleId = typeof row.sample_id === 'string' ? row.sample_id : null
+    const sample = sampleId ? ARTIFACT_SAMPLE_PATTERN.exec(sampleId) : null
+    if (round === null || !sampleId || !sample) {
+      rejected.push({ round, sample_id: null, reason: 'bad_sample' })
+      continue
+    }
+    const state = row.state
+    if (state !== 'manual_review_required' && state !== 'unavailable' && state !== 'expired') {
+      rejected.push({ round, sample_id: sampleId, reason: 'bad_state' })
+      continue
+    }
+    const expiresAt = typeof row.expires_at === 'string' ? row.expires_at : ''
+    if (Number.isNaN(Date.parse(expiresAt))) {
+      rejected.push({ round, sample_id: sampleId, reason: 'bad_shape' })
+      continue
+    }
+    const category: ArtifactCategory =
+      sample[1] === 'HtmlDrawing' ? 'html_drawing' : 'image_generation'
+    const base: ArtifactItem = {
+      job_id: jobId,
+      round,
+      sample_id: sampleId,
+      category,
+      sample_index: Number(sample[2]),
+      state,
+      expires_at: expiresAt,
+      qualifies_for_intake: false,
+      reference: null,
+      sha256: null,
+      media_type: null,
+      width: null,
+      height: null,
+      rule_version: null,
+      sample_bank_version: null,
+      check_version: null,
+    }
+    if (state === 'manual_review_required') {
+      const expectedMedia: ArtifactMedia = category === 'html_drawing' ? 'text/html' : 'image/png'
+      if (typeof row.reference !== 'string' || !ARTIFACT_REFERENCE_PATTERN.test(row.reference)) {
+        rejected.push({ round, sample_id: sampleId, reason: 'bad_reference' })
+        continue
+      }
+      if (typeof row.sha256 !== 'string' || !SHA256_PATTERN.test(row.sha256)) {
+        rejected.push({ round, sample_id: sampleId, reason: 'bad_digest' })
+        continue
+      }
+      // 媒体类型必须和样本类别一致，且只接受两种。
+      if (row.media_type !== expectedMedia) {
+        rejected.push({ round, sample_id: sampleId, reason: 'bad_media' })
+        continue
+      }
+      base.reference = row.reference
+      base.sha256 = row.sha256
+      base.media_type = expectedMedia
+      base.width = dimensionOrNull(row.width)
+      base.height = dimensionOrNull(row.height)
+      base.rule_version = textOrNull(row.rule_version)
+      base.sample_bank_version = textOrNull(row.sample_bank_version)
+      base.check_version = textOrNull(row.check_version)
+    }
+    items.push(base)
+  }
+  return { items, rejected }
+}
+
+export function fetchArtifacts(
+  jobId: string,
+  options: QualityRequestOptions = {},
+): Promise<ArtifactList> {
+  return request<unknown>(`/jobs/${encodeURIComponent(jobId)}/artifacts`, { ...options }).then(
+    (value) => parseArtifactList(value, jobId),
+  )
+}
+
+export interface ArtifactFile {
+  blob: Blob
+  filename: string
+}
+
+/**
+ * 同源授权下载：带会话 cookie，绑定当前会话代际（代际结束即取消，晚到响应丢弃，
+ * 401 通知会话层）。响应必须是不透明附件（application/octet-stream + attachment），
+ * 否则拒绝；体积超过 4 MiB 也拒绝。文件名由媒体类型决定，不取自响应或引用。
+ * 返回 Blob，由调用方触发保存；这里不创建 URL，不渲染，不执行。
+ */
+export async function downloadArtifact(
+  jobId: string,
+  item: Pick<ArtifactItem, 'reference' | 'media_type'>,
+  options: QualityRequestOptions = {},
+): Promise<ArtifactFile> {
+  const reference = item.reference
+  if (!reference || !ARTIFACT_REFERENCE_PATTERN.test(reference) || !item.media_type) {
+    throw new QualityApiError('invalid', undefined, '作品引用不合规，已阻止下载')
+  }
+  const startedIn = sessionEpoch()
+  const scope = sessionSignal()
+  if (options.signal?.aborted || scope.aborted) throw new QualityApiError('cancelled')
+
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, options.timeoutMs ?? 20000)
+  const forward = () => controller.abort()
+  options.signal?.addEventListener('abort', forward, { once: true })
+  scope.addEventListener('abort', forward, { once: true })
+  const fetchImpl: typeof fetch =
+    options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
+
+  try {
+    const response = await fetchImpl(
+      `${QUALITY_BASE}/jobs/${encodeURIComponent(jobId)}/artifacts/${reference}`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        redirect: 'error',
+        signal: controller.signal,
+      },
+    )
+    if (startedIn !== sessionEpoch()) throw new QualityApiError('cancelled')
+    if (response.status === 401) reportUnauthorized(startedIn)
+    if (!response.ok) {
+      let message: string | undefined
+      if (response.status !== 403) {
+        try {
+          message = readErrorMessage(await response.text())
+        } catch {
+          message = undefined
+        }
+      }
+      throw new QualityApiError(kindForStatus(response.status), response.status, message)
+    }
+    const type = response.headers?.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+    const disposition = response.headers?.get('content-disposition') ?? ''
+    if (type !== 'application/octet-stream' || !/^attachment\b/i.test(disposition)) {
+      throw new QualityApiError('invalid_response', response.status)
+    }
+    const blob = await response.blob()
+    if (startedIn !== sessionEpoch()) throw new QualityApiError('cancelled')
+    if (blob.size === 0 || blob.size > MAX_ARTIFACT_BYTES) {
+      throw new QualityApiError('invalid_response', response.status)
+    }
+    return {
+      blob,
+      filename: item.media_type === 'image/png' ? 'artifact.png' : 'artifact.html',
+    }
+  } catch (error) {
+    if (error instanceof QualityApiError) throw error
+    if (timedOut) throw new QualityApiError('timeout')
+    if (options.signal?.aborted || scope.aborted) throw new QualityApiError('cancelled')
+    throw new QualityApiError('network')
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', forward)
+    scope.removeEventListener('abort', forward)
+  }
+}
+
 /** 供组合式函数注入的接口集合；测试用同样形状的桩替换。 */
 export interface QualityApi {
   fetchPlans: typeof fetchPlans
@@ -526,6 +773,8 @@ export interface QualityApi {
   cancelJob: typeof cancelJob
   fetchEvidence: typeof fetchEvidence
   fetchCandidate: typeof fetchCandidate
+  fetchArtifacts: typeof fetchArtifacts
+  downloadArtifact: typeof downloadArtifact
 }
 
 export const qualityApi: QualityApi = {
@@ -538,6 +787,8 @@ export const qualityApi: QualityApi = {
   cancelJob,
   fetchEvidence,
   fetchCandidate,
+  fetchArtifacts,
+  downloadArtifact,
 }
 
 // ---- 与 docs/quality-scheduler.md 的已知差异（以当前 DTO 为准） ----
@@ -561,3 +812,7 @@ export const qualityApi: QualityApi = {
 // 8. 浏览器可见快照只有 binding/source/registration_version/expires_at（presentation.rs）；
 //    证据样本不再投影 concurrency_wait_ms；历史越界回执的 source/snapshot/evidence 为 null，
 //    outcome 为 insufficient_evidence；候选可能返回 scope_changed（候选为 null）。
+// 9. 作品接口（后端 61308f7）：GET /jobs/{id}/artifacts 返回 {items}，最多 128 条，
+//    状态只有 manual_review_required / unavailable / expired，qualifies_for_intake 恒为 false；
+//    引用 qa-<64 位小写十六进制>，只在任务路径内解析。下载是 application/octet-stream 的 attachment。
+//    后端没有评分/复核写接口，因此本界面没有任何写操作；快照缺失的任务读取会失败，界面不发请求。

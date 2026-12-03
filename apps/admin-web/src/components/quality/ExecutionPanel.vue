@@ -10,7 +10,7 @@ import {
   TriangleAlert,
   X,
 } from '@lucide/vue'
-import type { PlanDetail, QualityJob } from '@/api/quality'
+import type { ArtifactItem, PlanDetail, QualityJob } from '@/api/quality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -21,7 +21,7 @@ import {
   DialogDescription,
   DialogTitle,
 } from '@/components/ui/dialog'
-import type { EnqueueAttempt, OperationState } from '@/composables/useQuality'
+import type { ArtifactState, EnqueueAttempt, OperationState } from '@/composables/useQuality'
 import { formatTimestamp } from '@/lib/catalog-format'
 import { describeQualityError, isQualityRetryable } from '@/lib/quality-error'
 import {
@@ -32,6 +32,7 @@ import {
   jobStatusCopy,
 } from '@/lib/quality-format'
 import { hasLiveJobs } from '@/composables/useQuality'
+import JobArtifacts from './JobArtifacts.vue'
 import JobDetail from './JobDetail.vue'
 
 // 执行回执：202 只表示已受理。
@@ -44,6 +45,7 @@ const props = defineProps<{
   busy: boolean
   cancelBusyJobId: string | null
   lineNames: Record<string, string>
+  artifacts?: Record<string, ArtifactState>
 }>()
 
 const emit = defineEmits<{
@@ -55,6 +57,8 @@ const emit = defineEmits<{
   resume: []
   cancel: [job: QualityJob]
   candidate: [jobId: string]
+  'load-artifacts': [jobId: string]
+  'download-artifact': [jobId: string, item: ArtifactItem]
   'dismiss-attempt': []
 }>()
 
@@ -405,6 +409,13 @@ function confirmNewExecution() {
                     :rounds="plan?.spec.rounds ?? null"
                     :line-name="lineNames[job.line_id] ?? null"
                   />
+                  <JobArtifacts
+                    class="mt-3"
+                    :job="job"
+                    :state="artifacts?.[job.id] ?? null"
+                    @load="emit('load-artifacts', $event)"
+                    @download="emit('download-artifact', job.id, $event)"
+                  />
                 </td>
               </tr>
             </template>
@@ -455,6 +466,13 @@ function confirmNewExecution() {
                 :job="job"
                 :rounds="plan?.spec.rounds ?? null"
                 :line-name="lineNames[job.line_id] ?? null"
+              />
+              <JobArtifacts
+                class="mt-3"
+                :job="job"
+                :state="artifacts?.[job.id] ?? null"
+                @load="emit('load-artifacts', $event)"
+                @download="emit('download-artifact', job.id, $event)"
               />
             </div>
           </li>

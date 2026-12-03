@@ -12,7 +12,7 @@ required-features = ["isolated-fixture"]
 
 [features]
 isolated-fixture = ["postgres-integration"]
-postgres-integration = ["api-manger-catalog/postgres-integration", "api-manger-intake/postgres-integration", "api-manger-access/postgres-integration"]
+postgres-integration = ["api-manger-catalog/postgres-integration", "api-manger-intake/postgres-integration", "api-manger-access/postgres-integration", "api-manger-finance/postgres-integration"]
 
 [dependencies]
 api-manger-runtime.workspace = true
@@ -21,7 +21,10 @@ api-manger-intake.workspace = true
 api-manger-access.workspace = true
 api-manger-downstream.workspace = true
 api-manger-discovery.workspace = true
+api-manger-traffic.workspace = true
+api-manger-traffic-store.workspace = true
 api-manger-quality-jobs.workspace = true
+api-manger-finance.workspace = true
 axum.workspace = true
 tokio.workspace = true
 sqlx.workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "api-manger-traffic-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+postgres-integration = []
+
+[dependencies]
+api-manger-traffic = { path = "../traffic" }
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

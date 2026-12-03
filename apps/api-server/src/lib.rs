@@ -16,11 +16,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 pub mod auth;
 pub mod credential_commands;
+mod finance_http;
 mod intake_http;
 mod quality_http;
 mod setup_http;
 pub mod static_assets;
 mod taxonomy_http;
+pub mod traffic_history;
 
 #[cfg(test)]
 mod classification_tests;
@@ -34,6 +36,8 @@ struct AppState {
     discovery: api_manger_discovery::Discovery,
     discovery_fetcher: Arc<api_manger_discovery::fetch::Fetcher>,
     discovery_sources: Arc<Vec<api_manger_discovery::SourceConfig>>,
+    finance: api_manger_finance::home::HomeReader<finance_http::FinancePorts>,
+    finance_enabled: bool,
     auth: auth::AuthConfig,
     #[cfg(test)]
     admin_token: Option<Arc<str>>,
@@ -102,13 +106,27 @@ pub fn router(pool: PgPool) -> Router {
     )
 }
 pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
-    router_with_configuration(pool, config, None)
+    router_with_auth_and_finance(
+        pool,
+        config,
+        std::env::var("API_MANGER_FINANCE_READ_ENABLED").as_deref() == Ok("true"),
+    )
+}
+
+/// 由服务端组合根显式启用仅 Cookie 可读的财务 GET 接口。
+pub fn router_with_auth_and_finance(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    finance_enabled: bool,
+) -> Router {
+    router_with_configuration(pool, config, None, finance_enabled)
 }
 
 fn router_with_configuration(
     pool: PgPool,
     config: auth::AuthConfig,
     credential_writes: Option<setup_http::Writes>,
+    finance_enabled: bool,
 ) -> Router {
     let (fetcher, fetch_sources) = parse_fetch_sources();
     let mut sources = std::env::var("API_MANGER_DISCOVERY_SOURCES_JSON")
@@ -140,6 +158,7 @@ fn router_with_configuration(
         sources,
         fetcher,
         credential_writes,
+        finance_enabled,
         #[cfg(test)]
         None,
     )
@@ -157,6 +176,7 @@ pub fn router_with_sources(
         sources,
         Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).expect("空采集配置")),
         None,
+        std::env::var("API_MANGER_FINANCE_READ_ENABLED").as_deref() == Ok("true"),
         #[cfg(test)]
         None,
     )
@@ -175,6 +195,7 @@ pub fn router_with_fixture_fetcher(
         sources,
         Arc::new(fetcher),
         None,
+        false,
         #[cfg(test)]
         None,
     )
@@ -201,6 +222,7 @@ fn router_with_discovery(
         sources,
         Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).unwrap()),
         None,
+        false,
         admin_token,
     )
 }
@@ -315,6 +337,7 @@ fn router_configured(
     sources: Vec<api_manger_discovery::SourceConfig>,
     fetcher: Arc<api_manger_discovery::fetch::Fetcher>,
     credential_writes: Option<setup_http::Writes>,
+    finance_enabled: bool,
     #[cfg(test)] admin_token: Option<Arc<str>>,
 ) -> Router {
     let state = AppState {
@@ -324,6 +347,11 @@ fn router_configured(
         discovery: api_manger_discovery::Discovery::new(pool.clone()),
         discovery_fetcher: fetcher,
         discovery_sources: Arc::new(sources),
+        finance: api_manger_finance::home::HomeReader::new(
+            pool.clone(),
+            finance_enabled.then_some(finance_http::FinancePorts),
+        ),
+        finance_enabled,
         pool: pool.clone(),
         auth: config.clone(),
         #[cfg(test)]
@@ -387,8 +415,19 @@ fn router_configured(
     Router::new()
         .route("/api/v1/health/live", get(live))
         .route("/api/v1/health/ready", get(ready))
+        .route("/api/v1/finance/home", get(finance_http::home))
+        .route("/api/v1/finance/targets", get(finance_http::targets))
+        .route(
+            "/api/v1/finance/targets/{target}",
+            get(finance_http::detail),
+        )
         .merge(admin)
         .with_state(state)
+        .merge(traffic_history::router(
+            pool.clone(),
+            config.clone(),
+            traffic_history::TrafficHistoryConfig::from_env(),
+        ))
         .merge(auth::router(pool.clone(), config.clone()))
         .merge(setup_http::router(pool, config, credential_writes))
 }
@@ -409,6 +448,7 @@ pub fn router_with_trusted_credentials(
         pool,
         config,
         Some(Arc::new(writes)),
+        std::env::var("API_MANGER_FINANCE_READ_ENABLED").as_deref() == Ok("true"),
     ))
 }
 

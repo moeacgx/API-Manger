@@ -316,7 +316,7 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
         .unwrap();
     let source_url: String = sqlx::query_scalar("SELECT s.url FROM catalog_snapshots s JOIN catalog_sources c ON c.id=s.source_id WHERE s.id=$1 AND c.source=$2")
         .bind(fetch_body["receipt"]["snapshots"][0]["snapshot_id"].as_str().unwrap())
-        .bind(&http_config.id).fetch_one(&pool).await.unwrap();
+        .bind(format!("discovery:{}", http_config.id)).fetch_one(&pool).await.unwrap();
     assert_eq!(source_url, "https://origin.example.org/api/pricing");
     let icon = app
         .clone()

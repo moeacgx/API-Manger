@@ -131,3 +131,18 @@ NewAPI-Mao 固定源码 `16e54faa7cd9f00bbdba719dffd18f9e55a32d9a` 的
 本次未启动本机 PostgreSQL、Docker、WSL 或服务。PostgreSQL 空库/增量重复迁移、并发
 冲突及完整存储往返需在隔离 PostgreSQL 集成 CI 中验收；当前固定源码的生产账单接线和
 真实来源授权也仍未完成。
+
+### 隔离 PostgreSQL 回归（仅显式启用）
+
+`api-manger-finance` 的 `postgres-integration` feature 默认关闭。CI 的
+`--all-features` 且配置隔离 `DATABASE_URL` 时会运行
+`crates/finance/tests/ledger_postgres.rs`；夹具和 schema 均为合成数据，测试在唯一
+schema 中从仅 foundation 旧迁移升级到全部迁移、重复迁移，然后清理该 schema。
+覆盖批次完整写入/读取（最终收入、失败与成功尝试、缓存计量、覆盖证明和最终账单）、
+同组跨渠道/模型/实例隔离、同批并发重放、同批及选择性事件异内容冲突的事务原子性、
+同发生时刻跨来源同 record_id 的页长 1 稳定遍历，以及无许可、已撤权记录不可见和撤权后
+同代新批次拒绝。撤权在未见过的作用域也写持久 fence tombstone；写入和撤权争用同一个
+按来源/实例/绑定代数锁定的 fence 行，旧代不会因新写入自动复活。事件游标为
+`(occurred_at, source_namespace, stable_record_key)`，新增索引仅在追加迁移
+`202612070119_finance_ledger_fences.sql` 中建立。事件重放还比较币种、计费单位、账期、
+渠道、分组、请求/上游模型、来源性质、事件类型和序列化内容；差异返回冲突并回滚整批。

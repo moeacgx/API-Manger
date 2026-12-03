@@ -68,11 +68,13 @@ pub struct ReadScope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub occurred_at: i64,
+    pub source_namespace: String,
     pub stable_record_key: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerRecord {
+    pub source_namespace: String,
     pub stable_record_key: String,
     pub kind: String,
     pub scope: Scope,
@@ -117,9 +119,14 @@ impl Ledger {
         if source_namespace.is_empty() || instance_id.is_empty() || binding_generation == 0 {
             return Err(Error::Invalid);
         }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO finance_ledger_source_fences (source_namespace,instance_id,binding_generation,authorized) VALUES ($1,$2,$3,FALSE) ON CONFLICT (source_namespace,instance_id,binding_generation) DO UPDATE SET authorized=FALSE,updated_at=now()")
+            .bind(source_namespace).bind(instance_id).bind(i64::try_from(binding_generation).map_err(|_| Error::Invalid)?)
+            .execute(&mut *tx).await?;
         let result = sqlx::query("UPDATE finance_ledger_batches SET authorization_state='revoked' WHERE source_namespace=$1 AND instance_id=$2 AND binding_generation=$3 AND authorization_state='authorized'")
             .bind(source_namespace).bind(instance_id).bind(i64::try_from(binding_generation).map_err(|_| Error::Invalid)?)
-            .execute(&self.pool).await?;
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 
@@ -132,6 +139,15 @@ impl Ledger {
         source.verify(batch)?;
         let batch_json = serde_json::to_value(batch).map_err(|_| Error::Invalid)?;
         let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO finance_ledger_source_fences (source_namespace,instance_id,binding_generation,authorized) VALUES ($1,$2,$3,TRUE) ON CONFLICT (source_namespace,instance_id,binding_generation) DO NOTHING")
+            .bind(&batch.source_namespace).bind(&batch.scope.instance_id).bind(i64::try_from(batch.scope.binding_generation).map_err(|_| Error::Invalid)?)
+            .execute(&mut *tx).await?;
+        let authorized: bool = sqlx::query_scalar("SELECT authorized FROM finance_ledger_source_fences WHERE source_namespace=$1 AND instance_id=$2 AND binding_generation=$3 FOR UPDATE")
+            .bind(&batch.source_namespace).bind(&batch.scope.instance_id).bind(i64::try_from(batch.scope.binding_generation).map_err(|_| Error::Invalid)?)
+            .fetch_one(&mut *tx).await?;
+        if !authorized {
+            return Err(Error::Denied);
+        }
         let row = sqlx::query("INSERT INTO finance_ledger_batches (source_namespace,instance_id,binding_generation,stable_batch_key,currency,billing_unit,watermark_start,watermark_end,frozen_at,authorization_state,source_verification,content) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'authorized','verified',$10) ON CONFLICT (source_namespace,instance_id,binding_generation,stable_batch_key) DO UPDATE SET stable_batch_key=EXCLUDED.stable_batch_key WHERE finance_ledger_batches.content=EXCLUDED.content RETURNING id")
             .bind(&batch.source_namespace).bind(&batch.scope.instance_id).bind(i64::try_from(batch.scope.binding_generation).map_err(|_| Error::Invalid)?)
             .bind(&batch.stable_key).bind(&batch.currency).bind(unit_str(&batch.scope.unit)).bind(batch.watermark_start).bind(batch.watermark_end).bind(batch.frozen_at).bind(batch_json)
@@ -143,7 +159,7 @@ impl Ledger {
         for event in &batch.events {
             let record = record_from(batch, event)?;
             let payload = serde_json::to_value(event).map_err(|_| Error::Invalid)?;
-            let result = sqlx::query("INSERT INTO finance_ledger_events (batch_id,source_namespace,instance_id,binding_generation,channel_id,group_id,requested_model,upstream_model,currency,billing_unit,period_start,period_end,stable_record_key,record_kind,occurred_at,provenance,payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT (source_namespace,instance_id,binding_generation,stable_record_key) DO UPDATE SET stable_record_key=EXCLUDED.stable_record_key WHERE finance_ledger_events.payload=EXCLUDED.payload AND finance_ledger_events.record_kind=EXCLUDED.record_kind RETURNING id")
+            let result = sqlx::query("INSERT INTO finance_ledger_events (batch_id,source_namespace,instance_id,binding_generation,channel_id,group_id,requested_model,upstream_model,currency,billing_unit,period_start,period_end,stable_record_key,record_kind,occurred_at,provenance,payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT (source_namespace,instance_id,binding_generation,stable_record_key) DO UPDATE SET stable_record_key=EXCLUDED.stable_record_key WHERE finance_ledger_events.record_kind=EXCLUDED.record_kind AND finance_ledger_events.channel_id=EXCLUDED.channel_id AND finance_ledger_events.group_id=EXCLUDED.group_id AND finance_ledger_events.requested_model=EXCLUDED.requested_model AND finance_ledger_events.upstream_model=EXCLUDED.upstream_model AND finance_ledger_events.currency=EXCLUDED.currency AND finance_ledger_events.billing_unit=EXCLUDED.billing_unit AND finance_ledger_events.period_start=EXCLUDED.period_start AND finance_ledger_events.period_end=EXCLUDED.period_end AND finance_ledger_events.provenance=EXCLUDED.provenance AND finance_ledger_events.payload=EXCLUDED.payload RETURNING id")
                 .bind(batch_id).bind(&batch.source_namespace).bind(&record.scope.instance_id).bind(i64::try_from(record.scope.binding_generation).map_err(|_| Error::Invalid)?)
                 .bind(&record.scope.channel_id).bind(&record.scope.group_id).bind(&record.scope.model).bind(&record.upstream_model).bind(&record.currency).bind(unit_str(&record.scope.unit))
                 .bind(record.scope.window.start).bind(record.scope.window.end).bind(&record.stable_record_key).bind(&record.kind).bind(record.occurred_at).bind(provenance_str(&record.provenance)).bind(payload)
@@ -169,10 +185,10 @@ impl Ledger {
         }
         let page_size = usize::from(limit.min(MAX_PAGE_SIZE));
         let query_limit = i64::try_from(page_size + 1).map_err(|_| Error::Invalid)?;
-        let rows = sqlx::query("SELECT e.stable_record_key,e.record_kind,e.channel_id,e.group_id,e.requested_model,e.upstream_model,e.currency,e.binding_generation,e.period_start,e.period_end,e.occurred_at,e.provenance,e.payload,b.watermark_end FROM finance_ledger_events e JOIN finance_ledger_batches b ON b.id=e.batch_id WHERE e.instance_id=$1 AND e.channel_id=$2 AND e.group_id=$3 AND e.requested_model=$4 AND e.upstream_model=$5 AND e.binding_generation=$6 AND e.currency=$7 AND e.billing_unit=$8 AND e.period_start=$9 AND e.period_end=$10 AND b.authorization_state='authorized' AND b.source_verification='verified' AND ($11::bigint IS NULL OR (e.occurred_at,e.stable_record_key)>($11,$12)) ORDER BY e.occurred_at,e.stable_record_key LIMIT $13")
+        let rows = sqlx::query("SELECT e.source_namespace,e.stable_record_key,e.record_kind,e.channel_id,e.group_id,e.requested_model,e.upstream_model,e.currency,e.binding_generation,e.period_start,e.period_end,e.occurred_at,e.provenance,e.payload,b.watermark_end FROM finance_ledger_events e JOIN finance_ledger_batches b ON b.id=e.batch_id JOIN finance_ledger_source_fences f ON f.source_namespace=e.source_namespace AND f.instance_id=e.instance_id AND f.binding_generation=e.binding_generation WHERE e.instance_id=$1 AND e.channel_id=$2 AND e.group_id=$3 AND e.requested_model=$4 AND e.upstream_model=$5 AND e.binding_generation=$6 AND e.currency=$7 AND e.billing_unit=$8 AND e.period_start=$9 AND e.period_end=$10 AND b.authorization_state='authorized' AND b.source_verification='verified' AND f.authorized AND ($11::bigint IS NULL OR (e.occurred_at,e.source_namespace,e.stable_record_key)>($11,$12,$13)) ORDER BY e.occurred_at,e.source_namespace,e.stable_record_key LIMIT $14")
             .bind(&scope.instance_id).bind(&scope.channel_id).bind(&scope.group_id).bind(&scope.requested_model).bind(&scope.upstream_model).bind(i64::try_from(scope.binding_generation).map_err(|_| Error::Invalid)?)
             .bind(&scope.currency).bind(unit_str(&scope.unit)).bind(scope.period.start).bind(scope.period.end)
-            .bind(cursor.map(|c| c.occurred_at)).bind(cursor.map(|c| c.stable_record_key.as_str())).bind(query_limit)
+            .bind(cursor.map(|c| c.occurred_at)).bind(cursor.map(|c| c.source_namespace.as_str())).bind(cursor.map(|c| c.stable_record_key.as_str())).bind(query_limit)
             .fetch_all(&self.pool).await?;
         let has_more = rows.len() > page_size;
         let mut records = Vec::new();
@@ -184,6 +200,7 @@ impl Ledger {
             let provenance: String = row.try_get("provenance")?;
             let provenance = parse_provenance(&provenance)?;
             let record = LedgerRecord {
+                source_namespace: row.try_get("source_namespace")?,
                 stable_record_key: row.try_get("stable_record_key")?,
                 kind: row.try_get("record_kind")?,
                 scope: Scope {
@@ -217,6 +234,7 @@ impl Ledger {
         let next = if has_more {
             records.last().map(|r| Cursor {
                 occurred_at: r.occurred_at,
+                source_namespace: r.source_namespace.clone(),
                 stable_record_key: r.stable_record_key.clone(),
             })
         } else {
@@ -297,6 +315,7 @@ fn record_from(batch: &Batch, event: &FinanceEvent) -> Result<LedgerRecord, Erro
         return Err(Error::Invalid);
     }
     Ok(LedgerRecord {
+        source_namespace: batch.source_namespace.clone(),
         stable_record_key: format!("{:?}:{}", evidence.side, evidence.record_id),
         kind: kind.into(),
         scope: scope.clone(),

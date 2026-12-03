@@ -99,3 +99,43 @@ POST /api/v1/legacy-migration/batches/{operation}/rollbacks
 保留专用 PostgreSQL 测试 `disabled_rule_atomic_replay_duplicate_identity_and_tombstone`、`disabled_rule_registration_tag_plan_and_permission_fences`、`disabled_rule_rollback_refuses_edits_uses_and_manual_identity`，并增加 `candidate_registered_groups_exact_mapping_and_default_denial_are_read_only`、`candidate_catalog_references_preserve_icons_evidence_and_quality_history`。HTTP 合同测试新增真实适配的规则创建、重放、精确墓碑回退和会话只读断言。真实执行结果只认本组合提交的后续专用 CI；本次只编译 PostgreSQL 测试，未运行它们。
 
 组合顺序：先固定运营候选，再叠加本迁移提交并验证全部 26 份迁移合同；随后单独接入受限隔离 CI 与管理员操作界面/输入来源。真实分组关联证据、旧绑定所有权映射、实际升级与安装/切换验收仍未完成。此本地提交不是产品迁移开关启用或部署许可。
+
+## 同候选包的合成往返演练
+
+私有 Linux 安装作业增加 `legacy-roundtrip`，在原 `negative` 后执行，随后仍为原
+`planner` 与紧邻的原 `always` 清理。没有改变触发、checkout、授权、旧包 SHA 或标准包成员。
+专用测试体在安装前从确切候选源码预编译，独立于 55 秒运行限时，且不进入标准归档。
+
+```mermaid
+flowchart LR
+    A[核验候选包与完整 SHA] --> B[包内真实 planner dry-run]
+    B --> C[同 dossier 与 plan_id 的隔离 HTTP 预演]
+    C --> D[精确批准与逐项事务应用]
+    D --> E[原批准重放与冲突隔离]
+    E --> F[回退预演与安全撤回]
+    F --> G[固定证据与精确清理]
+```
+
+包内规划器与候选测试体必须对同一份 `packaging/fixtures/legacy-roundtrip.json` 得到相同计划身份。
+固定资料包含两条站点→分组→模型线路、逐项确认标签、按已登记合成映射重新审定的停用规则，
+以及不能证明当前所有权的旧托管、手工、停用和网关引用。后者只保留 `review` 回执，不生成绑定，
+不访问下游。地址仅使用 `.invalid`，无真实记录或凭据。
+
+执行仍经真实登录 Cookie、Origin、管理员角色、Configure 权限和 `IsolatedMigration` 事务；
+仅在本次新建角色拥有的 `migration_ledger_fixture` 中装配。默认产品路由继续返回 404。
+规范输入预演逐表比较全部持久字段，包含会话和审计。审计与回执分别注入故障，验证业务对象和
+逐项回执同事务回滚。应用后核对保守状态、父子关系、审计关联、停用规则及零任务/零执行。
+
+同一批准重放必须保持完整状态不变；变动输入和过期回退预演必须冲突。标签回退仅撤回本批
+新增关联；停用规则通过现有事务追加删除墓碑。第一条链发生人工编辑或存在引用时保留，第二条
+未漂移链撤回三个对象；手工映射哨兵保持原样，原应用回执继续可读。标签变更后的版本递增也
+属于真实漂移，不能重置版本以强行删除父对象。
+
+成功只认测试正文最后产生的固定阶段列表、候选 SHA、输入摘要、计划 ID 和计数；零测试、
+环境缺失、列表、跳过、只编译、非零退出或部分证据均不通过。失败只输出固定错误码，测试输出
+不上传。数据库角色的随机所有权标记与创建同事务提交，清理须同时匹配角色标记和数据库 owner，
+不能删除预存在或他人拥有的库。新库、角色和专用构建均有独立 `always` 清理。
+
+本地仅运行离线编排测试、Rust 纯测试、预编译和列名；没有启动 PostgreSQL 或执行此正文。
+必须在已明确批准的同 SHA 私库工作流实际运行后，才能形成候选包合成往返证据；它仍不能替代
+真实旧数据所有权核对、真实注册适配或独立授权的生产切换。

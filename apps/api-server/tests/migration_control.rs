@@ -13,6 +13,9 @@ use tower::ServiceExt;
 const INPUT: &str = include_str!("../../../crates/migration-apply/fixtures/isolated.json");
 const ORIGIN: &str = "https://localhost";
 
+#[path = "support/legacy_roundtrip.rs"]
+mod legacy_roundtrip;
+
 async fn call(
     app: &Router,
     method: &str,

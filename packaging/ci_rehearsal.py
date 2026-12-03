@@ -852,6 +852,11 @@ def planner(state):
     emit("planner", planner_self_check(state["new_root"], candidate))
 
 
+def legacy_roundtrip(state):
+    from legacy_roundtrip import run_stage
+    run_stage(state)
+
+
 def cleanup():
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     if PRIVATE.exists():
@@ -866,7 +871,7 @@ def cleanup():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=["setup", "baseline", "fresh", "upgrade", "recovery", "negative", "planner", "cleanup"])
+    parser.add_argument("stage", choices=["setup", "baseline", "fresh", "upgrade", "recovery", "negative", "planner", "legacy-roundtrip", "cleanup"])
     args = parser.parse_args()
     demand(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("PACKAGE_PRIVATE_CI") == "1", "仅限私有 CI 隔离夹具")
     def interrupted(_signum, _frame):
@@ -876,12 +881,14 @@ if __name__ == "__main__":
         if args.stage in {"setup", "cleanup"}:
             globals()[args.stage]()
         else:
-            globals()[args.stage](json.loads(STATE.read_text()))
+            globals()[args.stage.replace("-", "_")](json.loads(STATE.read_text()))
     except Exception as error:
         # 不打印异常值：库错误可能含连接信息或生成的合成秘密。
         detail = initialization_error_code(error)
         if args.stage == "planner":
             detail = "PLANNER_STAGE_FAILED"
+        elif args.stage == "legacy-roundtrip":
+            detail = "LEGACY_ROUNDTRIP_STAGE_FAILED"
         elif detail is None:
             detail = str(error) if type(error) is RuntimeError else type(error).__name__
         print(f"INSTALLATION_STAGE_FAILED:{args.stage}:{detail}", file=sys.stderr)

@@ -112,6 +112,11 @@ jobs:
         run: |
           python3 -B packaging/build.py --source .tmp/install-package/baseline-source --output .tmp/install-package/artifacts --expected-sha d5d988acdbe61204d88a4709f2a8a85f7a5de63c
           python3 -B packaging/build.py --source . --output .tmp/install-package/artifacts --expected-sha "$CANDIDATE_SHA"
+      - name: 预编译同候选隔离旧数据测试体（不进入标准包）
+        run: |
+          mkdir -p .tmp/install-package/legacy-harness
+          CARGO_TARGET_DIR="$PWD/.tmp/install-package/legacy-harness/target" cargo test --locked --offline -j2 -p api-server --features migration-control-test --test migration_control --no-run --message-format=json > .tmp/install-package/legacy-harness/build.jsonl
+          python3 -B packaging/legacy_roundtrip.py prepare
       - name: 校验归档并解压到两个安装位置
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py setup
       - name: 旧包空库、重复迁移、交互初始化、同源登录与备份
@@ -124,11 +129,16 @@ jobs:
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py recovery
       - name: 坏校验、错误配置、管道初始化与未迁移 schema 拒绝
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py negative
+      - name: 同候选旧数据预演、隔离应用、重放和回退
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py legacy-roundtrip
       - name: 候选包规划器固定合成正反例（无数据库）
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py planner
       - name: 清理隔离数据库、配置、口令、备份与安装目录
         if: always()
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py cleanup
+      - name: 精确清理本次旧数据演练库、角色和专用测试体
+        if: always()
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/legacy_roundtrip.py cleanup
       - name: 仅保留私有临时构建归档与固定字段证据
         if: success()
         uses: actions/upload-artifact@v4

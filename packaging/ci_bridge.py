@@ -24,7 +24,7 @@ def command(container, args, env):
              "PGPASSFILE": "/dev/null", "PGSERVICEFILE": "/dev/null", "PGSSLMODE": "prefer"}
     if any(env.get(key) != value for key, value in fixed.items()):
         raise ValueError("BRIDGE_REJECTED")
-    if env.get("PGDATABASE") not in {"package_old", "package_upgrade", "package_restore", "package_empty"}:
+    if env.get("PGDATABASE") not in {"package_old", "package_upgrade", "package_restore", "package_empty", "package_fresh"}:
         raise ValueError("BRIDGE_REJECTED")
     if not re.fullmatch(r"[0-9a-f]{64}", env.get("PGPASSWORD", "")):
         raise ValueError("BRIDGE_REJECTED")

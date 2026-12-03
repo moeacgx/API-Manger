@@ -24,7 +24,8 @@ WORK = Path(__file__).resolve().parent.parent / ".tmp/install-package"
 PRIVATE = WORK / "private"
 ARTIFACTS = WORK / "artifacts"
 STATE = PRIVATE / "state.json"
-DATABASES = ("package_old", "package_upgrade", "package_restore", "package_empty")
+DATABASES = ("package_old", "package_upgrade", "package_restore", "package_empty", "package_fresh")
+FRESH_PORT = 18085
 
 
 def demand(condition, message):
@@ -125,7 +126,7 @@ def installed(root, command, configuration):
     return [sys.executable, str(Path(root) / "install.py"), command, "--config", configuration]
 
 
-def initialize(root, configuration, secret, success):
+def initialize(root, configuration, secret, success, login="package_admin"):
     # PTY 是 CI 内核提供的真实终端。正式程序原有本机、回环、禁止管道边界不变。
     import pty
     import select
@@ -146,7 +147,7 @@ def initialize(root, configuration, secret, success):
                 except OSError:
                     pass
             if stage == 0 and "管理员登录名".encode() in transcript:
-                os.write(fd, b"package_admin\n")
+                os.write(fd, (login + "\n").encode("ascii"))
                 stage = 1
             elif stage == 1 and "管理员密码".encode() in transcript:
                 if termios.tcgetattr(fd)[3] & termios.ECHO:
@@ -334,7 +335,8 @@ def verify_business(server, state):
 def setup():
     PRIVATE.mkdir(parents=True, mode=0o700, exist_ok=False)
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    state = {"db_secret": secrets.token_hex(32), "admin_secret": secrets.token_hex(24)}
+    state = {"db_secret": secrets.token_hex(32), "admin_secret": secrets.token_hex(24),
+             "fresh_admin_secret": secrets.token_hex(24)}
     # CI 独占容器；口令只经 stdin 传递给 psql，不出现在参数、日志和归档。
     sql(f"CREATE ROLE package_owner LOGIN PASSWORD '{state['db_secret']}';")
     for name in DATABASES:
@@ -352,7 +354,7 @@ def setup():
     state["old_root"] = extract(BASE, PRIVATE / "old")
     state["new_root"] = extract(os.environ["CANDIDATE_SHA"], PRIVATE / "new")
     state["restore_root"] = extract(BASE, PRIVATE / "rollback")
-    for name, port in zip(DATABASES, (18081, 18082, 18083, 18084)):
+    for name, port in zip(DATABASES, (18081, 18082, 18083, 18084, FRESH_PORT)):
         state[name] = config(state, name, port)
     save(state)
     emit("identity", {"baseline_sha": BASE, "candidate_sha": os.environ["CANDIDATE_SHA"],
@@ -421,6 +423,61 @@ def upgrade(state):
                      "real_login": 200, "catalog_read": 200, "wrong_origin": 403, "source_routes": 404, "clean_stop": True})
 
 
+def fresh(state):
+    """独立候选空库路径；固定失败步骤，不转发异常值、URL 或响应正文。"""
+    phase = "IDENTITY"
+    try:
+        root, cfg = state["new_root"], state["package_fresh"]
+        identity = json.loads(run_install(installed(root, "version", cfg)))
+        candidate = os.environ["CANDIDATE_SHA"]
+        import re
+        demand(re.fullmatch(r"[0-9a-f]{40}", candidate) and candidate != BASE
+               and identity["application_sha"] == candidate and identity["recipe_sha"] == candidate,
+               "FRESH_IDENTITY")
+        phase = "BLANK"
+        demand(sql("SELECT count(*) FROM pg_tables WHERE schemaname NOT IN "
+                   "('pg_catalog','information_schema');", "package_fresh") == "0", "FRESH_BLANK")
+        phase = "MIGRATE"
+        run_install(installed(root, "migrate", cfg))
+        phase = "REPEAT_MIGRATE"
+        run_install(installed(root, "migrate", cfg))
+        phase = "CHECK"
+        run_install(installed(root, "check", cfg))
+        phase = "INIT"
+        initialize(root, cfg, state["fresh_admin_secret"], True, login="package_fresh_admin")
+        phase = "REPEAT_INIT"
+        initialize(root, cfg, state["fresh_admin_secret"], False, login="package_fresh_admin")
+        phase = "START"
+        with Server(root, cfg, FRESH_PORT) as server:
+            phase = "UNAUTHENTICATED"
+            server.request("GET", "/api/v1/catalog/sites", expected=401)
+            phase = "LOGIN"
+            server.login(state["fresh_admin_secret"], login="package_fresh_admin")
+            phase = "WRITE"
+            entry = {"name": "候选空库合成目录", "entry_url": "https://package-fresh.invalid"}
+            _, created = server.request("POST", "/api/v1/catalog/sites", entry, expected=201)
+            demand(isinstance(created.get("id"), str) and bool(created["id"]), "FRESH_WRITE")
+            phase = "READBACK"
+            _, page = server.request("GET", "/api/v1/catalog/sites")
+            demand(page["total"] == 1 and len(page["items"]) == 1
+                   and page["items"][0]["id"] == created["id"]
+                   and all(page["items"][0][key] == value for key, value in entry.items()), "FRESH_READBACK")
+            phase = "LOGOUT"
+            server.request("POST", "/api/v1/auth/logout", {}, expected=204)
+            phase = "LOGOUT_DENIAL"
+            server.request("GET", "/api/v1/catalog/sites", expected=401)
+            phase = "STOP"
+        phase = "EVIDENCE"
+        emit("fresh", {"candidate_sha": candidate, "blank_database": True, "explicit_migrate": True,
+                       "repeat_migrate": True, "package_check": True, "interactive_init": True,
+                       "repeat_init_rejected": True, "unauthenticated": 401, "real_login": 200,
+                       "catalog_write": 201, "catalog_readback": 200, "logout": 204,
+                       "logout_denial": 401, "api_worker_clean_stop": True})
+    except Exception:
+        # phase 只取本函数中的固定字面量，不使用异常消息或网络返回值。
+        raise RuntimeError("FRESH_" + phase + "_FAILED") from None
+
+
 def recovery(state):
     db("pg_restore", "package_restore", (PRIVATE / "old.dump").read_bytes())
     demand(snapshot("package_restore") == state["backup_snapshot"], "旧包回退恢复摘要不一致")
@@ -484,7 +541,7 @@ def cleanup():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=["setup", "baseline", "upgrade", "recovery", "negative", "cleanup"])
+    parser.add_argument("stage", choices=["setup", "baseline", "fresh", "upgrade", "recovery", "negative", "cleanup"])
     args = parser.parse_args()
     demand(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("PACKAGE_PRIVATE_CI") == "1", "仅限私有 CI 隔离夹具")
     def interrupted(_signum, _frame):

@@ -57,7 +57,7 @@ python3 -B install.py worker --config /etc/api-manger/installation.json
 
 安装器失败只写一个白名单固定码；CI 安装子命令包装层只接受整条 stderr 恰好为该码及单个换行、且 stdout 为空的非零退出。阶段/命令均从固定集合取得；任意前后缀、额外行、未知文本或输出混入统一变成 `INSTALL_UNKNOWN_ERROR`，超时为 `INSTALL_TIMEOUT`，信号退出为 `INSTALL_EXIT_SIGNAL`。负例必须失败且码与预期相同，不能“任何非零都算通过”。诊断不转发原始驱动输出、用户/路径或连接参数。
 
-CI 的 psql 桥仅转交这些已认可环境字段及超时设置；固定夹具为容器内 `127.0.0.1:5432`、`package_owner` 和四个专用演练库。runner 发布端口与容器内目标对应同一 PostgreSQL 服务；桥拒绝不同主机/端口/角色/库名，不以容器默认管理员或 socket 代替应用角色。容器管理员仅供演练脚本建立/删除专用库与备份，安装器身份及最小权限检查仍原样执行。离线桥接测试证明实际传递字段和 argv 边界；它不声称已完成真实认证或整包恢复验收。
+CI 的 psql 桥仅转交这些已认可环境字段及超时设置；固定夹具为容器内 `127.0.0.1:5432`、`package_owner` 和五个专用演练库（旧包、升级、恢复、负例、候选空库 `package_fresh`）。runner 发布端口与容器内目标对应同一 PostgreSQL 服务；桥拒绝不同主机/端口/角色/库名，不以容器默认管理员或 socket 代替应用角色。容器管理员仅供演练脚本建立/删除专用库与备份，安装器身份及最小权限检查仍原样执行。离线桥接测试证明实际传递字段和 argv 边界；它不声称已完成真实认证或整包恢复验收。
 
 由可信反代终止 TLS，完整代理该同一 origin 的所有路径至回环 API；限制主机防火墙，阻止直连应用端口。反代覆盖而非信任客户端转发头，保留正确 Host；不改写 Origin，不移除 Secure/HttpOnly/SameSite=Strict Cookie，不缓存认证响应。正式 Cookie 为 `__Host-api_manger_session`，必须走 HTTPS；TLS 私钥与证书使用主机专用权限和轮换流程，不能复制进包或 CI。
 

@@ -1,5 +1,9 @@
 //! 服务端凭据应用边界。Secret、密钥和信封均不实现 Debug/Serialize。
 mod crypto;
+#[cfg(feature = "postgres-integration")]
+mod delegated;
+#[cfg(feature = "postgres-integration")]
+pub use delegated::TrustedModelTestJob;
 mod postgres;
 
 use crate::{Secret, token_digest};

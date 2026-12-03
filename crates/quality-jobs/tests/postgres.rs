@@ -1205,3 +1205,6 @@ async fn independent_worker_handles_share_the_global_eight_round_limit() {
 
 #[path = "support/artifacts.rs"]
 mod artifacts;
+
+#[path = "support/delegation.rs"]
+mod delegation;

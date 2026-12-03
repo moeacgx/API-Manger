@@ -27,7 +27,7 @@ async fn identity(db: &mut PgConnection, digest: &str) -> Result<(i64, String), 
     Ok((actor.id, role.into()))
 }
 
-async fn scope_authorized(
+pub(super) async fn scope_authorized(
     db: &mut PgConnection,
     actor: &(i64, String),
     scope: Scope,

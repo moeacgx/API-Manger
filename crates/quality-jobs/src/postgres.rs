@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 pub struct QualityJobs {
     pub(crate) pool: PgPool,
     pub(crate) identity: Option<RequestIdentity>,
+    #[cfg(feature = "postgres-integration")]
+    pub(crate) delegation: Option<Arc<crate::credentials::background::Delegation>>,
     pub(crate) artifact_policy: Option<crate::artifacts::ArtifactPolicy>,
     // 仅轮转起点为进程内提示；队列、预算和栅栏仍全部以数据库为准。
     pub(crate) claim_cursor: Arc<Mutex<String>>,
@@ -36,6 +38,8 @@ impl QualityJobs {
             pool,
             identity: None,
             artifact_policy: None,
+            #[cfg(feature = "postgres-integration")]
+            delegation: None,
             claim_cursor: Arc::default(),
         }
     }
@@ -44,6 +48,8 @@ impl QualityJobs {
             pool,
             identity: Some(identity),
             artifact_policy: None,
+            #[cfg(feature = "postgres-integration")]
+            delegation: None,
             claim_cursor: Arc::default(),
         }
     }
@@ -620,9 +626,62 @@ pub(crate) async fn unresolved_on(
     line: &str,
     except: &str,
 ) -> Result<bool, Error> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_jobs j WHERE j.plan_key=$1 AND j.line_id=$2 AND j.id<>$3 AND (j.status='unknown' OR (j.status NOT IN ('queued','running') AND EXISTS(SELECT 1 FROM quality_requests r WHERE r.job_id=j.id AND NOT EXISTS(SELECT 1 FROM quality_rounds e WHERE e.job_id=r.job_id AND e.round=r.round)))))")
-        .bind(key).bind(line).bind(except).fetch_one(conn).await?)
+    let query = format!(
+        "SELECT EXISTS(SELECT 1 FROM quality_jobs j WHERE j.plan_key=$1 AND j.line_id=$2 AND j.id<>$3 AND (j.status='unknown' OR (j.status NOT IN ('queued','running') AND {UNACCOUNTED_INTENT})))"
+    );
+    Ok(sqlx::query_scalar(&query)
+        .bind(key)
+        .bind(line)
+        .bind(except)
+        .fetch_one(conn)
+        .await?)
 }
+
+// 已有轮记录不是结算证明：精确轮/栅栏和唯一同名 attempted 样本必须逐项对应。
+// 历史 JSON 若缺失、类型不对或重复样本，保守保留意图，不向 HTTP 暴露其它计划。
+const UNACCOUNTED_INTENT: &str = r#"
+EXISTS (
+    SELECT 1 FROM quality_requests r
+    WHERE r.job_id=j.id AND NOT EXISTS (
+        SELECT 1 FROM quality_rounds e
+        WHERE e.job_id=r.job_id AND e.round=r.round AND e.fence=r.fence
+          AND (
+            SELECT count(*)=1 AND bool_and(
+                s->'request_attempted'='true'::jsonb
+                AND jsonb_typeof(s->'http_status')='number'
+                AND jsonb_typeof(s->'request_started_at_ms')='number'
+                AND jsonb_typeof(s->'request_ended_at_ms')='number'
+                AND s->'request_ended_at_ms' >= s->'request_started_at_ms'
+                AND s->>'reason' NOT IN ('timeout','request_error','upstream_error','incomplete_response','response_too_large')
+            )
+            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.evidence->'checks')='array' THEN e.evidence->'checks' ELSE '[]'::jsonb END) c
+            CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c->'samples')='array' THEN c->'samples' ELSE '[]'::jsonb END) s
+            WHERE s->>'sample_id'=r.sample_key
+          )
+    )
+)
+"#;
+
+#[cfg(feature = "postgres-integration")]
+pub(crate) async fn delegated_unresolved_on(
+    conn: &mut PgConnection,
+    claim: &crate::worker::Claim,
+) -> Result<bool, Error> {
+    // 目标登记版本不可变且包含完整实例/模型身份；不能按 URL 或显示名称扩散范围。
+    // 与同身份的其它委托发送串行，检查任何状态下尚未有确证的已提交意图。
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::text,$2::bigint)::text,170317))")
+        .bind(&claim.snapshot.binding.line_id).bind(claim.snapshot.registration_version).execute(&mut *conn).await?;
+    let query = format!(
+        "SELECT EXISTS(SELECT 1 FROM quality_jobs j WHERE j.line_id=$1 AND j.target_version=$2 AND j.id<>$3 AND (j.status='unknown' OR {UNACCOUNTED_INTENT}))"
+    );
+    Ok(sqlx::query_scalar(&query)
+        .bind(&claim.snapshot.binding.line_id)
+        .bind(claim.snapshot.registration_version)
+        .bind(&claim.id)
+        .fetch_one(conn)
+        .await?)
+}
+
 async fn audit(
     conn: &mut PgConnection,
     actor: i64,

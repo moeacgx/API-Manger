@@ -116,6 +116,8 @@ jobs:
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py setup
       - name: 旧包空库、重复迁移、交互初始化、同源登录与备份
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py baseline
+      - name: 候选包独立空库、终端初始化、真实登录与目录写读
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py fresh
       - name: 候选包升级、权限和真实目录读取
         run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py upgrade
       - name: 旧包恢复到新位置、比对规则作用域和脱敏审计摘要

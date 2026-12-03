@@ -5,6 +5,7 @@ use api_manger_quality::{
     RoundEvidence, RoundLimits,
 };
 use chrono::Utc;
+use serde_json::Value;
 use sqlx::{PgConnection, Row};
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -118,6 +119,19 @@ impl QualityJobs {
         executor: &QualityExecutor,
         port: &impl AuthorizedTargetPort,
     ) -> Result<(), Error> {
+        #[cfg(feature = "postgres-integration")]
+        if self.delegation.is_some() {
+            return Err(Error::Forbidden);
+        }
+        self.execute_registered(claim, executor, port).await
+    }
+    /// 仅本 crate 的受信装配路径可进入；外部委托句柄不能混接任意域端口。
+    pub(crate) async fn execute_registered(
+        &self,
+        claim: &Claim,
+        executor: &QualityExecutor,
+        port: &impl AuthorizedTargetPort,
+    ) -> Result<(), Error> {
         let guard = Guard {
             jobs: self,
             claim,
@@ -154,48 +168,79 @@ impl QualityJobs {
             .await;
         self.finish(claim, result).await
     }
-    async fn gate(&self, claim: &Claim, sample: Option<&str>) -> Result<bool, Error> {
+    pub(crate) async fn gate(&self, claim: &Claim, sample: Option<&str>) -> Result<bool, Error> {
+        // 撤回写锁与意图提交串行化；已提交意图保持原计费/未知结果边界。
+        #[cfg(feature = "postgres-integration")]
+        let _permit = match &self.delegation {
+            Some(delegation) => Some(delegation.lease().await?),
+            None => None,
+        };
         let mut tx = transaction(&self.pool).await?;
+        let allowed = self.gate_on(&mut tx, claim, sample).await?;
+        tx.commit().await?;
+        Ok(allowed)
+    }
+    pub(crate) async fn gate_on(
+        &self,
+        conn: &mut PgConnection,
+        claim: &Claim,
+        sample: Option<&str>,
+    ) -> Result<bool, Error> {
+        let tx = conn;
         // 顺序与 #29 会话写命令一致：用户 → 实例 → 授权 → 计划 → 任务。
-        let authority = worker_authority(&mut tx, claim.actor, claim.snapshot.instance_id).await?
-            && credential_authority(&mut tx, claim.actor, &claim.snapshot).await?;
-        let (version, spec) = lock_plan(&mut tx, &claim.key).await?;
-        let row=sqlx::query("SELECT *,lease_until>clock_timestamp() lease_valid FROM quality_jobs WHERE id=$1 FOR UPDATE").bind(&claim.id).fetch_one(&mut *tx).await?;
-        if row.try_get::<i64, _>("fence")? != claim.fence
+        let authority = worker_authority(tx, claim.actor, claim.snapshot.instance_id).await?
+            && credential_authority(tx, claim.actor, &claim.snapshot).await?;
+        #[cfg(feature = "postgres-integration")]
+        if let Some(delegation) = &self.delegation
+            && !delegation.current(tx, claim).await?
+        {
+            return Ok(false);
+        }
+        let (version, spec) = lock_plan(tx, &claim.key).await?;
+        let row=sqlx::query("SELECT j.*,o.actor_id,o.periodic,lease_until>clock_timestamp() lease_valid FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.id=$1 FOR UPDATE OF j FOR SHARE OF o").bind(&claim.id).fetch_one(&mut *tx).await?;
+        if encode(&claim.spec)? != encode(&spec)?
+            || row.try_get::<&str, _>("line_id")? != claim.snapshot.binding.line_id
+            || row.try_get::<i64, _>("actor_id")? != claim.actor
+            || row.try_get::<bool, _>("periodic")? != claim.periodic
+            || row.try_get::<&str, _>("plan_key")? != claim.key
+            || row.try_get::<i64, _>("plan_version")? != claim.version
+            || row.try_get::<Option<i64>, _>("target_version")?
+                != Some(claim.snapshot.registration_version)
+            || row.try_get::<i32, _>("round")? != claim.round as i32
+            || row.try_get::<Value, _>("snapshot")? != encode(&claim.snapshot)?
+            || row.try_get::<i64, _>("fence")? != claim.fence
             || row.try_get::<&str, _>("status")? != "running"
             || row.try_get::<Option<bool>, _>("lease_valid")? != Some(true)
         {
             return Ok(false);
         }
-        let block = if unresolved_on(
-            &mut tx,
-            &claim.key,
-            &claim.snapshot.binding.line_id,
-            &claim.id,
-        )
-        .await?
-        {
-            Some("prior_unknown")
-        } else if !snapshot_in_scope(
-            &mut tx,
-            &claim.key,
-            claim.version,
-            &claim.snapshot.binding.line_id,
-            &claim.snapshot,
-        )
-        .await?
-        {
-            Some("scope_changed")
-        } else if !authority {
-            Some("scope_revoked")
-        } else if version != claim.version || !spec.enabled {
-            Some("plan_changed")
-        } else {
-            current_target(&mut tx, &claim.snapshot, claim.periodic).await?
-        };
+        #[cfg(feature = "postgres-integration")]
+        if self.delegation.is_some() && delegated_unresolved_on(tx, claim).await? {
+            stop(tx, &claim.id, "blocked", "prior_unknown").await?;
+            return Ok(false);
+        }
+        let block =
+            if unresolved_on(tx, &claim.key, &claim.snapshot.binding.line_id, &claim.id).await? {
+                Some("prior_unknown")
+            } else if !snapshot_in_scope(
+                tx,
+                &claim.key,
+                claim.version,
+                &claim.snapshot.binding.line_id,
+                &claim.snapshot,
+            )
+            .await?
+            {
+                Some("scope_changed")
+            } else if !authority {
+                Some("scope_revoked")
+            } else if version != claim.version || !spec.enabled {
+                Some("plan_changed")
+            } else {
+                current_target(tx, &claim.snapshot, claim.periodic).await?
+            };
         if let Some(reason) = block {
-            stop(&mut tx, &claim.id, "blocked", reason).await?;
-            tx.commit().await?;
+            stop(tx, &claim.id, "blocked", reason).await?;
             return Ok(false);
         }
         if let Some(sample) = sample {
@@ -208,8 +253,7 @@ impl QualityJobs {
             .await?;
             let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_requests WHERE job_id=$1 AND round=$2 AND sample_key=$3)").bind(&claim.id).bind(claim.round as i32).bind(sample).fetch_one(&mut *tx).await?;
             if duplicate {
-                stop(&mut tx, &claim.id, "unknown", "duplicate_request").await?;
-                tx.commit().await?;
+                stop(tx, &claim.id, "unknown", "duplicate_request").await?;
                 return Ok(false);
             }
             let plan_row = sqlx::query("SELECT * FROM quality_plans WHERE key=$1")
@@ -230,30 +274,40 @@ impl QualityJobs {
                 || !spec.plan_budget.fits(reserved(&plan_row)?, tokens, cost)
                 || !spec.line_budget.fits(reserved(&line_row)?, tokens, cost)
             {
-                stop(&mut tx, &claim.id, "budget_exhausted", "budget_limit").await?;
-                tx.commit().await?;
+                stop(tx, &claim.id, "budget_exhausted", "budget_limit").await?;
                 return Ok(false);
             }
             if crate::artifacts::artifact_sample(sample).is_some()
-                && !crate::artifacts::reserve(&mut tx, self.artifact_policy.as_ref(), claim, sample)
+                && !crate::artifacts::reserve(tx, self.artifact_policy.as_ref(), claim, sample)
                     .await?
             {
-                stop(
-                    &mut tx,
-                    &claim.id,
-                    "budget_exhausted",
-                    "artifact_budget_limit",
-                )
-                .await?;
-                tx.commit().await?;
+                stop(tx, &claim.id, "budget_exhausted", "artifact_budget_limit").await?;
                 return Ok(false);
             }
-            sqlx::query("INSERT INTO quality_requests(job_id,round,sample_key,fence,reserved_tokens,reserved_cost) VALUES($1,$2,$3,$4,$5,$6)").bind(&claim.id).bind(claim.round as i32).bind(sample).bind(claim.fence).bind(tokens).bind(cost).execute(&mut *tx).await?;
+            // 到这里可能等过预算锁；在实际意图写语句中复验绝对截止时间。
+            #[cfg(not(feature = "postgres-integration"))]
+            let expires: Option<chrono::DateTime<Utc>> = None;
+            #[cfg(feature = "postgres-integration")]
+            let expires = self.delegation.as_ref().map(|d| d.expires_at());
+            let inserted=sqlx::query("INSERT INTO quality_requests(job_id,round,sample_key,fence,reserved_tokens,reserved_cost) SELECT $1,$2,$3,$4,$5,$6 WHERE EXISTS(SELECT 1 FROM quality_jobs WHERE id=$1 AND status='running' AND fence=$4 AND round=$2 AND lease_until>clock_timestamp()) AND ($7::timestamptz IS NULL OR clock_timestamp()<$7)")
+                .bind(&claim.id).bind(claim.round as i32).bind(sample).bind(claim.fence).bind(tokens).bind(cost).bind(expires).execute(&mut *tx).await?;
+            if inserted.rows_affected() != 1 {
+                return Err(Error::Forbidden);
+            }
             sqlx::query("UPDATE quality_plans SET requests_reserved=requests_reserved+1,tokens_reserved=tokens_reserved+$2,cost_reserved=cost_reserved+$3 WHERE key=$1").bind(&claim.key).bind(tokens).bind(cost).execute(&mut *tx).await?;
             sqlx::query("UPDATE quality_jobs SET requests_reserved=requests_reserved+1,tokens_reserved=tokens_reserved+$2,cost_reserved=cost_reserved+$3 WHERE id=$1").bind(&claim.id).bind(tokens).bind(cost).execute(&mut *tx).await?;
             sqlx::query("UPDATE quality_line_budgets SET requests_reserved=requests_reserved+1,tokens_reserved=tokens_reserved+$3,cost_reserved=cost_reserved+$4 WHERE plan_key=$1 AND line_id=$2").bind(&claim.key).bind(&claim.snapshot.binding.line_id).bind(tokens).bind(cost).execute(&mut *tx).await?;
         }
-        tx.commit().await?;
+        #[cfg(not(feature = "postgres-integration"))]
+        let expires: Option<chrono::DateTime<Utc>> = None;
+        #[cfg(feature = "postgres-integration")]
+        let expires = self.delegation.as_ref().map(|d| d.expires_at());
+        // 目标锁等待也可能跨过有效期；解密前不能复用早先的 live 布尔快照。
+        let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quality_jobs WHERE id=$1 AND status='running' AND fence=$2 AND round=$3 AND lease_until>clock_timestamp()) AND ($4::timestamptz IS NULL OR clock_timestamp()<$4) AND clock_timestamp()<$5")
+            .bind(&claim.id).bind(claim.fence).bind(claim.round as i32).bind(expires).bind(claim.snapshot.expires_at).fetch_one(&mut *tx).await?;
+        if !live {
+            return Err(Error::Forbidden);
+        }
         Ok(true)
     }
     pub async fn finish(
@@ -287,17 +341,15 @@ impl QualityJobs {
                 {
                     return Err(Error::Invalid);
                 }
-                let unknown = evidence.checks.iter().flat_map(|c| &c.samples).any(|s| {
-                    s.request_attempted
-                        && matches!(
-                            s.reason,
-                            Reason::Timeout
-                                | Reason::RequestError
-                                | Reason::UpstreamError
-                                | Reason::IncompleteResponse
-                                | Reason::ResponseTooLarge
-                        )
-                });
+                // 逐项对账持久意图；提交回执丢失不能靠另一个已观察样本结清。
+                let intents: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT sample_key,fence FROM quality_requests WHERE job_id=$1 AND round=$2",
+                )
+                .bind(&claim.id)
+                .bind(claim.round as i32)
+                .fetch_all(&mut *tx)
+                .await?;
+                let unknown = unaccounted(&evidence, &intents, claim.fence);
                 let passed = evidence.outcome == api_manger_quality::Outcome::Passed;
                 let outcome = encode(&evidence.outcome)?;
                 sqlx::query("INSERT INTO quality_rounds(job_id,round,fence,source,outcome,evidence,snapshot) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
@@ -513,7 +565,7 @@ pub(crate) async fn credential_authority(
     if grant.is_none() {
         return Ok(false);
     }
-    let current:Option<i64>=sqlx::query_scalar("SELECT version FROM access_credentials WHERE id=$1 AND instance_id=$2 AND target_id=$3 AND purpose='model_test' FOR SHARE").bind(id).bind(instance).bind(target).fetch_optional(conn).await?;
+    let current:Option<i64>=sqlx::query_scalar("SELECT version FROM access_credentials WHERE id=$1 AND instance_id=$2 AND target_id=$3 AND purpose='model_test' AND NOT revoked FOR SHARE").bind(id).bind(instance).bind(target).fetch_optional(conn).await?;
     Ok(current == Some(version))
 }
 async fn stop(conn: &mut PgConnection, id: &str, status: &str, reason: &str) -> Result<(), Error> {
@@ -554,4 +606,124 @@ pub async fn run(jobs: QualityJobs, shutdown: impl Future<Output = ()>) {
     // 中止未完成 HTTP；已提交意图仍保留，重启只恢复无发送意图的领取。
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+}
+
+/// 只把已实际发送且有终止 HTTP 观察的样本用于结清意图；不依赖汇总 passed。
+fn proved_outcome(sample: &api_manger_quality::SampleEvidence) -> bool {
+    sample.request_attempted
+        && sample.http_status.is_some()
+        && sample
+            .request_started_at_ms
+            .zip(sample.request_ended_at_ms)
+            .is_some_and(|(start, end)| end >= start)
+        && !matches!(
+            sample.reason,
+            Reason::Timeout
+                | Reason::RequestError
+                | Reason::UpstreamError
+                | Reason::IncompleteResponse
+                | Reason::ResponseTooLarge
+        )
+}
+
+fn unaccounted(evidence: &RoundEvidence, intents: &[(String, i64)], fence: i64) -> bool {
+    let samples: Vec<_> = evidence.checks.iter().flat_map(|c| &c.samples).collect();
+    samples
+        .iter()
+        .any(|s| s.request_attempted && !proved_outcome(s))
+        || intents.iter().any(|(key, intent_fence)| {
+            let mut matching = samples.iter().filter(|s| s.sample_id == *key);
+            *intent_fence != fence
+                || matching.next().is_none_or(|s| !proved_outcome(s))
+                || matching.next().is_some()
+        })
+}
+#[cfg(test)]
+mod reconciliation_tests {
+    use super::*;
+    use api_manger_quality::{Outcome, SampleEvidence};
+    #[test]
+    fn attempted_flag_alone_cannot_prove_a_durable_intent_outcome() {
+        let mut s = SampleEvidence {
+            sample_id: "Availability-1".into(),
+            concurrency_wait_ms: 0,
+            started_at_ms: 1,
+            ended_at_ms: 2,
+            latency_ms: None,
+            request_attempted: false,
+            request_started_at_ms: None,
+            request_ended_at_ms: None,
+            outcome: Outcome::Failed,
+            reason: Reason::AuthorizationDenied,
+            http_status: None,
+            response_sha256: None,
+            cached_tokens: None,
+            prompt_tokens: None,
+            score: None,
+            artifact: None,
+        };
+        assert!(!proved_outcome(&s));
+        s.request_attempted = true;
+        assert!(!proved_outcome(&s));
+        s.request_started_at_ms = Some(1);
+        s.request_ended_at_ms = Some(2);
+        s.http_status = Some(401);
+        s.reason = Reason::TokenRejected;
+        assert!(proved_outcome(&s));
+        let mut evidence = RoundEvidence {
+            binding: ModelBinding {
+                line_id: "line".into(),
+                group_id: "group".into(),
+                request_model: "alias".into(),
+                expected_model: "model".into(),
+                mapping_version: "v1".into(),
+            },
+            source: EvidenceSource::ProtocolFixture,
+            executor_version: "fixture".into(),
+            plan_key: "plan".into(),
+            plan_version: "1".into(),
+            round: 1,
+            started_at_ms: 1,
+            ended_at_ms: 2,
+            duration_ms: 1,
+            maximum_duration_ms: 5000,
+            outcome: Outcome::Failed,
+            requests_used: 1,
+            qualifies_for_intake: false,
+            checks: vec![api_manger_quality::CheckEvidence {
+                kind: api_manger_quality::CheckKind::Availability,
+                check_version: "1".into(),
+                sample_bank_version: "fixed-v1".into(),
+                required: true,
+                outcome: Outcome::Failed,
+                reason: Reason::TokenRejected,
+                samples: vec![s.clone()],
+                statistics: Default::default(),
+            }],
+        };
+        let first = vec![("Availability-1".into(), 7)];
+        assert!(!unaccounted(&evidence, &first, 7));
+        assert!(unaccounted(&evidence, &first, 8));
+        let both = vec![("Availability-1".into(), 7), ("Availability-2".into(), 7)];
+        assert!(unaccounted(&evidence, &both, 7));
+        let mut unconfirmed = s.clone();
+        unconfirmed.sample_id = "Availability-2".into();
+        unconfirmed.request_attempted = false;
+        evidence.checks[0].samples.push(unconfirmed);
+        assert!(unaccounted(&evidence, &both, 7));
+        evidence.checks[0].samples[1].request_attempted = true;
+        assert!(!unaccounted(&evidence, &both, 7));
+        evidence.checks[0].samples.clear();
+        assert!(!unaccounted(&evidence, &[], 7));
+        for reason in [
+            Reason::Timeout,
+            Reason::RequestError,
+            Reason::UpstreamError,
+            Reason::IncompleteResponse,
+            Reason::ResponseTooLarge,
+        ] {
+            s.reason = reason;
+            assert!(!proved_outcome(&s));
+        }
+    }
 }

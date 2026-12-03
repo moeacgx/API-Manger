@@ -1,4 +1,6 @@
-//! 只供服务端即时命令装配。后台周期委托尚未接通，不能持久化 Cookie 代替委托。
+//! 即时命令与显式编译的后台受信适配器；后台不保存 Cookie。
+#[cfg(feature = "postgres-integration")]
+pub mod background;
 use crate::domain::{Source, TargetSnapshot};
 use api_manger_access::{
     Secret,

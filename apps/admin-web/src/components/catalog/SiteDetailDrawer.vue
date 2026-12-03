@@ -35,6 +35,7 @@ import FavoriteButton from './FavoriteButton.vue'
 import GroupAnalysisPanel from './GroupAnalysisPanel.vue'
 import GroupLinesPanel from './GroupLinesPanel.vue'
 import SiteIcon from './SiteIcon.vue'
+import LowRatePanel from './LowRatePanel.vue'
 import SourcesPanel from './SourcesPanel.vue'
 import type { ModelLine } from '@/api/catalog'
 import type { FavoriteStatus } from '@/composables/useFavorites'
@@ -142,6 +143,11 @@ const listing = computed(() =>
   listingCounts(groups.value.flatMap((group) => group.lines)),
 )
 const title = computed(() => site.value?.name ?? '站点详情')
+
+// 低倍率对比的数据：本站点所有分组的线路，附上所属分组名。
+const rateLines = computed(() =>
+  groups.value.flatMap((group) => group.lines.map((line) => ({ ...line, group_name: group.name }))),
+)
 
 function toggleEditor(groupId: string) {
   editing.value = editing.value === groupId ? null : groupId
@@ -287,6 +293,8 @@ function errorCopy() {
           </section>
 
           <SourcesPanel v-if="sources" :site-id="site.id" :sources="sources" />
+
+          <LowRatePanel :lines="rateLines" />
 
           <section aria-labelledby="groups-title">
             <div class="flex flex-wrap items-baseline justify-between gap-2">

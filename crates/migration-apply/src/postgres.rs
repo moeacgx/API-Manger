@@ -1,14 +1,19 @@
 //! 仅供隔离合成数据库的事务服务；正式产品没有路由或命令入口。
 use super::*;
 use api_manger_access::{Permission, Role, authorization::RequestIdentity};
+use api_manger_intake::postgres::migration as intake_migration;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
+#[path = "rules.rs"]
+mod rules;
+pub use rules::{RegisteredGroup, RegisteredGroups};
 
 #[derive(Clone)]
 pub struct IsolatedMigration {
     pool: PgPool,
     identity: RequestIdentity,
     scope: String,
+    groups: Option<std::sync::Arc<dyn RegisteredGroups>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,6 +46,7 @@ impl IsolatedMigration {
             pool,
             identity,
             scope,
+            groups: None,
         }
     }
 
@@ -137,6 +143,11 @@ impl IsolatedMigration {
             .execute(&mut *conn)
             .await?;
         for item in &mut plan.items {
+            if let Some(rule) = &item.rule {
+                let (state, reason) = self.rule_preview(conn, rule).await?;
+                item.expected = Some(state);
+                item.reason = reason;
+            }
             if let Some(draft) = &item.draft {
                 item.expected = draft.state(conn).await?;
                 if let Some(reason) = draft.conflict(conn).await? {
@@ -211,7 +222,7 @@ impl IsolatedMigration {
         }
         if !selected
             .iter()
-            .any(|item| item.draft.is_some() && item.reason.is_none())
+            .any(|item| (item.draft.is_some() || item.rule.is_some()) && item.reason.is_none())
         {
             return Err(Error::Approval);
         }
@@ -238,7 +249,11 @@ impl IsolatedMigration {
                 key: item.key.clone(),
                 outcome: "pending".into(),
                 reason: None,
-                object_ref: item.draft.as_ref().map(|d| d.id().into()),
+                object_ref: item
+                    .draft
+                    .as_ref()
+                    .map(|d| d.id().into())
+                    .or_else(|| item.rule.as_ref().map(|r| r.id.clone())),
                 before_version: None,
                 after_version: None,
                 old_keys: item.old_keys.clone(),
@@ -396,6 +411,40 @@ impl IsolatedMigration {
                 receipt.object_ref = Some(draft.id().into());
             }
         }
+        if let Some(rule) = &item.rule {
+            let (current, reason) = self.rule_preview(&mut tx, rule).await?;
+            let conflict = item.reason.clone().or(reason).or_else(|| {
+                (Some(&current) != item.expected.as_ref()).then(|| "rule_proof_changed".into())
+            });
+            if let Some(reason) = conflict {
+                receipt.outcome = "conflict".into();
+                receipt.reason = Some(reason.clone());
+                Self::failure(&mut tx, operation, Some(&item.key), &reason).await?;
+                sqlx::query(
+                    "UPDATE legacy_migration_batches SET status='paused' WHERE operation_key=$1",
+                )
+                .bind(operation)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                let instance = current["proof"]["registration"]["instance_id"]
+                    .as_i64()
+                    .ok_or(Error::Database)?;
+                let state = intake_migration::create(
+                    &mut tx,
+                    &self.identity,
+                    instance,
+                    &rule.id,
+                    &rule.reviewed.spec,
+                )
+                .await?;
+                receipt.written = Some(json!({"state":state,"proof":current["proof"]}));
+                receipt.outcome = "applied".into();
+                receipt.reason = None;
+                receipt.object_ref = Some(rule.id.clone());
+                receipt.after_version = Some(1);
+            }
+        }
         sqlx::query("UPDATE legacy_migration_receipts SET outcome=$3,object_ref=$4,after_version=$5,reason_code=$6,receipt=$7,updated_at=clock_timestamp() WHERE operation_key=$1 AND item_key=$2 AND outcome='pending'")
             .bind(operation).bind(&item.key).bind(&receipt.outcome).bind(&receipt.object_ref).bind(receipt.after_version).bind(&receipt.reason).bind(json!(receipt)).execute(&mut *tx).await?;
         sqlx::query("UPDATE legacy_migration_batches SET cursor_key=$2,updated_at=clock_timestamp() WHERE operation_key=$1")
@@ -449,6 +498,9 @@ impl IsolatedMigration {
                 Some("already_rolled_back".into())
             } else if receipt.outcome != "applied" {
                 Some("not_created_by_batch".into())
+            } else if let (Some(rule), Some(written)) = (&item.rule, &receipt.written) {
+                states.push(Some(self.rule_preview(conn, rule).await?.0));
+                self.rule_rollback_reason(conn, rule, written).await?
             } else if let (Some(draft), Some(written)) = (&item.draft, &receipt.written) {
                 states.push(draft.state(conn).await?);
                 let reason = draft
@@ -525,14 +577,31 @@ impl IsolatedMigration {
             if item.reason.is_none() {
                 let planned: PlannedItem = decode(row.try_get("planned")?)?;
                 let receipt: Receipt = decode(row.try_get("receipt")?)?;
-                let draft = planned.draft.ok_or(Error::Database)?;
                 let written = receipt.written.ok_or(Error::Database)?;
-                item.reason = draft
-                    .rollback_reason(&mut tx, &written, &[])
-                    .await?
-                    .map(str::to_owned);
-                if item.reason.is_none() {
-                    draft.retract(&mut tx, &self.identity, &written).await?;
+                if let Some(rule) = planned.rule {
+                    item.reason = self.rule_rollback_reason(&mut tx, &rule, &written).await?;
+                    if item.reason.is_none() {
+                        let instance = written["proof"]["registration"]["instance_id"]
+                            .as_i64()
+                            .ok_or(Error::Database)?;
+                        intake_migration::retract(
+                            &mut tx,
+                            &self.identity,
+                            instance,
+                            &rule.id,
+                            &written["state"],
+                        )
+                        .await?;
+                    }
+                } else {
+                    let draft = planned.draft.ok_or(Error::Database)?;
+                    item.reason = draft
+                        .rollback_reason(&mut tx, &written, &[])
+                        .await?
+                        .map(str::to_owned);
+                    if item.reason.is_none() {
+                        draft.retract(&mut tx, &self.identity, &written).await?;
+                    }
                 }
             }
             if item.reason.as_deref() != Some("already_rolled_back") {

@@ -92,6 +92,7 @@ version = "0.1.0"
 dependencies = [
  "api-manger-access",
  "api-manger-catalog",
+ "api-manger-intake",
  "api-manger-migration-plan",
  "chrono",
  "futures-util",
@@ -107,6 +108,7 @@ dependencies = [
 name = "api-manger-migration-plan"
 version = "0.1.0"
 dependencies = [
+ "api-manger-intake",
  "rust_decimal",
  "serde",
  "serde_json",

@@ -8,7 +8,7 @@
 - 每个批次仅一个受控来源作用域，输入最多 256 KiB；批准集最多 100 项，每次执行或回退最多 20 项。操作键绑定规范输入计划、完整批准集、预演目标状态、管理员、来源及控制版本。同键同内容重放原回执，不重复创建；更换内容拒绝。
 - `catalog::migration::Draft` 是目录模块内部拥有写权的事务适配，支持站点、分组、模型线路，以及经管理员逐项批准的分组确认标签。标签映射须逐个覆盖被合并的同一上游分组、唯一映射到源标签，并声明目标分类；写入时再锁定来源分组、目标分类和标签，要求来源身份唯一、分类启用、标签启用且同分类。只在新导入的未分类分组上追加，不覆盖已有分类或标签；业务变更与回执同事务。标签回退仅在完整状态未变且无已知使用时执行。
 - 站点保持未收录、待审核、未授权；分组和线路保持未启用；不创建报价，未知价格不获得可比较资格。运行账户模型尚不存在：旧账户稳定标识作为来源和证据保留，多账户不靠 URL 或名称合并。
-- 规则保留停用草案证据，当前迁移合同还不能以事务业务端口创建受限的停用规则，故逐项留待后续组合。绑定只核对来源引用、候选目标分组和重复映射，远端标识只保留 SHA-256；当前没有托管回执/绑定所有权模型，因此所有绑定继续标记 `managed_receipt_model_unavailable` 和 `current_ownership_unproven`，绝不创建渠道、宣称已应用或改变真实托管/停用状态。
+- 旧规则草案只保留证据；管理员可通过独立 `review.rules` 逐项重建当前语义，满足下述权威注册门禁后才创建普通停用规则。绑定只核对来源引用、候选目标分组和重复映射，远端标识只保留 SHA-256；当前没有托管回执/绑定所有权模型，因此所有绑定继续标记 `managed_receipt_model_unavailable` 和 `current_ownership_unproven`，绝不创建渠道、宣称已应用或改变真实托管/停用状态。
 - 默认不编译执行服务；需显式 `isolated-fixture` 特性。数据库必须名为 `migration_ledger_fixture`，输入来源 URL 必须为 `.invalid`。控制表初始无条目，新增条目默认关闭，且必须由隔离合成夹具显式配置。服务使用正式管理员会话和当前实例 configure 授权，事务内锁定、重查撤权与版本。产品不新增 HTTP 或 CLI 导入入口。
 
 ```mermaid
@@ -66,3 +66,32 @@ POST /api/v1/legacy-migration/batches/{operation}/rollbacks
 回退需先获取回退预演，再提交其 ID；一次仅处理最多 20 项。它重新检查完整对象状态、批次归属和外部使用；不可证明时保留并返回固定原因。专用 `migration-ledger-ci.yml` 将在新分支运行真实 Axum handler 与合成隔离 PostgreSQL 测试，并额外连接一个临时非隔离命名数据库验证在账本写入之前拒绝。
 
 清理：隔离测试 schema 在结束时删除，CI 服务随作业销毁；本机保留正常 Cargo 缓存及交付分支，没有后台服务或数据库。证据报告只放工作树 `.tmp/`。
+
+## 经复核的单目的地停用规则
+
+本片延续 `a12f636e651b9708c4982eb62533d6818d397bec`，不追加或修改 SQL 迁移；最高版本仍严格为 `202612070121`。旧规则的关键字、正则正文及价格上限未导出，因此导入不是恢复旧语义：必须明确选择 `replace_with_confirmed_tags`，重新给出全部当前 `RuleSpec`。不知道旧语义的 `other`、缺字段、重复规则选择、多目的地（即使重复相同目的地）、源规则或目的地不唯一均保留待审或拒绝输入，不能靠旧 enabled、名称、URL、标签或候选声明推导资格。
+
+可复现合成输入为 `crates/migration-apply/fixtures/reviewed-rule.json`。新增可选白名单 `review.rules`（默认空数组），每项含：
+
+- `instance`、`rule_id`、`target_id`、`group`：精确旧来源、规则及唯一目的地。
+- `semantics`：只允许明确替换为 `replace_with_confirmed_tags`；不执行旧 regex/keyword。
+- `registration_version`：期望当前权威注册版本，正整数。
+- `spec`：明确名称、稳定 `target.instance_id`（服务端目标键）、`target.group_id`、稳定标签键、`match_mode`（any/all）、正数 `max_multiplier`、完整合法模拟方案（含 key/version、固定 deterministic_simulation executor、rounds、checks）。enabled 与 allow_suggested_tags 只能为 false；不提供开启、调度、排队或下游命令。
+
+`reviewed_rule` 计划行只有通过离线唯一性及规则校验才携带候选；最终还须通过当前管理员逐项批准。输入不是权限、注册、标签确认或方案相等性的证明。操作键绑定原始输入摘要和旧键；稳定规则 ID 只由来源及旧规则键计算，换目的地/内容/操作也不能克隆或覆盖同一旧规则。重放只返回原回执，pending 重试仍重查全部门禁。
+
+### 权威注册事务端口
+
+`IsolatedMigration::new` 不提供规则注册查询；默认固定返回 `registered_group_lookup_unavailable`。仅受信内部装配可通过 `with_registered_groups(Arc<dyn RegisteredGroups>)` 提供实现；当前隔离 HTTP/生产启动均没有这个装配。`RegisteredGroups::lookup` 必须使用传入的同一 `PgConnection` 查询候选已有的权威目标注册表，精确匹配稳定目标和分组、持有锁直到迁移事务结束，返回实际实例 ID、目标/分组稳定键、关联目录分组、当前版本、启用状态和来源 origin。`enabled` 须同时表达注册目标及分组可用；version 须覆盖影响此证明的注册变更，不可由输入、部署变量或名称构造。候选可在自己的模块实现此端口；本片不复制候选迁移、不创建第二套生产注册表。
+
+旧基线唯一实现位于测试 `support/disabled_rules.rs`，其合成 `fixture_registered_groups` 只存在于每个临时测试 schema。服务另外锁定 `access_instance_targets`，要求其实际实例等于受控迁移 scope 实例，且当前管理员仍拥有 Configure；即便管理员拥有两个实例也不能跨 scope 导入。固定数据库名、`.invalid` origin、管理员会话、控制开关及 SQL 版本门禁继续生效。
+
+预演/批准/应用均核对当前注册版本与完整状态、目录分组及同分类的活跃确认标签、当前已注册模拟方案与所选方案的完整 JSON 相等。未确认或停用标签、缺失/停用注册、方案缺失/同 key+version 不同内容均阻止写入；批准后任何证明漂移暂停该批并写固定冲突原因，不扩大批准范围。预演最终回滚，业务、账本及审计不落盘。
+
+### 写入、恢复及回退
+
+`intake::postgres::migration` 是仅 `isolated-migration` 特性下的事务业务端口，复用 `RuleSpec::validate`、方案注册、规则版本保存、不可变 scope 及正式审计。规则与账本回执共同提交；回执失败时规则、scope 与审计一并回滚，重启后可以重试 pending 原项。新规则固定停用且只用确认标签，不写 intake_jobs / intake_executions / 下游。
+
+回退先只读预演，执行前再核当前 scope、注册/标签/方案证明和规则完整状态。只有本批成功回执、current_version=1、恰好一份未删除停用历史、无任务或执行引用才能通过同一 intake 端口追加 version=2 的 deleted 墓碑及审计/不可变 scope；不物理删除规则、历史、方案或原应用回执。编辑/启用/人工停用后产生的新版本、手工对象、使用记录和无法证明归属的对象均保留。墓碑仍占稳定 ID，再导入不会复活它。
+
+专用隔离 PostgreSQL 测试名为 `disabled_rule_atomic_replay_duplicate_identity_and_tombstone`、`disabled_rule_registration_tag_plan_and_permission_fences`、`disabled_rule_rollback_refuses_edits_uses_and_manual_identity`。真实执行结果只认当前 SHA 的 migration-ledger 专用 CI；本机未启动数据库，环境门禁跳过的 PostgreSQL 测试不算集成验证。规则的生产候选注册适配、真实迁移入口及整体验收仍待组合；绑定/托管权仍只是证据，本片不改变它们。

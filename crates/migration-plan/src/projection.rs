@@ -465,6 +465,57 @@ fn project_tags(
     }
 }
 fn project_rules(s: &Source, review: &Review, bad: &BTreeSet<String>, out: &mut Vec<Item>) {
+    for choice in review
+        .rules
+        .iter()
+        .filter(|choice| choice.instance == s.instance)
+    {
+        let old = key(&s.instance, "Sub2GroupRules", choice.rule_id);
+        let mut row = item(
+            "reviewed_rule",
+            vec![old],
+            Some(format!(
+                "reviewed_{}",
+                digest(json(&(s.instance.as_str(), choice.rule_id)).as_bytes())
+            )),
+            &["administrator_confirmation_required"],
+        );
+        let source = unique(&s.rules, choice.rule_id, |rule| rule.id);
+        let destinations: Vec<_> = s
+            .destinations
+            .iter()
+            .filter(|d| d.rule_id == choice.rule_id)
+            .collect();
+        if source.is_none()
+            || review
+                .rules
+                .iter()
+                .filter(|other| other.instance == s.instance && other.rule_id == choice.rule_id)
+                .count()
+                != 1
+        {
+            reason(&mut row, "rule_selection_unknown_or_ambiguous");
+        } else if destinations.len() != 1
+            || destinations[0].target_id != choice.target_id
+            || destinations[0].group != choice.group
+            || unique(&s.targets, choice.target_id, |target| target.id).is_none()
+        {
+            reason(&mut row, "destination_unknown_or_ambiguous");
+        } else if source.is_some_and(|rule| matches!(rule.match_kind, MatchKind::Other))
+            || choice.semantics != "replace_with_confirmed_tags"
+        {
+            reason(&mut row, "unsupported_reviewed_semantics");
+        } else if choice.spec.validate().is_err()
+            || choice.spec.enabled
+            || choice.spec.allow_suggested_tags
+            || choice.registration_version < 1
+        {
+            reason(&mut row, "invalid_reviewed_rule_spec");
+        } else {
+            row.evidence.insert("reviewed".into(), json(choice));
+        }
+        out.push(row);
+    }
     for t in &s.targets {
         let k = key(&s.instance, "Sub2Targets", t.id);
         if bad.contains(&k) {

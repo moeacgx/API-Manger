@@ -101,6 +101,20 @@ pub(crate) struct Review {
     pub candidates: Vec<Candidate>,
     #[serde(default)]
     pub group_tags: Vec<GroupTagSelection>,
+    #[serde(default)]
+    pub rules: Vec<ReviewedRule>,
+}
+/// 新规则语义由管理员逐项重建；不解释旧关键字/正则，也不继承旧权限。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedRule {
+    pub instance: String,
+    pub rule_id: u64,
+    pub target_id: u64,
+    pub group: String,
+    pub semantics: String,
+    pub registration_version: i64,
+    pub spec: api_manger_intake::domain::RuleSpec,
 }
 record!(GroupTagSelection {
     instance: String,

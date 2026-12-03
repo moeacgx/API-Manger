@@ -47,6 +47,23 @@ impl From<api_manger_catalog::Error> for Error {
         }
     }
 }
+impl From<api_manger_intake::Error> for Error {
+    fn from(error: api_manger_intake::Error) -> Self {
+        use api_manger_intake::Error as E;
+        match error {
+            E::Forbidden | E::Unauthenticated => Self::Forbidden,
+            E::Conflict => Self::Conflict,
+            E::Invalid => Self::Input,
+            _ => Self::Database,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuleDraft {
+    pub id: String,
+    pub reviewed: api_manger_migration_plan::ReviewedRule,
+}
 
 #[cfg(test)]
 mod metadata_tests {
@@ -123,6 +140,8 @@ pub struct PlannedItem {
     pub key: String,
     pub old_keys: Vec<String>,
     pub draft: Option<Draft>,
+    #[serde(default)]
+    pub rule: Option<RuleDraft>,
     pub reason: Option<String>,
     pub evidence: serde_json::Value,
     pub(crate) expected: Option<serde_json::Value>,
@@ -270,8 +289,25 @@ pub fn prepare(input: &[u8], scope: &str) -> Result<Plan, Error> {
             }
             _ => None,
         };
-        let reason = draft.is_none().then(|| {
+        let rule = row
+            .evidence
+            .get("reviewed")
+            .map(|value| {
+                let reviewed = serde_json::from_str(value).map_err(|_| Error::Plan)?;
+                Ok::<_, Error>(RuleDraft {
+                    id: format!("legacy_rule_{}", hash(&(scope, &row.old_keys))),
+                    reviewed,
+                })
+            })
+            .transpose()?;
+        let reason = (draft.is_none() && rule.is_none()).then(|| {
             match row.kind.as_str() {
+                "reviewed_rule" => row
+                    .reasons
+                    .iter()
+                    .find(|reason| reason.as_str() != "administrator_confirmation_required")
+                    .map(String::as_str)
+                    .unwrap_or("rule_review_required"),
                 "rule_draft" => "disabled_rule_awaits_scope_mapping",
                 "object_tag" | "group_tag_review" => "tag_scope_or_category_awaits_review",
                 "channel" | "group" | "model" => "identity_or_manual_review_required",
@@ -284,6 +320,7 @@ pub fn prepare(input: &[u8], scope: &str) -> Result<Plan, Error> {
             key: item_key(row),
             old_keys: row.old_keys.clone(),
             draft,
+            rule,
             reason,
             evidence: serde_json::to_value(row).map_err(|_| Error::Plan)?,
             expected: None,

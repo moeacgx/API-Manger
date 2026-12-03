@@ -432,3 +432,6 @@ async fn explicitly_confirmed_group_tags_apply_once_and_roll_back_in_scope() {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[path = "support/disabled_rules.rs"]
+mod disabled_rules;

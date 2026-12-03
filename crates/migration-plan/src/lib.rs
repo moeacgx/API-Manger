@@ -2,6 +2,7 @@
 mod contract;
 mod projection;
 mod strict_json;
+pub use contract::ReviewedRule;
 use contract::*;
 use projection::project;
 use rust_decimal::Decimal;
@@ -299,6 +300,16 @@ pub fn dry_run(bytes: &[u8]) -> Result<Plan, Error> {
                 vec![key(&r.instance, "Sub2GroupRules", r.rule_id)],
                 None,
                 &["orphan_or_ambiguous_rule_mapping"],
+            ));
+        }
+    }
+    for r in &snapshot.review.rules {
+        if !snapshot.sources.iter().any(|s| s.instance == r.instance) {
+            items.push(item(
+                "review_input",
+                vec![key(&r.instance, "Sub2GroupRules", r.rule_id)],
+                None,
+                &["orphan_reviewed_rule_source"],
             ));
         }
     }

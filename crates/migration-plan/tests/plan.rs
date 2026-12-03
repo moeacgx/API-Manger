@@ -505,3 +505,104 @@ fn duplicate_bindings_are_reviewed_without_echoing_remote_identity() {
     assert!(has(&p, "managed_receipt_model_unavailable"));
     assert!(!serde_json::to_string(&p).unwrap().contains(&remote_id));
 }
+#[test]
+fn reviewed_rule_has_explicit_spec_without_legacy_semantic_inference() {
+    let input = include_bytes!("../../migration-apply/fixtures/reviewed-rule.json");
+    let plan = dry_run(input).unwrap();
+    let row = plan
+        .items
+        .iter()
+        .find(|r| r.kind == "reviewed_rule")
+        .unwrap();
+    assert_eq!(row.reasons, ["administrator_confirmation_required"]);
+    assert!(row.evidence.contains_key("reviewed"));
+}
+#[test]
+fn reviewed_rule_choices_reject_ambiguous_unsupported_or_inferred_values() {
+    let original: Value = serde_json::from_slice(include_bytes!(
+        "../../migration-apply/fixtures/reviewed-rule.json"
+    ))
+    .unwrap();
+    for (path, value, reason) in [
+        (
+            "/review/rules/0/semantics",
+            json!("infer"),
+            "unsupported_reviewed_semantics",
+        ),
+        (
+            "/sources/0/rules/0/match_kind",
+            json!("other"),
+            "unsupported_reviewed_semantics",
+        ),
+        (
+            "/review/rules/0/spec/enabled",
+            json!(true),
+            "invalid_reviewed_rule_spec",
+        ),
+        (
+            "/review/rules/0/spec/allow_suggested_tags",
+            json!(true),
+            "invalid_reviewed_rule_spec",
+        ),
+        (
+            "/review/rules/0/spec/max_multiplier",
+            json!("0"),
+            "invalid_reviewed_rule_spec",
+        ),
+        (
+            "/review/rules/0/spec/plan/executor",
+            json!("remote"),
+            "invalid_reviewed_rule_spec",
+        ),
+        (
+            "/review/rules/0/group",
+            json!("another"),
+            "destination_unknown_or_ambiguous",
+        ),
+        (
+            "/review/rules/0/registration_version",
+            json!(0),
+            "invalid_reviewed_rule_spec",
+        ),
+    ] {
+        let mut v = original.clone();
+        *v.pointer_mut(path).unwrap() = value;
+        let plan = run(&v);
+        assert!(has(&plan, reason), "{path}");
+        assert!(
+            plan.items
+                .iter()
+                .filter(|r| r.kind == "reviewed_rule")
+                .all(|r| !r.evidence.contains_key("reviewed"))
+        );
+    }
+    for field in ["match_mode", "tag_keys", "max_multiplier", "plan", "target"] {
+        let mut v = original.clone();
+        v["review"]["rules"][0]["spec"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert_eq!(
+            dry_run(&serde_json::to_vec(&v).unwrap()).unwrap_err(),
+            Error::Contract
+        );
+    }
+    for path in ["/review/rules", "/sources/0/destinations"] {
+        let mut v = original.clone();
+        let list = v.pointer_mut(path).unwrap().as_array_mut().unwrap();
+        list.push(list[0].clone());
+        let p = run(&v);
+        assert!(
+            p.items
+                .iter()
+                .filter(|r| r.kind == "reviewed_rule")
+                .all(|r| !r.evidence.contains_key("reviewed"))
+        );
+    }
+    let mut v = original.clone();
+    v["review"]["rules"][0]["actor"] = json!("administrator");
+    assert_eq!(
+        dry_run(&serde_json::to_vec(&v).unwrap()).unwrap_err(),
+        Error::Contract
+    );
+}

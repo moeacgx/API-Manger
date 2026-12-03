@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "sanitized": true,
+  "sources": [
+    {
+      "instance": "legacy_fixture",
+      "code_revision": "d48bb323d70a0d3a25480d10c682bbeb9b6aeb06",
+      "channels": [
+        {
+          "id": 1,
+          "parent_channel_id": null,
+          "account_label": null,
+          "name": "合成迁移站",
+          "official_url": "https://ledger-fixture.invalid",
+          "balance_scale": null
+        }
+      ],
+      "group_rates": [
+        {
+          "id": 1,
+          "channel_id": 1,
+          "upstream_id": "stable_group",
+          "code": "stable_group",
+          "name": "合成分组",
+          "rate": null
+        }
+      ],
+      "tokens": [
+        {
+          "id": 1,
+          "channel_id": 1,
+          "group_rate_ids": [
+            1
+          ],
+          "cached_models": [
+            "fixture/model"
+          ],
+          "selected_models": [
+            "fixture/model"
+          ],
+          "model_mappings": {},
+          "is_manual": false
+        }
+      ],
+      "model_prices": [],
+      "tags": [],
+      "channel_tags": [],
+      "token_tags": [],
+      "targets": [
+        {
+          "id": 3,
+          "name": "旧规则",
+          "official_url": "https://target.invalid"
+        }
+      ],
+      "rules": [
+        {
+          "id": 21,
+          "name": "旧目标",
+          "enabled": true,
+          "match_kind": "regex"
+        }
+      ],
+      "destinations": [
+        {
+          "rule_id": 21,
+          "target_id": 3,
+          "group": "old_group"
+        }
+      ],
+      "sub2_bindings": [],
+      "gateway_bindings": []
+    }
+  ],
+  "review": {
+    "tag_mappings": [],
+    "prices": [],
+    "rule_tags": [],
+    "target_mappings": [],
+    "candidates": [],
+    "rules": [
+      {
+        "instance": "legacy_fixture",
+        "rule_id": 21,
+        "target_id": 3,
+        "group": "old_group",
+        "semantics": "replace_with_confirmed_tags",
+        "registration_version": 1,
+        "spec": {
+          "name": "明确复核规则",
+          "enabled": false,
+          "allow_suggested_tags": false,
+          "tag_keys": [
+            "codex"
+          ],
+          "match_mode": "all",
+          "max_multiplier": "2",
+          "plan": {
+            "key": "reviewed_simulation",
+            "version": 1,
+            "executor": "deterministic_simulation",
+            "rounds": 1,
+            "checks": [
+              "availability"
+            ]
+          },
+          "target": {
+            "instance_id": "target_fixture",
+            "group_id": "registered_group"
+          }
+        }
+      }
+    ]
+  }
+}

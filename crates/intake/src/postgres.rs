@@ -165,24 +165,7 @@ impl Intake {
         event: &'static str,
     ) -> Result<(), Error> {
         if let (Some(identity), Some(instance)) = (&self.identity, scope) {
-            sqlx::query(
-                "INSERT INTO intake_rule_scopes(rule_id,rule_version,instance_id) VALUES($1,$2,$3)",
-            )
-            .bind(&rule.id)
-            .bind(rule.version)
-            .bind(instance)
-            .execute(&mut *conn)
-            .await?;
-            identity
-                .audit_resource(
-                    conn,
-                    Some(instance),
-                    event,
-                    &rule.id,
-                    rule.version,
-                    "committed",
-                )
-                .await?;
+            save_authorized_scope(conn, identity, instance, rule, event).await?;
         }
         Ok(())
     }
@@ -737,4 +720,36 @@ impl Pagination {
         }
         Ok((page, limit, (page - 1) * limit))
     }
+}
+
+#[cfg(feature = "isolated-migration")]
+#[path = "migration.rs"]
+pub mod migration;
+
+async fn save_authorized_scope(
+    conn: &mut PgConnection,
+    identity: &RequestIdentity,
+    instance: i64,
+    rule: &Rule,
+    event: &'static str,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO intake_rule_scopes(rule_id,rule_version,instance_id) VALUES($1,$2,$3)",
+    )
+    .bind(&rule.id)
+    .bind(rule.version)
+    .bind(instance)
+    .execute(&mut *conn)
+    .await?;
+    identity
+        .audit_resource(
+            conn,
+            Some(instance),
+            event,
+            &rule.id,
+            rule.version,
+            "committed",
+        )
+        .await?;
+    Ok(())
 }

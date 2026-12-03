@@ -11,6 +11,7 @@ postgres-integration = ["isolated-fixture"]
 
 [dependencies]
 api-manger-access.workspace = true
+api-manger-intake = { path = "../intake", features = ["isolated-migration"] }
 api-manger-catalog = { path = "../catalog", features = ["isolated-migration"] }
 api-manger-migration-plan = { path = "../migration-plan" }
 serde.workspace = true

@@ -91,6 +91,36 @@ async function type(text: string) {
   await flushPromises()
 }
 
+interface DeferredFile {
+  file: File
+  resolve: (text: string) => void
+  reject: (reason?: unknown) => void
+}
+
+/** 受控文件：选择后 text() 保持挂起，直到用例显式兑现或拒绝。 */
+function deferredFile(size = 1): DeferredFile {
+  let resolve!: (text: string) => void
+  let reject!: (reason?: unknown) => void
+  const pending = new Promise<string>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  const file = new File(['x'], 'data.json', { type: 'application/json' })
+  Object.defineProperty(file, 'size', { value: size })
+  Object.defineProperty(file, 'text', { value: () => pending })
+  return { file, resolve, reject }
+}
+
+function selectFile(file: File) {
+  const input = document.querySelector('input[type="file"]') as HTMLInputElement
+  Object.defineProperty(input, 'files', { value: [file], configurable: true })
+  input.dispatchEvent(new Event('change'))
+}
+
+function textarea(): HTMLTextAreaElement {
+  return document.querySelector('[data-action="import-text"]') as HTMLTextAreaElement
+}
+
 afterEach(() => {
   document.body.innerHTML = ''
 })
@@ -329,6 +359,138 @@ describe('结构化导入对话框', () => {
     expect(bodyText()).toContain('超过 1 MiB')
     const area = document.querySelector('[data-action="import-text"]') as HTMLTextAreaElement
     expect(area.value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('待读取文件不能覆盖之后的手工编辑', async () => {
+    const { wrapper } = mountDialog()
+    await flushPromises()
+    const pending = deferredFile()
+    selectFile(pending.file)
+    await type(documentText('import_manual'))
+
+    pending.resolve(documentText('import_file'))
+    await flushPromises()
+
+    expect(textarea().value).toBe(documentText('import_manual'))
+    wrapper.unmount()
+  })
+
+  it('待读取文件的迟到失败不能污染手工编辑后的状态', async () => {
+    const { wrapper } = mountDialog()
+    await flushPromises()
+    const pending = deferredFile()
+    selectFile(pending.file)
+    await type(documentText('import_manual'))
+
+    pending.reject(new Error('read failed'))
+    await flushPromises()
+
+    expect(bodyText()).not.toContain('无法读取这个文件')
+    expect(textarea().value).toBe(documentText('import_manual'))
+    wrapper.unmount()
+  })
+
+  it('待读取文件不能覆盖之后填入的示例', async () => {
+    const { wrapper } = mountDialog()
+    await flushPromises()
+    const pending = deferredFile()
+    selectFile(pending.file)
+    action('import-template')!.click()
+    await flushPromises()
+    const expected = textarea().value
+    expect(expected).toContain('administrator')
+
+    pending.resolve(documentText('import_file'))
+    await flushPromises()
+
+    expect(textarea().value).toBe(expected)
+    wrapper.unmount()
+  })
+
+  it('选择超大文件会作废之前挂起的读取', async () => {
+    const { wrapper } = mountDialog()
+    await flushPromises()
+    const pending = deferredFile()
+    selectFile(pending.file)
+
+    const oversize = new File(['x'], 'big.json', { type: 'application/json' })
+    Object.defineProperty(oversize, 'size', { value: 1_048_577 })
+    selectFile(oversize)
+    await flushPromises()
+    expect(bodyText()).toContain('超过 1 MiB')
+
+    pending.resolve(documentText('import_file'))
+    await flushPromises()
+
+    expect(textarea().value).toBe('')
+    expect(bodyText()).toContain('超过 1 MiB')
+    wrapper.unmount()
+  })
+
+  it('关闭并重新打开同一来源会作废之前的挂起读取', async () => {
+    const { wrapper } = mountDialog()
+    await flushPromises()
+    const pending = deferredFile()
+    selectFile(pending.file)
+
+    await wrapper.setProps({ open: false })
+    await flushPromises()
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+
+    pending.resolve(documentText('import_file'))
+    await flushPromises()
+
+    expect(textarea().value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('切换来源会作废挂起读取，迟到的拒绝也不显示错误', async () => {
+    const { wrapper } = mountDialog()
+    await flushPromises()
+    const pending = deferredFile()
+    selectFile(pending.file)
+
+    await wrapper.setProps({ source: sourceFixture({ id: 'administrator_two' }) })
+    await flushPromises()
+
+    pending.reject(new Error('read failed'))
+    await flushPromises()
+
+    expect(bodyText()).not.toContain('无法读取这个文件')
+    expect(wrapper.props('importer').state.value.text).toBe('')
+    wrapper.unmount()
+  })
+
+  it('最新一次文件选择正常应用，旧的选择不会覆盖它', async () => {
+    const { wrapper } = mountDialog()
+    await flushPromises()
+    const stale = deferredFile()
+    selectFile(stale.file)
+    const latest = deferredFile()
+    selectFile(latest.file)
+
+    latest.resolve(documentText('import_latest'))
+    await flushPromises()
+    expect(textarea().value).toBe(documentText('import_latest'))
+
+    stale.resolve(documentText('import_stale'))
+    await flushPromises()
+    expect(textarea().value).toBe(documentText('import_latest'))
+    wrapper.unmount()
+  })
+
+  it('当前仍是最新选择时，文件内容正常应用', async () => {
+    const { wrapper } = mountDialog()
+    await flushPromises()
+    const pending = deferredFile()
+    selectFile(pending.file)
+
+    pending.resolve(documentText('import_file'))
+    await flushPromises()
+
+    expect(textarea().value).toBe(documentText('import_file'))
     wrapper.unmount()
   })
 })

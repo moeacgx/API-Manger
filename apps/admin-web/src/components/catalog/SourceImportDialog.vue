@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   CheckCircle2,
   CircleHelp,
@@ -68,13 +68,23 @@ const result = computed(() => state.value.result)
 const submitted = computed(() => state.value.submitted)
 const busy = computed(() => state.value.busy)
 
-const text = computed({
-  get: () => state.value.text,
-  set: (value: string) => props.importer.setText(value),
-})
-
 const fileInput = ref<HTMLInputElement | null>(null)
 const fileError = ref<string | null>(null)
+/** 每次实际文件选择、手工编辑、示例、关闭、换来源或卸载都会递增。 */
+let fileSelection = 0
+
+function invalidateFileRead() {
+  fileSelection++
+}
+
+const text = computed({
+  get: () => state.value.text,
+  set: (value: string) => {
+    invalidateFileRead()
+    fileError.value = null
+    props.importer.setText(value)
+  },
+})
 
 const blockReason = computed<string | null>(() => {
   if (props.source.acquisition !== 'administrator_import') {
@@ -137,8 +147,19 @@ const receipts = computed(() => state.value.receipts)
 
 watch(
   () => [props.open, props.source.id] as const,
-  ([open, id]) => {
-    if (!open) return
+  ([open, id], previous) => {
+    const previousId = previous?.[1]
+    if (previousId !== undefined && previousId !== id) {
+      // 换来源会让挂起读取失效，迟到的兑现或拒绝都不能写入新来源。
+      invalidateFileRead()
+      fileError.value = null
+    }
+    if (!open) {
+      // 关闭后重新打开同一来源也不能让旧读取回填草稿。
+      invalidateFileRead()
+      fileError.value = null
+      return
+    }
     if (props.importer.state.value.sourceId !== id) {
       props.importer.selectSource(id, props.source.kind)
     }
@@ -161,38 +182,44 @@ function receiptTime(value: SourceReceipt): string {
   return formatTimestamp(value.captured_at)
 }
 
-let fileReadSequence = 0
+function isCurrentFileSelection(token: number, sourceId: string): boolean {
+  return (
+    token === fileSelection &&
+    props.open &&
+    props.source.id === sourceId &&
+    props.importer.state.value.sourceId === sourceId
+  )
+}
 
 async function onFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  fileError.value = null
   if (!file) return
+  // 每个实际选择（包括超大文件）先递增，让更早的挂起读取失效。
+  const token = ++fileSelection
+  fileError.value = null
   if (file.size > MAX_IMPORT_BYTES) {
     fileError.value = `文件为 ${formatImportBytes(file.size)}，超过 1 MiB；没有读取。`
     return
   }
-  // 文件读取是异步的：来源切换或更新的一次选择会丢弃这次迟到的内容。
   const targetSourceId = props.source.id
-  const readId = ++fileReadSequence
   try {
     // File.text() 按 UTF-8 解码；非法字节会变成 U+FFFD，由本地检查拦下。
-    const text = await file.text()
-    if (
-      readId !== fileReadSequence ||
-      props.source.id !== targetSourceId ||
-      props.importer.state.value.sourceId !== targetSourceId
-    ) {
-      return
-    }
-    props.importer.setText(text)
+    const content = await file.text()
+    if (!isCurrentFileSelection(token, targetSourceId)) return
+    props.importer.setText(content)
   } catch {
-    if (readId === fileReadSequence) fileError.value = '无法读取这个文件。'
+    if (isCurrentFileSelection(token, targetSourceId)) {
+      fileError.value = '无法读取这个文件。'
+    }
   }
 }
 
+onBeforeUnmount(invalidateFileRead)
+
 function useTemplate() {
+  invalidateFileRead()
   fileError.value = null
   props.importer.setText(importTemplate(props.source.kind))
 }

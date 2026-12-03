@@ -30,7 +30,7 @@ class PackageTest(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("synthetic package content", encoding="utf-8")
         self.manifest = {"format": 1, "target": "x86_64-unknown-linux-gnu",
-                         "version": "0.1.0", "application_sha": "a" * 40, "recipe_sha": "b" * 40,
+                         "version": "0.1.0", "application_sha": install.LEGACY_SHA, "recipe_sha": "b" * 40,
                          "files": {name: install.digest(self.root / name) for name in files}}
         self.seal()
 

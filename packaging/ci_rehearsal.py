@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from install import ERROR_CODES
+from install import ERROR_CODES, Refused, verify
 
 BASE = "d5d988acdbe61204d88a4709f2a8a85f7a5de63c"
 WORK = Path(__file__).resolve().parent.parent / ".tmp/install-package"
@@ -66,6 +66,89 @@ def run_install(args, *, data=None, timeout=45, expected_error=None):
         if code == expected_error:
             return b""
     raise RuntimeError(f"INSTALL_SUBCOMMAND_FAILED:{command}:{code}")
+
+
+def planner_probe_input():
+    """固定合成白名单资料；不读取环境、配置、数据库或记录文件。"""
+    source = {name: [] for name in (
+        "channels", "group_rates", "tokens", "model_prices", "tags", "channel_tags",
+        "token_tags", "targets", "rules", "destinations", "sub2_bindings", "gateway_bindings")}
+    source.update(instance="package_probe", code_revision="d48bb323d70a0d3a25480d10c682bbeb9b6aeb06")
+    source["channels"] = [{"id": 1, "parent_channel_id": None, "account_label": None,
+                           "name": "probe", "official_url": "https://probe.invalid", "balance_scale": None}]
+    return {"version": 1, "sanitized": True, "sources": [source],
+            "review": {name: [] for name in ("tag_mappings", "prices", "rule_tags", "target_mappings", "candidates")}}
+
+
+def planner_self_check(root, candidate_sha):
+    """供已获准的同 SHA 演练显式调用；独立于恢复阶段，不接受配置接口。"""
+    try:
+        root = Path(root)
+        manifest = verify(root)
+        root = root.resolve()
+        demand(manifest["format"] == 2 and manifest["application_sha"] == candidate_sha
+               and manifest["recipe_sha"] == candidate_sha, "PLANNER_PACKAGE_IDENTITY")
+    except (Refused, OSError, ValueError, KeyError, TypeError):
+        raise RuntimeError("PLANNER_PACKAGE_INVALID") from None
+    binary = root / "bin/api-manger-migration-plan"
+    # 绝对命令路径；不继承 PATH、HOME、代理、数据库和凭据变量。
+    env = {"LANG": "C", "LC_ALL": "C"}
+    if os.name == "nt" and "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    deadline = time.monotonic() + 10
+
+    def invoke(payload):
+        remaining = deadline - time.monotonic()
+        demand(remaining > 0, "PLANNER_TIMEOUT")
+        try:
+            return subprocess.run([str(binary), "dry-run"], input=json.dumps(payload).encode(),
+                                  capture_output=True, env=env, cwd=root, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("PLANNER_TIMEOUT") from None
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("PLANNER_PROCESS_FAILED") from None
+
+    payload = planner_probe_input()
+    first = invoke(payload)
+    demand(first.returncode == 0 and not first.stderr, "PLANNER_RESULT_INVALID")
+    try:
+        plan = json.loads(first.stdout)
+        expected_item = {"kind": "channel", "old_keys": ["package_probe/Channels/1"],
+                         "proposed_key": "account_package_probe_1", "status": "confirmable", "reasons": [],
+                         "evidence": {"site_key": "site_" + hashlib.sha256(b"https://probe.invalid").hexdigest(),
+                                      "official_url": "https://probe.invalid", "name": "probe",
+                                      "account_label": "null", "parent_channel_id": "null"}}
+        expected_items = [expected_item]
+        for kind, key, status, reasons in (
+            ("administration", "administration", "review",
+             ["administrator_mapping_unknown", "instance_mapping_requires_confirmation"]),
+            ("captcha", "excluded/captcha", "skipped", ["old_captcha_state_not_migratable"]),
+            ("credentials", "excluded/credentials", "skipped", ["credentials_permission_unknown_reconnect_required"]),
+            ("statistics", "excluded/statistics", "skipped", ["old_tests_errors_balances_not_current_quality_or_statistics"])):
+            expected_items.append({"kind": kind, "old_keys": ["package_probe/" + key],
+                                   "proposed_key": None, "status": status, "reasons": reasons, "evidence": {}})
+        expected_items.sort(key=lambda item: item["kind"])
+        demand(plan["version"] == 1 and plan["mode"] == "dry_run_only"
+               and plan["source_code_revision"] == payload["sources"][0]["code_revision"]
+               and plan["summary"] == {"confirmable": 1, "review": 1, "skipped": 3}
+               and plan["items"] == expected_items
+               and plan["plan_id"] == "migration_v1_" + hashlib.sha256(
+                   json.dumps({**payload, "review": {**payload["review"], "group_tags": [], "rules": []}},
+                              sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+               "PLANNER_RESULT_INVALID")
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError("PLANNER_RESULT_INVALID") from None
+    repeat = invoke(payload)
+    demand(repeat.returncode == 0 and not repeat.stderr and repeat.stdout == first.stdout,
+           "PLANNER_NONDETERMINISTIC")
+    payload["sanitized"] = False
+    rejected = invoke(payload)
+    demand(rejected.returncode == 2 and rejected.stdout == b"" and rejected.stderr == b"MIG_CONTRACT\n",
+           "PLANNER_REJECTION_INVALID")
+    # 只返回固定阶段、摘要与拒绝证明；不保存记录、计划正文或环境。
+    return {"command": "bin/api-manger-migration-plan dry-run", "stage": "candidate_package",
+            "status": "passed", "summary": {"confirmable": 1, "review": 1, "skipped": 3},
+            "deterministic": True, "rejection": "MIG_CONTRACT"}
 
 
 def db(command, database="postgres", data=None):

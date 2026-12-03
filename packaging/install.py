@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 # 诊断协议只允许完整固定码；原始驱动错误不得进入此集合。
 ERROR_CODES = frozenset("""PKG_ROOT PKG_LINK PKG_DIR PKG_SPECIAL PKG_ALLOWLIST PKG_FORMAT
-PKG_SHA PKG_RECIPE PKG_FILES PKG_REQUIRED PKG_HASH PKG_SUMS PKG_DUPLICATE
+PKG_CONTRACT PKG_SHA PKG_RECIPE PKG_FILES PKG_REQUIRED PKG_HASH PKG_SUMS PKG_DUPLICATE
 CONFIG_PATH CONFIG_PERMISSIONS CONFIG_OUTSIDE_PACKAGE CONFIG_KEYS CONFIG_TYPES
 CONFIG_DATABASE CONFIG_DEDICATED_DATABASE CONFIG_BIND CONFIG_ORIGIN CONFIG_LOOPBACK
 CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED CONFIG_UPSTREAM_PAT PLATFORM PLATFORM_RELEASE
@@ -71,10 +71,19 @@ def connection_environment(config):
             "PGPASSFILE": os.devnull, "PGSERVICEFILE": os.devnull, "PGSSLMODE": "prefer"}
 
 
+LEGACY_SHA = "d5d988acdbe61204d88a4709f2a8a85f7a5de63c"
+PLANNER_FILES = {"bin/api-manger-migration-plan", "MIGRATION-PLAN.md"}
+
+
+def package_format(sha):
+    # 只有固定旧对照允许旧契约；候选缺少源码时必须构建失败。
+    return 1 if sha == LEGACY_SHA else 2
+
+
 def allowed(name):
     fixed = {"bin/api-server", "bin/worker", "install.py", "config.example.json",
              "INSTALL.md", "UPGRADE.md", "MIGRATIONS.json"}
-    return name in fixed or name in {"web/index.html", "web/favicon.svg"} or bool(
+    return name in fixed | PLANNER_FILES or name in {"web/index.html", "web/favicon.svg"} or bool(
         re.fullmatch(r"web/assets/[A-Za-z0-9_-]+\.(?:js|css|woff2?|svg|png|jpg|webp|ico)", name)
     )
 
@@ -92,9 +101,14 @@ def verify(root):
         require(allowed(name) or name in {"manifest.json", "SHA256SUMS"}, "PKG_ALLOWLIST")
         files[name] = path
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    require(manifest["format"] == 1 and manifest["target"] == "x86_64-unknown-linux-gnu", "PKG_FORMAT")
+    require(manifest["format"] in {1, 2} and manifest["target"] == "x86_64-unknown-linux-gnu", "PKG_FORMAT")
     require(re.fullmatch(r"[0-9a-f]{40}", manifest["application_sha"]), "PKG_SHA")
     require(re.fullmatch(r"[0-9a-f]{40}", manifest["recipe_sha"]), "PKG_RECIPE")
+    require(manifest["format"] == package_format(manifest["application_sha"]), "PKG_CONTRACT")
+    if manifest["format"] == 2:
+        require(PLANNER_FILES <= set(files), "PKG_REQUIRED")
+    else:
+        require(not PLANNER_FILES & set(files), "PKG_CONTRACT")
     require(set(files) == set(manifest["files"]) | {"manifest.json", "SHA256SUMS"}, "PKG_FILES")
     require({"bin/api-server", "bin/worker", "web/index.html", "MIGRATIONS.json",
              "install.py", "config.example.json", "INSTALL.md", "UPGRADE.md"} <= set(files), "PKG_REQUIRED")

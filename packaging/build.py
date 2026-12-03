@@ -13,13 +13,35 @@ import sys
 import tarfile
 import tomllib
 
-from install import allowed, digest, require, verify
+from install import allowed, digest, require, verify, package_format
 
 RECIPE = Path(__file__).resolve().parent.parent
 
 
 def output(*args, cwd):
     return subprocess.check_output(args, cwd=cwd, text=True).strip()
+
+
+def build_binaries(source, sha):
+    names = ["api-server", "worker"]
+    if package_format(sha) == 2:
+        # 检查候选自身受版本控制的源，不能用配方目录或现成目标补齐。
+        required = {"crates/migration-plan/Cargo.toml", "crates/migration-plan/src/main.rs"}
+        tracked = set(output("git", "ls-tree", "-r", "--name-only", "HEAD", cwd=source).splitlines())
+        require(required <= tracked, "BUILD_PLANNER_SOURCE")
+        cargo = tomllib.loads((source / "Cargo.toml").read_text())
+        planner = tomllib.loads((source / "crates/migration-plan/Cargo.toml").read_text())
+        require("crates/migration-plan" in cargo["workspace"]["members"]
+                and planner["package"]["name"] == "api-manger-migration-plan", "BUILD_PLANNER_SOURCE")
+        names.append("api-manger-migration-plan")
+    return names
+
+
+def cargo_command(names, target):
+    command = ["cargo", "build", "--release", "--locked", "--no-default-features", "--target", target]
+    for name in names:
+        command.extend(["-p", name, "--bin", name])
+    return command
 
 
 def build(source, destination, expected_sha):
@@ -44,11 +66,11 @@ def build(source, destination, expected_sha):
             and tools["node"] == "v" + pins["node"] and tools["pnpm"] == pins["pnpm"], "BUILD_TOOLCHAIN")
     lockfiles = {name: digest(source / name) for name in ("Cargo.lock", "apps/admin-web/pnpm-lock.yaml")}
     # 每个 SHA 独占目标目录，不复用其他特性构建出的可执行文件。
+    names = build_binaries(source, sha)
     target = destination / ("target-" + sha)
+    target.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
-    subprocess.run(["cargo", "build", "--release", "--locked", "--no-default-features",
-                    "--target", pins["target"], "-p", "api-server", "--bin", "api-server",
-                    "-p", "worker", "--bin", "worker"], cwd=source, env=env, check=True)
+    subprocess.run(cargo_command(names, pins["target"]), cwd=source, env=env, check=True)
     subprocess.run(["pnpm", "install", "--frozen-lockfile"], cwd=source / "apps/admin-web", check=True)
     subprocess.run(["pnpm", "build"], cwd=source / "apps/admin-web", check=True)
     require(lockfiles == {name: digest(source / name) for name in lockfiles}, "LOCK_CHANGED")
@@ -56,13 +78,15 @@ def build(source, destination, expected_sha):
     root = destination / label
     root.mkdir(parents=True, exist_ok=False)
     (root / "bin").mkdir()
-    for name in ("api-server", "worker"):
+    for name in names:
         shutil.copyfile(target / pins["target"] / "release" / name, root / "bin" / name)
         (root / "bin" / name).chmod(0o755)
     for name in ("install.py", "config.example.json"):
         shutil.copyfile(RECIPE / "packaging" / name, root / name)
     for name, source_name in (("INSTALL.md", "installation.md"), ("UPGRADE.md", "upgrade-recovery.md")):
         shutil.copyfile(RECIPE / "docs" / source_name, root / name)
+    if package_format(sha) == 2:
+        shutil.copyfile(RECIPE / "packaging/migration-plan.md", root / "MIGRATION-PLAN.md")
     dist = source / "apps/admin-web/dist"
     for path in sorted(dist.rglob("*")):
         require(not path.is_symlink(), "WEB_SYMLINK")
@@ -80,7 +104,7 @@ def build(source, destination, expected_sha):
         tables.update(re.findall(r"CREATE TABLE\s+(\w+)", data.decode(), flags=re.I))
     (root / "MIGRATIONS.json").write_text(json.dumps({"migrations": migrations, "tables": sorted(tables)}, indent=2) + "\n")
     files = {p.relative_to(root).as_posix(): digest(p) for p in sorted(root.rglob("*")) if p.is_file()}
-    manifest = {"format": 1, "version": version, "application_sha": sha, "recipe_sha": recipe_sha,
+    manifest = {"format": package_format(sha), "version": version, "application_sha": sha, "recipe_sha": recipe_sha,
                 "target": pins["target"], "supported_platforms": ["Ubuntu 24.04 Linux x86-64; PostgreSQL 18"],
                 "tools": tools, "lockfiles": lockfiles, "migrations": migrations, "files": files,
                 "integrity": "SHA-256 checksums, not a digital signature",

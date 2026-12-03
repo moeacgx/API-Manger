@@ -19,7 +19,7 @@ ERROR_CODES = frozenset("""PKG_ROOT PKG_LINK PKG_DIR PKG_SPECIAL PKG_ALLOWLIST P
 PKG_CONTRACT PKG_SHA PKG_RECIPE PKG_FILES PKG_REQUIRED PKG_HASH PKG_SUMS PKG_DUPLICATE
 CONFIG_PATH CONFIG_PERMISSIONS CONFIG_OUTSIDE_PACKAGE CONFIG_KEYS CONFIG_TYPES
 CONFIG_DATABASE CONFIG_DEDICATED_DATABASE CONFIG_BIND CONFIG_ORIGIN CONFIG_LOOPBACK
-CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED CONFIG_UPSTREAM_PAT CONFIG_OPS_KNOWLEDGE_MODE PLATFORM PLATFORM_RELEASE
+CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED CONFIG_UPSTREAM_PAT CONFIG_MODEL_TEST CONFIG_OPS_KNOWLEDGE_MODE PLATFORM PLATFORM_RELEASE
 RUN_AS_DEDICATED_USER INIT_LOCAL_TERMINAL DATABASE_CLIENT_VERSION DATABASE_CHECK
 DATABASE_IDENTITY DATABASE_FOREIGN_TABLES SCHEMA_UNTRACKED SCHEMA_NEWER SCHEMA_DIVERGED
 SCHEMA_PENDING MIGRATION_FAILED PACKAGE_INPUT_OR_RUNTIME_ERROR""".split())
@@ -128,14 +128,67 @@ def _configuration_fields(config):
     keys = {"DATABASE_URL", "dedicated_database", "HTTP_ADDR", "AUTH_ORIGIN",
             "state_directory", "isolated_loopback"}
     require(isinstance(config, dict) and keys <= set(config)
-            and set(config) <= keys | {"operations_consultation_enabled", "upstream_pat_keys_file", "operations_knowledge_mode"}, "CONFIG_KEYS")
+            and set(config) <= keys | {"operations_consultation_enabled", "upstream_pat_keys_file", "operations_knowledge_mode",
+                                      "model_test_registrations_file", "model_test_keys_file"}, "CONFIG_KEYS")
     require(all(isinstance(config[k], str) for k in keys - {"isolated_loopback"})
             and type(config["isolated_loopback"]) is bool
             and type(config.get("operations_consultation_enabled", False)) is bool, "CONFIG_TYPES")
     _knowledge_mode(config)
     if "upstream_pat_keys_file" in config:
         _upstream_pat_path(config["upstream_pat_keys_file"])
+    _model_test_paths(config)
     return config
+
+
+def _model_test_paths(config):
+    names = ("model_test_registrations_file", "model_test_keys_file")
+    present = [name in config for name in names]
+    require(all(present) or not any(present), "CONFIG_MODEL_TEST")
+    if not any(present):
+        return None
+    paths = []
+    for name in names:
+        try:
+            path = _upstream_pat_path(config[name])
+            require(str(path) == config[name] and str(path.anchor) != str(path), "CONFIG_MODEL_TEST")
+        except Refused:
+            raise Refused("CONFIG_MODEL_TEST") from None
+        paths.append(path)
+    require(paths[0] != paths[1], "CONFIG_MODEL_TEST")
+    return paths
+
+
+def _model_test_file(path, root, maximum):
+    # 安装器只核对实际打开对象的元数据；正文仅由 Worker 从自己的受保护句柄读取。
+    require(sys.platform == "linux", "CONFIG_MODEL_TEST")
+    directory = None
+    opened = None
+    try:
+        require(not path.is_relative_to(root.resolve(strict=True)), "CONFIG_MODEL_TEST")
+        uid = os.geteuid()
+        directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        for index, name in enumerate(path.parts[1:]):
+            info = os.fstat(directory)
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid in {0, uid}
+                    and not info.st_mode & 0o022, "CONFIG_MODEL_TEST")
+            last = index == len(path.parts) - 2
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            opened = os.open(name, flags | (0 if last else os.O_DIRECTORY), dir_fd=directory)
+            if last:
+                info = os.fstat(opened)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == uid
+                        and not info.st_mode & 0o077 and info.st_mode & 0o400
+                        and 0 < info.st_size <= maximum and info.st_nlink == 1, "CONFIG_MODEL_TEST")
+            else:
+                os.close(directory)
+                directory, opened = opened, None
+    except (OSError, ValueError, UnicodeError, RuntimeError, AttributeError):
+        raise Refused("CONFIG_MODEL_TEST") from None
+    finally:
+        if opened is not None:
+            os.close(opened)
+        if directory is not None:
+            os.close(directory)
 
 
 def _knowledge_mode(config):
@@ -186,6 +239,10 @@ def configuration(path, root):
     config = _configuration_fields(json.loads(path.read_text(encoding="utf-8")))
     if "upstream_pat_keys_file" in config:
         _upstream_pat_file(config["upstream_pat_keys_file"], root)
+    model_test_paths = _model_test_paths(config)
+    if model_test_paths:
+        for path, maximum in zip(model_test_paths, (65536, 4096)):
+            _model_test_file(path, root, maximum)
     connection_fields(config)
     host, port = config["HTTP_ADDR"].rsplit(":", 1)
     host = host.strip("[]")
@@ -219,6 +276,10 @@ def environment(config, root, command=None):
         env["API_MANGER_OPS_CONSULTATION_ENABLED"] = "true"
     if command == "api" and "upstream_pat_keys_file" in config:
         env["API_MANGER_UPSTREAM_PAT_KEYS_FILE"] = str(_upstream_pat_path(config["upstream_pat_keys_file"]))
+    model_test_paths = _model_test_paths(config)
+    if command == "worker" and model_test_paths:
+        env["API_MANGER_MODEL_TEST_REGISTRATIONS_FILE"] = str(model_test_paths[0])
+        env["API_MANGER_MODEL_TEST_KEYS_FILE"] = str(model_test_paths[1])
     return env
 
 

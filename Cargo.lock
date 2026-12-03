@@ -3140,14 +3140,18 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "worker"
 version = "0.1.0"
 dependencies = [
+ "api-manger-access",
  "api-manger-downstream",
  "api-manger-intake",
+ "api-manger-quality",
  "api-manger-quality-jobs",
  "api-manger-runtime",
  "api-manger-traffic",
  "api-manger-traffic-store",
  "chrono",
+ "libc",
  "reqwest",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",

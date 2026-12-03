@@ -258,9 +258,8 @@ allow_periodic)`，返回绑定许可的 QualityJobs 和只用于撤销的 Autho
 
 HTTPS和非回环只是形状约束，不代替独立主机批准、登记证明或DNS/出站边界；本次没有
 选定提供商、接真实密钥或运行真实测项。Capabilities、试测算法、证据来源与入库门禁均
-保持原合同。apps/worker的Cargo和主程序未改，正式Worker仍Unconfigured；受信宿主可使用
-下述显式排程入口，标准包的受保护安装登记与密钥装配仍需下一步单独接入，
-不得通过打开postgres-integration充当正式装配。
+保持原合同。正式 Worker 默认仍为 Unconfigured；受信 Linux 安装可以使用下述
+两个包外文件路径接入显式排程入口，不能通过打开 postgres-integration 充当正式装配。
 
 无库回归在仅产品特性下实际验证正式HTTPS对象构造、回环/协议源拒绝、缺持久许可拒绝、
 关闭数据库池不能发放授权、默认未配置与generic端口混接拒绝；外部调用形状测试编译
@@ -336,3 +335,64 @@ Unavailable，并执行受信入口的立即关停路径。既有 quality PG 测
 未知轮不新增意图。测试特性专用 `reserve_sample_for_test` 共用派发链，只走精确意图
 seam，随后以 unknown 结清本次尝试，不解密、不解析主机、不伪造正式 HTTPS 成功。
 本机 PG 仅预编译和列名；数据库行为执行证据仍由隔离 CI 提供。
+
+### 正式 Worker 的可选受保护安装
+
+正常发布的 `cargo build -p worker --no-default-features --locked` 已通过直接依赖启用
+`trusted-model-test`，不启用任何 `postgres-integration` 或协议 fixture。
+安装配置可同时指定 `model_test_registrations_file` 和 `model_test_keys_file`；均为
+明确、规范的绝对文件路径，必须不同，且位于安装包之外。普通示例不包含这两个字段，
+包内不包含批准记录、许可或密钥。两项均缺省时，Worker 继续使用原 `worker::run`，
+不打开这些文件、不构造真实试测执行器、不加载旧环境密钥值。
+
+安装器只对 `worker` 命令传递 `API_MANGER_MODEL_TEST_REGISTRATIONS_FILE` 和
+`API_MANGER_MODEL_TEST_KEYS_FILE` 两个路径；API、迁移、管理员初始化、数据库客户端
+均不接收它们。环境中的旧 `CREDENTIAL_STORE_KEYS` / `CREDENTIAL_STORE_KEYS_FILE`
+不继承、不作为替代。Worker 不接受授权参数、HTTP DTO 或环境中的许可正文。
+提供任一字段即要求完整有效装配，错误固定为 `CONFIG_MODEL_TEST`（安装器）或
+`MODEL_TEST_INSTALLATION_INVALID`（Worker），不打印路径、正文、提供者地址或内部错误。
+
+批准文件使用 UTF-8 JSON，最多 65536 字节，根字段仅允许：
+
+- `format`：整数 1。
+- `maximum_concurrency`：明确的整数 1–8，约束共享执行器；队列仍沿用原八任务上限。
+- `registrations`：1–64 份批准登记；同一 `plan_key` 和 `binding.line_id` 只允许一份。
+
+每份登记必须完整提供以下字段，所有层级拒绝未知字段、重复 JSON 键、错形及缺项：
+
+- 正整数 `instance_id`、`upstream_target_id`、`credential_id`、`credential_version`、
+  `registration_version`，对应已有实例、目标、ModelTest 引用及当前目标登记版本。
+- `binding` 的五个精确字符串：`line_id`、`group_id`、`request_model`、
+  `expected_model`、`mapping_version`，每项 1–200 字节，无控制字符或首尾空白。
+- `endpoint`：独立服务方批准的 HTTPS 基址，最多 2048 字节，沿用正式端点验证器；
+  禁止回环、HTTP、URL 凭据和查询参数。不接受自签 TLS 或测试传输替代。
+- `actors`：1–64 个无重复的正整数操作者 ID；`plan_key` 为精确的 1–200 字节字符串；
+  `plan_version_min` / `plan_version_max` 为明确的正整数闭区间。
+- `allow_periodic`：必须明确提供的布尔值；`expires_at`：以 `Z` 结尾的 RFC3339 UTC
+  绝对截止时间，装配时已到期即拒绝，匹配及数据库发放时继续复核，永不滚动续期。
+
+没有可配置的来源或凭据用途：宿主始终构造 `AuthorizedTrial` 和 `ModelTest`。
+登记必须由安装方依据独立服务方授权维护；文件保护并不替代授权证据，也不验证外部签名。
+现有 vault key ring 维持原有格式及 4096 字节上限，不提供新的录入、轮换或提取通道。
+内部 Validator 对全部用途固定拒绝，只有已有 ModelTest 引用能走既有委托取用链。
+
+Linux 上，安装器和 Worker 都沿已打开的目录句柄逐层打开子项，并使用 `O_NOFOLLOW`，
+拒绝目录链接、末端链接、非普通文件、硬链接和可被不受信用户改写的父目录。
+文件须属于运行用户且权限至多 owner-read/write（至少 owner-read）；父目录须属于
+root 或运行用户且 group/other 不可写，包括 sticky `/tmp` 也不豁免。Worker 校验实际
+打开对象的所有者、权限和长度，从同一句柄有界读取登记，并将 key ring 文件所有权
+移交 `KeyRing::from_opened_file`。该入口仅在 Linux + `trusted-model-test` 可用，重新
+检查句柄元数据后复用原解析器，不重开路径；原 `KeyRing::from_file` 调用保持兼容。
+不具备这些 Linux 证明的平台固定拒绝显式启用，不能把 Windows ACL 未验证视为通过。
+
+装配只安装申请许可的模板，不意味着当前数据库许可已发放或有效。撤销、引用版本变化、
+会话/用户/目标授权变化、端点或快照不匹配、过期、失去租约或预算不足，均由原
+`TrustedScheduler`、持久许可及逐样本门禁拒绝，不会回退为模拟成功。多路退出、任务
+取消回收和关闭连接池维持原流程。配置只在启动读取，更新文件需重启；紧急撤销使用
+既有数据库权限/许可撤销栅栏，不能仅靠删除已加载的文件。
+
+本次验证仅使用合成文件和关闭的惰性池：严格解析、默认关闭、精确装配、内部拒绝验证器、
+立即退出无网络，以及安装器只传 Worker 路径。Windows 可执行元数据策略与模拟句柄
+测试；Linux 的真实 open/chmod/符号链接/路径替换测试保留在代码中，本机未执行。
+没有运行真实 PostgreSQL、正式 Worker、TLS 供应商或独立服务方许可实测；安装接线
+不能代替这些验收，也不能把已有模拟试测结果当作真实授权成功。

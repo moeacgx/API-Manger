@@ -27,14 +27,51 @@ impl KeyRing {
     }
     /// 部署器负责限制文件目录与 Windows ACL；文件不得随安装包发布。
     pub fn from_file(path: &std::path::Path) -> Result<Self, Reason> {
-        use std::io::Read;
         let metadata = std::fs::symlink_metadata(path).map_err(|_| Reason::Unavailable)?;
         if !metadata.is_file() || metadata.len() > 4096 {
             return Err(Reason::Unavailable);
         }
         let file = std::fs::File::open(path).map_err(|_| Reason::Unavailable)?;
+        Self::read_file(file)
+    }
+
+    /// 受信 Linux 宿主负责无链接地打开并验证包外父目录；接管同一句柄，绝不重开路径。
+    /// 仅供已有 ModelTest 引用的宿主装配，不接受正文或环境密钥替代。
+    #[cfg(all(target_os = "linux", feature = "trusted-model-test"))]
+    pub fn from_opened_file(mut file: std::fs::File) -> Result<Self, Reason> {
+        use std::io::Seek;
+        use std::os::unix::fs::MetadataExt;
         let metadata = file.metadata().map_err(|_| Reason::Unavailable)?;
-        if !metadata.is_file() {
+        let status =
+            std::fs::read_to_string("/proc/self/status").map_err(|_| Reason::Unavailable)?;
+        let uid = status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Uid:")?
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .ok_or(Reason::Unavailable)?;
+        if !metadata.is_file()
+            || metadata.len() > 4096
+            || metadata.uid() != uid
+            || metadata.mode() & 0o077 != 0
+            || metadata.mode() & 0o400 == 0
+            || metadata.nlink() != 1
+        {
+            return Err(Reason::Unavailable);
+        }
+        // 宿主即使已探测过句柄，也必须解析完整文件，不能从任意偏移接受后缀。
+        file.rewind().map_err(|_| Reason::Unavailable)?;
+        Self::read_file(file)
+    }
+
+    fn read_file(file: std::fs::File) -> Result<Self, Reason> {
+        use std::io::Read;
+        let metadata = file.metadata().map_err(|_| Reason::Unavailable)?;
+        if !metadata.is_file() || metadata.len() > 4096 {
             return Err(Reason::Unavailable);
         }
         #[cfg(unix)]
@@ -177,6 +214,86 @@ fn aad(reference: Reference, key_version: i32) -> Vec<u8> {
     bytes.extend(reference.version.to_be_bytes());
     bytes.extend(key_version.to_be_bytes());
     bytes
+}
+
+#[cfg(all(test, target_os = "linux", feature = "trusted-model-test"))]
+mod opened_file_tests {
+    use super::*;
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        path::PathBuf,
+    };
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.tmp/keyring-handle-unit")
+                .join(format!(
+                    "{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::SeqCst)
+                ));
+            fs::create_dir_all(&directory).unwrap();
+            Self(directory)
+        }
+        fn write(&self, name: &str, content: &str) -> fs::File {
+            let path = self.0.join(name);
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+            drop(file);
+            fs::File::open(path).unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn opened_keyring_is_not_replaced_by_a_new_path_or_link() {
+        let fixture = Fixture::new();
+        let first = fixture.write("current", &format!("1;1:{}", "ab".repeat(32)));
+        fs::rename(fixture.0.join("current"), fixture.0.join("original")).unwrap();
+        let replacement = fixture.write("replacement", &format!("2;2:{}", "cd".repeat(32)));
+        drop(replacement);
+        std::os::unix::fs::symlink(fixture.0.join("replacement"), fixture.0.join("current"))
+            .unwrap();
+        let keys = KeyRing::from_opened_file(first).unwrap();
+        assert_eq!(keys.active, 1);
+        assert!(!keys.keys.contains_key(&2));
+        assert!(KeyRing::from_file(&fixture.0.join("current")).is_err());
+    }
+
+    #[test]
+    fn actual_opened_metadata_and_bounded_reader_are_required() {
+        let fixture = Fixture::new();
+        for (name, text, mode) in [
+            ("bad", "malformed".to_owned(), 0o600),
+            ("long", "a".repeat(4097), 0o600),
+            ("readable", format!("1;1:{}", "ab".repeat(32)), 0o644),
+            ("writable", format!("1;1:{}", "ab".repeat(32)), 0o620),
+        ] {
+            let file = fixture.write(name, &text);
+            fs::set_permissions(fixture.0.join(name), fs::Permissions::from_mode(mode)).unwrap();
+            assert!(KeyRing::from_opened_file(file).is_err());
+        }
+        let linked = fixture.write("linked", &format!("1;1:{}", "ab".repeat(32)));
+        fs::hard_link(fixture.0.join("linked"), fixture.0.join("alias")).unwrap();
+        assert!(KeyRing::from_opened_file(linked).is_err());
+        assert!(KeyRing::from_opened_file(fs::File::open(&fixture.0).unwrap()).is_err());
+    }
 }
 
 #[cfg(test)]

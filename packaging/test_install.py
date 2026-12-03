@@ -413,6 +413,94 @@ class UpstreamPatInstallationTest(unittest.TestCase):
             check.assert_called_once_with(str(self.path), self.root)
 
 
+class ModelTestInstallationTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).resolve().parent
+        self.config = json.loads((self.root / "config.example.json").read_text(encoding="utf-8"))
+        self.registration = str(self.root.parent / "synthetic-registration.json")
+        self.keys = str(self.root.parent / "synthetic-keyring")
+        self.enabled = {**self.config, "model_test_registrations_file": self.registration,
+                        "model_test_keys_file": self.keys}
+        self.flags = ("API_MANGER_MODEL_TEST_REGISTRATIONS_FILE", "API_MANGER_MODEL_TEST_KEYS_FILE")
+
+    def test_paths_are_explicit_paired_normalized_and_not_in_example(self):
+        self.assertIsNone(install._model_test_paths(self.config))
+        self.assertEqual(install._configuration_fields(self.enabled), self.enabled)
+        for name in ("model_test_registrations_file", "model_test_keys_file"):
+            for value in (None, "", False, 1, [], {}, "relative", "a" * 4097,
+                          str(self.root / ".." / "secret"), self.keys + "\n", "\ud800"):
+                with self.subTest(name=name, value_type=type(value).__name__), self.assertRaisesRegex(
+                        install.Refused, "^CONFIG_MODEL_TEST$"):
+                    install._configuration_fields({**self.enabled, name: value})
+            partial = dict(self.enabled)
+            del partial[name]
+            with self.assertRaisesRegex(install.Refused, "^CONFIG_MODEL_TEST$"):
+                install._configuration_fields(partial)
+        with self.assertRaisesRegex(install.Refused, "^CONFIG_MODEL_TEST$"):
+            install._configuration_fields({**self.enabled, "model_test_keys_file": self.registration})
+        for name in (*self.flags, "CREDENTIAL_STORE_KEYS", "CREDENTIAL_STORE_KEYS_FILE", "model_test_endpoint"):
+            with self.assertRaisesRegex(install.Refused, "^CONFIG_KEYS$"):
+                install._configuration_fields({**self.config, name: "synthetic"})
+
+    def test_worker_only_paths_no_api_or_inherited_secrets(self):
+        polluted = {name: "synthetic-host-value" for name in
+                    (*self.flags, "CREDENTIAL_STORE_KEYS", "CREDENTIAL_STORE_KEYS_FILE")}
+        with patch.dict(os.environ, polluted), patch.object(install.Path, "open", side_effect=AssertionError("禁止读取正文")):
+            for config in (self.config, self.enabled):
+                for command in (None, "api", "worker", "check", "migrate", "init-admin", "verify", "version"):
+                    env = install.environment(config, self.root, command)
+                    self.assertNotIn("CREDENTIAL_STORE_KEYS", env)
+                    self.assertNotIn("CREDENTIAL_STORE_KEYS_FILE", env)
+                    if config is self.enabled and command == "worker":
+                        self.assertEqual(env[self.flags[0]], self.registration)
+                        self.assertEqual(env[self.flags[1]], self.keys)
+                    else:
+                        for flag in self.flags:
+                            self.assertNotIn(flag, env)
+
+    def metadata_check(self, *, mode=stat.S_IFREG | 0o600, owner=1000, size=72,
+                       links=1, parent_mode=stat.S_IFDIR | 0o755, parent_owner=0,
+                       failure=False, inside=False, maximum=4096):
+        from pathlib import PurePosixPath
+        target = PurePosixPath("/private/registration")
+        root = SimpleNamespace(resolve=lambda **kwargs: PurePosixPath("/private" if inside else "/package"))
+        def info(fd):
+            if fd == 12:
+                return SimpleNamespace(st_mode=mode, st_uid=owner, st_size=size, st_nlink=links)
+            return SimpleNamespace(st_mode=parent_mode, st_uid=parent_owner)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(install.sys, "platform", "linux"))
+            stack.enter_context(patch.object(install.os, "geteuid", return_value=1000, create=True))
+            for flag, value in (("O_DIRECTORY", 0x10000), ("O_NOFOLLOW", 0x20000), ("O_NONBLOCK", 0x800)):
+                stack.enter_context(patch.object(install.os, flag, value, create=True))
+            opened = stack.enter_context(patch.object(install.os, "open", side_effect=OSError("private") if failure else [10, 11, 12]))
+            stack.enter_context(patch.object(install.os, "fstat", side_effect=info))
+            closed = stack.enter_context(patch.object(install.os, "close"))
+            stack.enter_context(patch.object(install.os, "read", side_effect=AssertionError("禁止读取正文")))
+            install._model_test_file(target, root, maximum)
+            self.assertEqual(opened.call_args_list[-1].kwargs, {"dir_fd": 11})
+            self.assertEqual({call.args[0] for call in closed.call_args_list}, {10, 11, 12})
+
+    def test_actual_opened_metadata_contract_without_reading_content(self):
+        self.metadata_check()
+        self.metadata_check(mode=stat.S_IFREG | 0o400)
+        self.metadata_check(size=65536, maximum=65536, parent_mode=stat.S_IFDIR | 0o700, parent_owner=1000)
+        for options in ({"mode": stat.S_IFREG | 0o644}, {"mode": stat.S_IFREG | 0o620},
+                        {"mode": stat.S_IFREG | 0o200}, {"mode": stat.S_IFDIR | 0o600},
+                        {"mode": stat.S_IFLNK | 0o600}, {"mode": stat.S_IFIFO | 0o600},
+                        {"owner": 0}, {"size": 0}, {"size": 4097}, {"links": 2},
+                        {"parent_owner": 2000}, {"parent_mode": stat.S_IFDIR | 0o777},
+                        {"parent_mode": stat.S_IFLNK | 0o755}, {"failure": True}, {"inside": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(install.Refused, "^CONFIG_MODEL_TEST$"):
+                self.metadata_check(**options)
+
+    def test_unsupported_platform_refuses_before_open(self):
+        with patch.object(install.sys, "platform", "win32"), \
+                patch.object(install.os, "open", side_effect=AssertionError("拒绝前不得打开")), \
+                self.assertRaisesRegex(install.Refused, "^CONFIG_MODEL_TEST$"):
+            install._model_test_file(Path(self.keys), self.root, 4096)
+
+
 class SchemaTest(unittest.TestCase):
     def setUp(self):
         parent = Path(__file__).resolve().parent.parent / ".tmp/package-unit"

@@ -12,7 +12,10 @@ postgres-integration = []
 api-manger-runtime.workspace = true
 api-manger-intake.workspace = true
 api-manger-downstream.workspace = true
-api-manger-quality-jobs.workspace = true
+api-manger-quality-jobs = { workspace = true, features = ["trusted-model-test"] }
+api-manger-access = { workspace = true, features = ["trusted-model-test"] }
+api-manger-quality.workspace = true
+serde.workspace = true
 tokio.workspace = true
 api-manger-traffic.workspace = true
 api-manger-traffic-store.workspace = true
@@ -23,6 +26,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 zeroize = "=1.8.2"
 
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.191"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

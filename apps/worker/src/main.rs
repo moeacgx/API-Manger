@@ -7,6 +7,9 @@ use api_manger_intake::{
 };
 use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool};
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+mod model_test_installation;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
@@ -22,12 +25,18 @@ async fn run() -> Result<(), &'static str> {
     if std::env::args().len() != 1 {
         return Err("用法：worker");
     }
+    let installation = model_test_installation::Installation::from_env()?;
     let config = DatabaseConfig::from_env()?;
     let shutdown = Shutdown::install()?;
     let pool = config.pool();
-    println!(
-        "Worker 已启动：模拟试测、模拟绑定及质量队列；生产质量验证器未配置，不调用真实模型或下游"
-    );
+    let quality = match installation.assemble(pool.clone()) {
+        Ok(quality) => quality,
+        Err(reason) => {
+            close_pool(&pool).await?;
+            return Err(reason);
+        }
+    };
+    println!("Worker 已启动：模拟试测、模拟绑定及质量队列；真实试测须通过独立许可与逐样本门禁");
     let mut shutdowns = shutdown.fanout(3).into_iter();
     let test_shutdown = shutdowns.next().expect("试测退出信号");
     let binding_shutdown = shutdowns.next().expect("绑定退出信号");
@@ -36,12 +45,7 @@ async fn run() -> Result<(), &'static str> {
     let test_worker = run_worker(&intake, test_shutdown);
     let binding_worker = run_binding_worker(&binding_queue, binding_shutdown);
     let quality_shutdown = shutdowns.next().expect("质量退出信号");
-    let quality = api_manger_quality_jobs::QualityJobs::worker(pool.clone());
-    tokio::join!(
-        test_worker,
-        binding_worker,
-        api_manger_quality_jobs::worker::run(quality, quality_shutdown)
-    );
+    tokio::join!(test_worker, binding_worker, quality.run(quality_shutdown));
     close_pool(&pool).await?;
     println!("Worker 已停止");
     Ok(())

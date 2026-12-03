@@ -140,13 +140,14 @@ async fn isolated_business_ledger_contract() {
     let f = Fixture::new().await;
     let result=std::panic::AssertUnwindSafe(async {
         let service=f.service();
-        let preview=service.preview(INPUT).await.unwrap();
-        assert_eq!(preview.items.iter().filter(|i| i.draft.is_some()).count(),3);
+        assert_eq!(service.preview(INPUT).await.unwrap_err(),Error::Disabled);
         assert_eq!(f.count("legacy_migration_batches").await,0);
         assert_eq!(f.count("catalog_sites").await,0);
-        let approval=Approval {operation_key:"batch".into(),preview_id:preview.id,approved_item_keys:preview.items.iter().map(|i|i.key.clone()).collect()};
+        let approval=Approval {operation_key:"batch".into(),preview_id:"disabled-preview".into(),approved_item_keys:vec!["disabled-key".into()]};
         assert_eq!(service.approve(INPUT,approval).await.unwrap_err(),Error::Disabled);
         f.enable().await;
+        let preview=service.preview(INPUT).await.unwrap();
+        assert_eq!(preview.items.iter().filter(|i| i.draft.is_some()).count(),3);
         // 手工哨兵与本批不同身份，整个测试中不得被改写。
         sqlx::query("INSERT INTO catalog_sites(id,name,entry_url,collected) VALUES('manual_sentinel','手工哨兵','https://sentinel.invalid',true)").execute(&f.pool).await.unwrap();
         let approved=f.approve("batch").await;

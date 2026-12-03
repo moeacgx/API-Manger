@@ -32,6 +32,11 @@ fn source(enabled: bool, reference: &str) -> SourceConfig {
     }
 }
 
+async fn fingerprint(pool: &sqlx::PgPool) -> Value {
+    sqlx::query_scalar("SELECT jsonb_build_array((SELECT count(*) FROM catalog_sites),(SELECT count(*) FROM catalog_snapshots),(SELECT count(*) FROM discovery_operations),(SELECT jsonb_agg(to_jsonb(o) ORDER BY source_id,operation_id) FROM discovery_fetch_operations o),(SELECT count(*) FROM access_business_audit),(SELECT count(*) FROM catalog_site_icons),(SELECT count(*) FROM discovery_icon_cache))")
+        .fetch_one(pool).await.unwrap()
+}
+
 #[tokio::test]
 async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_protected() {
     let root = DatabaseConfig::from_env()
@@ -151,7 +156,7 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     .with_icon("/assets/icon.png", "icon-grant-v1".into())
     .unwrap();
     discovery
-        .activate_fetch_sources(&[(revoked, revoked_grant.config_version(), true)])
+        .activate_fetch_sources(&[(revoked.clone(), revoked_grant.config_version(), true)])
         .await
         .unwrap();
     let sites_before: i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_sites")
@@ -183,9 +188,12 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     assert_eq!(receipts, 0);
 
     // 正式会话写端点拒绝缺失/跨域 Origin；传入 URL 被严格 DTO 拒绝。
+    // 合法刷新使用独立来源，不复用旧来源的未知操作、频控或撤权状态。
+    let mut http_config = source(true, "http-grant-v1");
+    http_config.id = "http_success_origin".into();
     let http_grant = OriginalSiteGrant::new(
-        config.clone(),
-        "stable_origin".into(),
+        http_config.clone(),
+        "http_origin".into(),
         "合成原站".into(),
         "https://origin.example.org",
         "https://docs.example.org/pricing".into(),
@@ -193,6 +201,14 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     .unwrap()
     .with_icon("/assets/icon.png", "icon-grant-v1".into())
     .unwrap();
+    let http_version = http_grant.config_version();
+    discovery
+        .activate_fetch_sources(&[
+            (revoked.clone(), revoked_grant.config_version(), true),
+            (http_config.clone(), http_version.clone(), true),
+        ])
+        .await
+        .unwrap();
     let app = api_server::router_with_fixture_fetcher(
         pool.clone(),
         AuthConfig::parse(
@@ -201,13 +217,13 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
             "127.0.0.1:8080".parse().unwrap(),
         )
         .unwrap(),
-        vec![config.clone()],
-        Fetcher::isolated_fixture(vec![http_grant]).unwrap(),
+        vec![config.clone(), http_config.clone()],
+        Fetcher::isolated_fixture(vec![grant, http_grant]).unwrap(),
     );
-    let post = |origin: Option<&str>, body: &str| {
+    let post = |source_id: &str, origin: Option<&str>, body: &str| {
         let mut req = Request::builder()
             .method("POST")
-            .uri("/api/v1/discovery/sources/approved_origin/refresh")
+            .uri(format!("/api/v1/discovery/sources/{source_id}/refresh"))
             .header(
                 "cookie",
                 format!("__Host-api_manger_session={}", token.as_str()),
@@ -218,9 +234,36 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
         }
         req.body(Body::from(body.to_owned())).unwrap()
     };
+    // 旧配置在精确同源 Cookie 请求下仍被拒绝，既有操作和目录都不能改变。
+    let before_denied = fingerprint(&pool).await;
     assert_eq!(
         app.clone()
-            .oneshot(post(None, r#"{"operation_id":"refresh_http"}"#))
+            .oneshot(post(
+                &config.id,
+                Some("https://localhost"),
+                r#"{"operation_id":"refresh_revoked_http"}"#
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fingerprint(&pool).await, before_denied);
+    assert_eq!(
+        discovery
+            .fetch_operation(&config.id, "refresh_one")
+            .await
+            .unwrap()
+            .state,
+        FetchState::Unknown
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(post(
+                &http_config.id,
+                None,
+                r#"{"operation_id":"refresh_http"}"#
+            ))
             .await
             .unwrap()
             .status(),
@@ -229,6 +272,7 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     assert_eq!(
         app.clone()
             .oneshot(post(
+                &http_config.id,
                 Some("https://attacker.example"),
                 r#"{"operation_id":"refresh_http"}"#
             ))
@@ -240,6 +284,7 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     assert_eq!(
         app.clone()
             .oneshot(post(
+                &http_config.id,
                 Some("https://localhost"),
                 r#"{"operation_id":"refresh_http","origin":"https://127.0.0.1"}"#
             ))
@@ -248,9 +293,11 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
             .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    assert_eq!(fingerprint(&pool).await, before_denied);
     let fetched = app
         .clone()
         .oneshot(post(
+            &http_config.id,
             Some("https://localhost"),
             r#"{"operation_id":"refresh_real_route"}"#,
         ))
@@ -260,9 +307,17 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     let fetch_body: Value =
         serde_json::from_slice(&to_bytes(fetched.into_body(), 100_000).await.unwrap()).unwrap();
     assert_eq!(fetch_body["state"], "succeeded");
+    assert_eq!(fetch_body["source_id"], http_config.id);
+    assert_eq!(fetch_body["operation_id"], "refresh_real_route");
+    assert_eq!(fetch_body["receipt"]["source_id"], http_config.id);
+    let fetch_version = fetch_body["version"].as_i64().unwrap();
     let fetched_site = fetch_body["receipt"]["snapshots"][0]["site_id"]
         .as_str()
         .unwrap();
+    let source_url: String = sqlx::query_scalar("SELECT s.url FROM catalog_snapshots s JOIN catalog_sources c ON c.id=s.source_id WHERE s.id=$1 AND c.source=$2")
+        .bind(fetch_body["receipt"]["snapshots"][0]["snapshot_id"].as_str().unwrap())
+        .bind(&http_config.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(source_url, "https://origin.example.org/api/pricing");
     let icon = app
         .clone()
         .oneshot(
@@ -278,8 +333,15 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
         .await
         .unwrap();
     assert_eq!(icon.status(), StatusCode::OK);
-    let fetch_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='discovery_fetch' AND resource_ref='approved_origin:refresh_real_route' AND result_code='committed'").fetch_one(&pool).await.unwrap();
-    let icon_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='discovery_icon' AND resource_ref LIKE 'icon:%' AND result_code='committed'").fetch_one(&pool).await.unwrap();
+    assert_eq!(icon.headers()["content-type"], "image/png");
+    assert!(
+        to_bytes(icon.into_body(), 100_000)
+            .await
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+    );
+    let fetch_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='discovery_fetch' AND resource_ref=$1 AND resource_version=$2 AND result_code='committed'").bind(format!("{}:refresh_real_route", http_config.id)).bind(fetch_version).fetch_one(&pool).await.unwrap();
+    let icon_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE operation='discovery_icon' AND resource_ref LIKE $1 AND result_code='committed'").bind(format!("icon:{fetched_site}:{}:%", http_config.id)).fetch_one(&pool).await.unwrap();
     assert_eq!(fetch_audit, 1);
     assert_eq!(icon_audit, 1);
 
@@ -300,27 +362,19 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     let fixture_png = b"\x89PNG\r\n\x1a\nfixture";
     let catalog = Catalog::authorized(pool.clone(), identity.clone());
     catalog
-        .audit_discovery_fetch(&config.id, "refresh_one", 2)
-        .await
-        .unwrap();
-    discovery
-        .activate_fetch_sources(&[(config.clone(), version.clone(), true)])
-        .await
-        .unwrap();
-    catalog
         .store_site_icon(api_manger_catalog::StoreSiteIcon {
             site_id: &fallback.site_id,
-            source_id: &config.id,
-            stable_id: "stable_origin",
-            config_version: &version,
+            source_id: &http_config.id,
+            stable_id: "http_origin",
+            config_version: &http_version,
             bytes: fixture_png,
             width: 1,
             height: 1,
         })
         .await
         .unwrap();
-    let icon_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE actor_id=(SELECT id FROM access_users WHERE login='fetch_admin') AND operation='discovery_icon' AND resource_version=1 AND result_code='committed'").fetch_one(&pool).await.unwrap();
-    let fetch_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE actor_id=(SELECT id FROM access_users WHERE login='fetch_admin') AND operation='discovery_fetch' AND resource_ref='approved_origin:refresh_one' AND resource_version=2 AND result_code='committed'").fetch_one(&pool).await.unwrap();
+    let icon_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE actor_id=(SELECT id FROM access_users WHERE login='fetch_admin') AND operation='discovery_icon' AND resource_ref LIKE $1 AND resource_version=1 AND result_code='committed'").bind(format!("icon:{}:{}:%", fallback.site_id, http_config.id)).fetch_one(&pool).await.unwrap();
+    let fetch_audit:i64=sqlx::query_scalar("SELECT count(*) FROM access_business_audit WHERE actor_id=(SELECT id FROM access_users WHERE login='fetch_admin') AND operation='discovery_fetch' AND resource_ref=$1 AND resource_version=$2 AND result_code='committed'").bind(format!("{}:refresh_real_route", http_config.id)).bind(fetch_version).fetch_one(&pool).await.unwrap();
     assert_eq!(icon_audit, 1);
     assert_eq!(fetch_audit, 1);
     assert!(
@@ -330,12 +384,24 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
             .unwrap()
             .is_some()
     );
+    let mut http_revoked = http_config.clone();
+    http_revoked.enabled = false;
+    http_revoked.permission_reference = "http-revoked-v2".into();
+    let http_revoked_grant = OriginalSiteGrant::new(
+        http_revoked.clone(),
+        "http_origin".into(),
+        "合成原站".into(),
+        "https://origin.example.org",
+        "https://docs.example.org/pricing".into(),
+    )
+    .unwrap()
+    .with_icon("/assets/icon.png", "icon-grant-v1".into())
+    .unwrap();
     discovery
-        .activate_fetch_sources(&[(
-            source(false, "revoked-grant-v2"),
-            revoked_grant.config_version(),
-            false,
-        )])
+        .activate_fetch_sources(&[
+            (revoked, revoked_grant.config_version(), false),
+            (http_revoked, http_revoked_grant.config_version(), false),
+        ])
         .await
         .unwrap();
     assert!(
@@ -345,6 +411,8 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
             .unwrap()
             .is_none()
     );
+    assert!(catalog.site_icon(fetched_site).await.unwrap().is_none());
+    let before_fallback = fingerprint(&pool).await;
     let icon_response = app
         .clone()
         .oneshot(
@@ -363,6 +431,7 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     let icon_body = to_bytes(icon_response.into_body(), 1024).await.unwrap();
     let icon_value: serde_json::Value = serde_json::from_slice(&icon_body).unwrap();
     assert_eq!(icon_value["fallback_initial"], "无");
+    assert_eq!(fingerprint(&pool).await, before_fallback);
 
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))

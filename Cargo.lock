@@ -56,6 +56,12 @@ dependencies = [
 [[package]]
 name = "api-manger-traffic"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
 
 [[package]]
 name = "api-server"

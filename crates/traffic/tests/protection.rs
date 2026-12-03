@@ -371,10 +371,8 @@ fn aggregate_and_model_missing_adapter_rows_are_rejected() {
     exact.upstream_model = None;
     exact.upstream_model_filter = Some(k.upstream_model.clone());
     assert_eq!(
-        adapt_stability_row(&proof, exact.clone(), Scope::ExactModel, 20)
-            .unwrap()
-            .key,
-        k
+        adapt_stability_row(&proof, exact.clone(), Scope::ExactModel, 20).unwrap_err(),
+        Reason::AggregateOnly
     );
     for mode in 0..5 {
         let mut invalid = exact.clone();
@@ -395,6 +393,44 @@ fn aggregate_and_model_missing_adapter_rows_are_rejected() {
         adapt_stability_row(&proof, exact, Scope::ExactModel, 20).unwrap_err(),
         Reason::Conflict
     );
+}
+
+#[test]
+fn decoded_newapi_coverage_cannot_enter_the_existing_protection_engine() {
+    let request = newapi::StabilityRequest::new(
+        7,
+        "Paid+组",
+        "Model,A",
+        "Up/Model?B",
+        ("5m", 300),
+        Window {
+            start: 900,
+            end: 1200,
+        },
+        1210,
+    )
+    .unwrap();
+    let output = newapi::decode_stability(
+        &request,
+        newapi::ReadResponse {
+            status: 200,
+            decoded_length: None,
+            body: include_bytes!("fixtures/newapi-16e54faa-stability.json").as_slice(),
+        },
+        1210,
+        60,
+    )
+    .unwrap();
+    let newapi::ReadOutcome::Observed(observation) = output else {
+        panic!("夹具必须有行")
+    };
+    let mut e = evidence("a", 100, 100);
+    e.coverage = observation.coverage;
+    let mut engine = Engine::new(8, Policy::default()).unwrap();
+    let result = evaluate(&mut engine, e, &readback(&key("a")));
+    assert_eq!(result.reason, Reason::MissingCoverage);
+    assert!(result.proposal.is_none());
+    assert!(result.rates.is_none());
 }
 
 #[test]

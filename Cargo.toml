@@ -18,6 +18,7 @@ api-manger-runtime = { path = "crates/runtime" }
 api-manger-catalog = { path = "crates/catalog" }
 api-manger-intake = { path = "crates/intake" }
 serde_json = "1"
+sha2 = "=0.10.9"
 rust_decimal = { version = "1", default-features = false, features = ["std", "serde-str"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 

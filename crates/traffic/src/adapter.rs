@@ -56,7 +56,7 @@ pub struct StabilityRow {
 pub fn adapt_stability_row(
     proof: &BindingProof,
     row: StabilityRow,
-    scope: Scope,
+    _scope: Scope,
     now: u64,
 ) -> Result<Evidence, Reason> {
     if !proof.permitted || now >= proof.expires_at || proof.source != row.source {
@@ -132,22 +132,7 @@ pub fn adapt_stability_row(
     {
         return Err(Reason::InsufficientSamples);
     }
-    Ok(Evidence {
-        key: proof.key.clone(),
-        source: row.source,
-        origin: row.origin,
-        kind: row.traffic_kind,
-        scope,
-        representation: Representation::ExactWindowSnapshot,
-        stats_basis: StatsBasis::WindowDelta,
-        window: row.window,
-        server_observed_at: row.generated_at,
-        coverage: Coverage {
-            complete: !row.partial && row.detail_available,
-            lost_events: row.dropped_events,
-            invalid_samples: row.invalid_samples,
-            dimension_overflow: row.dimension_overflow,
-        },
-        counts,
-    })
+    // 固定版本分两次聚合尝试和调用，flush 时间也不是目标封窗水位。
+    // 即使所有已知质量条件满足，也不能把该接口快照升级为保护证据。
+    Err(Reason::AggregateOnly)
 }

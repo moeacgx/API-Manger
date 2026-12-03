@@ -4,6 +4,8 @@
 mod adapter;
 mod decision;
 mod evidence;
+pub mod newapi;
+mod newapi_dto;
 
 pub use adapter::*;
 pub use decision::*;

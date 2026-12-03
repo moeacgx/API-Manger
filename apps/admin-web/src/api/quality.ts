@@ -682,6 +682,75 @@ export interface ArtifactFile {
 }
 
 /**
+ * 边读边计数，超过上限立即停止：取消未读正文并中止连接，然后抛 invalid_response。
+ * 只保留已通过的块，因此内存上限就是 limit 加一个块，不会先整体读入再检查。
+ * 声明的 Content-Length 超出上限可以提前拒绝，但始终以实际字节数为准。
+ * 不使用无界的 blob()/arrayBuffer() 作为回退：没有可读正文就算空正文。
+ */
+async function readBounded(
+  response: Response,
+  limit: number,
+  stop: () => void,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const declared = response.headers?.get('content-length')?.trim()
+  if (declared && /^\d+$/.test(declared)) {
+    const size = Number(declared)
+    if (!Number.isSafeInteger(size) || size > limit) {
+      discardBody(response)
+      stop()
+      throw new QualityApiError('invalid_response', response.status)
+    }
+  }
+  const body = response.body
+  if (!body) {
+    stop()
+    throw new QualityApiError('invalid_response', response.status)
+  }
+  const reader = body.getReader()
+  const chunks: Uint8Array<ArrayBufferLike>[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined)
+        stop()
+        throw new QualityApiError('invalid_response', response.status)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      // 已取消的流不能再释放锁；忽略。
+    }
+  }
+  const bytes = new Uint8Array(new ArrayBuffer(total))
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return bytes
+}
+
+/** 放弃未读正文：取消流，避免继续占用连接或内存。 */
+function discardBody(response: Response): void {
+  try {
+    void response.body?.cancel().catch(() => undefined)
+  } catch {
+    // 流已锁定或已关闭；没有可取消的内容。
+  }
+}
+
+/** 非成功响应只读很小一段用于取安全 message；读不到或超限就回退到通用状态映射。 */
+const ERROR_BODY_LIMIT = 4096
+
+/**
  * 同源授权下载：带会话 cookie，绑定当前会话代际（代际结束即取消，晚到响应丢弃，
  * 401 通知会话层）。响应必须是不透明附件（application/octet-stream + attachment），
  * 否则拒绝；体积超过 4 MiB 也拒绝。文件名由媒体类型决定，不取自响应或引用。
@@ -723,31 +792,48 @@ export async function downloadArtifact(
         signal: controller.signal,
       },
     )
-    if (startedIn !== sessionEpoch()) throw new QualityApiError('cancelled')
+    if (startedIn !== sessionEpoch()) {
+      discardBody(response)
+      controller.abort()
+      throw new QualityApiError('cancelled')
+    }
     if (response.status === 401) reportUnauthorized(startedIn)
     if (!response.ok) {
       let message: string | undefined
       if (response.status !== 403) {
         try {
-          message = readErrorMessage(await response.text())
-        } catch {
+          const bytes = await readBounded(response, ERROR_BODY_LIMIT, () => controller.abort())
+          message = readErrorMessage(new TextDecoder().decode(bytes))
+        } catch (error) {
+          // 错误正文不可读或超限：只用状态码映射，不回显原始文本。
+          if (!(error instanceof QualityApiError) || error.kind !== 'invalid_response') throw error
           message = undefined
         }
+      } else {
+        // 403 不回显正文，也不再读取。
+        discardBody(response)
+        controller.abort()
       }
       throw new QualityApiError(kindForStatus(response.status), response.status, message)
     }
     const type = response.headers?.get('content-type')?.split(';')[0]?.trim().toLowerCase()
     const disposition = response.headers?.get('content-disposition') ?? ''
     if (type !== 'application/octet-stream' || !/^attachment\b/i.test(disposition)) {
+      discardBody(response)
+      controller.abort()
       throw new QualityApiError('invalid_response', response.status)
     }
-    const blob = await response.blob()
-    if (startedIn !== sessionEpoch()) throw new QualityApiError('cancelled')
-    if (blob.size === 0 || blob.size > MAX_ARTIFACT_BYTES) {
+    const bytes = await readBounded(response, MAX_ARTIFACT_BYTES, () => controller.abort())
+    if (startedIn !== sessionEpoch()) {
+      controller.abort()
+      throw new QualityApiError('cancelled')
+    }
+    if (bytes.byteLength === 0) {
+      controller.abort()
       throw new QualityApiError('invalid_response', response.status)
     }
     return {
-      blob,
+      blob: new Blob([bytes], { type: 'application/octet-stream' }),
       filename: item.media_type === 'image/png' ? 'artifact.png' : 'artifact.html',
     }
   } catch (error) {

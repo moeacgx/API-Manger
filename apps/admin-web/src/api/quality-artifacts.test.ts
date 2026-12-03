@@ -134,6 +134,28 @@ describe('fetchArtifacts', () => {
   })
 })
 
+function streamResponse(
+  chunks: Uint8Array[],
+  options: {
+    headers?: Record<string, string>
+    onPull?: (index: number) => void
+    onCancel?: () => void
+  } = {},
+): Response {
+  let index = 0
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      options.onPull?.(index)
+      if (index < chunks.length) controller.enqueue(chunks[index++]!)
+      else controller.close()
+    },
+    cancel() {
+      options.onCancel?.()
+    },
+  })
+  return new Response(stream, { headers: options.headers ?? ATTACHMENT })
+}
+
 describe('downloadArtifact', () => {
   const item = { reference: REF, media_type: 'image/png' as const }
 
@@ -240,5 +262,175 @@ describe('downloadArtifact', () => {
     await expect(promise).rejects.toMatchObject({ kind: 'cancelled' })
     // 旧代际的 401 不会影响新会话。
     expect(reportUnauthorized(sessionEpoch() - 1)).toBe(false)
+  })
+})
+
+describe('downloadArtifact：流式上限（不先整体读入）', () => {
+  const item = { reference: REF, media_type: 'image/png' as const }
+  const chunk = (size: number, fill = 1) => new Uint8Array(size).fill(fill)
+
+  /** 受控响应桩：可以精确观察 getReader/read/cancel，不受 Response 预取影响。 */
+  function stubResponse(options: {
+    status?: number
+    headers?: Record<string, string>
+    chunks: Uint8Array[]
+    onRead?: (index: number) => void
+    onCancel?: () => void
+    onReader?: () => void
+  }): Response {
+    let index = 0
+    const body = {
+      getReader() {
+        options.onReader?.()
+        return {
+          async read() {
+            options.onRead?.(index)
+            if (index < options.chunks.length) {
+              return { done: false, value: options.chunks[index++] }
+            }
+            return { done: true, value: undefined }
+          },
+          async cancel() {
+            options.onCancel?.()
+          },
+          releaseLock() {},
+        }
+      },
+      async cancel() {
+        options.onCancel?.()
+      },
+    }
+    return {
+      status: options.status ?? 200,
+      ok: (options.status ?? 200) >= 200 && (options.status ?? 200) < 300,
+      headers: new Headers(options.headers ?? ATTACHMENT),
+      body,
+    } as unknown as Response
+  }
+
+  it('没有 Content-Length 但在上限内的流按实际字节保存', async () => {
+    const mock = vi
+      .fn()
+      .mockResolvedValue(streamResponse([chunk(3), chunk(2), chunk(1)]))
+    const file = await downloadArtifact('j1', item, { fetchImpl: mock as unknown as typeof fetch })
+    expect(file.blob.size).toBe(6)
+    expect(file.filename).toBe('artifact.png')
+    expect(new Uint8Array(await file.blob.arrayBuffer())).toEqual(
+      new Uint8Array([1, 1, 1, 1, 1, 1]),
+    )
+  })
+
+  it('没有 Content-Length 的超限流边读边拒，取消剩余正文且不读完', async () => {
+    const reads: number[] = []
+    let cancelled = false
+    const chunks = Array.from({ length: 8 }, () => chunk(1024 * 1024))
+    const mock = vi.fn().mockResolvedValue(
+      stubResponse({
+        chunks,
+        onRead: (index) => reads.push(index),
+        onCancel: () => (cancelled = true),
+      }),
+    )
+    await expect(
+      downloadArtifact('j1', item, { fetchImpl: mock as unknown as typeof fetch }),
+    ).rejects.toMatchObject({ kind: 'invalid_response' })
+    expect(cancelled).toBe(true)
+    // 读到第 5 块（> 4 MiB）就停，后面 3 块没有被读取。
+    expect(reads.length).toBeLessThan(chunks.length)
+    expect(reads.length).toBeLessThanOrEqual(5)
+  })
+
+  it('声明的 Content-Length 超限时提前拒绝，且不创建读取器', async () => {
+    let readers = 0
+    let cancelled = false
+    const mock = vi.fn().mockResolvedValue(
+      stubResponse({
+        chunks: [chunk(16)],
+        headers: { ...ATTACHMENT, 'content-length': String(4 * 1024 * 1024 + 1) },
+        onReader: () => (readers += 1),
+        onCancel: () => (cancelled = true),
+      }),
+    )
+    await expect(
+      downloadArtifact('j1', item, { fetchImpl: mock as unknown as typeof fetch }),
+    ).rejects.toMatchObject({ kind: 'invalid_response' })
+    expect(cancelled).toBe(true)
+    expect(readers).toBe(0)
+  })
+
+  it('声明长度很小但实际超限时仍被流式上限拦住（声明不是唯一检查）', async () => {
+    const mock = vi.fn().mockResolvedValue(
+      stubResponse({
+        chunks: [
+          chunk(1024 * 1024),
+          chunk(1024 * 1024),
+          chunk(1024 * 1024),
+          chunk(1024 * 1024),
+          chunk(1024),
+        ],
+        headers: { ...ATTACHMENT, 'content-length': '10' },
+      }),
+    )
+    await expect(
+      downloadArtifact('j1', item, { fetchImpl: mock as unknown as typeof fetch }),
+    ).rejects.toMatchObject({ kind: 'invalid_response' })
+  })
+
+  it('非附件响应在读取正文前拒绝，并取消未读正文', async () => {
+    let readers = 0
+    let cancelled = false
+    const mock = vi.fn().mockResolvedValue(
+      stubResponse({
+        chunks: [chunk(4)],
+        headers: { 'content-type': 'text/html', 'content-disposition': 'inline' },
+        onReader: () => (readers += 1),
+        onCancel: () => (cancelled = true),
+      }),
+    )
+    await expect(
+      downloadArtifact('j1', item, { fetchImpl: mock as unknown as typeof fetch }),
+    ).rejects.toMatchObject({ kind: 'invalid_response' })
+    expect(readers).toBe(0)
+    expect(cancelled).toBe(true)
+  })
+
+  it('会话代际在流读取期间结束时，响应被丢弃为 cancelled', async () => {
+    let streamed = false
+    const mock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        streamResponse([chunk(2), chunk(2)], {
+          onPull: (index) => {
+            if (index === 1) {
+              streamed = true
+              rotateSessionEpoch()
+            }
+          },
+        }),
+      ),
+    )
+    await expect(
+      downloadArtifact('j1', item, { fetchImpl: mock as unknown as typeof fetch }),
+    ).rejects.toMatchObject({ kind: 'cancelled' })
+    expect(streamed).toBe(true)
+  })
+
+  it('错误响应的正文只读很小一段：超限时退回状态码，不回显原文', async () => {
+    const reads: number[] = []
+    let cancelled = false
+    const huge = JSON.stringify({ error: { message: 'x'.repeat(1024 * 1024) } })
+    const mock = vi.fn().mockResolvedValue(
+      stubResponse({
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+        chunks: [new TextEncoder().encode(huge)],
+        onRead: (index) => reads.push(index),
+        onCancel: () => (cancelled = true),
+      }),
+    )
+    await expect(
+      downloadArtifact('j1', item, { fetchImpl: mock as unknown as typeof fetch }),
+    ).rejects.toMatchObject({ kind: 'failed', status: 500, message: 'failed' })
+    expect(cancelled).toBe(true)
+    expect(reads.length).toBe(1)
   })
 })

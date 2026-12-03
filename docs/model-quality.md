@@ -24,7 +24,7 @@ let evidence = executor.run_round(
 | Veridrop | 不配置安全接口 | 未配置明确为 `not_configured`，没有模拟回执 |
 | HTML 绘画 | 登记文本适配器后发送版本化画题，将不透明作品交给受限存储端口 | 实际渲染未配置；已有作品仍为 `insufficient_evidence / manual_review_required`，截断作品保存后标失败 |
 | 生图 | 登记单图 PNG 适配器后向固定 `/images/generations` 实发请求，验证内联 `b64_json` 静态 PNG | 可解码不等于画题达标；可复核作品保持证据不足，不授予入库资格 |
-| 模型验真 | 离线 `LocalFingerprintDetector` 只消费已采集的脱敏答案 | 非三样本完整排名、未知、非模型、覆盖缺失都不能通过；候选和分数不是身份保证 |
+| 模型验真 | 显式登记的固定 SDK 三份独立指纹挑战，经原出站端口采样后本地 strict 分析 | 无登记零请求；完整排名也仅供人工复核、永不证明身份 |
 
 Veridrop 仍未配置。绘画、生图的执行器已经可组合，但真实提供者注册、受限存储、独立渲染/人工审阅接线仍未配置；能力缺失可标不适用，适配器或存储关闭则明确未配置。作品证据只保存 SHA-256、受限作品 ID、媒体类型、题项/规则版本、计划/轮次、映射与来源等 `RestrictedArtifactEvidence` 字段。原始 HTML/PNG 只通过不实现 `Debug`、`Serialize`、`Clone` 的 `ArtifactSubmission` 交给受信存储端口；正文不进入轮证据、前端 DTO 或日志。
 
@@ -57,11 +57,64 @@ HTML 按不透明数据保存，不解析、不执行脚本、不跟随外链、
 
 目前没有登记任何真实图片提供者、真实 Key、生产存储、沙箱渲染器或人工审批服务。现有 Veridrop、lmfpd、糖果、缓存逻辑不接入这些作品端口；未查询或绕过任何受限接口。协议夹具的来源始终为 `protocol_fixture`，合成纯色 PNG 不声称满足画题质量。
 
-## `lmfpd` 离线接线
+## 固定版本的逐模型指纹计划
 
-已固定 `Ikaleio/lm-detector` Rust crate `lmfpd` 至提交 `59ce13d1d206f29d980a9c2f8e494d7dee36402a`（SDK 版本 0.2.1，源码 MIT）。`LocalFingerprintDetector::load` 必须提供运营登记的本地目录、`unified_bank.json` 与 `shared_detector.bin` SHA-256、登记版本和独立审过的样本许可批准标记。实现先核摘要，再用 `Detector::load` 的单个本地非 URL `sources`；不使用默认来源、不启用缓存或后台刷新。固定摘要只证明文件与登记相同，不证明样本许可。MIT 源码许可不覆盖模型参考样本库的分发许可；样本库文件不提交到本仓。
+`model_authenticity` 与 Candy 是独立测项。Candy 仍是固定算题的单个整数，不再作为
+指纹输入；旧 `RedactedSample`/任意已采集糖果文本分析入口已移除。默认执行器不装配
+指纹登记，计划占位仍未配置。Veridrop 没有独立正式契约，继续未配置。
 
-模型验真消费同一线路、同一分组、同一请求/标准模型映射及版本、同一测项和已同意/脱敏样本，不调用 `detect`、`request_sample` 或 SDK 网络路径。仅使用非空、限长、无控制字符且唯一的样本 ID；跨线路/分组/映射或测项样本排除。去重过滤后不足三份即为证据不足；`used_samples` 与持久化的 `sample_ids` 精确对应实际提交给分析器的三份文本。完整三样本排名时保存 decision、预测映射、覆盖型号、候选及分数；SDK 的排名/校准仍被标记 `insufficient_evidence / ranked_candidates_only`，交给人工多轮复核。原始响应文本不出现在 `Debug` 表示中。样本库未登记、摘要错误、许可未批准、预期模型不在登记覆盖、样本不足或结论未知均不得落为通过，也不会按站点名猜型号。
+本机只读核对 Cargo 锁定的 lm-detector 提交
+`59ce13d1d206f29d980a9c2f8e494d7dee36402a` 的 Rust README、challenge.rs 和 analysis.rs。
+使用 `generate_challenges(3)` 生成三个独立SDK挑战，题目要求数在292～332之间且三题
+互异，每题保留自己的 expected_count，不能硬填300。SDK strict 仍可能接受短于完整
+题数的回答，因此进入SDK前额外要求恰好expected_count个1～355规范整数，限定ASCII
+数字/逗号/空白且总长≤4096；禁止任意文本、负数、零、越界、超量、短样本和截断。
+再用固定SDK的parse_numbers交叉校验，最后只调用本地`Detector::analyze(outputs,true)`。
+不调用SDK detect/request_sample/build_request、URL源、下载或缓存刷新。
+
+受信装配先用 `LocalFingerprintDetector::load(ReferenceRegistration)` 加载本机只读目录。
+必须单独审阅样本许可（代码开源许可证不能代替）、指定bank与detector的SHA-256以及
+精确built_at版本。单文件≤16MiB、完整模型表≤64项且精确标准模型在库中，SDK负责bank/
+detector完整一致性；加载前后复核摘要。目录必须由安装方保持不可变，不接受URL/UNC/
+直接符号链接，也不复制参考库。没有合法库时明确缺失/未许可，不声称真实排名可用。
+
+然后以 `FingerprintRegistration::trusted` 绑定完整ModelBinding、计划key/version、轮次、
+到期时间、显式max_output_tokens和已批准的token ceiling、cost、billing_version，交给
+`QualityExecutor::with_fingerprint`。正式登记只允许AuthorizedTrial；合成来源切换仅存在
+内部cfg(test)测试代码。quality-jobs的Guard给出当前精确snapshot预算，原持久gate继续
+核对完整登记/凭据/租约/预算；没有修改背景凭据、迁移或正式Worker组合。
+
+排程器调用 `configure_registered_fingerprint` 只对这个登记精确匹配的旧未配置
+model_authenticity占位（version=1，bank=fixed-v1）激活运行时合同，写入
+`lmfpd-strict-three-59ce13d-v1` 和受审本地参考版本；不修改持久计划，不改变其它测项，
+没有登记时旧计划仍未配置。直接QualityPlan必须明确这两个版本和samples=minimum_samples=3。
+
+在任何指纹请求前检查文本能力、登记/许可/覆盖/期限/版本、三题计数、剩余请求数、响应
+上限及预算口径；三题无法覆盖则零意图零请求。指纹输出额外需求只在上述显式登记下
+设置1328～2048的批准max_tokens；普通短答的64和HTML的2048保持不变。每题按完整JSON编码的UTF-8
+字节数（包含提示/模型转义）+1024协议余量+批准输出上限保守估算，必须≤已有
+request_token_ceiling。Guard还要求计划/线路原上限可覆盖三份ceil和cost；不扩大任何
+已批准额度，实际可用余额仍由每样本持久gate在原事务串行裁决，竞争/撤销失败立即停止。
+
+三个挑战只经原QualityExecutor目标端口发送：精确模型、排队后重新授权、固定基址与
+公网DNS固定解析、单请求/整轮截止和before_request意图/计费都沿用原链。每个样本ID
+为绑定线路/计划/轮次/题库版本和SDK随机挑战ID的摘要；同组其它线路、别轮、重复ID
+不能填槽。一次短/不完整/拒绝立即停止，不收集替代第四份。超时已提交意图仍保守计费。
+
+挑战和原回答不实现Debug/Serialize，不写存储/日志/DTO。题目用Zeroizing保存；回答经
+严格校验后仅存本轮数字序列，轮结束清零原输出槽。SDK分析内部数字副本没有额外持久化。
+纯本地同步分析输入有界，调用后复查整轮与登记期限，迟到结果不投影为有效排名。
+
+安全排名附录位于`checks[].statistics.fingerprint`，包含绑定、固定协议/参考版本与摘要、
+精确三个sample_ids/used_samples，以及受审的精确标准模型一项、库内rank和有限score/
+可选0～1概率。其它SDK显示名、prediction自由文本、内部diagnostics和原文不透传。
+quality-jobs展示层重新反序列化白名单并匹配当前binding、测项版本和已尝试样本ID，
+未知字段或错线整个附录拒绝。排名始终`insufficient_evidence/ranked_candidates_only`，
+不证明模型身份、不签发入库，即使合成控制组成功得出排名也保持qualifies_for_intake=false。
+
+新增测试参考文件完全在任务临时目录中构造，不复制/下载任何真实参考数据；这只证明
+固定Rust库、本地严格三题调用、回环请求路径和安全投影可工作。真实参考库许可、真实
+供应商模型效果和正式安装注册都未提供，本轮不声称真实验真或真实排名通过。
 
 ## 阶段接线与验收
 
@@ -70,3 +123,41 @@ HTML 按不透明数据保存，不解析、不执行脚本、不跟随外链、
 CI 质量 crate 测试使用进程内合成回环上游，不运行外部服务、数据库、浏览器、Docker 或 WSL。覆盖实际 HTTP 构建、两模型独立、401/403/上游错误、糖果文本反例、缓存字段不足、预算和限流、未配置、不适用、精确模型请求映射及 Key/响应原文脱敏。测试和正式构建分开执行，测试运行限时 60 秒。草稿 PR 的 CI 只按当前 HEAD 识别；不合并 PR、不部署、不关闭 Issue #17，也不代表完整产品联调完成。
 
 新增作品夹具覆盖固定请求路径/字段、同组独立线路及稳定引用、共享请求/并发/等待预算、未登记和默认关闭、未知/超时/过大响应、坏图/尺寸/元数据/动画/尾随内容、无外部资源请求、失败作品保留、存储错误与敏感正文脱敏。本地只运行质量 crate 的合成测试，Cargo 并行度为 2，单次编译/测试进程最多 55 秒并分开执行。后续排程接点为 `run_round_with_artifacts` 与受信端口注入，管理端只消费受限作品证据和人工分项合同；本分支未接线、未建 PR。
+
+
+## 正式试测的出站地址门禁
+
+每个样本取得并发许可后重新授权。初始与新目标的 ModelBinding、来源和规范化登记基址
+必须一致；基址比较包括 scheme、host、port、path，不接受供应商返回的新地址或重定向。
+登记URL始终来自受信端口，不是浏览器DTO。新增地址证明不替代实例/凭据/登记版本、
+活租约、撤销或预算授权；正式Worker与真实供应商安装仍未启用。
+
+AuthorizedTrial 在 before_request 之前，通过系统解析端口按登记host/port解析，一次审核
+完整答案集，最多16条；空、超限（不截断放行）、任一不许可地址、端口偏差、错误或超时
+均拒绝。IP字面量走同一地址审核；按解析后的数值地址分类，不靠字符串前缀。
+IPv4拒绝0/8、10/8、100.64/10、127/8、169.254/16、172.16/12、192.168/16、
+192.0.0/24、192.0.2/24、192.31.196/24、192.52.193/24、192.88.99/24、192.175.48/24、
+198.18/15、198.51.100/24、203.0.113/24以及224/3。IPv6保守只允许2000::/3，再排除
+2001::/23、2001:db8::/32、2002::/16、2620:4f:8000::/48、3fff::/20；scope/flow信息
+非零也拒绝。映射、NAT64、转换、文档、私网、链路本地、环回、组播和保留用途不放行，
+部分可公网路由的特殊用途也保守拒绝。需要私址的部署本版不支持，不提供默认放开开关。
+
+通过后创建单样本客户端，只给登记host返回刚审核的全部SocketAddr，对其它host直接
+拒绝，无备用系统解析。URL不换成IP，TLS证书名、Host/SNI、登记端口与路径保持原值；
+IP字面量仍使用原IP证书名。关闭系统代理、HTTP跳转与客户端重试，不复用前样本连接。
+文本、缓存、糖果、HTML和PNG通过同一准备路径；两个固定协议路径只在原登记基址下
+派生，不读取响应中的网络目的地。ProtocolFixture仍限定原数字回环HTTP及合成来源，
+不会借测试来源启用正式外网请求。
+
+排队受整轮时限约束；排队后单请求绝对截止时间取整轮剩余与request_timeout较小值，
+覆盖重新授权、DNS、客户端准备、意图门禁、发送和响应解码。客户端准备后、意图之前和
+实际发送前复验截止时间，不为网络阶段重置时间。系统DNS底层阻塞工作取消后可能由OS
+继续收尾，但晚到结果不会提交意图或携密钥发送；同步客户端构造返回后也检查截止时间。
+DNS和客户端准备不持数据库事务。合格地址后仍调用原before_request提交持久授权、预算
+与意图；之前拒绝没有意图或尝试计数。已提交意图后失败保持原保守记账和unknown边界，
+不自动重发或退款。
+
+底层错误只映射已有AuthorizationDenied、RequestError、Timeout等稳定原因；新增目标、
+解析答案及固定解析器不实现Debug，证据不包含endpoint、IP答案、密钥或正文。本片仅用
+合成DNS、纯地址/固定解析测试和既有进程内回环协议测试验证，不真实解析域名或接供应商。
+主机安装批准、真实TLS/网络验收和组合验收仍由Home另行执行。

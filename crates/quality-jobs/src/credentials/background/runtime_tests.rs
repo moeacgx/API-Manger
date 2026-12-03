@@ -1,5 +1,7 @@
 //! 正式特性也执行的纯形状回归；无测试 KeyRing、数据库连接、HTTP 或密钥文件。
 use super::*;
+use crate::artifacts::ArtifactPolicy;
+use api_manger_quality::{ArtifactAdapters, HtmlAdapter, ImageAdapter};
 fn binding() -> ModelBinding {
     ModelBinding {
         line_id: "line".into(),
@@ -121,6 +123,56 @@ fn trial_without_durable_permit_is_not_configured_and_cannot_match_claim() {
     let mut stale = d.claim.clone();
     stale.fence += 1;
     assert!(!d.matches(&stale));
+}
+
+#[test]
+fn registered_artifacts_default_closed_and_single_media_registration_is_exact() {
+    let base = "https://approved.invalid/v1";
+    let closed = endpoint(base, Source::AuthorizedTrial).unwrap();
+    closed.target("opaque-test-key".into()).unwrap();
+    assert!(closed.artifacts.is_none());
+
+    let html = endpoint(base, Source::AuthorizedTrial)
+        .unwrap()
+        .register_artifacts(
+            ArtifactAdapters {
+                html: Some(HtmlAdapter::ChatCompletionsV1),
+                image: None,
+            },
+            ArtifactPolicy::bounded(65536, 65536, 65536, 60).unwrap(),
+        )
+        .unwrap();
+    html.target("opaque-test-key".into()).unwrap();
+    let registered = html.artifacts.as_ref().unwrap();
+    assert!(matches!(
+        registered.adapters.html,
+        Some(HtmlAdapter::ChatCompletionsV1)
+    ));
+    assert!(registered.adapters.image.is_none());
+    assert_eq!(registered.policy.fingerprint(), [65536, 65536, 65536, 60]);
+
+    let image = endpoint(base, Source::AuthorizedTrial)
+        .unwrap()
+        .register_artifacts(
+            ArtifactAdapters {
+                html: None,
+                image: Some(ImageAdapter::ImagesGenerateBase64PngV1),
+            },
+            ArtifactPolicy::bounded(4194304, 4194304, 4194304, 120).unwrap(),
+        )
+        .unwrap();
+    image.target("opaque-test-key".into()).unwrap();
+    let registered = image.artifacts.as_ref().unwrap();
+    assert!(registered.adapters.html.is_none());
+    assert!(matches!(
+        registered.adapters.image,
+        Some(ImageAdapter::ImagesGenerateBase64PngV1)
+    ));
+    assert_eq!(
+        registered.policy.fingerprint(),
+        [4194304, 4194304, 4194304, 120]
+    );
+    assert!(endpoint(base, Source::Simulation).is_err());
 }
 #[tokio::test]
 async fn default_worker_and_absent_database_authority_cannot_activate_trial() {

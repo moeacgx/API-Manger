@@ -34,8 +34,10 @@ impl RoundLimits {
 }
 
 pub struct QualityExecutor {
+    fingerprint: Option<Arc<FingerprintRegistration>>,
     client: reqwest::Client,
     permits: Arc<Semaphore>,
+    pub(crate) resolver: Arc<dyn crate::egress::AddressResolver>,
 }
 
 impl QualityExecutor {
@@ -45,11 +47,24 @@ impl QualityExecutor {
             return Err(Reason::InvalidConfiguration);
         }
         Ok(Self {
+            fingerprint: None,
             client: upstream::client()?,
             permits: Arc::new(Semaphore::new(maximum_concurrency)),
+            resolver: Arc::new(crate::egress::SystemResolver),
         })
     }
 
+    /// 显式安装绑定到单线路/计划版本/轮次的本地参考协议；默认不装配。
+    pub fn with_fingerprint(mut self, registration: FingerprintRegistration) -> Self {
+        self.fingerprint = Some(Arc::new(registration));
+        self
+    }
+    /// 只激活已显式登记且精确匹配的旧计划占位；不改变其它测项或默认配置。
+    pub fn configure_registered_fingerprint(&self, binding: &ModelBinding, plan: &mut QualityPlan) {
+        if let Some(reg) = &self.fingerprint {
+            reg.configure(binding, plan);
+        }
+    }
     pub async fn run_round(
         &self,
         port: &impl AuthorizedTargetPort,
@@ -106,11 +121,15 @@ impl QualityExecutor {
                 samples: Vec::new(),
                 statistics: SampleStatistics::default(),
             };
-            if !spec.configured {
+            if !spec.configured || spec.kind == CheckKind::Veridrop {
                 evidence.outcome = Outcome::NotConfigured;
                 evidence.reason = Reason::CheckNotConfigured;
             } else if capability_absent(spec.kind, &target) {
-                evidence.outcome = Outcome::NotApplicable;
+                evidence.outcome = if spec.kind == CheckKind::ModelAuthenticity {
+                    Outcome::NotConfigured
+                } else {
+                    Outcome::NotApplicable
+                };
                 evidence.reason = Reason::CapabilityAbsent;
             } else if is_artifact(spec.kind)
                 && (!store.enabled()
@@ -122,6 +141,80 @@ impl QualityExecutor {
             {
                 evidence.outcome = Outcome::NotConfigured;
                 evidence.reason = Reason::CheckNotConfigured;
+            } else if spec.kind == CheckKind::ModelAuthenticity {
+                match self
+                    .fingerprint
+                    .as_ref()
+                    .ok_or(Reason::CheckNotConfigured)
+                    .and_then(|reg| {
+                        reg.start(
+                            &target,
+                            &plan,
+                            spec,
+                            port.fingerprint_budget(&binding),
+                            limits.maximum_requests.saturating_sub(budget.used),
+                            limits.maximum_response_bytes,
+                        )
+                    }) {
+                    Err(reason) => {
+                        evidence.outcome = Outcome::NotConfigured;
+                        evidence.reason = reason;
+                    }
+                    Ok(mut fingerprint) => {
+                        let check_started = Instant::now();
+                        for index in 0..3 {
+                            let scheduled = check_started
+                                + Duration::from_millis(
+                                    plan.minimum_observation_ms * index as u64 / 2,
+                                );
+                            if scheduled >= budget.deadline {
+                                evidence.reason = Reason::BudgetLimit;
+                                break;
+                            }
+                            tokio::time::sleep_until(scheduled.into()).await;
+                            let sample = self
+                                .measure(
+                                    port,
+                                    &target,
+                                    spec,
+                                    index,
+                                    &mut budget,
+                                    store,
+                                    &plan,
+                                    Some(&mut fingerprint),
+                                )
+                                .await;
+                            let accepted = sample.outcome == Outcome::Passed;
+                            evidence.samples.push(sample);
+                            if !accepted || budget.stopped.is_some() {
+                                break;
+                            }
+                        }
+                        summarize(&mut evidence, spec, &plan);
+                        let analysis = if Instant::now() >= budget.deadline {
+                            Err(Reason::Timeout)
+                        } else {
+                            fingerprint.finish()
+                        };
+                        evidence.outcome = Outcome::InsufficientEvidence;
+                        match analysis {
+                            Ok(result) if Instant::now() < budget.deadline => {
+                                evidence.reason = Reason::RankedCandidatesOnly;
+                                evidence.statistics.fingerprint = Some(result);
+                            }
+                            Ok(_) => evidence.reason = Reason::Timeout,
+                            Err(reason) => {
+                                if evidence
+                                    .samples
+                                    .iter()
+                                    .all(|s| s.outcome == Outcome::Passed)
+                                {
+                                    evidence.reason = reason;
+                                }
+                            }
+                        }
+                    }
+                }
             } else if !matches!(
                 spec.kind,
                 CheckKind::Availability
@@ -166,7 +259,7 @@ impl QualityExecutor {
                         tokio::time::sleep_until(scheduled.into()).await;
                     }
                     evidence.samples.push(
-                        self.measure(port, &target, spec, index, &mut budget, store, &plan)
+                        self.measure(port, &target, spec, index, &mut budget, store, &plan, None)
                             .await,
                     );
                     if budget.stopped.is_some() {
@@ -206,10 +299,14 @@ impl QualityExecutor {
         budget: &mut Budget,
         store: &impl RestrictedArtifactStore,
         plan: &QualityPlan,
+        mut fingerprint: Option<&mut crate::fingerprint::FingerprintRound>,
     ) -> SampleEvidence {
         let started_at_ms = now_ms();
         let mut sample = SampleEvidence {
-            sample_id: format!("{:?}-{}", spec.kind, index + 1),
+            sample_id: fingerprint.as_ref().map_or_else(
+                || format!("{:?}-{}", spec.kind, index + 1),
+                |f| f.challenges[index as usize].id.clone(),
+            ),
             concurrency_wait_ms: 0,
             started_at_ms,
             ended_at_ms: started_at_ms,
@@ -251,10 +348,17 @@ impl QualityExecutor {
                 reason
             };
         } else if let Some(permit) = permit {
-            // 排队结束后重新取得目的限定凭据，随后持久化请求意图。
+            // 单请求时限包括重新授权、DNS审核、客户端准备及意图提交，不能各自重置。
+            let sample_deadline = budget
+                .deadline
+                .min(Instant::now() + budget.limits.request_timeout);
+            // 排队结束后重新取得目的限定凭据，先核对登记基址再准备固定解析。
             let authorization = async {
                 let fresh = port.authorize(&target.binding).await?;
-                if fresh.binding != target.binding || fresh.source != target.source {
+                if fresh.binding != target.binding
+                    || fresh.source != target.source
+                    || fresh.registered_base != target.registered_base
+                {
                     return Err(Reason::AuthorizationDenied);
                 }
                 if is_artifact(spec.kind)
@@ -269,33 +373,59 @@ impl QualityExecutor {
                 {
                     return Err(Reason::AuthorizationDenied);
                 }
+                if let Some(f) = &fingerprint {
+                    f.registration.preflight(
+                        &fresh,
+                        plan,
+                        spec,
+                        port.fingerprint_budget(&target.binding),
+                    )?;
+                }
+                let client =
+                    crate::egress::prepare(&fresh, &*self.resolver, &self.client, sample_deadline)
+                        .await?;
+                if Instant::now() >= sample_deadline {
+                    return Err(Reason::Timeout);
+                }
+                if let Some(f) = &fingerprint {
+                    f.registration.preflight(
+                        &fresh,
+                        plan,
+                        spec,
+                        port.fingerprint_budget(&target.binding),
+                    )?;
+                }
                 port.before_request(&target.binding, &sample.sample_id)
                     .await?;
-                Ok(fresh)
+                Ok((fresh, client))
             };
-            let fresh = match tokio::time::timeout_at(budget.deadline.into(), authorization).await {
-                Ok(Ok(fresh)) => fresh,
-                result => {
-                    let reason = match result {
-                        Ok(Err(reason)) => reason,
-                        _ => Reason::Timeout,
-                    };
-                    budget.stopped = Some(reason);
-                    sample.outcome = Outcome::Failed;
-                    sample.reason = reason;
-                    sample.ended_at_ms = now_ms();
-                    return sample;
-                }
-            };
-            let (prompt, answer) = prompt(spec.kind, index);
-            let remaining = budget.deadline.saturating_duration_since(Instant::now());
+            let (fresh, client) =
+                match tokio::time::timeout_at(sample_deadline.into(), authorization).await {
+                    Ok(Ok(fresh)) => fresh,
+                    result => {
+                        let reason = match result {
+                            Ok(Err(reason)) => reason,
+                            _ => Reason::Timeout,
+                        };
+                        budget.stopped = Some(reason);
+                        sample.outcome = Outcome::Failed;
+                        sample.reason = reason;
+                        sample.ended_at_ms = now_ms();
+                        return sample;
+                    }
+                };
+            let (ordinary_prompt, answer) = prompt(spec.kind, index);
+            let prompt = fingerprint.as_ref().map_or(ordinary_prompt.as_str(), |f| {
+                f.challenges[index as usize].prompt.as_str()
+            });
+            let output_tokens = fingerprint.as_ref().map(|f| f.max_output_tokens());
             let mut request_started = None;
             let result = upstream::request(
-                &self.client,
+                &client,
                 &fresh,
                 spec.kind,
-                &prompt,
-                remaining.min(budget.limits.request_timeout),
+                prompt,
+                sample_deadline,
                 budget.limits.maximum_response_bytes.min(
                     if spec.kind == CheckKind::ImageGeneration {
                         8 * 1024 * 1024
@@ -303,6 +433,7 @@ impl QualityExecutor {
                         65_536
                     },
                 ),
+                output_tokens,
                 || {
                     budget.used += 1;
                     sample.request_attempted = true;
@@ -326,6 +457,13 @@ impl QualityExecutor {
                     sample.response_sha256 = Some(reply.digest);
                     sample.cached_tokens = reply.cached_tokens;
                     sample.prompt_tokens = reply.prompt_tokens;
+                    if let Some(f) = &mut fingerprint
+                        && let Err(reason) = f.accept(index as usize, &reply.text, reply.incomplete)
+                    {
+                        sample.outcome = Outcome::InsufficientEvidence;
+                        sample.reason = reason;
+                        budget.stopped = Some(reason);
+                    }
                     if is_artifact(spec.kind) {
                         let (bytes, media_type, width, height) = match reply.image {
                             Some(image) => (
@@ -515,6 +653,7 @@ fn prompt(kind: CheckKind, index: u32) -> (String, Option<u32>) {
 fn summarize(evidence: &mut CheckEvidence, spec: &CheckSpec, plan: &QualityPlan) {
     let samples = &evidence.samples;
     evidence.statistics = SampleStatistics {
+        fingerprint: None,
         attempted: samples.iter().filter(|s| s.request_attempted).count() as u32,
         successful: samples
             .iter()

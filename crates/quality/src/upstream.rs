@@ -19,6 +19,14 @@ pub trait AuthorizedTargetPort: Sync {
         binding: &ModelBinding,
     ) -> impl Future<Output = Result<AuthorizedTarget, Reason>> + Send;
 
+    /// 当前受信登记的指纹费用口径；默认缺失，不得从用户DTO推导。
+    fn fingerprint_budget(
+        &self,
+        _binding: &ModelBinding,
+    ) -> Option<crate::FingerprintRequestBudget> {
+        None
+    }
+
     /// 持久排程器在发送前提交操作键和预算；拒绝后不得发请求。
     fn before_request(
         &self,
@@ -32,6 +40,7 @@ pub trait AuthorizedTargetPort: Sync {
 /// 故意不实现 Debug / Serialize / Clone，避免凭据进入日志和证据。
 pub struct AuthorizedTarget {
     pub(crate) binding: ModelBinding,
+    pub(crate) registered_base: Url,
     endpoint: Url,
     image_endpoint: Url,
     key: Zeroizing<String>,
@@ -110,6 +119,7 @@ impl AuthorizedTarget {
         {
             return Err(Reason::CredentialUnavailable);
         }
+        let registered_base = endpoint.clone();
         let base_path = endpoint.path().trim_end_matches('/');
         let path = format!("{base_path}/chat/completions");
         let mut image_endpoint = endpoint.clone();
@@ -117,6 +127,7 @@ impl AuthorizedTarget {
         endpoint.set_path(&path);
         Ok(Self {
             binding,
+            registered_base,
             endpoint,
             image_endpoint,
             key,
@@ -155,27 +166,37 @@ pub(crate) struct RequestFailure {
     pub status: Option<u16>,
 }
 
-pub(crate) fn client() -> Result<Client, Reason> {
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .pool_max_idle_per_host(0)
-        .build()
-        .map_err(|_| Reason::RequestError)
+        .retry(reqwest::retry::never())
 }
 
+pub(crate) fn client() -> Result<Client, Reason> {
+    client_builder().build().map_err(|_| Reason::RequestError)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request(
     client: &Client,
     target: &AuthorizedTarget,
     kind: CheckKind,
     prompt: &str,
-    timeout: Duration,
+    deadline: std::time::Instant,
     max_bytes: usize,
+    fingerprint_output_tokens: Option<u32>,
     mut on_attempt: impl FnMut(),
 ) -> Result<Reply, RequestFailure> {
     // 禁止在此打印 reqwest 错误、URL、headers 或 body，错误只映射为封闭原因码。
-    let deadline = std::time::Instant::now() + timeout;
+    if std::time::Instant::now() >= deadline {
+        return Err(RequestFailure {
+            reason: Reason::Timeout,
+            status: None,
+        });
+    }
     let failure = |reason, status| RequestFailure { reason, status };
     let authorization_text = Zeroizing::new(format!("Bearer {}", *target.key));
     let mut authorization = header::HeaderValue::from_str(&authorization_text)
@@ -196,7 +217,7 @@ pub(crate) async fn request(
                 "messages": [{"role":"user", "content":prompt}],
                 "temperature": 0,
                 "stream": false,
-                "max_tokens": if kind == CheckKind::HtmlDrawing { 2048 } else { 64 }
+                "max_tokens": if kind == CheckKind::ModelAuthenticity { fingerprint_output_tokens.ok_or_else(|| failure(Reason::CheckNotConfigured,None))? } else if kind == CheckKind::HtmlDrawing { 2048 } else { 64 }
             })
         };
         let body = serde_json::to_vec(&payload).map_err(|_| failure(Reason::RequestError, None))?;
@@ -211,6 +232,9 @@ pub(crate) async fn request(
             .body(body)
             .build()
             .map_err(|_| failure(Reason::RequestError, None))?;
+        if std::time::Instant::now() >= deadline {
+            return Err(failure(Reason::Timeout, None));
+        }
         // 到这里请求已完成本地校验与构建，接下来交给 HTTP 客户端发送。
         on_attempt();
         let mut response = client
@@ -313,7 +337,7 @@ pub(crate) async fn request(
             incomplete,
         })
     };
-    tokio::time::timeout(timeout, operation)
+    tokio::time::timeout_at(deadline.into(), operation)
         .await
         .map_err(|_| failure(Reason::Timeout, None))?
 }

@@ -94,9 +94,29 @@ CI `postgres-integration` 测试在独立 schema 覆盖空库、旧组合候选�
 `run_round_with_artifacts`；发送前仍持久化请求意图并重验授权、版本、租约和未知结果。
 作品正文只在 `quality_artifacts.content` 中保存，不进入轮次证据、审计或日志。
 
-服务端必须显式以 `ArtifactPolicy::bounded` 和 `QualityJobs::with_artifact_storage`
-装配存储，并通过授权端口登记 HTML/PNG 适配器。正式 Worker 仍用 `Unconfigured`，
-默认没有作品存储配置，不发送作品请求。未接真实供应商、凭据、渲染器或人工复核器；
+普通兼容 Worker 的既有合成/集成构造仍可显式使用 `ArtifactPolicy::bounded` 与
+`with_artifact_storage`；默认 Worker 仍无作品存储配置。持久 ModelTest 委托必须由
+受信安装方在 `RegisteredEndpoint` 上调用 `register_artifacts`，把闭合的
+`ArtifactAdapters` 与 `ArtifactPolicy::bounded` 一并绑定，再将这一登记对象交给
+`TrustedInstallation::issue`。只允许 HTML `ChatCompletionsV1` 和图片
+`ImagesGenerateBase64PngV1`，两者可按服务端登记独立选择；空适配器集拒绝。普通计划、
+任务 DTO、Provider 和浏览器不接收作品权限。未经 `register_artifacts` 的持久委托即使
+之后调用通用 `with_artifact_storage` 也不能升级；已登记委托的通用方法调用保持原有
+许可策略，不能替换它。
+
+授权摘要的域版本覆盖端点精确字节、每种封闭适配器及单件上限、任务/实例预算和 TTL；
+许可仍绑定完整 ModelTest 凭据用途、scope、凭据版本、线路登记版本和 claim。没有附加
+作品许可时，端点维持文本能力与原关闭状态，作品存储及外部作品请求不启用。登记了单一
+媒介时只启用该适配器与相同 MIME 的作品请求/预留，不扩展到另一媒介或目标。
+
+受限作品写事务沿用主体/实例/目标/凭据锁后、计划/任务和预算锁前的顺序，以 `FOR SHARE`
+重验同一不可变委托 ID、claim/endpoint 摘要、scope、撤销状态和数据库有效期，并持锁到
+事务提交。取得后还要在作品写入前和提交前再次按数据库时钟检查许可期限。撤销或等锁跨
+过期后不写作品正文、摘要、媒体类型、元数据或可用引用；已提交的发送意图、请求和空间
+预留仍按既有保守会计保留。未绑定正确媒介或许可的请求不会提交作品发送意图。
+
+正式 Worker 仍用 `Unconfigured`；未接真实供应商、凭据、渲染器或人工复核器。合成
+PostgreSQL 回归只使用隔离 schema 与本机 loopback 夹具，来源仍为 `protocol_fixture`；
 浏览器不能提交实例、作品正文或存储策略。该片不改管理端 Vue。
 
 每份作品按服务端任务快照绑定实例、精确线路/模型映射、计划版本、任务、轮次和租约。
@@ -233,3 +253,11 @@ HTTPS和非回环只是形状约束，不代替独立主机批准、登记证明
 无库回归在仅产品特性下实际验证正式HTTPS对象构造、回环/协议源拒绝、缺持久许可拒绝、
 关闭数据库池不能发放授权、默认未配置与generic端口混接拒绝；外部调用形状测试编译
 完整安装→BackgroundTrial执行→撤销链，但不执行链中的数据库、解密或网络动作。
+
+本片新增的无数据库测试覆盖默认端点关闭、单独 HTML 或 PNG 登记、精确适配器组合及
+单件/任务/实例/TTL 每个策略字段的 endpoint 摘要隔离。隔离 PostgreSQL 回归覆盖持久
+许可上的 HTML 单媒介写入、绑定预算与 TTL、通用策略替换拒绝、跨目标登记拒绝、未登记
+适配器时零意图，以及响应返回后另一连接撤销或请求等待跨越许可期限时保留原请求与空间
+预留但零作品正文、摘要、元数据和可用引用。该工作站仅执行离线纯库测试，并对 PG 回归
+完成 `--no-run` 编译和 `--list` 枚举；未启动或连接数据库，不能据此声称 PostgreSQL
+事务行为已通过执行验收，仍需独立 CI 在真实隔离 schema 中运行这些回归。

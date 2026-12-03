@@ -66,6 +66,9 @@ pub(crate) fn evidence(value: &Value, snapshot: &TargetSnapshot) -> Value {
                         "observation_ms",
                     ],
                 );
+                if let Some(fingerprint) = fingerprint(check, &snapshot.binding) {
+                    result["statistics"]["fingerprint"] = fingerprint;
+                }
                 result["samples"] = Value::Array(
                     check["samples"]
                         .as_array()
@@ -100,4 +103,80 @@ pub(crate) fn evidence(value: &Value, snapshot: &TargetSnapshot) -> Value {
             .collect(),
     );
     projected
+}
+
+fn fingerprint(check: &Value, binding: &api_manger_quality::ModelBinding) -> Option<Value> {
+    let result: api_manger_quality::FingerprintEvidence =
+        serde_json::from_value(check["statistics"]["fingerprint"].clone()).ok()?;
+    if check["kind"] != "model_authenticity"
+        || check["check_version"] != result.detector_version
+        || check["sample_bank_version"] != result.reference_version
+        || !result.valid_for(binding)
+    {
+        return None;
+    }
+    let samples = check["samples"].as_array()?;
+    if result.sample_ids.iter().any(|id| {
+        samples
+            .iter()
+            .filter(|s| s["sample_id"] == *id && s["request_attempted"] == true)
+            .count()
+            != 1
+    }) {
+        return None;
+    }
+    serde_json::to_value(result).ok()
+}
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+    use api_manger_quality::*;
+    #[test]
+    fn fingerprint_projection_is_bounded_exact_and_never_forwards_unknown_fields() {
+        let binding = ModelBinding {
+            line_id: "line".into(),
+            group_id: "group".into(),
+            request_model: "alias".into(),
+            expected_model: "canonical".into(),
+            mapping_version: "1".into(),
+        };
+        let ids: Vec<String> = (1..=3)
+            .map(|i| format!("ModelAuthenticity-{:064x}", i))
+            .collect();
+        let f = FingerprintEvidence {
+            binding: binding.clone(),
+            outcome: Outcome::InsufficientEvidence,
+            reason: Reason::RankedCandidatesOnly,
+            detector_version: FINGERPRINT_CHECK_VERSION.into(),
+            challenge_version: FINGERPRINT_CHALLENGE_VERSION.into(),
+            reference_version: "bank-v1".into(),
+            reference_bank_sha256: "a".repeat(64),
+            reference_detector_sha256: "b".repeat(64),
+            candidates: vec![FingerprintCandidate {
+                model: "canonical".into(),
+                rank: 1,
+                score: 0.1,
+                probability: None,
+            }],
+            used_samples: 3,
+            sample_ids: ids.clone(),
+        };
+        let check = json!({"kind":"model_authenticity","check_version":FINGERPRINT_CHECK_VERSION,"sample_bank_version":"bank-v1","statistics":{"fingerprint":f},
+            "samples":ids.iter().map(|id|json!({"sample_id":id,"request_attempted":true})).collect::<Vec<_>>()});
+        assert!(fingerprint(&check, &binding).is_some());
+        for field in ["raw", "line", "score", "ids", "kind", "version"] {
+            let mut bad = check.clone();
+            match field {
+                "raw" => bad["statistics"]["fingerprint"]["raw_text"] = json!("sensitive"),
+                "line" => bad["statistics"]["fingerprint"]["binding"]["line_id"] = json!("other"),
+                "score" => {
+                    bad["statistics"]["fingerprint"]["candidates"][0]["score"] = json!("secret")
+                }
+                "ids" => bad["samples"] = json!([]),
+                "kind" => bad["kind"] = json!("candy"),
+                _ => bad["sample_bank_version"] = json!("other"),
+            }
+            assert!(fingerprint(&bad, &binding).is_none(), "{field}");
+        }
+    }
 }

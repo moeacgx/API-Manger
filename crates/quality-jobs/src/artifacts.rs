@@ -42,6 +42,17 @@ impl ArtifactPolicy {
             retention_seconds,
         })
     }
+
+    /// 仅供受信委托摘要使用；数值策略不进入公开回执。
+    #[cfg(feature = "trusted-model-test")]
+    pub(crate) fn fingerprint(&self) -> [i64; 4] {
+        [
+            self.maximum_bytes,
+            self.job_bytes,
+            self.instance_bytes,
+            self.retention_seconds,
+        ]
+    }
 }
 /// 内容不实现 Debug 或 Serialize，仅允许以不透明附件发送。
 pub struct ArtifactDownload {
@@ -149,6 +160,16 @@ impl ClaimStore<'_> {
         {
             return Err(Error::Forbidden);
         }
+        #[cfg(feature = "trusted-model-test")]
+        if let Some(delegation) = &self.jobs.delegation {
+            // 锁顺序遵循 worker/credential 后、计划及任务/预算前；共享锁一直持有到提交。
+            if !delegation.artifact_allows(&e.media_type)
+                || !delegation.artifact_current(&mut tx, claim).await?
+                || !delegation.artifact_policy_matches(policy)
+            {
+                return Err(Error::Forbidden);
+            }
+        }
         let (version, spec) = lock_plan(&mut tx, &claim.key).await?;
         let job = sqlx::query(
             "SELECT j.*,o.actor_id,o.periodic,lease_until>clock_timestamp() live FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.id=$1 FOR UPDATE OF j",
@@ -213,6 +234,13 @@ impl ClaimStore<'_> {
         {
             return Err(Error::Forbidden);
         }
+        #[cfg(feature = "trusted-model-test")]
+        if let Some(delegation) = &self.jobs.delegation {
+            // 等待计划/任务/存储槽锁可能跨越许可期限；写元数据前重新按数据库时钟核验。
+            if !delegation.artifact_current(&mut tx, claim).await? {
+                return Err(Error::Forbidden);
+            }
+        }
         let metadata = encode(e)?;
         if row.try_get::<&str, _>("state")? == "stored" {
             if row.try_get::<Option<String>, _>("reference")?.as_deref()
@@ -223,11 +251,25 @@ impl ClaimStore<'_> {
                 return Err(Error::Conflict);
             }
         } else {
-            let updated=sqlx::query("UPDATE quality_artifacts SET state='stored',reference=$4,sha256=$5,media_type=$6,content=$7,metadata=$8 WHERE job_id=$1 AND round=$2 AND sample_key=$3 AND state='reserved' AND expires_at>clock_timestamp()")
-                .bind(&claim.id).bind(claim.round as i32).bind(&e.sample_id).bind(&e.restricted_reference).bind(&e.sha256).bind(&e.media_type).bind(artifact.content()).bind(metadata).execute(&mut *tx).await?;
+            #[cfg(feature = "trusted-model-test")]
+            let authority_expires = self
+                .jobs
+                .delegation
+                .as_ref()
+                .map(|delegation| delegation.expires_at());
+            #[cfg(not(feature = "trusted-model-test"))]
+            let authority_expires: Option<DateTime<Utc>> = None;
+            let updated=sqlx::query("UPDATE quality_artifacts SET state='stored',reference=$4,sha256=$5,media_type=$6,content=$7,metadata=$8 WHERE job_id=$1 AND round=$2 AND sample_key=$3 AND state='reserved' AND expires_at>clock_timestamp() AND ($9::timestamptz IS NULL OR clock_timestamp()<$9)")
+                .bind(&claim.id).bind(claim.round as i32).bind(&e.sample_id).bind(&e.restricted_reference).bind(&e.sha256).bind(&e.media_type).bind(artifact.content()).bind(metadata).bind(authority_expires).execute(&mut *tx).await?;
             if updated.rows_affected() != 1 {
                 return Err(Error::Conflict);
             }
+        }
+        #[cfg(feature = "trusted-model-test")]
+        if let Some(delegation) = &self.jobs.delegation
+            && !delegation.artifact_current(&mut tx, claim).await?
+        {
+            return Err(Error::Forbidden);
         }
         tx.commit().await?;
         Ok(())
@@ -239,6 +281,11 @@ impl QualityJobs {
         ClaimStore { jobs: self, claim }
     }
     pub fn with_artifact_storage(mut self, policy: ArtifactPolicy) -> Self {
+        #[cfg(feature = "trusted-model-test")]
+        if self.delegation.is_some() {
+            // 已发放委托的能力和策略固定在 endpoint_digest 内，不可借通用装配器升级/替换。
+            return self;
+        }
         self.artifact_policy = Some(policy);
         self
     }

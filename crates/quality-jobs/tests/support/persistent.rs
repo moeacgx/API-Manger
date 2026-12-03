@@ -1,6 +1,11 @@
 //! 只编译/列出；真实 PostgreSQL 执行由独立 CI 完成，无 HTTP 请求。
 use super::*;
+use api_manger_quality::{ArtifactAdapters, CheckKind, HtmlAdapter};
+use api_manger_quality_jobs::artifacts::ArtifactPolicy;
 use api_manger_quality_jobs::credentials::background::{AuthorityId, TrustedInstallation};
+use axum::{Json, Router, extract::State, routing::post};
+use sqlx::Row;
+use std::sync::{Mutex, atomic::AtomicUsize};
 
 async fn independent_pool(f: &Fixture) -> PgPool {
     let search = format!("SET search_path TO {}", f.schema);
@@ -43,6 +48,324 @@ async fn deny(jobs: &QualityJobs, c: &Claim, vault: &Vault) {
             .await
             .is_err()
     );
+}
+
+fn html_artifact_check() -> CheckSelection {
+    CheckSelection {
+        kind: CheckKind::HtmlDrawing,
+        required: true,
+        samples: 1,
+        minimum_samples: 1,
+    }
+}
+
+#[derive(Clone)]
+struct ArtifactState {
+    count: Arc<AtomicUsize>,
+    revocation: Option<Arc<TrustedInstallation>>,
+    authority: Arc<Mutex<Option<AuthorityId>>>,
+    delay: Duration,
+}
+
+async fn artifact_endpoint(
+    revocation: Option<Arc<TrustedInstallation>>,
+    delay: Duration,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Option<AuthorityId>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let authority = Arc::new(Mutex::new(None));
+    let state = ArtifactState {
+        count: count.clone(),
+        revocation,
+        authority: authority.clone(),
+        delay,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|State(state): State<ArtifactState>| async move {
+                state.count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(state.delay).await;
+                let authority = { *state.authority.lock().unwrap() };
+                if let (Some(installation), Some(authority)) = (state.revocation, authority) {
+                    installation.revoke(authority).await.unwrap();
+                }
+                Json(json!({"choices":[{"message":{"content":"<html><p>synthetic scene</p></html>"},"finish_reason":"stop"}]}))
+            }),
+        )
+        .with_state(state);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, count, authority, server)
+}
+
+fn registered_html(
+    claim: &Claim,
+    reference: Reference,
+    base: String,
+    policy: ArtifactPolicy,
+) -> api_manger_quality_jobs::credentials::background::RegisteredEndpoint {
+    api_manger_quality_jobs::credentials::background::RegisteredEndpoint::trusted(
+        reference.scope,
+        claim.snapshot.binding.clone(),
+        claim.snapshot.registration_version,
+        Source::ProtocolFixture,
+        base,
+    )
+    .unwrap()
+    .register_artifacts(
+        ArtifactAdapters {
+            html: Some(HtmlAdapter::ChatCompletionsV1),
+            image: None,
+        },
+        policy,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn durable_artifact_registration_bounds_media_policy_and_cannot_be_replaced() {
+    let (f, vault, claim, reference) =
+        setup_with_checks(false, Some(vec![html_artifact_check()])).await;
+    let policy = ArtifactPolicy::bounded(1024, 2048, 4096, 60).unwrap();
+    let (base, count, _, server) = artifact_endpoint(None, Duration::ZERO).await;
+    let wrong_scope = Scope {
+        instance_id: reference.scope.instance_id,
+        upstream_target_id: reference.scope.upstream_target_id.map(|id| id + 1),
+    };
+    let wrong = api_manger_quality_jobs::credentials::background::RegisteredEndpoint::trusted(
+        wrong_scope,
+        claim.snapshot.binding.clone(),
+        claim.snapshot.registration_version,
+        Source::ProtocolFixture,
+        base.clone(),
+    )
+    .unwrap()
+    .register_artifacts(
+        ArtifactAdapters {
+            html: Some(HtmlAdapter::ChatCompletionsV1),
+            image: None,
+        },
+        ArtifactPolicy::bounded(1024, 2048, 4096, 60).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        TrustedInstallation::new(f.pool.clone())
+            .issue(
+                &claim,
+                reference,
+                wrong,
+                Utc::now() + chrono::Duration::minutes(5),
+                false,
+            )
+            .await
+            .is_err()
+    );
+    let endpoint = registered_html(&claim, reference, base, policy);
+    let (jobs, _) = TrustedInstallation::new(f.pool.clone())
+        .issue(
+            &claim,
+            reference,
+            endpoint,
+            Utc::now() + chrono::Duration::minutes(5),
+            false,
+        )
+        .await
+        .unwrap();
+    // 通用装配器不能替换已绑定许可的策略。
+    let jobs = jobs.with_artifact_storage(ArtifactPolicy::bounded(4096, 8192, 16384, 120).unwrap());
+    let trial = jobs.background_trial(&claim, &vault);
+    assert!(
+        trial
+            .reserve_sample(&claim.snapshot.binding, "ImageGeneration-1")
+            .await
+            .is_err()
+    );
+    assert_reserved(&f, 0).await;
+    trial
+        .execute(&QualityExecutor::new(1).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let row = sqlx::query(
+        "SELECT reserved_bytes,state,content,reference,metadata,extract(epoch FROM expires_at-created_at)::bigint ttl FROM quality_artifacts",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<i64, _>("reserved_bytes"), 1024);
+    assert_eq!(row.get::<String, _>("state"), "stored");
+    assert!(row.get::<Option<Vec<u8>>, _>("content").is_some());
+    assert!(row.get::<Option<String>, _>("reference").is_some());
+    assert!(row.get::<Option<Value>, _>("metadata").is_some());
+    assert_eq!(row.get::<i64, _>("ttl"), 60);
+    assert_reserved(&f, 1).await;
+    assert!(
+        trial
+            .reserve_sample(&claim.snapshot.binding, "ImageGeneration-1")
+            .await
+            .is_err()
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_reserved(&f, 1).await;
+    server.abort();
+    let _ = server.await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn durable_artifact_without_registered_adapter_cannot_be_upgraded_or_spend_intent() {
+    let (f, vault, claim, reference) =
+        setup_with_checks(false, Some(vec![html_artifact_check()])).await;
+    let (base, count, _, server) = artifact_endpoint(None, Duration::ZERO).await;
+    let endpoint = api_manger_quality_jobs::credentials::background::RegisteredEndpoint::trusted(
+        reference.scope,
+        claim.snapshot.binding.clone(),
+        claim.snapshot.registration_version,
+        Source::ProtocolFixture,
+        base,
+    )
+    .unwrap();
+    let (jobs, _) = TrustedInstallation::new(f.pool.clone())
+        .issue(
+            &claim,
+            reference,
+            endpoint,
+            Utc::now() + chrono::Duration::minutes(5),
+            false,
+        )
+        .await
+        .unwrap();
+    let jobs = jobs.with_artifact_storage(ArtifactPolicy::bounded(1024, 2048, 4096, 60).unwrap());
+    let trial = jobs.background_trial(&claim, &vault);
+    assert!(
+        trial
+            .reserve_sample(&claim.snapshot.binding, "HtmlDrawing-1")
+            .await
+            .is_err()
+    );
+    assert_reserved(&f, 0).await;
+    trial
+        .execute(&QualityExecutor::new(1).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_reserved(&f, 0).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM quality_artifacts")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    server.abort();
+    let _ = server.await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn revocation_after_response_keeps_intent_and_reservation_but_writes_no_artifact() {
+    let (f, vault, claim, reference) =
+        setup_with_checks(false, Some(vec![html_artifact_check()])).await;
+    let policy = ArtifactPolicy::bounded(1024, 2048, 4096, 60).unwrap();
+    let independent = Arc::new(TrustedInstallation::new(independent_pool(&f).await));
+    // 回环夹具在发放许可前启动，登记摘要绑定其唯一监听地址；回包时独立连接撤回许可。
+    let (base, count, authority, server) =
+        artifact_endpoint(Some(independent.clone()), Duration::ZERO).await;
+    let endpoint = registered_html(&claim, reference, base, policy);
+    let (jobs, id) = TrustedInstallation::new(f.pool.clone())
+        .issue(
+            &claim,
+            reference,
+            endpoint,
+            Utc::now() + chrono::Duration::minutes(5),
+            false,
+        )
+        .await
+        .unwrap();
+    *authority.lock().unwrap() = Some(id);
+    let trial = jobs.background_trial(&claim, &vault);
+    trial
+        .execute(&QualityExecutor::new(1).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let row = sqlx::query(
+        "SELECT reserved_bytes,state,content,reference,sha256,media_type,metadata FROM quality_artifacts",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<i64, _>("reserved_bytes"), 1024);
+    assert_eq!(row.get::<String, _>("state"), "reserved");
+    assert!(row.get::<Option<Vec<u8>>, _>("content").is_none());
+    assert!(row.get::<Option<String>, _>("reference").is_none());
+    assert!(row.get::<Option<String>, _>("sha256").is_none());
+    assert!(row.get::<Option<String>, _>("media_type").is_none());
+    assert!(row.get::<Option<Value>, _>("metadata").is_none());
+    assert_reserved(&f, 1).await;
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL FROM quality_model_test_authorities WHERE id=$1",
+    )
+    .bind(id.value())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(revoked);
+    server.abort();
+    let _ = server.await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn permit_expiring_while_artifact_response_is_in_flight_does_not_write_metadata() {
+    let (f, vault, claim, reference) =
+        setup_with_checks(false, Some(vec![html_artifact_check()])).await;
+    let independent = Arc::new(TrustedInstallation::new(independent_pool(&f).await));
+    let (base, count, _, server) =
+        artifact_endpoint(Some(independent), Duration::from_millis(700)).await;
+    let endpoint = registered_html(
+        &claim,
+        reference,
+        base,
+        ArtifactPolicy::bounded(1024, 2048, 4096, 60).unwrap(),
+    );
+    let (jobs, _) = TrustedInstallation::new(f.pool.clone())
+        .issue(
+            &claim,
+            reference,
+            endpoint,
+            Utc::now() + chrono::Duration::milliseconds(250),
+            false,
+        )
+        .await
+        .unwrap();
+    jobs.background_trial(&claim, &vault)
+        .execute(&QualityExecutor::new(1).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let row = sqlx::query(
+        "SELECT state,content,reference,sha256,media_type,metadata FROM quality_artifacts",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>("state"), "reserved");
+    assert!(row.get::<Option<Vec<u8>>, _>("content").is_none());
+    assert!(row.get::<Option<String>, _>("reference").is_none());
+    assert!(row.get::<Option<String>, _>("sha256").is_none());
+    assert!(row.get::<Option<String>, _>("media_type").is_none());
+    assert!(row.get::<Option<Value>, _>("metadata").is_none());
+    assert_reserved(&f, 1).await;
+    server.abort();
+    let _ = server.await;
+    f.cleanup().await;
 }
 // 只观察具体后端的等待关系，不重试业务操作，不以睡眠猜测锁已获得。
 async fn blockers(pool: &PgPool, pid: i32) -> Vec<i32> {

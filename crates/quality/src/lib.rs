@@ -1,6 +1,7 @@
 //! 独立的逐模型实测执行器；不连接数据库、管理端或 M1 模拟队列。
 mod artifacts;
 mod contract;
+mod egress;
 mod executor;
 mod fingerprint;
 mod upstream;

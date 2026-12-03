@@ -69,6 +69,11 @@ impl TrustedInstallation {
             active: Arc::new(RwLock::new(true)),
             durable_id: None,
         };
+        let artifact_policy = delegation
+            .endpoint
+            .artifacts
+            .as_ref()
+            .map(|registered| registered.policy.clone());
         // 先占用授权行，再锁计划/任务/预算；重复发放绝不更新旧行。
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO quality_model_test_authorities
@@ -102,6 +107,7 @@ impl TrustedInstallation {
         let id = id.ok_or(Error::Forbidden)?;
         delegation.durable_id = Some(id);
         let mut jobs = QualityJobs::worker(self.pool.clone());
+        jobs.artifact_policy = artifact_policy;
         jobs.delegation = Some(Arc::new(delegation));
         if !jobs.gate_on(&mut tx, claim, None).await? {
             return Err(Error::Forbidden);
@@ -128,8 +134,26 @@ impl TrustedInstallation {
 impl Delegation {
     fn endpoint_digest(&self) -> Vec<u8> {
         let mut hash = Sha256::new();
-        hash.update(b"quality-model-test-endpoint-v1\0");
+        hash.update(b"quality-model-test-endpoint-v2\0");
         hash.update(self.endpoint.base.as_bytes());
+        if let Some(artifacts) = &self.endpoint.artifacts {
+            hash.update(b"registered-artifacts\0");
+            hash.update(match artifacts.adapters.html {
+                None => b"html:none\0".as_slice(),
+                Some(HtmlAdapter::ChatCompletionsV1) => b"html:chat-completions-v1\0".as_slice(),
+            });
+            hash.update(match artifacts.adapters.image {
+                None => b"image:none\0".as_slice(),
+                Some(ImageAdapter::ImagesGenerateBase64PngV1) => {
+                    b"image:generate-base64-png-v1\0".as_slice()
+                }
+            });
+            for value in artifacts.policy.fingerprint() {
+                hash.update(value.to_be_bytes());
+            }
+        } else {
+            hash.update(b"no-artifact-registration\0");
+        }
         hash.finalize().to_vec()
     }
     fn claim_digest(&self) -> Result<Vec<u8>, Error> {
@@ -218,6 +242,46 @@ mod tests {
         assert!(AuthorityId::for_revocation(0).is_err());
         assert!(AuthorityId::for_revocation(-1).is_err());
         assert_eq!(AuthorityId::for_revocation(1).unwrap().value(), 1);
+    }
+    #[test]
+    fn artifact_adapter_and_every_storage_policy_bound_are_in_endpoint_digest() {
+        let digest = |adapters, values: [i64; 4]| {
+            let mut changed = super::super::tests::delegation();
+            changed.endpoint.artifacts = Some(RegisteredArtifacts {
+                adapters,
+                policy: crate::artifacts::ArtifactPolicy::bounded(
+                    values[0], values[1], values[2], values[3],
+                )
+                .unwrap(),
+            });
+            changed.endpoint_digest()
+        };
+        let none = super::super::tests::delegation().endpoint_digest();
+        let html = api_manger_quality::ArtifactAdapters {
+            html: Some(api_manger_quality::HtmlAdapter::ChatCompletionsV1),
+            image: None,
+        };
+        let image = api_manger_quality::ArtifactAdapters {
+            html: None,
+            image: Some(api_manger_quality::ImageAdapter::ImagesGenerateBase64PngV1),
+        };
+        let both = api_manger_quality::ArtifactAdapters {
+            html: html.html,
+            image: image.image,
+        };
+        let base = [65536, 65536, 65536, 60];
+        let html_digest = digest(html, base);
+        assert_ne!(none, html_digest);
+        assert_ne!(html_digest, digest(image, base));
+        assert_ne!(html_digest, digest(both, base));
+        for (baseline, changed) in [
+            ([65536, 131072, 131072, 60], [131072, 131072, 131072, 60]),
+            ([65536, 65536, 131072, 60], [65536, 131072, 131072, 60]),
+            ([65536, 65536, 65536, 60], [65536, 65536, 131072, 60]),
+            ([65536, 65536, 65536, 60], [65536, 65536, 65536, 61]),
+        ] {
+            assert_ne!(digest(html, baseline), digest(html, changed));
+        }
     }
     #[tokio::test]
     async fn memory_fixture_path_cannot_issue_trial_authority_even_without_database() {

@@ -156,6 +156,9 @@ pub struct SampleEvidence {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SampleStatistics {
+    /// 严格三样本本地排名附录，保持证据不足，不包含题目或回答。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<crate::FingerprintEvidence>,
     pub attempted: u32,
     pub successful: u32,
     pub cache_fields_present: u32,

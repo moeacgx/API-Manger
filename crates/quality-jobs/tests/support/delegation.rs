@@ -27,6 +27,12 @@ fn fixture_line(fixture: &Fixture, label: &str) -> String {
     )
 }
 async fn setup(periodic: bool) -> (Fixture, Vault, Claim, Reference) {
+    setup_with_checks(periodic, None).await
+}
+async fn setup_with_checks(
+    periodic: bool,
+    checks: Option<Vec<CheckSelection>>,
+) -> (Fixture, Vault, Claim, Reference) {
     let f = Fixture::new().await;
     let vault = Credentials::new(
         PostgresStore::new(f.pool.clone()),
@@ -66,6 +72,9 @@ async fn setup(periodic: bool) -> (Fixture, Vault, Claim, Reference) {
     snapshot.credential_version = Some(reference.version);
     f.register(&snapshot).await;
     let mut spec = one(&[&line]);
+    if let Some(checks) = checks {
+        spec.selections[0].checks = checks;
+    }
     if periodic {
         spec.periodic_seconds = Some(60)
     }

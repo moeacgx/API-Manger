@@ -137,12 +137,13 @@ impl QualityJobs {
             claim,
             port,
         };
-        let plan = claim.spec.executor_plan(
+        let mut plan = claim.spec.executor_plan(
             &claim.key,
             claim.version,
             &claim.snapshot.binding.line_id,
             claim.round,
         )?;
+        executor.configure_registered_fingerprint(&claim.snapshot.binding, &mut plan);
         let store = crate::artifacts::ClaimStore { jobs: self, claim };
         let result = executor
             .run_round_with_artifacts(
@@ -470,6 +471,30 @@ struct Guard<'a, P> {
     port: &'a P,
 }
 impl<P: AuthorizedTargetPort> AuthorizedTargetPort for Guard<'_, P> {
+    fn fingerprint_budget(
+        &self,
+        binding: &ModelBinding,
+    ) -> Option<api_manger_quality::FingerprintRequestBudget> {
+        let s = &self.claim.snapshot;
+        if binding != &s.binding || s.request_token_ceiling <= 0 || s.request_cost_micros_cny <= 0 {
+            return None;
+        }
+        let tokens = s.request_token_ceiling.checked_mul(3)?;
+        let cost = s.request_cost_micros_cny.checked_mul(3)?;
+        // 不扩大计划已批准的上限；三题总上界无法覆盖则不提供指纹预算证明。
+        if self.claim.spec.round_requests < 3
+            || [self.claim.spec.line_budget, self.claim.spec.plan_budget]
+                .iter()
+                .any(|b| b.requests < 3 || b.tokens < tokens || b.cost_micros_cny < cost)
+        {
+            return None;
+        }
+        Some(api_manger_quality::FingerprintRequestBudget {
+            token_ceiling: s.request_token_ceiling as u64,
+            cost_micros_cny: s.request_cost_micros_cny as u64,
+            billing_version: s.billing_version.clone(),
+        })
+    }
     async fn authorize(&self, binding: &ModelBinding) -> Result<AuthorizedTarget, Reason> {
         if binding != &self.claim.snapshot.binding
             || !self

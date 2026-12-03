@@ -3,6 +3,7 @@
 mod durable;
 pub use durable::{AuthorityId, TrustedInstallation};
 
+use crate::artifacts::ArtifactPolicy;
 use crate::{
     Error, QualityJobs,
     domain::{Source, TargetSnapshot},
@@ -13,7 +14,8 @@ use api_manger_access::credentials::{
     CredentialStore, Credentials, Purpose, Reference, Scope, TrustedModelTestJob, Validator,
 };
 use api_manger_quality::{
-    AuthorizedTarget, AuthorizedTargetPort, Capabilities, ModelBinding, Reason,
+    ArtifactAdapters, AuthorizedTarget, AuthorizedTargetPort, Capabilities, HtmlAdapter,
+    ImageAdapter, ModelBinding, Reason,
 };
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
@@ -29,6 +31,16 @@ pub struct RegisteredEndpoint {
     registration_version: i64,
     source: Source,
     base: String,
+    artifacts: Option<RegisteredArtifacts>,
+}
+struct RegisteredArtifacts {
+    adapters: ArtifactAdapters,
+    policy: ArtifactPolicy,
+}
+impl RegisteredArtifacts {
+    fn matches_policy(&self, policy: &ArtifactPolicy) -> bool {
+        self.policy.fingerprint() == policy.fingerprint()
+    }
 }
 impl RegisteredEndpoint {
     pub fn trusted(
@@ -69,6 +81,7 @@ impl RegisteredEndpoint {
             registration_version,
             source,
             base,
+            artifacts: None,
         };
         if scope.instance_id <= 0
             || scope.upstream_target_id.is_none_or(|id| id <= 0)
@@ -82,13 +95,37 @@ impl RegisteredEndpoint {
             .map_err(|_| Error::Invalid)?;
         Ok(endpoint)
     }
+    /// 仅安装方将独立 ModelTest 登记与封闭协议及有界存储策略一并登记。
+    /// 必须在 issue 前调用；Worker、计划和 HTTP DTO 不接收此配置。
+    pub fn register_artifacts(
+        mut self,
+        adapters: ArtifactAdapters,
+        policy: ArtifactPolicy,
+    ) -> Result<Self, Error> {
+        if !source_allowed(self.source)
+            || (adapters.html.is_none() && adapters.image.is_none())
+            || !matches!(adapters.html, None | Some(HtmlAdapter::ChatCompletionsV1))
+            || !matches!(
+                adapters.image,
+                None | Some(ImageAdapter::ImagesGenerateBase64PngV1)
+            )
+        {
+            return Err(Error::Invalid);
+        }
+        self.artifacts = Some(RegisteredArtifacts { adapters, policy });
+        Ok(self)
+    }
     fn target(&self, key: String) -> Result<AuthorizedTarget, Reason> {
+        let adapters = self
+            .artifacts
+            .as_ref()
+            .map_or_else(ArtifactAdapters::default, |registered| registered.adapters);
         let capabilities = Capabilities {
             text: true,
-            html_drawing: false,
-            image_generation: false,
+            html_drawing: adapters.html.is_some(),
+            image_generation: adapters.image.is_some(),
         };
-        match self.source {
+        let target = match self.source {
             Source::AuthorizedTrial => AuthorizedTarget::registered_https(
                 self.binding.clone(),
                 &self.base,
@@ -105,6 +142,11 @@ impl RegisteredEndpoint {
             #[cfg(not(feature = "postgres-integration"))]
             Source::ProtocolFixture => Err(Reason::AuthorizationDenied),
             Source::Simulation => Err(Reason::AuthorizationDenied),
+        }?;
+        if adapters.html.is_some() || adapters.image.is_some() {
+            target.with_artifact_adapters(adapters)
+        } else {
+            Ok(target)
         }
     }
     fn matches(&self, snapshot: &TargetSnapshot) -> bool {
@@ -188,6 +230,36 @@ impl Delegation {
             // 内存委托永远不能充当真实试运行的持久权威。
             None => Ok(fixture_allowed(self.endpoint.source)),
         }
+    }
+    #[cfg(feature = "trusted-model-test")]
+    pub(crate) async fn artifact_current(
+        &self,
+        conn: &mut PgConnection,
+        claim: &Claim,
+    ) -> Result<bool, Error> {
+        if self.durable_id.is_none() || self.endpoint.artifacts.is_none() || !self.matches(claim) {
+            return Ok(false);
+        }
+        let Some(id) = self.durable_id else {
+            return Ok(false);
+        };
+        self.durable_current(conn, id).await
+    }
+    pub(crate) fn artifact_policy_matches(&self, policy: &ArtifactPolicy) -> bool {
+        self.endpoint
+            .artifacts
+            .as_ref()
+            .is_some_and(|registered| registered.matches_policy(policy))
+    }
+    pub(crate) fn artifact_allows(&self, media_type: &str) -> bool {
+        self.endpoint
+            .artifacts
+            .as_ref()
+            .is_some_and(|registered| match media_type {
+                "text/html" => registered.adapters.html.is_some(),
+                "image/png" => registered.adapters.image.is_some(),
+                _ => false,
+            })
     }
 }
 fn reference_matches(reference: Reference, snapshot: &TargetSnapshot) -> bool {
@@ -385,11 +457,18 @@ impl<S: CredentialStore, V: Validator> AuthorizedTargetPort for BackgroundPort<'
         delegation.endpoint.target(key.as_str().to_owned())
     }
     async fn before_request(&self, binding: &ModelBinding, sample: &str) -> Result<(), Reason> {
-        if self
-            .jobs
-            .delegation
-            .as_ref()
-            .is_none_or(|d| !d.configured())
+        let Some(delegation) = self.jobs.delegation.as_ref().filter(|d| d.configured()) else {
+            return Err(Reason::CheckNotConfigured);
+        };
+        if crate::artifacts::artifact_sample(sample).is_some()
+            && (delegation.durable_id.is_none()
+                || crate::artifacts::artifact_sample(sample)
+                    .is_none_or(|media| !delegation.artifact_allows(media))
+                || self
+                    .jobs
+                    .artifact_policy
+                    .as_ref()
+                    .is_none_or(|policy| !delegation.artifact_policy_matches(policy)))
         {
             return Err(Reason::CheckNotConfigured);
         }

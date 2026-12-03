@@ -571,3 +571,58 @@ async fn every_request_rechecks_the_persistent_gate_and_stops_after_denial() {
     );
     assert!(!evidence.checks[0].samples[1].request_attempted);
 }
+
+#[tokio::test]
+async fn changed_registered_base_is_denied_before_intent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Drift {
+        calls: AtomicUsize,
+        intents: AtomicUsize,
+    }
+    impl AuthorizedTargetPort for Drift {
+        async fn authorize(&self, b: &ModelBinding) -> Result<AuthorizedTarget, Reason> {
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            AuthorizedTarget::protocol_fixture(
+                b.clone(),
+                if first {
+                    "http://127.0.0.1:1/v1"
+                } else {
+                    "http://127.0.0.1:2/v1"
+                },
+                "synthetic-only".into(),
+                Capabilities {
+                    text: true,
+                    html_drawing: false,
+                    image_generation: false,
+                },
+            )
+        }
+        async fn before_request(&self, _: &ModelBinding, _: &str) -> Result<(), Reason> {
+            self.intents.fetch_add(1, Ordering::SeqCst);
+            Err(Reason::Forbidden)
+        }
+    }
+    let port = Drift {
+        calls: AtomicUsize::new(0),
+        intents: AtomicUsize::new(0),
+    };
+    let evidence = QualityExecutor::new(1)
+        .unwrap()
+        .run_round(
+            &port,
+            binding("line", "alias", "model"),
+            plan(vec![check(CheckKind::Availability, 1, true)]),
+            limits(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(port.intents.load(Ordering::SeqCst), 0);
+    assert_eq!(evidence.requests_used, 0);
+    assert_eq!(evidence.checks[0].reason, Reason::AuthorizationDenied);
+}
+
+#[path = "egress_tests.rs"]
+mod egress;
+
+#[path = "fingerprint_tests.rs"]
+mod fingerprint;

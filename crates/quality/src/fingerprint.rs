@@ -1,17 +1,22 @@
+//! 固定 SDK 的本地严格三题协议；不使用 SDK 的网络采集或下载入口。
+use crate::{executor::now_ms, *};
+use lmfpd::{Analysis, Decision, Detector, LoadOptions, Output};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+use zeroize::{Zeroize, Zeroizing};
 
-use lmfpd::{Analysis, Decision, Detector, LoadOptions, Output};
-use serde::Serialize;
-use zeroize::Zeroizing;
+pub const FINGERPRINT_CHECK_VERSION: &str = "lmfpd-strict-three-59ce13d-v1";
+pub const FINGERPRINT_CHALLENGE_VERSION: &str = "lmfpd-challenge-59ce13d-v1";
+const MAX_REFERENCE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REPLY: usize = 4096;
 
-use crate::{CheckKind, ModelBinding, Outcome, Reason, digest};
-
-/// 运营只读预登记的本地参考目录。license_approved 必须由独立许可审查流程设置。
-#[derive(Clone, Debug)]
+/// 只有独立审阅过样本许可的安装方能提供；开源代码许可证不是样本许可。
 pub struct ReferenceRegistration {
     pub path: PathBuf,
     pub bank_sha256: String,
@@ -19,60 +24,11 @@ pub struct ReferenceRegistration {
     pub version: String,
     pub license_approved: bool,
 }
-
-#[derive(Clone)]
-pub struct RedactedSample {
-    pub sample_id: String,
-    pub text: Zeroizing<String>,
-    pub consented_and_redacted: bool,
-    pub binding: ModelBinding,
-    pub check: CheckKind,
-}
-
-impl std::fmt::Debug for RedactedSample {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RedactedSample")
-            .field("sample_id", &self.sample_id)
-            .field("text", &"[REDACTED]")
-            .field("consented_and_redacted", &self.consented_and_redacted)
-            .field("binding", &self.binding)
-            .field("check", &self.check)
-            .finish()
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct FingerprintEvidence {
-    pub binding: ModelBinding,
-    pub outcome: Outcome,
-    pub reason: Reason,
-    pub reference_version: String,
-    pub reference_bank_sha256: String,
-    pub reference_detector_sha256: String,
-    pub decision: Option<String>,
-    pub prediction: Option<String>,
-    pub mapped_prediction: Option<String>,
-    pub covered_models: Vec<String>,
-    pub candidates: Vec<FingerprintCandidate>,
-    pub used_samples: usize,
-    pub sample_ids: Vec<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct FingerprintCandidate {
-    pub model: String,
-    pub score: f64,
-    pub probability: Option<f64>,
-}
-
 pub struct LocalFingerprintDetector {
     registration: ReferenceRegistration,
-    bank_sha256: String,
-    detector_sha256: String,
+    models: Vec<String>,
     detector: Detector,
 }
-
 impl LocalFingerprintDetector {
     pub fn load(registration: ReferenceRegistration) -> Result<Self, Reason> {
         if !registration.license_approved {
@@ -80,316 +36,469 @@ impl LocalFingerprintDetector {
         }
         if !valid_hex(&registration.bank_sha256)
             || !valid_hex(&registration.detector_sha256)
-            || registration.version.is_empty()
-            || registration.version.len() > 128
+            || !safe_id(&registration.version)
         {
-            return Err(Reason::InvalidConfiguration);
-        }
-        let bank = registration.path.join("unified_bank.json");
-        let data = registration.path.join("shared_detector.bin");
-        let bank_hash = file_hash(&bank).ok_or(Reason::ReferenceMissing)?;
-        let data_hash = file_hash(&data).ok_or(Reason::ReferenceMissing)?;
-        if bank_hash != registration.bank_sha256 || data_hash != registration.detector_sha256 {
             return Err(Reason::ReferenceInvalid);
         }
-        let path = registration.path.to_string_lossy().into_owned();
-        // 单一非 URL 源强制本地 read_dir，无缓存刷新或 SDK 网络下载。
+        // 安装目录必须本机绝对路径且不可被非受信进程改写，不接受 URL/UNC/符号链接。
+        if !registration.path.is_absolute()
+            || registration.path.to_string_lossy().starts_with("\\\\")
+            || fs::symlink_metadata(&registration.path)
+                .map_err(|_| Reason::ReferenceMissing)?
+                .file_type()
+                .is_symlink()
+        {
+            return Err(Reason::ReferenceInvalid);
+        }
+        let bank_path = registration.path.join("unified_bank.json");
+        let detector_path = registration.path.join("shared_detector.bin");
+        let bank = read_reference(&bank_path)?;
+        let data = read_reference(&detector_path)?;
+        if digest(&bank) != registration.bank_sha256
+            || digest(&data) != registration.detector_sha256
+        {
+            return Err(Reason::ReferenceInvalid);
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&bank).map_err(|_| Reason::ReferenceInvalid)?;
+        if value["built_at"].as_str() != Some(&registration.version) {
+            return Err(Reason::ReferenceInvalid);
+        }
+        let models = value["models"]
+            .as_array()
+            .filter(|m| !m.is_empty() && m.len() <= 64)
+            .ok_or(Reason::ReferenceInvalid)?;
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for model in models {
+            let id = model["id"]
+                .as_str()
+                .filter(|id| safe_id(id))
+                .ok_or(Reason::ReferenceInvalid)?;
+            if !seen.insert(id)
+                || !model["response_count"]
+                    .as_f64()
+                    .is_some_and(|n| n.is_finite() && n >= 3.0)
+            {
+                return Err(Reason::ReferenceInvalid);
+            }
+            ids.push(id.into());
+        }
+        // SDK 单一本地目录分支，无 URL fallback、cache刷新或下载。安装器须保证目录不可变。
         let detector = Detector::load(&LoadOptions {
-            sources: vec![path],
+            sources: vec![
+                registration
+                    .path
+                    .to_str()
+                    .ok_or(Reason::ReferenceInvalid)?
+                    .into(),
+            ],
             cache: PathBuf::new(),
             ttl: 0.0,
         })
         .map_err(|_| Reason::ReferenceInvalid)?;
+        if detector.built_at() != registration.version
+            || digest(&read_reference(&bank_path)?) != registration.bank_sha256
+            || digest(&read_reference(&detector_path)?) != registration.detector_sha256
+        {
+            return Err(Reason::ReferenceInvalid);
+        }
         Ok(Self {
             registration,
-            bank_sha256: bank_hash,
-            detector_sha256: data_hash,
+            models: ids,
             detector,
         })
     }
+}
+fn read_reference(path: &Path) -> Result<Vec<u8>, Reason> {
+    let meta = fs::symlink_metadata(path).map_err(|_| Reason::ReferenceMissing)?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_REFERENCE_BYTES {
+        return Err(Reason::ReferenceInvalid);
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| Reason::ReferenceMissing)?
+        .take(MAX_REFERENCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Reason::ReferenceInvalid)?;
+    if bytes.len() > MAX_REFERENCE_BYTES as usize {
+        return Err(Reason::ReferenceInvalid);
+    }
+    Ok(bytes)
+}
+fn valid_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub(crate) fn safe_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+}
 
-    /// 只消费先前已采集、同一线路/糖果题库版本绑定且脱敏的文本；从不发起模型请求。
-    pub fn analyze(
-        &self,
-        binding: &ModelBinding,
-        expected_models: &[String],
-        expected_bank_version: &str,
-        samples: &[RedactedSample],
-    ) -> FingerprintEvidence {
-        let base = |outcome, reason| FingerprintEvidence {
-            binding: binding.clone(),
-            outcome,
-            reason,
-            reference_version: self.registration.version.clone(),
-            reference_bank_sha256: self.bank_sha256.clone(),
-            reference_detector_sha256: self.detector_sha256.clone(),
-            decision: None,
-            prediction: None,
-            mapped_prediction: None,
-            covered_models: Vec::new(),
-            candidates: Vec::new(),
-            used_samples: 0,
-            sample_ids: Vec::new(),
-        };
-        if expected_bank_version != self.registration.version {
-            return base(Outcome::InsufficientEvidence, Reason::ReferenceInvalid);
-        }
-        if !expected_models
-            .iter()
-            .any(|model| model == &binding.expected_model)
+/// 来自精确当前登记的保守预算口径；无 Deserialize，不由浏览器设置。
+#[derive(Clone, PartialEq, Eq)]
+pub struct FingerprintRequestBudget {
+    pub token_ceiling: u64,
+    pub cost_micros_cny: u64,
+    pub billing_version: String,
+}
+pub struct FingerprintRegistration {
+    detector: Arc<LocalFingerprintDetector>,
+    binding: ModelBinding,
+    plan_key: String,
+    plan_version: String,
+    round: u32,
+    expires_at_ms: u64,
+    max_output_tokens: u32,
+    budget: FingerprintRequestBudget,
+    source: EvidenceSource,
+}
+impl FingerprintRegistration {
+    #[allow(clippy::too_many_arguments)]
+    pub fn trusted(
+        detector: Arc<LocalFingerprintDetector>,
+        binding: ModelBinding,
+        plan_key: String,
+        plan_version: String,
+        round: u32,
+        expires_at_ms: u64,
+        max_output_tokens: u32,
+        budget: FingerprintRequestBudget,
+    ) -> Result<Self, Reason> {
+        if !binding.valid()
+            || !safe_id(&plan_key)
+            || !safe_id(&plan_version)
+            || round == 0
+            || round > 20
+            || expires_at_ms <= now_ms()
+            || !(1328..=2048).contains(&max_output_tokens)
+            || budget.token_ceiling == 0
+            || budget.cost_micros_cny == 0
+            || !safe_id(&budget.billing_version)
         {
-            return base(
-                Outcome::InsufficientEvidence,
-                Reason::ExpectedModelUncovered,
-            );
+            return Err(Reason::InvalidConfiguration);
         }
-        let samples = match select_samples(binding, samples) {
-            Ok(samples) => samples,
-            Err(reason) => return base(Outcome::InsufficientEvidence, reason),
-        };
-        let outputs: Vec<_> = samples
-            .iter()
-            .take(3)
-            .map(|sample| Output {
-                text: sample.text.to_string(),
-                expected_count: 300,
-            })
-            .collect();
-        let sample_ids = samples
-            .iter()
-            .take(outputs.len())
-            .map(|sample| sample.sample_id.clone())
-            .collect();
-        let analysis = match self.detector.analyze(&outputs, true) {
-            Ok(analysis) => analysis,
-            Err(_) => return base(Outcome::InsufficientEvidence, Reason::DetectorUnknown),
-        };
-        fingerprint_result(
-            base(Outcome::InsufficientEvidence, Reason::RankedCandidatesOnly),
-            analysis,
-            sample_ids,
+        if !detector.models.contains(&binding.expected_model) {
+            return Err(Reason::ExpectedModelUncovered);
+        }
+        Ok(Self {
+            detector,
             binding,
-            expected_models,
-        )
-    }
-}
-
-/// 返回至多三条真正送入分析器的唯一、绑定匹配且脱敏样本。
-fn select_samples<'a>(
-    binding: &ModelBinding,
-    samples: &'a [RedactedSample],
-) -> Result<Vec<&'a RedactedSample>, Reason> {
-    let mut seen = HashSet::new();
-    let selected: Vec<_> = samples
-        .iter()
-        .filter(|sample| {
-            let id = sample.sample_id.trim();
-            sample.consented_and_redacted
-                && &sample.binding == binding
-                && sample.check == CheckKind::Candy
-                && !sample.text.trim().is_empty()
-                && !id.is_empty()
-                && id.len() <= 128
-                && id == sample.sample_id
-                && !id.chars().any(char::is_control)
-                && seen.insert(id.to_owned())
+            plan_key,
+            plan_version,
+            round,
+            expires_at_ms,
+            max_output_tokens,
+            budget,
+            source: EvidenceSource::AuthorizedTrial,
         })
-        .take(3)
-        .collect();
-    if selected.len() < 3 {
-        Err(Reason::SamplesInsufficient)
-    } else {
-        Ok(selected)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_only(mut self) -> Self {
+        self.source = EvidenceSource::ProtocolFixture;
+        self
+    }
+    pub(crate) fn matches(&self, binding: &ModelBinding, plan: &QualityPlan) -> bool {
+        &self.binding == binding
+            && self.plan_key == plan.key
+            && self.plan_version == plan.version
+            && self.round == plan.round
+    }
+    pub(crate) fn preflight(
+        &self,
+        target: &AuthorizedTarget,
+        plan: &QualityPlan,
+        spec: &CheckSpec,
+        current: Option<FingerprintRequestBudget>,
+    ) -> Result<(), Reason> {
+        if !self.matches(&target.binding, plan) || target.source != self.source {
+            return Err(Reason::SampleBindingMismatch);
+        }
+        if self.expires_at_ms <= now_ms() {
+            return Err(Reason::ReferenceInvalid);
+        }
+        if spec.kind != CheckKind::ModelAuthenticity
+            || spec.version != FINGERPRINT_CHECK_VERSION
+            || spec.sample_bank_version != self.detector.registration.version
+        {
+            return Err(Reason::ReferenceInvalid);
+        }
+        if spec.samples != 3 || spec.minimum_samples != 3 {
+            return Err(Reason::SamplesInsufficient);
+        }
+        if current.as_ref() != Some(&self.budget) {
+            return Err(Reason::CheckNotConfigured);
+        }
+        Ok(())
+    }
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        target: &AuthorizedTarget,
+        plan: &QualityPlan,
+        spec: &CheckSpec,
+        current: Option<FingerprintRequestBudget>,
+        remaining: u32,
+        response_limit: usize,
+    ) -> Result<FingerprintRound, Reason> {
+        self.preflight(target, plan, spec, current)?;
+        if remaining < 3 || response_limit < 8192 {
+            return Err(Reason::BudgetLimit);
+        }
+        let generated = lmfpd::generate_challenges(3).map_err(|_| Reason::DetectorUnknown)?;
+        let mut counts = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut challenges = Vec::new();
+        for mut challenge in generated {
+            let prompt = Zeroizing::new(std::mem::take(&mut challenge.prompt));
+            if !(292..=332).contains(&challenge.expected_count)
+                || !counts.insert(challenge.expected_count)
+                || !safe_id(&challenge.id)
+                || !ids.insert(challenge.id.clone())
+                || prompt.len() > 4096
+            {
+                return Err(Reason::DetectorUnknown);
+            }
+            // 完整JSON编码每字节按一个输入token计，包含转义，再加1024协议余量。
+            let envelope=serde_json::to_vec(&serde_json::json!({
+                "model":self.binding.request_model,"messages":[{"role":"user","content":prompt.as_str()}],
+                "temperature":0,"stream":false,"max_tokens":self.max_output_tokens
+            })).map_err(|_|Reason::InvalidConfiguration)?;
+            let required = envelope.len() as u64 + 1024 + u64::from(self.max_output_tokens);
+            if required > self.budget.token_ceiling {
+                return Err(Reason::CheckNotConfigured);
+            }
+            let id = digest(
+                &serde_json::to_vec(&(
+                    &self.binding,
+                    &plan.key,
+                    &plan.version,
+                    plan.round,
+                    FINGERPRINT_CHALLENGE_VERSION,
+                    &self.detector.registration.version,
+                    &challenge.id,
+                ))
+                .map_err(|_| Reason::InvalidConfiguration)?,
+            );
+            challenges.push(FingerprintChallenge {
+                id: format!("ModelAuthenticity-{id}"),
+                prompt,
+                expected_count: challenge.expected_count,
+            });
+        }
+        Ok(FingerprintRound {
+            registration: self.clone(),
+            challenges,
+            outputs: Vec::new(),
+            sample_ids: Vec::new(),
+        })
+    }
+    pub(crate) fn configure(&self, binding: &ModelBinding, plan: &mut QualityPlan) {
+        if self.matches(binding, plan) {
+            for check in &mut plan.checks {
+                if check.kind == CheckKind::ModelAuthenticity
+                    && !check.configured
+                    && check.version == "1"
+                    && check.sample_bank_version == "fixed-v1"
+                {
+                    check.configured = true;
+                    check.version = FINGERPRINT_CHECK_VERSION.into();
+                    check.sample_bank_version = self.detector.registration.version.clone();
+                }
+            }
+        }
     }
 }
-
-fn fingerprint_result(
-    mut evidence: FingerprintEvidence,
-    analysis: Analysis,
+pub(crate) struct FingerprintChallenge {
+    pub id: String,
+    pub prompt: Zeroizing<String>,
+    pub expected_count: u64,
+}
+pub(crate) struct FingerprintRound {
+    pub registration: Arc<FingerprintRegistration>,
+    pub challenges: Vec<FingerprintChallenge>,
+    outputs: Vec<Output>,
     sample_ids: Vec<String>,
-    binding: &ModelBinding,
-    expected_models: &[String],
-) -> FingerprintEvidence {
-    evidence.used_samples = sample_ids.len();
-    evidence.sample_ids = sample_ids;
-    evidence.decision = Some(format!("{:?}", analysis.decision).to_ascii_lowercase());
-    evidence.prediction = Some(analysis.prediction.clone());
-    evidence.candidates = analysis
+}
+impl Drop for FingerprintRound {
+    fn drop(&mut self) {
+        for output in &mut self.outputs {
+            output.text.zeroize();
+        }
+    }
+}
+impl FingerprintRound {
+    pub(crate) fn max_output_tokens(&self) -> u32 {
+        self.registration.max_output_tokens
+    }
+    pub(crate) fn accept(
+        &mut self,
+        index: usize,
+        reply: &str,
+        incomplete: bool,
+    ) -> Result<(), Reason> {
+        let challenge = self
+            .challenges
+            .get(index)
+            .ok_or(Reason::SampleBindingMismatch)?;
+        if index != self.outputs.len() || self.sample_ids.contains(&challenge.id) || incomplete {
+            return Err(Reason::SamplesInsufficient);
+        }
+        let numeric = strict_numbers(reply, challenge.expected_count)?;
+        self.outputs.push(Output {
+            text: numeric,
+            expected_count: challenge.expected_count,
+        });
+        self.sample_ids.push(challenge.id.clone());
+        Ok(())
+    }
+    pub(crate) fn finish(&self) -> Result<FingerprintEvidence, Reason> {
+        if self.outputs.len() != 3 || self.sample_ids.len() != 3 {
+            return Err(Reason::SamplesInsufficient);
+        }
+        if self.registration.expires_at_ms <= now_ms() {
+            return Err(Reason::ReferenceInvalid);
+        }
+        let analysis = self
+            .registration
+            .detector
+            .detector
+            .analyze(&self.outputs, true)
+            .map_err(|_| Reason::DetectorUnknown)?;
+        if self.registration.expires_at_ms <= now_ms() {
+            return Err(Reason::ReferenceInvalid);
+        }
+        project(&self.registration, &analysis, &self.sample_ids)
+    }
+}
+fn strict_numbers(reply: &str, count: u64) -> Result<String, Reason> {
+    if reply.len() > MAX_REPLY
+        || reply.is_empty()
+        || reply
+            .bytes()
+            .any(|b| !b.is_ascii_digit() && !b.is_ascii_whitespace() && b != b',')
+    {
+        return Err(Reason::SampleBindingMismatch);
+    }
+    let tokens: Vec<_> = reply
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.len() as u64 != count
+        || tokens.iter().any(|s| {
+            s.len() > 3
+                || s.starts_with('0')
+                || !s.parse::<u32>().is_ok_and(|n| (1..=355).contains(&n))
+        })
+        || lmfpd::parse_numbers(reply).len() as u64 != count
+    {
+        return Err(Reason::SamplesInsufficient);
+    }
+    Ok(tokens.join(","))
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FingerprintEvidence {
+    pub binding: ModelBinding,
+    pub outcome: Outcome,
+    pub reason: Reason,
+    pub detector_version: String,
+    pub challenge_version: String,
+    pub reference_version: String,
+    pub reference_bank_sha256: String,
+    pub reference_detector_sha256: String,
+    pub candidates: Vec<FingerprintCandidate>,
+    pub used_samples: usize,
+    pub sample_ids: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FingerprintCandidate {
+    pub model: String,
+    pub rank: usize,
+    pub score: f64,
+    pub probability: Option<f64>,
+}
+impl FingerprintEvidence {
+    pub fn valid_for(&self, binding: &ModelBinding) -> bool {
+        &self.binding == binding
+            && self.outcome == Outcome::InsufficientEvidence
+            && self.reason == Reason::RankedCandidatesOnly
+            && self.detector_version == FINGERPRINT_CHECK_VERSION
+            && self.challenge_version == FINGERPRINT_CHALLENGE_VERSION
+            && safe_id(&self.reference_version)
+            && valid_hex(&self.reference_bank_sha256)
+            && valid_hex(&self.reference_detector_sha256)
+            && self.used_samples == 3
+            && self.sample_ids.len() == 3
+            && self
+                .sample_ids
+                .iter()
+                .all(|s| s.strip_prefix("ModelAuthenticity-").is_some_and(valid_hex))
+            && self.sample_ids.iter().collect::<HashSet<_>>().len() == 3
+            && self.candidates.len() == 1
+            && self.candidates[0].model == binding.expected_model
+            && (1..=64).contains(&self.candidates[0].rank)
+            && self.candidates[0].score.is_finite()
+            && self.candidates[0]
+                .probability
+                .is_none_or(|p| p.is_finite() && (0.0..=1.0).contains(&p))
+    }
+}
+fn project(
+    reg: &FingerprintRegistration,
+    analysis: &Analysis,
+    ids: &[String],
+) -> Result<FingerprintEvidence, Reason> {
+    if analysis.decision != Decision::Scored
+        || analysis.used_outputs != 3
+        || analysis.diagnostics.len() != 3
+        || analysis
+            .diagnostics
+            .iter()
+            .any(|d| !d.accepted || d.raw_out_of_range_count != 0)
+    {
+        return Err(if analysis.decision == Decision::NotModel {
+            Reason::DetectorNotModel
+        } else {
+            Reason::DetectorUnknown
+        });
+    }
+    let candidate = analysis
         .results
         .iter()
-        .map(|candidate| FingerprintCandidate {
+        .find(|c| c.model == reg.binding.expected_model)
+        .ok_or(Reason::ExpectedModelUncovered)?;
+    // 只投影受审的精确标准型号，绝不透传SDK显示名、错误文本或其它库内自由文本。
+    let evidence = FingerprintEvidence {
+        binding: reg.binding.clone(),
+        outcome: Outcome::InsufficientEvidence,
+        reason: Reason::RankedCandidatesOnly,
+        detector_version: FINGERPRINT_CHECK_VERSION.into(),
+        challenge_version: FINGERPRINT_CHALLENGE_VERSION.into(),
+        reference_version: reg.detector.registration.version.clone(),
+        reference_bank_sha256: reg.detector.registration.bank_sha256.clone(),
+        reference_detector_sha256: reg.detector.registration.detector_sha256.clone(),
+        candidates: vec![FingerprintCandidate {
             model: candidate.model.clone(),
-            score: candidate.score,
-            probability: candidate.probability,
-        })
-        .collect();
-    evidence.covered_models = expected_models
-        .iter()
-        .filter(|model| {
-            analysis
+            rank: analysis
                 .results
                 .iter()
-                .any(|candidate| &candidate.model == *model)
-        })
-        .cloned()
-        .collect();
-    if analysis.decision == Decision::NotModel {
-        evidence.reason = Reason::DetectorNotModel;
-    } else if !matches!(analysis.decision, Decision::Scored) {
-        evidence.reason = Reason::DetectorUnknown;
-    } else if evidence.covered_models.is_empty() {
-        evidence.reason = Reason::ExpectedModelUncovered;
-    } else if analysis.prediction != binding.expected_model {
-        evidence.reason = Reason::DetectorUnknown;
-    } else {
-        // lmfpd 的 decision 和概率本身明示不足以当作身份保证。
-        evidence.reason = Reason::RankedCandidatesOnly;
+                .position(|c| c.model == candidate.model)
+                .ok_or(Reason::DetectorUnknown)?
+                + 1,
+            score: candidate.score,
+            probability: candidate.probability,
+        }],
+        used_samples: 3,
+        sample_ids: ids.to_vec(),
+    };
+    if !evidence.valid_for(&reg.binding) {
+        return Err(Reason::DetectorUnknown);
     }
-    evidence.outcome = Outcome::InsufficientEvidence;
-    evidence.mapped_prediction = evidence
-        .covered_models
-        .iter()
-        .find(|model| *model == &analysis.prediction)
-        .cloned();
-    evidence
+    Ok(evidence)
 }
-
-fn file_hash(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    Some(digest(&bytes))
-}
-
-fn valid_hex(hash: &str) -> bool {
-    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generated_data_without_explicit_license_approval_is_rejected() {
-        let registration = ReferenceRegistration {
-            path: PathBuf::from("not-read"),
-            bank_sha256: "0".repeat(64),
-            detector_sha256: "0".repeat(64),
-            version: "registered-v1".into(),
-            license_approved: false,
-        };
-        assert!(matches!(
-            LocalFingerprintDetector::load(registration),
-            Err(Reason::ReferenceUnlicensed)
-        ));
-    }
-
-    #[test]
-    fn redacted_sample_debug_does_not_expose_response_text() {
-        let sample = RedactedSample {
-            sample_id: "sample-1".into(),
-            text: Zeroizing::new("private original response body".into()),
-            consented_and_redacted: true,
-            binding: ModelBinding {
-                line_id: "line-1".into(),
-                group_id: "group-1".into(),
-                request_model: "alias".into(),
-                expected_model: "canonical".into(),
-                mapping_version: "map-v1".into(),
-            },
-            check: CheckKind::Candy,
-        };
-        let debug = format!("{sample:?}");
-        assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains("private original response body"));
-    }
-
-    #[test]
-    fn sample_selection_excludes_duplicate_ids_and_wrong_bindings() {
-        let binding = ModelBinding {
-            line_id: "line-1".into(),
-            group_id: "group-1".into(),
-            request_model: "alias".into(),
-            expected_model: "canonical".into(),
-            mapping_version: "map-v1".into(),
-        };
-        let make = |sample_id: &str, sample_binding: ModelBinding| RedactedSample {
-            sample_id: sample_id.into(),
-            text: Zeroizing::new("redacted answer".into()),
-            consented_and_redacted: true,
-            binding: sample_binding,
-            check: CheckKind::Candy,
-        };
-        let wrong_line = ModelBinding {
-            line_id: "other-line".into(),
-            ..binding.clone()
-        };
-        let wrong_group = ModelBinding {
-            group_id: "other-group".into(),
-            ..binding.clone()
-        };
-        let wrong_request = ModelBinding {
-            request_model: "other-alias".into(),
-            ..binding.clone()
-        };
-        let wrong_expected = ModelBinding {
-            expected_model: "other-canonical".into(),
-            ..binding.clone()
-        };
-        let wrong_mapping = ModelBinding {
-            mapping_version: "map-v2".into(),
-            ..binding.clone()
-        };
-        let mut wrong_check = make("not-candy", binding.clone());
-        wrong_check.check = CheckKind::Availability;
-        let samples = vec![
-            make("", binding.clone()),
-            make("  \n", binding.clone()),
-            make(&"x".repeat(129), binding.clone()),
-            wrong_check,
-            make("sample-1", binding.clone()),
-            make("sample-1", binding.clone()),
-            make("line", wrong_line),
-            make("group", wrong_group),
-            make("request", wrong_request),
-            make("expected", wrong_expected),
-            make("mapping", wrong_mapping),
-            make("sample-2", binding.clone()),
-            make("sample-3", binding.clone()),
-            make("sample-4", binding.clone()),
-        ];
-        let selected = select_samples(&binding, &samples).unwrap();
-        // 内测替身只核验输入切片计数，不加载样本库、不调用 lmfpd，也不声称真实验真结论。
-        let test_double_analysis_count = selected.len();
-        assert_eq!(test_double_analysis_count, 3);
-        assert_eq!(
-            selected
-                .iter()
-                .map(|s| s.sample_id.as_str())
-                .collect::<Vec<_>>(),
-            ["sample-1", "sample-2", "sample-3"]
-        );
-    }
-
-    #[test]
-    fn duplicate_ids_cannot_fill_three_analysis_slots() {
-        let binding = ModelBinding {
-            line_id: "line-1".into(),
-            group_id: "group-1".into(),
-            request_model: "alias".into(),
-            expected_model: "canonical".into(),
-            mapping_version: "map-v1".into(),
-        };
-        let samples = (0..3)
-            .map(|_| RedactedSample {
-                sample_id: "same-id".into(),
-                text: Zeroizing::new("redacted answer".into()),
-                consented_and_redacted: true,
-                binding: binding.clone(),
-                check: CheckKind::Candy,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            select_samples(&binding, &samples).unwrap_err(),
-            Reason::SamplesInsufficient
-        );
-    }
-}
+pub(crate) mod tests;

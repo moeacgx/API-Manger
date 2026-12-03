@@ -2,7 +2,14 @@
 import { computed } from 'vue'
 import { ExternalLink, EyeOff, ImageOff, X } from '@lucide/vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { isVisibleEvidence } from '@/api/quality'
 import type { CheckEvidence, EvidenceItem } from '@/api/quality'
+import {
+  formatFingerprintProbability,
+  formatFingerprintScore,
+  readFingerprint,
+  type FingerprintView,
+} from '@/lib/quality-fingerprint'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -45,6 +52,14 @@ const artifactChecks = computed<CheckEvidence[]>(() =>
     check.kind === 'veridrop' || check.kind === 'html_drawing' || check.kind === 'image_generation',
   ),
 )
+
+// 指纹附录只在与当前可见证据完全一致时出现；校验失败返回空列表，测项状态照常显示。
+function fingerprintList(check: CheckEvidence): FingerprintView[] {
+  const current = props.item
+  if (!current || !isVisibleEvidence(current)) return []
+  const view = readFingerprint(current, check)
+  return view ? [view] : []
+}
 
 function close(open: boolean) {
   if (!open) emit('close')
@@ -231,6 +246,67 @@ function shortHash(value: string | null): string {
                   <dd class="tabular-nums">{{ formatMs(check.statistics.observation_ms) }}</dd>
                 </div>
               </dl>
+
+              <section
+                v-for="fp in fingerprintList(check)"
+                :key="`fingerprint-${check.kind}`"
+                data-testid="fingerprint-evidence"
+                aria-labelledby="fingerprint-title"
+                class="space-y-2 rounded-md border border-dashed bg-muted/30 p-3"
+              >
+                <h4 id="fingerprint-title" class="text-xs font-semibold">指纹排名（仅供参考）</h4>
+                <p class="text-xs text-muted-foreground" data-testid="fingerprint-caveat">
+                  模型验真仍待人工核对，排名不确认真实型号，不授予入库资格；概率不是准确率，也不会改变本轮结果。
+                </p>
+                <dl class="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+                  <div>
+                    <dt class="text-muted-foreground">已受审型号</dt>
+                    <dd class="font-mono break-all">{{ fp.expectedModel }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-muted-foreground">排名（1–64，仅排序）</dt>
+                    <dd class="tabular-nums">第 {{ fp.rank }} 位</dd>
+                  </div>
+                  <div>
+                    <dt class="text-muted-foreground">分值（距离/排序，非置信度）</dt>
+                    <dd class="tabular-nums">{{ formatFingerprintScore(fp.score) }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-muted-foreground">检测器概率（原始数值，非准确率）</dt>
+                    <dd class="tabular-nums">{{ formatFingerprintProbability(fp.probability) }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-muted-foreground">检测器版本</dt>
+                    <dd class="font-mono break-all">{{ fp.detectorVersion }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-muted-foreground">挑战版本</dt>
+                    <dd class="font-mono break-all">{{ fp.challengeVersion }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-muted-foreground">参考库版本</dt>
+                    <dd class="font-mono break-all">{{ fp.referenceVersion }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-muted-foreground">参考库摘要</dt>
+                    <dd class="font-mono break-all">{{ fp.referenceBankSha256 }}</dd>
+                  </div>
+                  <div class="sm:col-span-2">
+                    <dt class="text-muted-foreground">检测器摘要</dt>
+                    <dd class="font-mono break-all">{{ fp.referenceDetectorSha256 }}</dd>
+                  </div>
+                </dl>
+                <div>
+                  <p class="text-xs text-muted-foreground">实际使用的 3 条样本（对应下方样本明细序号）</p>
+                  <ol class="mt-1 space-y-1 text-xs" data-testid="fingerprint-samples">
+                    <li v-for="sample in fp.samples" :key="sample.id" class="break-all">
+                      <span class="tabular-nums">样本 {{ sample.position }}</span>
+                      · <span class="font-mono">{{ sample.id }}</span>
+                      · 响应摘要 <span class="font-mono">{{ shortHash(sample.responseSha256) }}</span>
+                    </li>
+                  </ol>
+                </div>
+              </section>
 
               <details v-if="check.samples.length > 0" class="rounded-md border">
                 <summary

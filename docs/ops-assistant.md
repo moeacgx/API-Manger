@@ -94,3 +94,53 @@ Agent 单独使用 `RegisteredAgent` 可信服务端端口，必须验证服务�
 ### 后续隔离验证
 
 `knowledge_boundary` 不用数据库，验证默认路由关闭、Cookie/Origin、固定 DTO、限量及拒绝证明字段。`knowledge_postgres` 只在 Linux CI 运行，以实际 candidate access/catalog/knowledge 表和明确合成端口验证授权确认、持久重读、回退、无登记、同名异实例、撤权、错范围、过期/缺失/模拟证据、固定审计和无非知识写入。仅预编译不能视为 PostgreSQL 验证通过。现有 `ops-assistant` 的 PostgreSQL 合同由候选 CI `remaining` 组自动涵盖；新增 HTTP 两项测试加入 `operations-http` 组，未继承源分支的 M1 排除开关，未派发 CI。
+
+## 正式目录试测登记与权威只读来源（本地候选）
+
+组合根可显式调用 `knowledge_quality::trusted_catalog_quality(pool).install(router)`。
+默认 `router` 不安装它，仍返回既有 `knowledge_not_configured`；没有环境变量自动开启、
+公开登记/授权接口、Agent 登录或调用上游的能力。正式部署启用前必须执行迁移并由独立
+受信安装流程登记、核对和激活，未登记或未许可的选择键一律拒绝。
+
+`202612070220` 新增不可变 `ops_knowledge_catalog_targets`、可撤销激活表和独立
+`ops_knowledge_quality_grants`。selector 由数据库随机 UUID 产生；选择键只用于定位，
+绝不是权限证明。登记显式绑定实例、既存 access target、site/group/line 与各版本、
+request/expected model 原值、mapping version、quality target version、plan version 和
+唯一 job。数据库外键只是第一层；读取时还核对 plan scope、目录归属、模型及不可变
+snapshot 全部相等。当前仅支持单目标计划；多实例计划尚未接完整范围授权，明确拒绝。
+改变绑定须新 selector，旧登记不可更新或删除，激活和来源许可可单独撤销。
+
+尚无证据证明目录 line 与下游 channel 同一。领域四段存储键使用显式
+`catalog-trial:<selector>` / `catalog-group:<selector>` / `catalog-model:<selector>`
+命名空间，并由不可变登记保存精确原值，不把目录 line_id 当作 channel_id，也不清洗含
+斜杠、点等模型名后当作相同对象。这些键只代表目录试测知识。
+新的 `Source::CatalogTrial` 可支持 ReviewQuality/TrialDoesNotProveProfit 的知识修订，
+对所有路由、入库和清理预览均不合格。下游业务作用域仍未接通。
+
+知识 read/edit/confirm/invalidate/rollback 专用许可保持独立；服务先验证 Cookie 用户、
+会话、实例 Read，再锁登记及专用动作。来源端口只接受服务生成的 EvidenceAccess，
+人类来源许可按 selector/user/purpose 分别核验 `use`、`disclose`、`rollback`，
+来源许可不能代替知识动作权。Agent、缺许可、停用、到期默认拒绝。历史披露失败保留
+安全版本信封，details=null；写回执只有版本。回退沿用既有独立权限与历史依赖链检查。
+
+质量接点读取既有不可变 plan/target/round；当前作业必须与登记精确相等，当前目标和
+目录/报价授权栅栏须通过，真实试测还复核原操作主体当前 Configure/model_test 许可，以及凭据的目标、版本和撤销元数据，不读密文或
+密钥正文。内部轮次读取只投影 binding、来源、时间、固定 outcome、测项和请求样本
+字段，最多20轮、7测项、每测项32样本；超限不截断为合格。逐样本与持久请求意图及
+fence 对账，不借汇总计数推断覆盖。样本、计划观测时长、当前版本或绑定不足不能晋级。
+协议夹具归类 Simulation，模拟拒绝当前使用，估算/缺证据/过期永不成为批准依据。
+当前首个投影只解释已完成作业的 availability；其它测项不能据此宣称模型真实性。
+
+证据引用为 `quality-round:<immutable id>` 加目标登记版本；resource 为目录试测登记键，
+来源与对象不能跨作业替换。历史读取使用原登记 job 的精确不可变轮次核对原引用，
+不以当前最新作业替换。当前版本漂移禁止新确认；无法证明目录归属或历史来源关系时
+隐藏详情。来源的使用与披露可分别撤销；历史字节、审计和旧引用不被覆盖。
+
+前端仍调用既有 Cookie-only 三条路径，selector 改用登记返回的 UUID；客户端不传
+Evidence/Actor/授权/业务版本证明。历史 evidence.source 可新增 `CatalogTrial`，客户端
+应展示“目录试测（非下游渠道）”；scope 的三个命名空间键不能作为业务操作参数。
+所有正文、端点、凭据 ID、原始模型字符串和 provider/user 原文都不进入 HTTP 证据投影。
+
+下一步仍需独立受信安装/登记流程的运维接线与审批、Linux 隔离 PostgreSQL 执行本片
+合成 schema 回归，以及管理端调用。#18/#19 适配、多目标质量计划、下游真实四段映射、
+对话/Provider、Agent 登记和审批业务命令均未实现。此本地候选不代表生产启用或 Issue #20 完成。

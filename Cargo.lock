@@ -251,6 +251,7 @@ dependencies = [
  "api-manger-intake",
  "api-manger-migration-apply",
  "api-manger-ops-assistant",
+ "api-manger-quality",
  "api-manger-quality-jobs",
  "api-manger-runtime",
  "api-manger-traffic",

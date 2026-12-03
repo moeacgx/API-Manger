@@ -16,7 +16,7 @@ pub const MAX_APPROVED_ITEMS: usize = 100;
 pub const MAX_STEP: usize = 20;
 pub const MAX_BATCH_BYTES: usize = 256 * 1024;
 /// 本候选包含 27 份历史迁移和发布证据迁移；不得接受其他最高版本。
-pub const SCHEMA_VERSION: i64 = 202612070219;
+pub const SCHEMA_VERSION: i64 = 202612070220;
 pub const LEDGER_MIGRATION_VERSION: i64 = 202612070121;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

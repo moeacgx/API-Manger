@@ -26,6 +26,7 @@ api-manger-discovery.workspace = true
 api-manger-traffic.workspace = true
 api-manger-traffic-store.workspace = true
 api-manger-quality-jobs.workspace = true
+api-manger-quality.workspace = true
 api-manger-finance.workspace = true
 api-manger-migration-apply = { workspace = true, optional = true }
 axum.workspace = true

@@ -71,7 +71,7 @@ jobs:
             args: -p api-manger-finance --all-features --locked -j2
           - id: knowledge-api
             name: 知识 API 全特性 PostgreSQL
-            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test knowledge_boundary --test knowledge_postgres
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test knowledge_boundary --test knowledge_postgres --test knowledge_quality_postgres
           - id: ops-assistant
             name: 运营知识单元契约 PostgreSQL 与文档
             args: -p api-manger-ops-assistant --all-features --locked -j2

@@ -1,0 +1,115 @@
+import { mount, type VueWrapper } from '@vue/test-utils'
+import { describe, expect, it } from 'vitest'
+import type { RecentListing } from '@/api/operations'
+import OperationsRecentPanel from './OperationsRecentPanel.vue'
+
+// 面板回归：available 展示三种分类与当前可用、下架分开；截断/空窗口如实；
+// unavailable/invalid/unsupported 不显示任何条目。
+
+function open(recent: RecentListing): VueWrapper {
+  return mount(OperationsRecentPanel, { props: { recent }, attachTo: document.body })
+}
+
+function available(over: Partial<Extract<RecentListing, { state: 'available' }>> = {}): Extract<RecentListing, { state: 'available' }> {
+  return {
+    state: 'available',
+    category_key: 'codex',
+    model_key: 'fixture-model',
+    as_of: '2026-12-03T12:00:00.123456Z',
+    window_start: '2026-11-03T12:00:00.123456Z',
+    window_end: '2026-12-03T12:00:00.123456Z',
+    scope_complete: true,
+    truncated: false,
+    scanned: 5,
+    authorized_sources: 4,
+    without_window_proof: 1,
+    historic_coverage: 'unknown',
+    items: [
+      {
+        site_id: 'site-1',
+        group_id: 'group-1',
+        event_id: 'event-a',
+        source: 'publisher_ledger',
+        classification: 'first_publication',
+        occurred_at: '2026-12-02T09:00:00.000000Z',
+        recorded_at: '2026-12-02T09:00:05.000000Z',
+        generation: 1,
+        predecessor: 'event-0',
+        evidence_digest: '0'.repeat(63) + '1',
+        currently_available: true,
+      },
+      {
+        site_id: 'site-2',
+        group_id: 'group-3',
+        event_id: 'event-c',
+        source: 'publisher_ledger',
+        classification: 'relist',
+        occurred_at: '2026-11-20T08:00:00.000000Z',
+        recorded_at: '2026-11-20T08:00:05.000000Z',
+        generation: 2,
+        predecessor: 'event-0',
+        evidence_digest: '0'.repeat(63) + '3',
+        currently_available: false,
+      },
+    ],
+    ...over,
+  }
+}
+
+describe('最近上新面板', () => {
+  it('available：三种分类区分展示，当前可用与下架分开', () => {
+    const wrapper = open(available())
+    const items = wrapper.findAll('[data-testid=ops-recent-items] li')
+    expect(items).toHaveLength(2)
+    expect(wrapper.find('[data-classification=first_publication]').exists()).toBe(true)
+    expect(wrapper.find('[data-classification=relist]').exists()).toBe(true)
+    expect(items[0]!.find('[data-testid=ops-recent-unavailable]').exists()).toBe(false)
+    expect(items[1]!.find('[data-testid=ops-recent-unavailable]').exists()).toBe(true)
+    expect(items[1]!.attributes('data-available')).toBe('false')
+    // 分类文案：首次发布 vs 重新上架
+    expect(wrapper.text()).toContain('首次发布')
+    expect(wrapper.text()).toContain('重新上架')
+    // 证据引用与覆盖
+    expect(wrapper.text()).toContain('证据')
+    expect(wrapper.find('[data-testid=ops-recent-coverage]').text()).toContain('1 个在窗口内没有证明')
+  })
+
+  it('available：截断与空窗口如实展示', () => {
+    const truncated = open(available({ truncated: true, scope_complete: false }))
+    expect(truncated.find('[data-state=truncated]').exists()).toBe(true)
+    const empty = open(available({ items: [], scanned: 2, authorized_sources: 2, without_window_proof: 2 }))
+    expect(empty.find('[data-state=no-items]').exists()).toBe(true)
+    expect(empty.text()).toContain('窗口内没有已验真的发布记录')
+    expect(empty.text()).toContain('不代表历史上从未发布')
+  })
+
+  it('模型键只是筛选条件，不是发布证据', () => {
+    const wrapper = open(available())
+    expect(wrapper.text()).toContain('不是"这次发布了这个模型"的证据')
+    expect(wrapper.text()).toContain('不代表可调用')
+  })
+
+  it('unavailable/invalid/unsupported：不显示任何条目', () => {
+    const unavailable = open({
+      state: 'unavailable',
+      reason: 'verified_first_publication_source_missing',
+      provenance: 'catalog_listing_state_only',
+      historic_coverage: 'unknown',
+    })
+    expect(unavailable.find('[data-state=unavailable]').exists()).toBe(true)
+    expect(unavailable.text()).toContain('暂不可用')
+    expect(unavailable.text()).toContain('verified_first_publication_source_missing')
+
+    const invalid = open({ state: 'invalid' })
+    expect(invalid.find('[data-state=invalid]').exists()).toBe(true)
+    expect(invalid.text()).toContain('已整体丢弃')
+
+    const unsupported = open({ state: 'unsupported' })
+    expect(unsupported.find('[data-state=unsupported]').exists()).toBe(true)
+    for (const wrapper of [unavailable, invalid, unsupported]) {
+      expect(wrapper.text()).not.toContain('event-')
+      expect(wrapper.text()).not.toContain('group-')
+      expect(wrapper.findAll('li')).toHaveLength(0)
+    }
+  })
+})

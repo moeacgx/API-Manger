@@ -4,11 +4,14 @@ import { APP_PAGES, DEFAULT_PAGE, pagesForRole, resolveLandingPage } from './app
 describe('组合后的导航与角色边界', () => {
   it('同时保留运行状态、目录、入库、模型测试、财务核对、流量历史及设置入口', () => {
     expect(APP_PAGES.map((page) => page.id)).toEqual([
-      'readiness', 'catalog', 'intake', 'quality', 'finance', 'traffic', 'setup',
+      'readiness', 'operations', 'catalog', 'intake', 'quality', 'finance', 'traffic', 'setup',
     ])
     // 两个运营页用当前角色的导航文案注册，而不是当成尚未实现的完整运营首页或稳定性排行。
     expect(APP_PAGES.find((page) => page.id === 'finance')?.label).toBe('财务核对')
     expect(APP_PAGES.find((page) => page.id === 'traffic')?.label).toBe('流量历史')
+    expect(APP_PAGES.find((page) => page.id === 'operations')?.label).toBe('运营首页')
+    // 默认登录落点保持“运行状态”，运营首页不是默认页。
+    expect(DEFAULT_PAGE).toBe('readiness')
     expect(pagesForRole('administrator').map((page) => page.id)).toContain('setup')
   })
 
@@ -20,12 +23,14 @@ describe('组合后的导航与角色边界', () => {
     expect(resolveLandingPage('quality', 'reader')).toBe('quality')
     expect(resolveLandingPage('finance', 'reader')).toBe('finance')
     expect(resolveLandingPage('traffic', 'reader')).toBe('traffic')
+    expect(pagesForRole('reader').map((page) => page.id)).toContain('operations')
+    expect(resolveLandingPage('operations', 'reader')).toBe('operations')
     expect(resolveLandingPage('setup', 'reader')).toBe(DEFAULT_PAGE)
     expect(resolveLandingPage('setup', 'administrator')).toBe('setup')
   })
 
   it('新增入口不放开任意路径或外部URL作为登录返回值', () => {
-    for (const value of ['/finance', '/traffic', 'https://foreign.invalid', '__proto__', null]) {
+    for (const value of ['/finance', '/traffic', '/operations', 'https://foreign.invalid', '__proto__', null]) {
       expect(resolveLandingPage(value, 'administrator')).toBe(DEFAULT_PAGE)
     }
   })

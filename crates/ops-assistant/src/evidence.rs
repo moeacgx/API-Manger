@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     ModelTrial,
+    /// 已登记目录试测；不具有下游渠道、入库或路由证明。
+    CatalogTrial,
     NewApiMaoTraffic,
     ReconciledCost,
     Estimate,
@@ -198,7 +200,9 @@ pub(crate) fn qualifies_for_lesson(
         crate::knowledge::Lesson::ReconcileCost => Source::ReconciledCost,
         crate::knowledge::Lesson::Unknown => return false,
     };
-    item.source == expected && qualifies(item, all, now, policy)
+    (item.source == expected
+        || (expected == Source::ModelTrial && item.source == Source::CatalogTrial))
+        && qualifies(item, all, now, policy)
 }
 
 pub(crate) fn qualifies_for_action(
@@ -242,7 +246,7 @@ fn qualifies(item: &Evidence, all: &[Evidence], now: u64, policy: Policy) -> boo
     if !matches!(
         (item.source, item.summary),
         (
-            Source::ModelTrial,
+            Source::ModelTrial | Source::CatalogTrial,
             Summary::Available | Summary::Unavailable
         ) | (
             Source::NewApiMaoTraffic,
@@ -300,5 +304,84 @@ mod tests {
         assert!(result.flags.contains(&Flag::Unknown));
         assert!(result.flags.contains(&Flag::TimeUnknown));
         assert!(result.flags.contains(&Flag::LowCoverage));
+    }
+}
+
+#[cfg(test)]
+mod catalog_scope_tests {
+    use super::*;
+    #[test]
+    fn catalog_trial_supports_only_quality_knowledge_and_never_business_preview() {
+        let target = Target {
+            instance: Id::new("1").unwrap(),
+            channel: Id::new("catalog-trial:registered").unwrap(),
+            group: Id::new("catalog-group:registered").unwrap(),
+            model: Id::new("catalog-model:registered").unwrap(),
+        };
+        let mut item = Evidence {
+            reference: EvidenceRef {
+                id: Id::new("quality-round:1").unwrap(),
+                version: 1,
+            },
+            source: Source::CatalogTrial,
+            resource: target.channel.clone(),
+            scope: target,
+            window: Some(Window { start: 1, end: 2 }),
+            observed_at: Some(2),
+            coverage: Some(20),
+            summary: Summary::Available,
+        };
+        let policy = Policy::default();
+        assert!(qualifies_for_lesson(
+            &item,
+            &[item.clone()],
+            crate::knowledge::Lesson::ReviewQuality,
+            2,
+            policy
+        ));
+        for action in [
+            crate::preview::Action::ReviewRouting,
+            crate::preview::Action::ReviewIntake,
+            crate::preview::Action::ReviewCleanup,
+        ] {
+            assert!(!qualifies_for_action(
+                &item,
+                &[item.clone()],
+                action,
+                2,
+                policy
+            ));
+        }
+        assert!(!qualifies_for_lesson(
+            &item,
+            &[item.clone()],
+            crate::knowledge::Lesson::CheckTraffic,
+            2,
+            policy
+        ));
+        assert!(!qualifies_for_lesson(
+            &item,
+            &[item.clone()],
+            crate::knowledge::Lesson::ReviewQuality,
+            3603,
+            policy
+        ));
+        item.coverage = Some(19);
+        assert!(!qualifies_for_lesson(
+            &item,
+            &[item.clone()],
+            crate::knowledge::Lesson::ReviewQuality,
+            2,
+            policy
+        ));
+        item.coverage = Some(100);
+        item.source = Source::Simulation;
+        assert!(!qualifies_for_lesson(
+            &item,
+            &[item.clone()],
+            crate::knowledge::Lesson::ReviewQuality,
+            2,
+            policy
+        ));
     }
 }

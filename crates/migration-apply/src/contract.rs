@@ -6,7 +6,7 @@ const KNOWLEDGE_MIGRATION_VERSION: i64 = 202612070020;
 
 pub(super) fn matches(applied: &[(i64, Vec<u8>, bool)]) -> bool {
     let expected: Vec<_> = MIGRATIONS.iter().collect();
-    expected.len() == 28
+    expected.len() == 29
         && expected.last().is_some_and(|m| m.version == SCHEMA_VERSION)
         && expected
             .iter()
@@ -89,6 +89,20 @@ mod tests {
         assert!(!matches(&missing));
         let mut changed = exact;
         changed.iter_mut().find(|m| m.0 == 202612070219).unwrap().1[0] ^= 1;
+        assert!(!matches(&changed));
+    }
+    #[test]
+    fn registration_migration_must_be_present_with_exact_checksum() {
+        let exact: Vec<_> = MIGRATIONS
+            .iter()
+            .map(|m| (m.version, m.checksum.to_vec(), true))
+            .collect();
+        assert!(matches(&exact));
+        let mut missing = exact.clone();
+        missing.retain(|m| m.0 != 202612070220);
+        assert!(!matches(&missing));
+        let mut changed = exact;
+        changed.iter_mut().find(|m| m.0 == 202612070220).unwrap().1[0] ^= 1;
         assert!(!matches(&changed));
     }
 }

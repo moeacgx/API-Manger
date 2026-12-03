@@ -6,6 +6,7 @@ import SessionStatusPage from '@/components/auth/SessionStatusPage.vue'
 import ChannelCatalog from '@/components/catalog/ChannelCatalog.vue'
 import FinanceOverviewPage from '@/components/finance/FinanceOverviewPage.vue'
 import IntakePage from '@/components/intake/IntakePage.vue'
+import OperationsHomePage from '@/components/operations/OperationsHomePage.vue'
 import QualityPage from '@/components/quality/QualityPage.vue'
 import SetupPage from '@/components/setup/SetupPage.vue'
 import AppShell from '@/components/shell/AppShell.vue'
@@ -66,6 +67,11 @@ function openHealth() {
       <SetupPage v-else-if="page === 'setup'" />
       <IntakePage v-else-if="page === 'intake'" :role="session.user.role" />
       <QualityPage v-else-if="page === 'quality'" />
+      <OperationsHomePage
+        v-else-if="page === 'operations'"
+        :role="session.user.role"
+        @navigate="page = resolveLandingPage($event, session.user.role)"
+      />
       <FinanceOverviewPage v-else-if="page === 'finance'" />
       <TrafficHistoryPage v-else-if="page === 'traffic'" />
       <QualityPage v-else />

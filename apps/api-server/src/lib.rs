@@ -19,6 +19,7 @@ pub mod credential_commands;
 mod finance_http;
 mod intake_http;
 pub mod knowledge_http;
+pub mod knowledge_quality;
 #[cfg(feature = "migration-control-test")]
 mod migration_http;
 mod operations_home;

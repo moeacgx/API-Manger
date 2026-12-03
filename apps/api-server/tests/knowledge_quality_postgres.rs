@@ -1,0 +1,525 @@
+#![cfg(feature = "postgres-integration")]
+//! 真实候选 schema 合成夹具；本机只编译/列名，后续 Linux 隔离运行。
+use api_manger_ops_assistant::{Id, Target};
+use api_server::knowledge_quality::trusted_catalog_quality;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use tower::ServiceExt;
+const SELECTOR: &str = "11111111-1111-4111-8111-111111111111";
+const SECOND: &str = "22222222-2222-4222-8222-222222222222";
+fn target(instance: i64) -> Target {
+    Target {
+        instance: Id::new(&instance.to_string()).unwrap(),
+        channel: Id::new(&format!("catalog-trial:{SELECTOR}")).unwrap(),
+        group: Id::new(&format!("catalog-group:{SELECTOR}")).unwrap(),
+        model: Id::new(&format!("catalog-model:{SELECTOR}")).unwrap(),
+    }
+}
+async fn call(
+    app: &Router,
+    token: &str,
+    selector: &str,
+    entry: &str,
+    method: &str,
+    action: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/ops/knowledge/{selector}/{entry}/{action}"))
+                .header("origin", "https://localhost")
+                .header("cookie", format!("__Host-api_manger_session={token}"))
+                .header("content-type", "application/json")
+                .body(
+                    body.map(|v| Body::from(v.to_string()))
+                        .unwrap_or_else(Body::empty),
+                )
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
+    (status, value)
+}
+fn append(head: u64) -> Value {
+    json!({"expected_head":head,"lesson":"ReviewQuality","status":"Reviewed","reason":"UserConfirmation"})
+}
+async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
+    sqlx::query_as("SELECT (SELECT count(*) FROM ops_knowledge_revisions),(SELECT count(*) FROM ops_knowledge_audit),(SELECT count(*) FROM quality_requests),(SELECT count(*) FROM quality_jobs)")
+        .fetch_one(pool).await.unwrap()
+}
+#[tokio::test]
+async fn registered_quality_schema_permissions_history_and_fences() {
+    assert!(
+        cfg!(target_os = "linux") && std::env::var_os("CI").is_some(),
+        "仅后续 Linux 隔离运行"
+    );
+    let root = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let schema = format!(
+        "knowledge_registered_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&root)
+        .await
+        .unwrap();
+    let options = root
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let p = pool.clone();
+    let mut handle = tokio::spawn(async move { contract(&p).await });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(50), &mut handle).await;
+    if result.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    };
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&root)
+        .await
+        .unwrap();
+    root.close().await;
+    result.expect("最多50秒").expect("合成 schema 合同");
+}
+async fn contract(pool: &PgPool) {
+    sqlx::migrate!("../../migrations").run(pool).await.unwrap();
+    sqlx::migrate!("../../migrations").run(pool).await.unwrap();
+    let mut users = Vec::new();
+    for (login, ch) in [("allowed", 'a'), ("restricted", 'b')] {
+        let id:i64=sqlx::query_scalar("INSERT INTO access_users(login,password_hash,role) VALUES($1,'synthetic-not-a-secret','administrator') RETURNING id").bind(login).fetch_one(pool).await.unwrap();
+        let token = ch.to_string().repeat(64);
+        sqlx::query(
+            "INSERT INTO access_sessions(token_digest,actor_id,session_version) VALUES($1,$2,1)",
+        )
+        .bind(format!("{:x}", Sha256::digest(&token)))
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+        users.push((id, token));
+    }
+    let instance: i64 = sqlx::query_scalar(
+        "INSERT INTO access_instances(display_name) VALUES('same-name') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let other: i64 = sqlx::query_scalar(
+        "INSERT INTO access_instances(display_name) VALUES('same-name') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    for (key, i) in [("access-a", instance), ("access-b", other)] {
+        sqlx::query("INSERT INTO access_instance_targets(stable_key,instance_id) VALUES($1,$2)")
+            .bind(key)
+            .bind(i)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    for (user, _) in &users {
+        sqlx::query(
+            "INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')",
+        )
+        .bind(user)
+        .bind(instance)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql("INSERT INTO catalog_sites(id,name,entry_url,collected,authorization_state) VALUES('site','synthetic','https://fixture.invalid',true,'authorized'); INSERT INTO catalog_groups(id,site_id,upstream_key,name,listed) VALUES('group','site','exact','synthetic',true); INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) VALUES('line','group','vendor/model.v1','synthetic',true); INSERT INTO catalog_quotes(id,line_id,nominal_multiplier,already_effective,currency,billing_unit,checked_at,valid_until,rank_multiplier,rank_ready) VALUES('quote','line',1,true,'CNY','token_reference',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 hour',1,true); UPDATE catalog_lines SET current_quote_id='quote' WHERE id='line';").execute(pool).await.unwrap();
+    let ct: i64 = sqlx::query_scalar(
+        "INSERT INTO access_credential_targets(instance_id) VALUES($1) RETURNING id",
+    )
+    .bind(instance)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let credential:i64=sqlx::query_scalar("INSERT INTO access_credentials(instance_id,target_id,purpose,version,key_version,nonce,ciphertext) VALUES($1,$2,'model_test',1,1,decode(repeat('00',12),'hex'),decode(repeat('00',17),'hex')) RETURNING id").bind(instance).bind(ct).fetch_one(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'configure')",
+    )
+    .bind(users[0].0)
+    .bind(instance)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO access_credential_grants(actor_id,instance_id,target_id,purpose) VALUES($1,$2,$3,'model_test')").bind(users[0].0).bind(instance).bind(ct).execute(pool).await.unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let binding = json!({"line_id":"line","group_id":"group","request_model":"vendor/model.v1","expected_model":"canonical/model.v1","mapping_version":"v1"});
+    let snapshot = json!({"binding":binding,"site_id":"site","site_version":1,"line_version":1,"classification_version":1,"authorization_version":1,"quote_id":"quote","registration_version":1,"instance_id":instance,"upstream_target_id":ct,"credential_id":credential,"credential_version":1,"source":"authorized_trial","authorized":true,"periodic_allowed":false,"validator_configured":true,"credential_ready":true,"request_token_ceiling":4096,"request_cost_micros_cny":1,"billing_version":"synthetic-v1","expires_at":chrono::DateTime::from_timestamp(now+3600,0).unwrap()});
+    let spec = json!({"name":"synthetic-quality","enabled":true,"selections":[{"line_id":"line","group_id":"group","checks":[{"kind":"availability","required":true,"samples":20,"minimum_samples":20}]}],"rounds":1,"interval_seconds":1,"minimum_observation_seconds":0,"sample_observation_ms":0,"periodic_seconds":null,"maximum_concurrency":1,"round_requests":20,"round_timeout_seconds":5,"request_timeout_seconds":1,"line_budget":{"requests":100,"tokens":10000,"cost_micros_cny":100},"plan_budget":{"requests":100,"tokens":10000,"cost_micros_cny":100},"cache_policy":null});
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO quality_targets(line_id,current_version) VALUES('line',1)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO quality_target_versions(line_id,version,instance_id,snapshot,expires_at) VALUES('line',1,$1,$2,to_timestamp($3))").bind(instance).bind(&snapshot).bind(now+3600).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO quality_plans(key,current_version,owner_id) VALUES('plan',1,$1)")
+        .bind(users[0].0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO quality_plan_versions(plan_key,version,spec) VALUES('plan',1,$1)")
+        .bind(&spec)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO quality_plan_scopes(plan_key,version,line_id,instance_id) VALUES('plan',1,'line',$1)").bind(instance).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("INSERT INTO quality_operations(id,plan_key,plan_version,operation_key,actor_id,periodic) VALUES('operation','plan',1,'synthetic-operation',$1,false)").bind(users[0].0).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO quality_jobs(id,operation_id,plan_key,plan_version,line_id,target_version,snapshot,status,reason,round) VALUES('job','operation','plan',1,'line',1,$1,'completed','rounds_completed',2)").bind(&snapshot).execute(pool).await.unwrap();
+    let start = ((now - 4) * 1000) as u64;
+    let end = ((now - 1) * 1000) as u64;
+    let facts = json!({"binding":binding,"source":"authorized_trial","plan_key":"plan","plan_version":"1","round":1,"started_at_ms":start,"ended_at_ms":end,"outcome":"passed","checks":[{"kind":"availability","required":true,"outcome":"passed","samples":(0..20).map(|i|json!({"sample_id":format!("Availability-{i:02}"),"request_attempted":true,"request_started_at_ms":start+1,"request_ended_at_ms":end-1,"http_status":200,"outcome":"passed"})).collect::<Vec<_>>()}]});
+    sqlx::query("INSERT INTO quality_rounds(job_id,round,fence,source,outcome,evidence,snapshot) VALUES('job',1,0,'authorized_trial','passed',$1,$2)").bind(&facts).bind(&snapshot).execute(pool).await.unwrap();
+    for i in 0..20 {
+        sqlx::query("INSERT INTO quality_requests(job_id,round,sample_key,fence,reserved_tokens,reserved_cost) VALUES('job',1,$1,0,1,1)").bind(format!("Availability-{i:02}")).execute(pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO ops_knowledge_catalog_targets(selector,instance_id,access_target,site_id,group_id,line_id,site_version,group_version,line_version,request_model,expected_model,mapping_version,target_version,plan_key,plan_version,job_id) VALUES($1::text::uuid,$2,'access-a','site','group','line',1,1,1,'vendor/model.v1','canonical/model.v1','v1',1,'plan',1,'job')")
+        .bind(SELECTOR).bind(instance).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO ops_knowledge_catalog_activation(selector,enabled,expires_at) VALUES($1::text::uuid,true,clock_timestamp()+interval '1 hour')").bind(SELECTOR).execute(pool).await.unwrap();
+    let target = target(instance);
+    for (user, _) in &users {
+        for action in ["read", "confirm", "edit", "rollback"] {
+            sqlx::query("INSERT INTO ops_knowledge_grants(actor_id,instance_id,channel_id,group_id,model_id,action,enabled,expires_at) VALUES($1,$2,$3,$4,$5,$6,true,clock_timestamp()+interval '1 hour')").bind(user).bind(instance).bind(target.channel.as_str()).bind(target.group.as_str()).bind(target.model.as_str()).bind(action).execute(pool).await.unwrap();
+        }
+    }
+    for purpose in ["use", "disclose", "rollback"] {
+        sqlx::query("INSERT INTO ops_knowledge_quality_grants(selector,actor_id,purpose,enabled,expires_at) VALUES($1::text::uuid,$2,$3,true,clock_timestamp()+interval '1 hour')").bind(SELECTOR).bind(users[0].0).bind(purpose).execute(pool).await.unwrap();
+    }
+    let disabled = api_server::router(pool.clone());
+    assert_eq!(
+        call(
+            &disabled,
+            &users[0].1,
+            SELECTOR,
+            "entry",
+            "POST",
+            "revisions",
+            Some(append(0))
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let app = trusted_catalog_quality(pool.clone()).install(api_server::router(pool.clone()));
+    let before = counts(pool).await;
+    assert_eq!(
+        call(
+            &app,
+            &users[1].1,
+            SELECTOR,
+            "entry",
+            "POST",
+            "revisions",
+            Some(append(0))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            &users[0].1,
+            SECOND,
+            "entry",
+            "POST",
+            "revisions",
+            Some(append(0))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(counts(pool).await, before);
+    let (status, receipt) = call(
+        &app,
+        &users[0].1,
+        SELECTOR,
+        "entry",
+        "POST",
+        "revisions",
+        Some(append(0)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["number"], 1);
+    assert!(receipt.get("evidence").is_none());
+    let (_, history) = call(&app, &users[0].1, SELECTOR, "entry", "GET", "history", None).await;
+    assert_eq!(
+        history["revisions"][0]["details"]["evidence"]["evidence"][0]["source"],
+        "CatalogTrial"
+    );
+    assert!(!history.to_string().contains("credential"));
+    assert!(!history.to_string().contains("vendor/model.v1"));
+    let (_, restricted) = call(&app, &users[1].1, SELECTOR, "entry", "GET", "history", None).await;
+    assert!(restricted["revisions"][0]["details"].is_null());
+    let bytes: Value = sqlx::query_scalar(
+        "SELECT revision FROM ops_knowledge_revisions WHERE entry_id='entry' AND version=1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE ops_knowledge_quality_grants SET enabled=false WHERE actor_id=$1 AND purpose='disclose'").bind(users[0].0).execute(pool).await.unwrap();
+    let (_, hidden) = call(&app, &users[0].1, SELECTOR, "entry", "GET", "history", None).await;
+    assert!(hidden["revisions"][0]["details"].is_null());
+    // 披露与回退使用独立；允许使用旧证据也不能借写回执读取。
+    assert_eq!(
+        call(
+            &app,
+            &users[0].1,
+            SELECTOR,
+            "entry",
+            "POST",
+            "rollback",
+            Some(json!({"expected_head":1,"source":1}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let unchanged: Value = sqlx::query_scalar(
+        "SELECT revision FROM ops_knowledge_revisions WHERE entry_id='entry' AND version=1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(bytes, unchanged);
+    // 登记第二实例但不授予该用户 Read，不能借同名或相同目录行跨实例。
+    let frozen = counts(pool).await;
+    sqlx::query("UPDATE ops_knowledge_quality_grants SET expires_at=clock_timestamp()-interval '1 second' WHERE actor_id=$1 AND purpose='use'").bind(users[0].0).execute(pool).await.unwrap();
+    assert_eq!(
+        call(
+            &app,
+            &users[0].1,
+            SELECTOR,
+            "entry",
+            "POST",
+            "revisions",
+            Some(append(2))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(counts(pool).await, frozen);
+    sqlx::query("UPDATE ops_knowledge_quality_grants SET expires_at=clock_timestamp()+interval '1 hour' WHERE actor_id=$1 AND purpose='use'").bind(users[0].0).execute(pool).await.unwrap();
+    sqlx::query(
+        "UPDATE ops_knowledge_catalog_activation SET enabled=false WHERE selector::text=$1",
+    )
+    .bind(SELECTOR)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&app, &users[0].1, SELECTOR, "entry", "GET", "history", None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE ops_knowledge_catalog_activation SET enabled=true WHERE selector::text=$1")
+        .bind(SELECTOR)
+        .execute(pool)
+        .await
+        .unwrap();
+    // 每个反例另建不可变目标版本、作业和 selector，绝不改写已封存轮次。
+    for (n, mode) in [
+        (2, "simulation"),
+        (3, "low"),
+        (4, "expired"),
+        (5, "missing"),
+        (6, "mismatch"),
+        (7, "foreign"),
+    ] {
+        let selector = format!("{n:08}-1111-4111-8111-111111111111");
+        let job = format!("case-{n}");
+        let operation = format!("op-{n}");
+        let mut snap = snapshot.clone();
+        snap["registration_version"] = json!(n);
+        if mode == "simulation" {
+            snap["source"] = json!("protocol_fixture");
+        }
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO quality_target_versions(line_id,version,instance_id,snapshot,expires_at) VALUES('line',$1,$2,$3,to_timestamp($4))").bind(n as i64).bind(instance).bind(&snap).bind(now+3600).execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE quality_targets SET current_version=$1 WHERE line_id='line'")
+            .bind(n as i64)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("INSERT INTO quality_operations(id,plan_key,plan_version,operation_key,actor_id,periodic) VALUES($1,'plan',1,$1,$2,false)").bind(&operation).bind(users[0].0).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO quality_jobs(id,operation_id,plan_key,plan_version,line_id,target_version,snapshot,status,reason,round) VALUES($1,$2,'plan',1,'line',$3,$4,'completed','rounds_completed',2)").bind(&job).bind(&operation).bind(n as i64).bind(&snap).execute(pool).await.unwrap();
+        let mut f = facts.clone();
+        if mode == "simulation" {
+            f["source"] = json!("protocol_fixture");
+        }
+        if mode == "mismatch" {
+            f["binding"]["expected_model"] = json!("another-model");
+        }
+        if mode == "low" {
+            f["checks"][0]["samples"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        }
+        if mode == "expired" {
+            f["started_at_ms"] = json!(start - 7_200_000);
+            f["ended_at_ms"] = json!(end - 7_200_000);
+            for v in f["checks"][0]["samples"].as_array_mut().unwrap() {
+                v["request_started_at_ms"] = json!(start - 7_200_000 + 1);
+                v["request_ended_at_ms"] = json!(end - 7_200_000 - 1);
+            }
+        }
+        if mode != "missing" {
+            sqlx::query("INSERT INTO quality_rounds(job_id,round,fence,source,outcome,evidence,snapshot) VALUES($1,1,0,$2,'passed',$3,$4)").bind(&job).bind(if mode=="simulation" {"protocol_fixture"} else {"authorized_trial"}).bind(&f).bind(&snap).execute(pool).await.unwrap();
+            for sample in f["checks"][0]["samples"].as_array().unwrap() {
+                sqlx::query("INSERT INTO quality_requests(job_id,round,sample_key,fence,reserved_tokens,reserved_cost) VALUES($1,1,$2,0,1,1)").bind(&job).bind(sample["sample_id"].as_str().unwrap()).execute(pool).await.unwrap();
+            }
+        }
+        sqlx::query("INSERT INTO ops_knowledge_catalog_targets(selector,instance_id,access_target,site_id,group_id,line_id,site_version,group_version,line_version,request_model,expected_model,mapping_version,target_version,plan_key,plan_version,job_id) SELECT $1::text::uuid,$4,$5,site_id,group_id,line_id,site_version,group_version,line_version,request_model,expected_model,mapping_version,$2,plan_key,plan_version,$3 FROM ops_knowledge_catalog_targets WHERE selector::text=$6")
+            .bind(&selector).bind(n as i64).bind(&job).bind(if mode=="foreign"{other}else{instance}).bind(if mode=="foreign"{"access-b"}else{"access-a"}).bind(SELECTOR).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO ops_knowledge_catalog_activation(selector,enabled,expires_at) VALUES($1::text::uuid,true,clock_timestamp()+interval '1 hour')").bind(&selector).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO ops_knowledge_quality_grants(selector,actor_id,purpose,enabled,expires_at) VALUES($1::text::uuid,$2,'use',true,clock_timestamp()+interval '1 hour')").bind(&selector).bind(users[0].0).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO ops_knowledge_grants(actor_id,instance_id,channel_id,group_id,model_id,action,enabled,expires_at) VALUES($1,$2,$3,$4,$5,'confirm',true,clock_timestamp()+interval '1 hour')").bind(users[0].0).bind(instance).bind(format!("catalog-trial:{selector}")).bind(format!("catalog-group:{selector}")).bind(format!("catalog-model:{selector}")).execute(pool).await.unwrap();
+        let before_case = counts(pool).await;
+        let (status, _) = call(
+            &app,
+            &users[0].1,
+            &selector,
+            &job,
+            "POST",
+            "revisions",
+            Some(append(0)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            if mode == "foreign" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::CONFLICT
+            },
+            "{mode}"
+        );
+        if mode == "foreign" {
+            sqlx::query(
+                "INSERT INTO access_grants(actor_id,instance_id,permission) VALUES($1,$2,'read')",
+            )
+            .bind(users[0].0)
+            .bind(other)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO ops_knowledge_grants(actor_id,instance_id,channel_id,group_id,model_id,action,enabled,expires_at) VALUES($1,$2,$3,$4,$5,'confirm',true,clock_timestamp()+interval '1 hour')").bind(users[0].0).bind(other).bind(format!("catalog-trial:{selector}")).bind(format!("catalog-group:{selector}")).bind(format!("catalog-model:{selector}")).execute(pool).await.unwrap();
+            assert_eq!(
+                call(
+                    &app,
+                    &users[0].1,
+                    &selector,
+                    &job,
+                    "POST",
+                    "revisions",
+                    Some(append(0))
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN,
+                "已有第二实例 Read 也不能冒认第一实例计划范围"
+            );
+        }
+        assert_eq!(
+            before_case,
+            counts(pool).await,
+            "拒绝不得新增审计或业务调用"
+        );
+    }
+    let drift = counts(pool).await;
+    assert_eq!(
+        call(
+            &app,
+            &users[0].1,
+            SELECTOR,
+            "entry",
+            "POST",
+            "revisions",
+            Some(append(2))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(counts(pool).await, drift);
+    sqlx::query("UPDATE quality_targets SET current_version=1 WHERE line_id='line'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE access_credentials SET revoked=true WHERE id=$1")
+        .bind(credential)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            &users[0].1,
+            SELECTOR,
+            "entry",
+            "POST",
+            "revisions",
+            Some(append(2))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(counts(pool).await, drift);
+    let after = counts(pool).await;
+    assert_eq!((after.2, after.3), (drift.2, drift.3));
+    sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2")
+        .bind(users[0].0)
+        .bind(instance)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            &users[0].1,
+            SELECTOR,
+            "entry",
+            "POST",
+            "revisions",
+            Some(append(2))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(counts(pool).await, after);
+}

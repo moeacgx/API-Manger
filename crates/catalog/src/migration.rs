@@ -131,17 +131,16 @@ impl Draft {
                 .bind(parent).bind(key).fetch_one(conn).await?,
             Self::GroupTags {
                 id,
-                parent,
                 source,
                 group_key,
                 category_key,
                 tag_keys,
+                ..
             } => {
                 let matches: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM catalog_groups g JOIN catalog_sites s ON s.id=g.site_id JOIN catalog_sources cs ON cs.site_id=s.id WHERE g.id=$1 AND g.site_id=$2 AND g.upstream_key=$3 AND g.version=1 AND cs.source=$4 AND g.category_key IS NULL AND NOT EXISTS(SELECT 1 FROM catalog_group_tags gt WHERE gt.group_id=g.id)) AND (SELECT count(*)=1 FROM catalog_sources cs JOIN catalog_groups g ON g.site_id=cs.site_id WHERE g.id=$1 AND cs.source=$4)",
+                    "SELECT EXISTS(SELECT 1 FROM catalog_groups g JOIN catalog_sources cs ON cs.site_id=g.site_id WHERE g.id=$1 AND g.upstream_key=$3 AND g.version=1 AND cs.source=$4 AND g.category_key IS NULL AND NOT EXISTS(SELECT 1 FROM catalog_group_tags gt WHERE gt.group_id=g.id)) AND (SELECT count(*)=1 FROM catalog_sources cs JOIN catalog_groups g ON g.site_id=cs.site_id WHERE g.id=$1 AND cs.source=$4)",
                 )
                 .bind(id)
-                .bind(parent)
                 .bind(group_key)
                 .bind(source)
                 .fetch_one(&mut *conn)

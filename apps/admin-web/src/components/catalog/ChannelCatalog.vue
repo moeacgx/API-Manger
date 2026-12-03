@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Database, Globe, KeyRound, ListChecks, Plus, Settings, ShieldCheck, Tags, TriangleAlert, X } from '@lucide/vue'
+import { Database, Globe, KeyRound, ListChecks, Plus, Settings, ShieldCheck, Star, Tags, TriangleAlert, X } from '@lucide/vue'
 import type { CreateSiteInput, CreateTagInput, LineItem, ModelLine } from '@/api/catalog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -17,6 +17,7 @@ import ModelLinesTable from './ModelLinesTable.vue'
 import SiteDetailDrawer from './SiteDetailDrawer.vue'
 import SiteList from './SiteList.vue'
 import TagManagerDialog from './TagManagerDialog.vue'
+import FavoritesDialog from './FavoritesDialog.vue'
 import TaxonomyManagerDialog from './TaxonomyManagerDialog.vue'
 import { useFavorites } from '@/composables/useFavorites'
 import { useTaxonomy } from '@/composables/useTaxonomy'
@@ -62,6 +63,7 @@ const {
 } = useCatalog()
 
 // 个人收藏：所有者由服务端会话决定，已收藏状态以收藏列表为准。
+const favorites = useFavorites()
 const {
   status: favoriteStatus,
   pending: favoritePending,
@@ -69,7 +71,19 @@ const {
   add: addFavorite,
   remove: removeFavorite,
   dismissActionError: dismissFavoriteError,
-} = useFavorites()
+} = favorites
+
+const favoritesOpen = ref(false)
+// 每次打开都重新读取，以服务端的收藏列表为准。
+watch(favoritesOpen, (open) => {
+  if (open) void favorites.loadFirst()
+})
+
+/** 从收藏列表打开分组：先关闭收藏对话框，再打开站点抽屉。 */
+function onOpenFavoriteSite(id: string) {
+  favoritesOpen.value = false
+  openSite(id)
+}
 
 // 分类配置只在管理员打开对话框时读取，避免普通浏览多发请求。
 const taxonomy = useTaxonomy({ autoLoad: false })
@@ -175,6 +189,10 @@ async function onSaveClassification(payload: {
         <Button variant="outline" @click="taxonomyOpen = true">
           <Settings aria-hidden="true" />
           分类配置
+        </Button>
+        <Button variant="outline" @click="favoritesOpen = true">
+          <Star aria-hidden="true" />
+          我的收藏
         </Button>
         <Button variant="outline" @click="tagOpen = true">
           <Tags aria-hidden="true" />
@@ -366,6 +384,12 @@ async function onSaveClassification(payload: {
       :error-text="tagError"
       @create="submitTag"
       @retry="retryTags"
+    />
+
+    <FavoritesDialog
+      v-model:open="favoritesOpen"
+      :favorites="favorites"
+      @open-site="onOpenFavoriteSite"
     />
 
     <TaxonomyManagerDialog v-model:open="taxonomyOpen" :taxonomy="taxonomy" />

@@ -2,8 +2,18 @@
 use api_manger_access::{Access, Secret, postgres::PostgresStore};
 use api_manger_catalog::{Catalog, Classification, CreateSite, CreateTag, domain::QuoteInput};
 use api_manger_intake::{Intake, postgres::UpdateRule};
+mod credential_fixture;
+#[path = "credential_fixture/seed.rs"]
+mod credential_modes;
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    if std::env::args()
+        .nth(1)
+        .as_deref()
+        .is_some_and(credential_modes::is_mode)
+    {
+        std::panic::set_hook(Box::new(|_| eprintln!("隔离种子操作失败")));
+    }
     if run().await.is_err() {
         eprintln!("隔离种子操作失败");
         return std::process::ExitCode::FAILURE;
@@ -11,6 +21,13 @@ async fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "seed".into());
+    if credential_modes::is_mode(&mode) {
+        if std::env::args_os().len() != 2 {
+            return Err(credential_fixture::FAILURE.into());
+        }
+        return credential_modes::run(&mode).await.map_err(Into::into);
+    }
     if std::env::var("M2_ISOLATED_FIXTURE").as_deref() != Ok("1") {
         return Err("仅隔离作业".into());
     }
@@ -20,7 +37,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("数据库不匹配".into());
     }
     let pool = api_manger_runtime::DatabaseConfig::parse(&db)?.pool();
-    let mode = std::env::args().nth(1).unwrap_or_else(|| "seed".into());
     if mode == "approval-proof" {
         // 只读计数用于证明回放没有创建第二任务；只输出数量，不输出会话或请求正文。
         let proof: serde_json::Value = sqlx::query_scalar("SELECT jsonb_build_object('tasks',(SELECT count(*) FROM intake_binding_tasks),'versions',(SELECT count(*) FROM intake_approval_versions),'intents',(SELECT count(*) FROM downstream_binding_intents))")

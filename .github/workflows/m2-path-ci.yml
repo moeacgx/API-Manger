@@ -72,7 +72,7 @@ jobs:
           pnpm --dir apps/admin-web build
           pnpm --dir apps/admin-web exec playwright install --with-deps chromium
           cargo build --workspace --locked
-          cargo build -p api-server --bin m2-seed --features isolated-fixture --locked
+          cargo build -p api-server --bin m2-seed --bin m2-credential-api --features isolated-fixture --locked
       - name: 生成一次性密码并屏蔽
         shell: bash
         run: |
@@ -112,3 +112,75 @@ jobs:
             sleep 0.2
           done
           timeout --signal=TERM --kill-after=5s 55s node apps/admin-web/e2e/m2-path.mjs
+      - name: 固定候选凭据录入与轮换（浏览器55秒，退出宽限5秒）
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          unset M2_CREDENTIAL_CANDIDATE_V1 M2_CREDENTIAL_CANDIDATE_V2 M2_CREDENTIAL_KEY_HEX
+          credential_api_pid=''
+          stop_credential_api() {
+            local pid="$credential_api_pid" result=0
+            if [[ -z "$pid" ]]; then return 0; fi
+            credential_api_pid=''
+            kill -TERM "$pid" 2>/dev/null || result=1
+            if ! timeout --kill-after=1s 5s tail --pid="$pid" -f /dev/null; then
+              kill -KILL "$pid" 2>/dev/null || true
+              result=1
+            fi
+            wait "$pid" || result=1
+            return "$result"
+          }
+          cleanup() {
+            local result=$?
+            trap - EXIT
+            if ! stop_credential_api; then
+              echo '隔离凭据服务未正常退出' >&2
+              result=1
+            fi
+            unset M2_CREDENTIAL_CANDIDATE_V1 M2_CREDENTIAL_CANDIDATE_V2 M2_CREDENTIAL_KEY_HEX M2_FIXTURE_PASSWORD
+            exit "$result"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          M2_CREDENTIAL_CANDIDATE_V1=$(openssl rand -hex 32)
+          M2_CREDENTIAL_CANDIDATE_V2=$(openssl rand -hex 32)
+          M2_CREDENTIAL_KEY_HEX=$(openssl rand -hex 32)
+          for value in "$M2_CREDENTIAL_CANDIDATE_V1" "$M2_CREDENTIAL_CANDIDATE_V2" "$M2_CREDENTIAL_KEY_HEX"; do
+            printf '::add-mask::%s\n' "$value"
+          done
+          unset value
+          timeout --kill-after=1s 5s env -u M2_FIXTURE_PASSWORD target/debug/m2-seed restore
+          timeout --kill-after=1s 5s env -u M2_FIXTURE_PASSWORD target/debug/m2-seed credential-seed
+          (
+            unset M2_FIXTURE_PASSWORD
+            export M2_CREDENTIAL_CANDIDATE_V1 M2_CREDENTIAL_CANDIDATE_V2 M2_CREDENTIAL_KEY_HEX
+            exec target/debug/m2-credential-api
+          ) >/dev/null 2>&1 &
+          credential_api_pid=$!
+          credential_ready=0
+          for attempt in {1..20}; do
+            if ! kill -0 "$credential_api_pid" 2>/dev/null; then break; fi
+            if curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:18086/api/v1/health/ready >/dev/null &&
+               kill -0 "$credential_api_pid" 2>/dev/null; then
+              credential_ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [[ "$credential_ready" != 1 ]]; then
+            echo '隔离凭据服务未就绪' >&2
+            exit 1
+          fi
+          unset M2_CREDENTIAL_KEY_HEX
+          (
+            export M2_CREDENTIAL_CANDIDATE_V1 M2_CREDENTIAL_CANDIDATE_V2
+            exec timeout --signal=TERM --kill-after=5s 55s node apps/admin-web/e2e/m2-credential-path.mjs
+          )
+          if ! stop_credential_api; then
+            echo '隔离凭据服务未正常退出' >&2
+            exit 1
+          fi
+          echo '隔离凭据浏览器路径通过且服务正常退出'

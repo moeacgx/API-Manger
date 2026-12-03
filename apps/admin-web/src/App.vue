@@ -4,11 +4,13 @@ import LoginPage from '@/components/auth/LoginPage.vue'
 import PublicHealthPage from '@/components/auth/PublicHealthPage.vue'
 import SessionStatusPage from '@/components/auth/SessionStatusPage.vue'
 import ChannelCatalog from '@/components/catalog/ChannelCatalog.vue'
+import FinanceOverviewPage from '@/components/finance/FinanceOverviewPage.vue'
 import IntakePage from '@/components/intake/IntakePage.vue'
 import QualityPage from '@/components/quality/QualityPage.vue'
 import SetupPage from '@/components/setup/SetupPage.vue'
 import AppShell from '@/components/shell/AppShell.vue'
 import ReadinessPanel from '@/components/shell/ReadinessPanel.vue'
+import TrafficHistoryPage from '@/components/traffic/TrafficHistoryPage.vue'
 import { useReadiness } from '@/composables/useReadiness'
 import { useSession } from '@/composables/useSession'
 import { DEFAULT_PAGE, resolveLandingPage, type AppPage } from '@/lib/app-pages'
@@ -63,6 +65,9 @@ function openHealth() {
       <ChannelCatalog v-else-if="page === 'catalog'" />
       <SetupPage v-else-if="page === 'setup'" />
       <IntakePage v-else-if="page === 'intake'" />
+      <QualityPage v-else-if="page === 'quality'" />
+      <FinanceOverviewPage v-else-if="page === 'finance'" />
+      <TrafficHistoryPage v-else-if="page === 'traffic'" />
       <QualityPage v-else />
     </KeepAlive>
   </AppShell>

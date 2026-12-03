@@ -1,8 +1,10 @@
 import type { Component } from 'vue'
-import { Activity, FlaskConical, FolderTree, Settings, Tags } from '@lucide/vue'
+import { Activity, Banknote, FlaskConical, FolderTree, History, Settings, Tags } from '@lucide/vue'
 
 // 入库页承载规则、只读预览与试测队列，与目录页分开展示但共用同一后端资格口径。
-export type AppPage = 'readiness' | 'catalog' | 'intake' | 'setup' | 'quality'
+// 财务核对与流量历史是两个独立只读页：前者不是尚未实现的完整运营首页，
+// 后者也不是稳定性排行；两者都只读取各自服务端已授权的登记目标。
+export type AppPage = 'readiness' | 'catalog' | 'intake' | 'quality' | 'finance' | 'traffic' | 'setup'
 
 export interface AppPageItem {
   id: AppPage
@@ -18,6 +20,8 @@ export const APP_PAGES: AppPageItem[] = [
   { id: 'catalog', label: '渠道与分组', icon: FolderTree },
   { id: 'intake', label: '渠道入库', icon: Tags },
   { id: 'quality', label: '模型测试', icon: FlaskConical },
+  { id: 'finance', label: '财务核对', icon: Banknote },
+  { id: 'traffic', label: '流量历史', icon: History },
   { id: 'setup', label: '设置', icon: Settings, showForRole: 'administrator' },
 ]
 

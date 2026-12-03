@@ -12,9 +12,11 @@ const emit = defineEmits<{ navigate: [page: AppPage]; logout: [] }>()
 const current = computed(() => APP_PAGES.find((item) => item.id === props.page) ?? APP_PAGES[0]!)
 // 导航只列出服务端角色可见的页面：隐藏入口只是辅助，授权始终由后端裁决。
 const pages = computed(() => pagesForRole(props.user.role))
-// 目录、入库、设置与模型测试都是密集表格页，需要更宽的版心；运行状态页保持阅读宽度。
+// 目录、入库、设置、模型测试、财务核对与流量历史都是密集表格页，需要更宽的版心；运行状态页保持阅读宽度。
 const mainWidth = computed(() =>
-  ['catalog', 'intake', 'setup', 'quality'].includes(props.page) ? 'max-w-7xl' : 'max-w-4xl',
+  ['catalog', 'intake', 'setup', 'quality', 'finance', 'traffic'].includes(props.page)
+    ? 'max-w-7xl'
+    : 'max-w-4xl',
 )
 </script>
 

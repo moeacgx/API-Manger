@@ -7,6 +7,7 @@ publish.workspace = true
 
 [features]
 postgres-integration = ["api-manger-catalog/postgres-integration", "api-manger-downstream/postgres-integration"]
+isolated-migration = []
 
 [dependencies]
 api-manger-access.workspace = true

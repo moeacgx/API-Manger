@@ -18,6 +18,9 @@ pub mod auth;
 pub mod credential_commands;
 mod finance_http;
 mod intake_http;
+pub mod knowledge_http;
+#[cfg(feature = "migration-control-test")]
+mod migration_http;
 mod quality_http;
 mod setup_http;
 pub mod static_assets;
@@ -162,6 +165,30 @@ fn router_with_configuration(
         #[cfg(test)]
         None,
     )
+}
+
+/// 仅供合成隔离夹具显式装配；默认产品路由不会注册迁移端点。
+#[cfg(feature = "migration-control-test")]
+pub fn router_with_migration_control(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    scope: &str,
+) -> Result<Router, &'static str> {
+    if !api_manger_catalog::domain::valid_key(scope) {
+        return Err("隔离迁移 scope 必须是固定稳定键");
+    }
+    let migration = migration_http::router(pool.clone(), config.clone(), scope.to_owned());
+    Ok(router_configured(
+        pool,
+        config,
+        Vec::new(),
+        Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).expect("空采集配置")),
+        None,
+        false,
+        #[cfg(test)]
+        None,
+    )
+    .merge(migration))
 }
 
 /// 来源配置来自服务端启动配置，不接受浏览器提交权限声明。
@@ -428,6 +455,7 @@ fn router_configured(
             config.clone(),
             traffic_history::TrafficHistoryConfig::from_env(),
         ))
+        .merge(knowledge_http::router(config.clone()))
         .merge(auth::router(pool.clone(), config.clone()))
         .merge(setup_http::router(pool, config, credential_writes))
 }

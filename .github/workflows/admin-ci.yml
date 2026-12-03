@@ -6,7 +6,7 @@ on:
       - "apps/admin-web/**"
       - ".github/workflows/admin-ci.yml"
   push:
-    branches: [main, 'feat/integration-m1-candidate', 'feat/integration-product-candidate', 'feat/integration-product-quality-candidate', 'feat/integration-product-quality-ui-candidate', 'feat/integration-product-discovery-candidate', 'feat/integration-product-operations-candidate']
+    branches: [main, 'feat/integration-m1-candidate', 'feat/integration-product-candidate', 'feat/integration-product-quality-candidate', 'feat/integration-product-quality-ui-candidate', 'feat/integration-product-discovery-candidate', 'feat/integration-product-operations-candidate', 'feat/integration-product-governed-candidate']
     paths:
       - "apps/admin-web/**"
       - "crates/intake/**"

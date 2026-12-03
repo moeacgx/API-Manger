@@ -13,8 +13,10 @@ required-features = ["isolated-fixture"]
 [features]
 isolated-fixture = ["postgres-integration"]
 postgres-integration = ["api-manger-catalog/postgres-integration", "api-manger-intake/postgres-integration", "api-manger-access/postgres-integration", "api-manger-finance/postgres-integration"]
+migration-control-test = ["api-manger-migration-apply/isolated-fixture"]
 
 [dependencies]
+api-manger-ops-assistant.workspace = true
 api-manger-runtime.workspace = true
 api-manger-catalog.workspace = true
 api-manger-intake.workspace = true
@@ -25,6 +27,7 @@ api-manger-traffic.workspace = true
 api-manger-traffic-store.workspace = true
 api-manger-quality-jobs.workspace = true
 api-manger-finance.workspace = true
+api-manger-migration-apply = { workspace = true, optional = true }
 axum.workspace = true
 tokio.workspace = true
 sqlx.workspace = true
@@ -36,7 +39,9 @@ url.workspace = true
 rpassword = "=7.4.0"
 
 [dev-dependencies]
+sha2.workspace = true
 tower = { version = "0.5", features = ["util"] }
+futures-util = "0.3"
 
 [lints]
 workspace = true

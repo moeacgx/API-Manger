@@ -69,29 +69,40 @@ jobs:
           - id: finance
             name: 财务全特性 PostgreSQL 与文档
             args: -p api-manger-finance --all-features --locked -j2
+          - id: knowledge-api
+            name: 知识 API 全特性 PostgreSQL
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test knowledge_boundary --test knowledge_postgres
+          - id: ops-assistant
+            name: 运营知识单元契约 PostgreSQL 与文档
+            args: -p api-manger-ops-assistant --all-features --locked -j2
+          - id: migration
+            name: 隔离迁移计划账本与 API
+            args: -p api-manger-migration-plan -p api-manger-migration-apply --all-features --locked -j2
+            migration_api_args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test migration_control
           - id: remaining
             name: 其余工作区全特性 PostgreSQL 与文档
-            args: --workspace --exclude api-server --exclude api-manger-quality-jobs --exclude api-manger-traffic --exclude api-manger-traffic-store --exclude api-manger-finance --all-features --locked -j2
+            args: --workspace --exclude api-server --exclude api-manger-quality-jobs --exclude api-manger-traffic --exclude api-manger-traffic-store --exclude api-manger-finance --exclude api-manger-ops-assistant --exclude api-manger-migration-plan --exclude api-manger-migration-apply --all-features --locked -j2
     services:
       postgres:
         image: postgres:18
         env:
           POSTGRES_USER: api_manger_dev
           POSTGRES_PASSWORD: local_dev_only
-          POSTGRES_DB: api_manger_dev
+          POSTGRES_DB: ${{ matrix.id == 'migration' && 'migration_ledger_fixture' || 'api_manger_dev' }}
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U api_manger_dev -d api_manger_dev"
+          --health-cmd "pg_isready -U api_manger_dev -d ${{ matrix.id == 'migration' && 'migration_ledger_fixture' || 'api_manger_dev' }}"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     env:
-      DATABASE_URL: postgres://api_manger_dev:local_dev_only@127.0.0.1:5432/api_manger_dev
+      DATABASE_URL: postgres://api_manger_dev:local_dev_only@127.0.0.1:5432/${{ matrix.id == 'migration' && 'migration_ledger_fixture' || 'api_manger_dev' }}
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: 2
       TEST_ARGS: ${{ matrix.args }}
       API_DOC_ARGS: ${{ matrix.doc_args }}
+      MIGRATION_API_ARGS: ${{ matrix.migration_api_args }}
     steps:
       - uses: actions/checkout@v4
       - name: 安装锁定的 Rust 工具链
@@ -103,6 +114,9 @@ jobs:
           if [ -d target ]; then du -sh target; fi
       - name: 本组精确参数预编译（执行计时之外）
         run: cargo test $TEST_ARGS --no-run
+      - name: 隔离迁移 API 精确参数预编译（执行计时之外）
+        if: matrix.id == 'migration'
+        run: cargo test $MIGRATION_API_ARGS --no-run
       - name: 编译后磁盘与产物诊断
         if: always()
         run: |
@@ -110,13 +124,26 @@ jobs:
           df -i . /tmp
           if [ -d target ]; then du -sh target; fi
       - name: API 与其余工作区数据库迁移
-        if: matrix.id == 'api-core' || matrix.id == 'remaining'
+        if: matrix.id == 'api-core' || matrix.id == 'remaining' || matrix.id == 'migration'
         run: |
           cargo build -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --bin api-server
           timeout 40s target/debug/api-server --migrate
           timeout 40s target/debug/api-server --migrate
       - name: 本组单元、集成与文档测试（55 秒加 5 秒退出宽限）
+        if: matrix.id != 'migration'
         run: timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS
+      - name: 隔离迁移计划账本与文档（55 秒加 5 秒退出宽限）
+        if: matrix.id == 'migration'
+        env:
+          MIGRATION_LEDGER_ISOLATED: '1'
+          MIGRATION_CONTROL_ISOLATED: '1'
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS -- --test-threads=2
+      - name: 隔离迁移 API（55 秒加 5 秒退出宽限）
+        if: matrix.id == 'migration'
+        env:
+          MIGRATION_LEDGER_ISOLATED: '1'
+          MIGRATION_CONTROL_ISOLATED: '1'
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $MIGRATION_API_ARGS -- --test-threads=1
       # API 显式选择目标后不自动运行 doctest，全特性文档在此仅执行一次。
       # core 预编译已构建同特性库与依赖；Cargo 不支持 --doc --no-run，
       # rustdoc 示例编译与执行共享下面的 55 秒上限。

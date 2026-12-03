@@ -132,6 +132,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "api-manger-migration-apply"
+version = "0.1.0"
+dependencies = [
+ "api-manger-access",
+ "api-manger-catalog",
+ "api-manger-intake",
+ "api-manger-migration-plan",
+ "chrono",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "api-manger-migration-plan"
+version = "0.1.0"
+dependencies = [
+ "api-manger-intake",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
+name = "api-manger-ops-assistant"
+version = "0.1.0"
+dependencies = [
+ "api-manger-access",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "api-manger-quality"
 version = "0.1.0"
 dependencies = [
@@ -206,16 +249,20 @@ dependencies = [
  "api-manger-downstream",
  "api-manger-finance",
  "api-manger-intake",
+ "api-manger-migration-apply",
+ "api-manger-ops-assistant",
  "api-manger-quality-jobs",
  "api-manger-runtime",
  "api-manger-traffic",
  "api-manger-traffic-store",
  "axum",
  "chrono",
+ "futures-util",
  "rpassword",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
  "tower",
@@ -755,6 +802,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
+name = "futures-macro"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -774,6 +832,7 @@ checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
  "futures-io",
+ "futures-macro",
  "futures-sink",
  "futures-task",
  "memchr",

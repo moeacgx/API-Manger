@@ -1,0 +1,813 @@
+use crate::{
+    Access, Actor, AssistantRole, CommandAuthorizer, Error, Id, Permission, Target,
+    evidence::{self, EvidenceRead, EvidenceRef, Policy, Snapshot},
+    knowledge::{Change, Knowledge, Revision, Status},
+};
+use api_manger_access::{Permission as AccessPermission, Role, authorization::RequestIdentity};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use std::future::Future;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Principal {
+    Human(Id),
+    RegisteredAgent(Id),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvidencePurpose {
+    UseKnowledge(OperationKind),
+    DiscloseHistory,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationKind {
+    Hypothesis,
+    Edit,
+    Confirm,
+    Check,
+    Invalidate,
+    Rollback,
+}
+/// 只由服务完成身份核验后构造；不能由请求、模型或浏览器自行创建。
+pub struct EvidenceAccess {
+    principal: Principal,
+    purpose: EvidencePurpose,
+}
+impl EvidenceAccess {
+    pub fn principal(&self) -> &Principal {
+        &self.principal
+    }
+    pub fn purpose(&self) -> EvidencePurpose {
+        self.purpose
+    }
+}
+
+/// 仅服务端组合根可以安装时钟；默认取数据库可信时间，不接受请求时间。
+pub trait StoreClock: Send + Sync {
+    fn now(&self, conn: &mut PgConnection) -> impl Future<Output = Result<u64, Error>> + Send;
+}
+pub struct DatabaseClock;
+impl StoreClock for DatabaseClock {
+    async fn now(&self, conn: &mut PgConnection) -> Result<u64, Error> {
+        clock(conn).await
+    }
+}
+
+/// 仅由服务端组合层安装；在当前短事务锁定真实资源关系及权威版本。
+/// 不允许网络请求；#17/#18/#19/操作历史适配器须分别验证来源、权限与不可变引用。
+/// 未接线时使用 Unconfigured，禁止把浏览器 JSON 或模型输出作为此端口实现。
+pub trait VerifiedEvidence: Send + Sync {
+    fn lock_snapshot(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> impl Future<Output = Result<VerifiedSnapshot, Error>> + Send;
+    /// 校验全部历史引用的当前披露权并保持权限锁至提交；不得查询最新事实替换历史。
+    /// 默认不披露；false 时服务隐藏整个材料及其派生字段，仍返回知识版本元数据。
+    fn lock_disclosure(
+        &self,
+        _conn: &mut PgConnection,
+        _target: &Target,
+        _access: &EvidenceAccess,
+        _refs: &[EvidenceRef],
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        async { Ok(false) }
+    }
+    /// 回退写入只能引用明确选中的旧版本；不以本次快照中的新引用替代。
+    fn lock_historical_use(
+        &self,
+        _conn: &mut PgConnection,
+        _target: &Target,
+        _access: &EvidenceAccess,
+        _refs: &[EvidenceRef],
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        async { Ok(false) }
+    }
+}
+/// 服务端目标登记端口。先核对当前 Read 实例资格，再锁精确登记与目录关系。
+/// 选择键不是归属证明；禁止按名称或 home 聚合行猜测目录行、组、模型关系。
+/// 实现只允许有界数据库读取，不进行网络请求；未接线默认拒绝。
+pub trait KnowledgeEnrollment: Send + Sync {
+    fn lock_target(
+        &self,
+        conn: &mut PgConnection,
+        identity: &RequestIdentity,
+        selector: &Id,
+    ) -> impl Future<Output = Result<Target, Error>> + Send;
+}
+impl KnowledgeEnrollment for Unconfigured {
+    async fn lock_target(
+        &self,
+        _: &mut PgConnection,
+        _: &RequestIdentity,
+        _: &Id,
+    ) -> Result<Target, Error> {
+        Err(Error::Unavailable)
+    }
+}
+/// 浏览器只可提交知识 CAS 和固定命令；证据与业务版本均在本次事务获取。
+pub struct HumanCommand {
+    pub id: Id,
+    pub expected_head: u64,
+    pub operation: Operation,
+}
+#[derive(Clone, Copy)]
+pub struct HistoryRange {
+    pub after: u64,
+    pub through: Option<u64>,
+    pub limit: u16,
+}
+pub struct VerifiedSnapshot {
+    pub snapshot: Snapshot,
+    pub evidence_version: u64,
+}
+/// 注册 Agent 的身份验证不接受 Cookie；实现必须先锁登记主体、用途和实例授权。
+/// 每次只能授予指定四段范围的 Hypothesis；认证材料应由适配器私有持有。
+pub trait RegisteredAgent: Send + Sync {
+    fn lock_proposer(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+    ) -> impl Future<Output = Result<Id, Error>> + Send;
+}
+pub struct Unconfigured;
+impl VerifiedEvidence for Unconfigured {
+    async fn lock_snapshot(
+        &self,
+        _: &mut PgConnection,
+        _: &Target,
+        _: &EvidenceAccess,
+    ) -> Result<VerifiedSnapshot, Error> {
+        Err(Error::Unavailable)
+    }
+}
+impl RegisteredAgent for Unconfigured {
+    async fn lock_proposer(&self, _: &mut PgConnection, _: &Target) -> Result<Id, Error> {
+        Err(Error::Forbidden)
+    }
+}
+#[derive(Clone, Copy)]
+pub enum Operation {
+    Append(Change),
+    Rollback { source: u64 },
+}
+pub struct Write {
+    pub id: Id,
+    pub target: Target,
+    pub expected_head: u64,
+    pub expected_business_version: u64,
+    pub expected_evidence_version: u64,
+    pub operation: Operation,
+}
+#[derive(Debug)]
+pub struct Page {
+    pub head: u64,
+    pub through: u64,
+    pub revisions: Vec<RevisionView>,
+}
+/// 命令回执只确认提交版本，不包含证据、来源版本或派生结论。
+#[derive(Debug, serde::Serialize)]
+pub struct WriteReceipt {
+    pub number: u64,
+    pub business_version: u64,
+}
+/// 只有全部原始引用仍获披露许可时才返回 details；部分许可不泄露引用数量或结论。
+#[derive(Debug, serde::Serialize)]
+pub struct RevisionView {
+    pub number: u64,
+    pub business_version: u64,
+    pub created_at: u64,
+    pub details: Option<StoredRevision>,
+}
+#[derive(Debug, serde::Serialize)]
+pub struct StoredRevision {
+    pub revision: Revision,
+    pub business_version: u64,
+    pub evidence_version: u64,
+    pub qualified_refs: Vec<EvidenceRef>,
+}
+pub struct KnowledgeStore<E = Unconfigured, C = DatabaseClock> {
+    pool: PgPool,
+    evidence: E,
+    clock: C,
+}
+impl KnowledgeStore<Unconfigured> {
+    pub fn unconfigured(pool: PgPool) -> Self {
+        Self {
+            pool,
+            evidence: Unconfigured,
+            clock: DatabaseClock,
+        }
+    }
+}
+impl<E: VerifiedEvidence> KnowledgeStore<E> {
+    pub fn with_trusted_evidence(pool: PgPool, evidence: E) -> Self {
+        Self {
+            pool,
+            evidence,
+            clock: DatabaseClock,
+        }
+    }
+}
+impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
+    pub fn with_trusted_ports(pool: PgPool, evidence: E, clock: C) -> Self {
+        Self {
+            pool,
+            evidence,
+            clock,
+        }
+    }
+    /// 正式人类入口。目标登记、权限、证据、CAS 和审计共用同一短事务。
+    pub async fn command_enrolled(
+        &self,
+        identity: &RequestIdentity,
+        enrollment: &impl KnowledgeEnrollment,
+        selector: &Id,
+        command: HumanCommand,
+    ) -> Result<WriteReceipt, Error> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        configure(&mut tx).await?;
+        if identity.lock(&mut tx).await.map_err(auth_error)?.role == Role::Agent {
+            return Err(Error::Forbidden);
+        }
+        let target = enrollment.lock_target(&mut tx, identity, selector).await?;
+        self.write_locked(
+            Some(identity),
+            &Unconfigured,
+            Write {
+                id: command.id,
+                target,
+                expected_head: command.expected_head,
+                expected_business_version: 0,
+                expected_evidence_version: 0,
+                operation: command.operation,
+            },
+            tx,
+            true,
+        )
+        .await
+    }
+    pub async fn history_enrolled(
+        &self,
+        identity: &RequestIdentity,
+        enrollment: &impl KnowledgeEnrollment,
+        selector: &Id,
+        id: &Id,
+        range: HistoryRange,
+    ) -> Result<Page, Error> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        configure(&mut tx).await?;
+        if identity.lock(&mut tx).await.map_err(auth_error)?.role == Role::Agent {
+            return Err(Error::Forbidden);
+        }
+        let target = enrollment.lock_target(&mut tx, identity, selector).await?;
+        self.history_locked(identity, id, &target, range, tx).await
+    }
+    pub async fn write_human(
+        &self,
+        identity: &RequestIdentity,
+        write: Write,
+    ) -> Result<WriteReceipt, Error> {
+        self.write(Some(identity), &Unconfigured, write).await
+    }
+    pub async fn propose_agent(
+        &self,
+        identity: &impl RegisteredAgent,
+        write: Write,
+    ) -> Result<WriteReceipt, Error> {
+        if !matches!(
+            write.operation,
+            Operation::Append(Change {
+                status: Status::Hypothesis,
+                ..
+            })
+        ) {
+            return Err(Error::Forbidden);
+        }
+        self.write(None, identity, write).await
+    }
+    async fn write(
+        &self,
+        human: Option<&RequestIdentity>,
+        agent: &impl RegisteredAgent,
+        write: Write,
+    ) -> Result<WriteReceipt, Error> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        configure(&mut tx).await?;
+        self.write_locked(human, agent, write, tx, false).await
+    }
+    async fn write_locked(
+        &self,
+        human: Option<&RequestIdentity>,
+        agent: &impl RegisteredAgent,
+        write: Write,
+        mut tx: Transaction<'_, Postgres>,
+        current_versions: bool,
+    ) -> Result<WriteReceipt, Error> {
+        Id::new(write.id.as_str())?;
+        validate_target(&write.target)?;
+        let expected = number(write.expected_head)?;
+        if write.expected_head == 0 && matches!(write.operation, Operation::Rollback { .. }) {
+            return Err(Error::Conflict);
+        }
+        let (_, operation) = operation_names(write.operation);
+        let (actor, principal, kind) = if let Some(identity) = human {
+            let principal =
+                authorize_operation(identity, &mut tx, &write.target, write.operation).await?;
+            (Actor::User(principal.clone()), principal, "human")
+        } else {
+            let principal = agent.lock_proposer(&mut tx, &write.target).await?;
+            (
+                Actor::Agent(AssistantRole::Operations),
+                principal,
+                "registered_agent",
+            )
+        };
+        let source_access = EvidenceAccess {
+            principal: if human.is_some() {
+                Principal::Human(principal.clone())
+            } else {
+                Principal::RegisteredAgent(principal.clone())
+            },
+            purpose: EvidencePurpose::UseKnowledge(operation_kind(write.operation)),
+        };
+        let verified = self
+            .evidence
+            .lock_snapshot(&mut tx, &write.target, &source_access)
+            .await?;
+        if verified.snapshot.target != write.target {
+            return Err(Error::Forbidden);
+        }
+        if !current_versions
+            && (verified.snapshot.business_version != write.expected_business_version
+                || verified.evidence_version != write.expected_evidence_version)
+        {
+            return Err(Error::Conflict);
+        }
+        number(verified.snapshot.business_version)?;
+        if verified.evidence_version == 0 {
+            return Err(Error::Invalid);
+        }
+        let evidence_version = number(verified.evidence_version)?;
+        let now = self.clock.now(&mut tx).await?;
+        evidence::assess(&verified.snapshot, now, Policy::default())?;
+        sqlx::query("INSERT INTO ops_knowledge_entries(id,instance_id,channel_id,group_id,model_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING")
+            .bind(write.id.as_str()).bind(instance(&write.target)?).bind(write.target.channel.as_str()).bind(write.target.group.as_str()).bind(write.target.model.as_str()).execute(&mut *tx).await.map_err(db)?;
+        let head = lock_head(&mut tx, &write.id, &write.target, true).await?;
+        if head != write.expected_head {
+            return Err(Error::Conflict);
+        }
+        let mut loaded = Vec::new();
+        if head > 0 {
+            loaded.push(load_revision(&mut tx, &write.id, head).await?.revision);
+        }
+        if let Operation::Rollback { source } = write.operation {
+            if source == 0 || source > head {
+                return Err(Error::Conflict);
+            }
+            if source != head {
+                loaded.insert(0, load_revision(&mut tx, &write.id, source).await?.revision);
+            }
+            let refs = load_disclosure_refs(&mut tx, &write.id, source)
+                .await?
+                .ok_or(Error::Forbidden)?;
+            if !self
+                .evidence
+                .lock_historical_use(&mut tx, &write.target, &source_access, &refs)
+                .await?
+            {
+                return Err(Error::Forbidden);
+            }
+        }
+        if let Some(identity) = human {
+            authorize_operation(identity, &mut tx, &write.target, write.operation).await?;
+        } else if agent.lock_proposer(&mut tx, &write.target).await? != principal {
+            return Err(Error::Forbidden);
+        }
+        let final_snapshot = self
+            .evidence
+            .lock_snapshot(&mut tx, &write.target, &source_access)
+            .await?;
+        if final_snapshot.evidence_version != verified.evidence_version
+            || final_snapshot.snapshot != verified.snapshot
+        {
+            return Err(Error::Conflict);
+        }
+        let final_now = self.clock.now(&mut tx).await?;
+        if final_now < now {
+            return Err(Error::Invalid);
+        }
+        let mut domain = Knowledge::restore(write.id.clone(), write.target.clone(), loaded, head);
+        let reader = Frozen(verified.snapshot);
+        let permits = TransactionGrant {
+            actor: actor.clone(),
+            target: write.target.clone(),
+            permissions: domain_permissions(write.operation),
+        };
+        let access = Access {
+            reader: &reader,
+            authorizer: &permits,
+            actor: &actor,
+            now: final_now,
+            policy: Policy::default(),
+        };
+        let revision = match write.operation {
+            Operation::Append(change) => domain.append(write.expected_head, change, &access)?,
+            Operation::Rollback { source } => {
+                domain.rollback(write.expected_head, source, &access)?
+            }
+        }
+        .clone();
+        let qualified_refs: Vec<_> = if matches!(
+            revision.change.status,
+            Status::ObservedSupport | Status::Reviewed
+        ) {
+            revision
+                .evidence
+                .evidence
+                .iter()
+                .filter(|e| {
+                    evidence::qualifies_for_lesson(
+                        e,
+                        &revision.evidence.evidence,
+                        revision.change.lesson,
+                        final_now,
+                        Policy::default(),
+                    )
+                })
+                .map(|e| e.reference.clone())
+                .collect()
+        } else {
+            vec![]
+        };
+        let json = serde_json::to_value(&revision).map_err(|_| Error::Invalid)?;
+        if serde_json::to_vec(&json).map_err(|_| Error::Invalid)?.len() > 60_000 {
+            return Err(Error::Invalid);
+        }
+        sqlx::query("INSERT INTO ops_knowledge_revisions(entry_id,version,business_version,evidence_version,revision,qualified_refs,rollback_of) VALUES($1,$2,$3,$4,$5,$6,$7)")
+            .bind(write.id.as_str()).bind(number(revision.number)?).bind(number(reader.0.business_version)?).bind(evidence_version).bind(json).bind(serde_json::to_value(&qualified_refs).map_err(|_| Error::Invalid)?).bind(revision.rollback_of.map(number).transpose()?).execute(&mut *tx).await.map_err(db)?;
+        sqlx::query("INSERT INTO ops_knowledge_audit(entry_id,version,principal_kind,principal_ref,operation) VALUES($1,$2,$3,$4,$5)")
+            .bind(write.id.as_str()).bind(number(revision.number)?).bind(kind).bind(principal.as_str()).bind(operation).execute(&mut *tx).await.map_err(db)?;
+        let updated =
+            sqlx::query("UPDATE ops_knowledge_entries SET head=head+1 WHERE id=$1 AND head=$2")
+                .bind(write.id.as_str())
+                .bind(expected)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+        if let Some(identity) = human {
+            // 显式成功命令才计入活动；与知识修订、审计一起提交或回滚。
+            identity.activity(&mut tx).await.map_err(auth_error)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(WriteReceipt {
+            number: revision.number,
+            business_version: reader.0.business_version,
+        })
+    }
+    /// 读取锁定头后限量取历史；through 固定首个页面的边界，游标是修订号。
+    pub async fn history(
+        &self,
+        identity: &RequestIdentity,
+        id: &Id,
+        target: &Target,
+        after: u64,
+        through: Option<u64>,
+        limit: u16,
+    ) -> Result<Page, Error> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        configure(&mut tx).await?;
+        self.history_locked(
+            identity,
+            id,
+            target,
+            HistoryRange {
+                after,
+                through,
+                limit,
+            },
+            tx,
+        )
+        .await
+    }
+    async fn history_locked(
+        &self,
+        identity: &RequestIdentity,
+        id: &Id,
+        target: &Target,
+        range: HistoryRange,
+        mut tx: Transaction<'_, Postgres>,
+    ) -> Result<Page, Error> {
+        let HistoryRange {
+            after,
+            through,
+            limit,
+        } = range;
+        if !(1..=100).contains(&limit) {
+            return Err(Error::Invalid);
+        }
+        validate_target(target)?;
+        let principal = authorize(identity, &mut tx, target, "read").await?;
+        let head = lock_head(&mut tx, id, target, false).await?;
+        let through = through.unwrap_or(head);
+        if through > head || after > through {
+            return Err(Error::Conflict);
+        }
+        let rows=sqlx::query("SELECT revision,business_version,evidence_version,qualified_refs FROM ops_knowledge_revisions WHERE entry_id=$1 AND version>$2 AND version<=$3 ORDER BY version LIMIT $4")
+            .bind(id.as_str()).bind(number(after)?).bind(number(through)?).bind(i64::from(limit)).fetch_all(&mut *tx).await.map_err(db)?;
+        let stored = rows
+            .into_iter()
+            .map(decode)
+            .collect::<Result<Vec<_>, _>>()?;
+        let access = EvidenceAccess {
+            principal: Principal::Human(principal),
+            purpose: EvidencePurpose::DiscloseHistory,
+        };
+        let mut revisions = Vec::with_capacity(stored.len());
+        for archive in stored {
+            let refs = load_disclosure_refs(&mut tx, id, archive.revision.number).await?;
+            let visible = match refs {
+                Some(refs) => {
+                    self.evidence
+                        .lock_disclosure(&mut tx, target, &access, &refs)
+                        .await?
+                }
+                None => false,
+            };
+            revisions.push(RevisionView {
+                number: archive.revision.number,
+                business_version: archive.business_version,
+                created_at: archive.revision.created_at,
+                details: visible.then_some(archive),
+            });
+        }
+        authorize(identity, &mut tx, target, "read").await?;
+        tx.commit().await.map_err(db)?;
+        Ok(Page {
+            head,
+            through,
+            revisions,
+        })
+    }
+}
+fn operation_kind(operation: Operation) -> OperationKind {
+    match operation {
+        Operation::Rollback { .. } => OperationKind::Rollback,
+        Operation::Append(c) => match c.status {
+            Status::Hypothesis => OperationKind::Hypothesis,
+            Status::ObservedSupport => OperationKind::Edit,
+            Status::Reviewed => OperationKind::Confirm,
+            Status::NeedsCheck => OperationKind::Check,
+            Status::Invalidated => OperationKind::Invalidate,
+        },
+    }
+}
+fn domain_permissions(operation: Operation) -> Vec<Permission> {
+    let mut permissions = vec![Permission::ExplainOperations];
+    permissions.extend(match operation {
+        Operation::Rollback { .. } => {
+            vec![Permission::RollbackKnowledge, Permission::EditKnowledge]
+        }
+        Operation::Append(change) => vec![match change.status {
+            Status::Hypothesis => Permission::SuggestKnowledge,
+            Status::ObservedSupport => Permission::EditKnowledge,
+            Status::Reviewed => Permission::ConfirmKnowledge,
+            Status::Invalidated => Permission::InvalidateKnowledge,
+            Status::NeedsCheck => Permission::ConfirmKnowledge,
+        }],
+    });
+    permissions
+}
+fn operation_names(operation: Operation) -> (&'static str, &'static str) {
+    match operation {
+        Operation::Rollback { .. } => ("rollback", "rollback"),
+        Operation::Append(c) => match c.status {
+            Status::Hypothesis => ("denied", "hypothesis"),
+            Status::ObservedSupport => ("edit", "edit"),
+            Status::Reviewed => ("confirm", "confirm"),
+            Status::Invalidated => ("invalidate", "invalidate"),
+            Status::NeedsCheck => ("confirm", "check"),
+        },
+    }
+}
+async fn authorize(
+    identity: &RequestIdentity,
+    conn: &mut PgConnection,
+    target: &Target,
+    action: &str,
+) -> Result<Id, Error> {
+    let actor = identity.lock(conn).await.map_err(auth_error)?;
+    if actor.role == Role::Agent {
+        return Err(Error::Forbidden);
+    }
+    identity
+        .instance(conn, instance(target)?, AccessPermission::Read)
+        .await
+        .map_err(auth_error)?;
+    let granted: Option<bool>=sqlx::query_scalar("SELECT enabled AND expires_at>clock_timestamp() FROM ops_knowledge_grants WHERE actor_id=$1 AND instance_id=$2 AND channel_id=$3 AND group_id=$4 AND model_id=$5 AND action=$6 FOR SHARE")
+        .bind(actor.id).bind(instance(target)?).bind(target.channel.as_str()).bind(target.group.as_str()).bind(target.model.as_str()).bind(action).fetch_optional(conn).await.map_err(db)?;
+    if granted != Some(true) {
+        return Err(Error::Forbidden);
+    }
+    Id::new(&actor.id.to_string())
+}
+/// Rollback uses both domain capabilities, acquired and rechecked in the same fixed order.
+async fn authorize_operation(
+    identity: &RequestIdentity,
+    conn: &mut PgConnection,
+    target: &Target,
+    operation: Operation,
+) -> Result<Id, Error> {
+    match operation {
+        Operation::Rollback { .. } => {
+            let principal = authorize(identity, conn, target, "rollback").await?;
+            let edit = authorize(identity, conn, target, "edit").await?;
+            if principal != edit {
+                return Err(Error::Forbidden);
+            }
+            Ok(principal)
+        }
+        _ => {
+            let (grant, _) = operation_names(operation);
+            authorize(identity, conn, target, grant).await
+        }
+    }
+}
+fn auth_error(error: api_manger_access::Error) -> Error {
+    match error {
+        api_manger_access::Error::Unauthenticated => Error::Unauthenticated,
+        api_manger_access::Error::Unavailable => Error::Unavailable,
+        _ => Error::Forbidden,
+    }
+}
+fn db(_: sqlx::Error) -> Error {
+    Error::Unavailable
+}
+fn number(n: u64) -> Result<i64, Error> {
+    i64::try_from(n).map_err(|_| Error::Invalid)
+}
+fn instance(target: &Target) -> Result<i64, Error> {
+    let n: i64 = target
+        .instance
+        .as_str()
+        .parse()
+        .map_err(|_| Error::Invalid)?;
+    if n <= 0 || n.to_string() != target.instance.as_str() {
+        return Err(Error::Invalid);
+    }
+    Ok(n)
+}
+fn validate_target(target: &Target) -> Result<(), Error> {
+    instance(target)?;
+    for id in [
+        &target.instance,
+        &target.channel,
+        &target.group,
+        &target.model,
+    ] {
+        Id::new(id.as_str())?;
+    }
+    Ok(())
+}
+async fn configure(conn: &mut PgConnection) -> Result<(), Error> {
+    sqlx::query("SET LOCAL lock_timeout='3s'")
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+    sqlx::query("SET LOCAL statement_timeout='5s'")
+        .execute(conn)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+async fn clock(conn: &mut PgConnection) -> Result<u64, Error> {
+    let n: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+        .fetch_one(conn)
+        .await
+        .map_err(db)?;
+    u64::try_from(n).map_err(|_| Error::Invalid)
+}
+async fn lock_head(
+    conn: &mut PgConnection,
+    id: &Id,
+    target: &Target,
+    write: bool,
+) -> Result<u64, Error> {
+    let query = if write {
+        "SELECT instance_id,channel_id,group_id,model_id,head FROM ops_knowledge_entries WHERE id=$1 FOR UPDATE"
+    } else {
+        "SELECT instance_id,channel_id,group_id,model_id,head FROM ops_knowledge_entries WHERE id=$1 FOR SHARE"
+    };
+    let row = sqlx::query(query)
+        .bind(id.as_str())
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?
+        .ok_or(Error::NotFound)?;
+    if row.try_get::<i64, _>("instance_id").map_err(db)? != instance(target)?
+        || row.try_get::<String, _>("channel_id").map_err(db)? != target.channel.as_str()
+        || row.try_get::<String, _>("group_id").map_err(db)? != target.group.as_str()
+        || row.try_get::<String, _>("model_id").map_err(db)? != target.model.as_str()
+    {
+        return Err(Error::Forbidden);
+    }
+    u64::try_from(row.try_get::<i64, _>("head").map_err(db)?).map_err(|_| Error::Invalid)
+}
+async fn load_revision(
+    conn: &mut PgConnection,
+    id: &Id,
+    version: u64,
+) -> Result<StoredRevision, Error> {
+    let row=sqlx::query("SELECT revision,business_version,evidence_version,qualified_refs FROM ops_knowledge_revisions WHERE entry_id=$1 AND version=$2")
+        .bind(id.as_str()).bind(number(version)?).fetch_optional(conn).await.map_err(db)?.ok_or(Error::NotFound)?;
+    decode(row)
+}
+/// Fixed bound and exact revision lookup preserve provenance; impossible or deep lineage is denied.
+async fn load_disclosure_refs(
+    conn: &mut PgConnection,
+    id: &Id,
+    version: u64,
+) -> Result<Option<Vec<EvidenceRef>>, Error> {
+    let mut cursor = Some(version);
+    let mut visited = Vec::new();
+    let mut refs = Vec::new();
+    while let Some(version) = cursor {
+        if visited.len() == 32 || visited.contains(&version) {
+            return Ok(None);
+        }
+        visited.push(version);
+        let revision = match load_revision(conn, id, version).await {
+            Ok(archive) => archive.revision,
+            Err(Error::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        refs.extend(
+            revision
+                .evidence
+                .evidence
+                .iter()
+                .map(|item| item.reference.clone()),
+        );
+        cursor = revision.rollback_of;
+    }
+    refs.sort();
+    refs.dedup();
+    if refs.len() > 32 {
+        return Ok(None);
+    }
+    Ok(Some(refs))
+}
+fn decode(row: sqlx::postgres::PgRow) -> Result<StoredRevision, Error> {
+    Ok(StoredRevision {
+        revision: serde_json::from_value(row.try_get("revision").map_err(db)?)
+            .map_err(|_| Error::Unavailable)?,
+        qualified_refs: serde_json::from_value(row.try_get("qualified_refs").map_err(db)?)
+            .map_err(|_| Error::Unavailable)?,
+        business_version: u64::try_from(row.try_get::<i64, _>("business_version").map_err(db)?)
+            .map_err(|_| Error::Unavailable)?,
+        evidence_version: u64::try_from(row.try_get::<i64, _>("evidence_version").map_err(db)?)
+            .map_err(|_| Error::Unavailable)?,
+    })
+}
+struct Frozen(Snapshot);
+impl EvidenceRead for Frozen {
+    fn read(&self, target: &Target) -> Result<Snapshot, Error> {
+        if self.0.target != *target {
+            return Err(Error::Forbidden);
+        }
+        Ok(self.0.clone())
+    }
+}
+struct TransactionGrant {
+    actor: Actor,
+    target: Target,
+    permissions: Vec<Permission>,
+}
+impl CommandAuthorizer for TransactionGrant {
+    fn allows(&self, actor: &Actor, permission: Permission, target: &Target) -> bool {
+        actor == &self.actor && target == &self.target && self.permissions.contains(&permission)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_failure_is_not_an_authorization_denial() {
+        assert_eq!(
+            auth_error(api_manger_access::Error::Unauthenticated),
+            Error::Unauthenticated
+        );
+        assert_eq!(
+            auth_error(api_manger_access::Error::Forbidden),
+            Error::Forbidden
+        );
+        assert_eq!(
+            auth_error(api_manger_access::Error::Unavailable),
+            Error::Unavailable
+        );
+    }
+}

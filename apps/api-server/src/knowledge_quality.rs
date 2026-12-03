@@ -1,6 +1,7 @@
 //! 目录试测知识的受信登记与只读证据接点。没有登记、授权或上游调用写接口。
 use crate::knowledge_http::TrustedKnowledge;
 pub mod agent;
+mod history;
 pub use agent::{CatalogHypothesisCapability, grant_catalog_hypothesis};
 use api_manger_access::{Permission, Role, authorization::RequestIdentity};
 use api_manger_ops_assistant::{
@@ -509,6 +510,15 @@ async fn snapshot(
     })
 }
 impl VerifiedEvidence for CatalogQuality {
+    async fn lock_consultation_operations(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+        window: Option<api_manger_ops_assistant::store::OperationWindow>,
+    ) -> Result<api_manger_ops_assistant::store::OperationHistory, Error> {
+        history::read(conn, target, access, window).await
+    }
     async fn lock_consultation(
         &self,
         conn: &mut PgConnection,

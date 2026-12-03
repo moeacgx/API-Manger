@@ -295,7 +295,7 @@ async fn contract(pool: &PgPool, second_pool: &PgPool) {
     );
     assert!(!history.to_string().contains("credential"));
     assert!(!history.to_string().contains("vendor/model.v1"));
-    consultation_contract(pool, &users[0].1, &users[1].1, users[0].0).await;
+    consultation_contract(pool, second_pool, &users[0].1, &users[1].1, users[0].0).await;
     let (_, restricted) = call(&app, &users[1].1, SELECTOR, "entry", "GET", "history", None).await;
     assert!(restricted["revisions"][0]["details"].is_null());
     let bytes: Value = sqlx::query_scalar(
@@ -915,6 +915,275 @@ struct WithdrawDuringResponse {
     actor: i64,
     session: bool,
 }
+struct HistoryChangeDuringResponse {
+    second_pool: PgPool,
+    actor: i64,
+    mode: u8,
+}
+impl api_server::consultation_http::Provider for HistoryChangeDuringResponse {
+    async fn respond(
+        &self,
+        input: api_server::consultation_http::ProviderInput,
+    ) -> Result<Vec<u8>, api_server::consultation_http::ProviderFailure> {
+        let fields = serde_json::to_value(&input).unwrap();
+        assert!(fields.get("operation_history").is_none());
+        assert!(!fields.to_string().contains("quality-operation:"));
+        // 第二连接池可提交，证明响应者不占用先前事务或许可锁。
+        match self.mode {
+            0 => {
+                sqlx::query("UPDATE ops_knowledge_quality_operation_grants SET enabled=false WHERE actor_id=$1").bind(self.actor).execute(&self.second_pool).await.unwrap();
+            }
+            1 => {
+                sqlx::query("UPDATE ops_knowledge_quality_operation_grants SET expires_at=clock_timestamp()-interval '1 microsecond' WHERE actor_id=$1").bind(self.actor).execute(&self.second_pool).await.unwrap();
+            }
+            2 => {
+                sqlx::query("INSERT INTO quality_audit(actor_id,plan_key,version,operation,resource_id) VALUES($1,'plan',1,'enqueue','operation')").bind(self.actor).execute(&self.second_pool).await.unwrap();
+            }
+            _ => panic!("夹具不接受其他动作"),
+        }
+        Ok(serde_json::to_vec(&json!({"intent":input.intent,"proposal":null})).unwrap())
+    }
+}
+async fn history_counts(pool: &PgPool) -> (i64, i64, i64, i64, i64, i64) {
+    sqlx::query_as("SELECT (SELECT count(*) FROM ops_knowledge_revisions),(SELECT count(*) FROM ops_knowledge_audit),(SELECT count(*) FROM quality_jobs),(SELECT count(*) FROM quality_operations),(SELECT count(*) FROM quality_audit),(SELECT count(*) FROM quality_requests)")
+        .fetch_one(pool).await.unwrap()
+}
+async fn operation_history_contract(
+    pool: &PgPool,
+    second_pool: &PgPool,
+    allowed: &str,
+    hidden: &str,
+    actor: i64,
+) {
+    use api_server::consultation_http::TrustedConsultation;
+    let app = TrustedConsultation::registered_quality(pool.clone())
+        .install(api_server::router(pool.clone()));
+    let body = json!({"selector":SELECTOR,"question":"操作历史","business_version":1});
+    let before = history_counts(pool).await;
+    let (status, answer) = consultation_call(
+        &app,
+        allowed,
+        "/api/v1/ops/consultation",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["operation_history"]["status"], "not_authorized");
+    assert!(answer["operation_history"]["window"].is_null());
+    assert!(
+        answer["operation_history"]["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(history_counts(pool).await, before);
+    // 有效实例 Read、知识动作、质量 disclose 均不能代替新许可；另一人的许可也不行。
+    let hidden_actor: i64 =
+        sqlx::query_scalar("SELECT actor_id FROM access_sessions WHERE token_digest=$1")
+            .bind(format!("{:x}", Sha256::digest(hidden)))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO ops_knowledge_quality_operation_grants(selector,actor_id,purpose,enabled,expires_at) VALUES($1::text::uuid,$2,'disclose_quality_operations',true,clock_timestamp()+interval '1 hour')")
+        .bind(SELECTOR).bind(hidden_actor).execute(pool).await.unwrap();
+    assert_eq!(
+        consultation_call(
+            &app,
+            allowed,
+            "/api/v1/ops/consultation",
+            Some(body.clone())
+        )
+        .await
+        .1["operation_history"]["status"],
+        "not_authorized"
+    );
+    assert_eq!(
+        consultation_call(&app, hidden, "/api/v1/ops/consultation", Some(body.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO ops_knowledge_quality_operation_grants(selector,actor_id,purpose,enabled,expires_at) VALUES($1::text::uuid,$2,'disclose_quality_operations',true,clock_timestamp()+interval '1 hour')")
+        .bind(SELECTOR).bind(actor).execute(pool).await.unwrap();
+    let (status, answer) = consultation_call(
+        &app,
+        allowed,
+        "/api/v1/ops/consultation",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["operation_history"]["status"], "no_matching_events");
+    assert!(
+        answer["operation_history"]["window"]["start_us"]
+            .as_i64()
+            .is_some()
+    );
+    // 同模型、同计划的另一作业，以及 save、错误版本、错误资源均不能混入。
+    sqlx::query("INSERT INTO quality_operations(id,plan_key,plan_version,operation_key,actor_id,periodic) VALUES('history-other','plan',1,'history-other',$1,false)").bind(actor).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO quality_jobs(id,operation_id,plan_key,plan_version,line_id,target_version,snapshot,status,reason) SELECT 'history-other-job','history-other',plan_key,plan_version,line_id,target_version,snapshot,'queued','scheduled' FROM quality_jobs WHERE id='job'").execute(pool).await.unwrap();
+    for (op, resource, version) in [
+        ("save", "plan", 1_i64),
+        ("enqueue", "history-other", 1),
+        ("cancel", "history-other-job", 1),
+        ("enqueue", "operation", 2),
+        ("enqueue", "job", 1),
+    ] {
+        sqlx::query("INSERT INTO quality_audit(actor_id,plan_key,version,operation,resource_id) VALUES($1,'plan',$2,$3,$4)").bind(actor).bind(version).bind(op).bind(resource).execute(pool).await.unwrap();
+    }
+    assert_eq!(
+        consultation_call(
+            &app,
+            allowed,
+            "/api/v1/ops/consultation",
+            Some(body.clone())
+        )
+        .await
+        .1["operation_history"]["status"],
+        "no_matching_events"
+    );
+    for _ in 0..2 {
+        sqlx::query("INSERT INTO quality_audit(actor_id,plan_key,version,operation,resource_id) VALUES($1,'plan',1,'enqueue','operation')").bind(actor).execute(pool).await.unwrap();
+    }
+    let before = history_counts(pool).await;
+    let (status, answer) = consultation_call(
+        &app,
+        allowed,
+        "/api/v1/ops/consultation",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let history = &answer["operation_history"];
+    assert_eq!(history["status"], "available");
+    assert_eq!(history["events"].as_array().unwrap().len(), 1);
+    assert_eq!(history["events"][0]["action"], "enqueue");
+    assert!(
+        history["events"][0]["reference"]
+            .as_str()
+            .unwrap()
+            .starts_with("quality-operation:")
+    );
+    let serialized = history.to_string();
+    for hidden in [
+        "actor",
+        "resource_id",
+        "plan_key",
+        "operation_key",
+        "history-other",
+        "job",
+        "checked_rows",
+        "valid_until",
+    ] {
+        assert!(!serialized.contains(hidden));
+    }
+    assert!(answer["preview"].is_null());
+    assert_eq!(
+        answer["unavailable_sources"],
+        json!([
+            "production_traffic",
+            "reconciled_finance",
+            "operation_history"
+        ])
+    );
+    assert_eq!(history_counts(pool).await, before);
+    // 取消记录只能来自精确 job ID；不根据状态编造事件。
+    sqlx::query("UPDATE quality_jobs SET status='cancelled',reason='administrator_cancelled',fence=fence+1 WHERE id='job'").execute(pool).await.unwrap();
+    assert_eq!(
+        consultation_call(
+            &app,
+            allowed,
+            "/api/v1/ops/consultation",
+            Some(body.clone())
+        )
+        .await
+        .1["operation_history"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    sqlx::query("INSERT INTO quality_audit(actor_id,plan_key,version,operation,resource_id) VALUES($1,'plan',1,'cancel','job')").bind(actor).execute(pool).await.unwrap();
+    let (_, answer) = consultation_call(
+        &app,
+        allowed,
+        "/api/v1/ops/consultation",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(
+        answer["operation_history"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(answer["operation_history"]["events"][1]["action"], "cancel");
+    sqlx::query("UPDATE quality_jobs SET status='completed',reason='rounds_completed',fence=fence-1 WHERE id='job'").execute(pool).await.unwrap();
+    for mode in 0..=2 {
+        let changed = TrustedConsultation::with_provider(
+            pool.clone(),
+            HistoryChangeDuringResponse {
+                second_pool: second_pool.clone(),
+                actor,
+                mode,
+            },
+        )
+        .install(api_server::router(pool.clone()));
+        let before = history_counts(pool).await;
+        let (status, answer) = consultation_call(
+            &changed,
+            allowed,
+            "/api/v1/ops/consultation",
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(answer.get("operation_history").is_none());
+        let mut expected = before;
+        if mode == 2 {
+            expected.4 += 1;
+        }
+        assert_eq!(history_counts(pool).await, expected);
+        sqlx::query("UPDATE ops_knowledge_quality_operation_grants SET enabled=true,expires_at=clock_timestamp()+interval '1 hour' WHERE actor_id=$1").bind(actor).execute(pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO quality_audit(actor_id,plan_key,version,operation,resource_id) SELECT $1,'plan',1,'enqueue','operation' FROM generate_series(1,21)").bind(actor).execute(pool).await.unwrap();
+    let before = history_counts(pool).await;
+    let (status, answer) = consultation_call(
+        &app,
+        allowed,
+        "/api/v1/ops/consultation",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["operation_history"]["status"], "partial");
+    assert!(
+        answer["operation_history"]["events"]
+            .as_array()
+            .unwrap()
+            .len()
+            <= 20
+    );
+    assert_eq!(history_counts(pool).await, before);
+    // 撤销基础实例许可仍拒绝，新增历史许可不是越权通道。
+    sqlx::query("DELETE FROM access_grants WHERE actor_id=$1 AND permission='read'")
+        .bind(actor)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        consultation_call(&app, allowed, "/api/v1/ops/consultation", Some(body))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO access_grants(actor_id,instance_id,permission) SELECT $1,instance_id,'read' FROM ops_knowledge_catalog_targets WHERE selector='11111111-1111-4111-8111-111111111111'::uuid")
+        .bind(actor)
+        .execute(pool)
+        .await
+        .unwrap();
+}
 impl api_server::consultation_http::Provider for WithdrawDuringResponse {
     async fn respond(
         &self,
@@ -933,7 +1202,13 @@ impl api_server::consultation_http::Provider for WithdrawDuringResponse {
         Ok(serde_json::to_vec(&json!({"intent":input.intent,"proposal":null})).unwrap())
     }
 }
-async fn consultation_contract(pool: &PgPool, allowed: &str, hidden: &str, actor: i64) {
+async fn consultation_contract(
+    pool: &PgPool,
+    second_pool: &PgPool,
+    allowed: &str,
+    hidden: &str,
+    actor: i64,
+) {
     use api_server::consultation_http::TrustedConsultation;
     let app = TrustedConsultation::registered_quality(pool.clone())
         .install(api_server::router(pool.clone()));
@@ -985,6 +1260,7 @@ async fn consultation_contract(pool: &PgPool, allowed: &str, hidden: &str, actor
         .execute(pool)
         .await
         .unwrap();
+    operation_history_contract(pool, second_pool, allowed, hidden, actor).await;
     let before = counts(pool).await;
     let (status, feed) =
         consultation_call(&app, allowed, "/api/v1/ops/targets?limit=1", None).await;

@@ -9,7 +9,9 @@ use api_manger_ops_assistant::{
     Error, Id,
     evidence::{self, Assessment, Flag, Policy, Source, Summary},
     preview::Action,
-    store::{KnowledgeStore, VerifiedSnapshot},
+    store::{
+        KnowledgeStore, OperationHistory, OperationHistoryStatus, OperationWindow, VerifiedSnapshot,
+    },
 };
 use axum::{
     Extension, Json, Router,
@@ -27,6 +29,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+type ConsultationRead = (VerifiedSnapshot, OperationHistory, u64);
 type ResultFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 trait Reader: Send + Sync {
     fn targets<'a>(
@@ -39,7 +42,8 @@ trait Reader: Send + Sync {
         &'a self,
         identity: &'a RequestIdentity,
         selector: &'a Id,
-    ) -> ResultFuture<'a, (VerifiedSnapshot, u64)>;
+        window: Option<OperationWindow>,
+    ) -> ResultFuture<'a, ConsultationRead>;
 }
 struct Registered(PgPool);
 impl Reader for Registered {
@@ -55,10 +59,11 @@ impl Reader for Registered {
         &'a self,
         identity: &'a RequestIdentity,
         selector: &'a Id,
-    ) -> ResultFuture<'a, (VerifiedSnapshot, u64)> {
+        window: Option<OperationWindow>,
+    ) -> ResultFuture<'a, ConsultationRead> {
         Box::pin(async move {
             KnowledgeStore::with_trusted_evidence(self.0.clone(), CatalogQuality)
-                .consultation(identity, &CatalogQuality, selector)
+                .consultation_with_operations(identity, &CatalogQuality, selector, window)
                 .await
         })
     }
@@ -291,6 +296,13 @@ fn proposed(bytes: &[u8], expected: Intent) -> Result<Option<Action>, ProviderFa
     Ok(value.proposal)
 }
 #[derive(Serialize)]
+struct OperationHistoryView {
+    scope: &'static str,
+    downstream_status: &'static str,
+    #[serde(flatten)]
+    history: OperationHistory,
+}
+#[derive(Serialize)]
 struct Answer {
     selector: Id,
     business_version: u64,
@@ -303,6 +315,7 @@ struct Answer {
     preview: Option<()>,
     preview_reason: &'static str,
     provider_failure: Option<ProviderFailure>,
+    operation_history: OperationHistoryView,
 }
 fn explanation(assessment: &Assessment, wanted: Intent) -> &'static str {
     if matches!(wanted, Intent::Cost | Intent::Traffic | Intent::History) {
@@ -341,6 +354,25 @@ fn explanation(assessment: &Assessment, wanted: Intent) -> &'static str {
         "证据仅供结构化核对，尚不能作真实业务结论。"
     }
 }
+fn history_explanation(history: &OperationHistory) -> &'static str {
+    match history.status {
+        OperationHistoryStatus::Available => {
+            "已核实本登记单作业的排队命令或取消记录；重复排队审计合并，不代表多次创建或实测成功。下游路由、清理历史仍未接线。"
+        }
+        OperationHistoryStatus::Partial => {
+            "目录试测命令审计仅部分覆盖：达到读取上限、定时排队无对应审计或缺少排队记录；不能推断完整作业创建历史或实测结果。"
+        }
+        OperationHistoryStatus::NoMatchingEvents => {
+            "已获准核对该登记作业在所示时间窗内的排队与取消审计，没有匹配记录；不表示作业从未发生，定时排队尚无此审计来源。"
+        }
+        OperationHistoryStatus::NotAuthorized => {
+            "本次没有目录试测操作历史的独立披露许可，未读取审计，不能解释为空历史；下游操作历史仍未接线。"
+        }
+        OperationHistoryStatus::Unavailable => {
+            "目录试测操作历史接点暂不可用，下游操作历史也尚未建立精确来源关系。"
+        }
+    }
+}
 async fn consult(
     service: &TrustedConsultation,
     who: &RequestIdentity,
@@ -351,7 +383,7 @@ async fn consult(
     let selector = turn.selector;
     let fence = turn.business_version;
     drop(turn.question);
-    let (first, now) = service.reader.read(who, &selector).await?;
+    let (first, first_history, now) = service.reader.read(who, &selector, None).await?;
     if first.snapshot.business_version != fence {
         return Err(Error::Conflict);
     }
@@ -373,14 +405,23 @@ async fn consult(
     };
     // 响应者期间没有数据库事务；重新核验会话、当前授权、完整快照和版本。
     let checked = Instant::now();
-    let (last, now) = service.reader.read(who, &selector).await?;
-    if first != last {
+    let (last, last_history, now) = service
+        .reader
+        .read(who, &selector, first_history.window)
+        .await?;
+    if first != last || first_history != last_history {
         return Err(Error::Conflict);
     }
     let elapsed = checked
         .elapsed()
         .as_secs()
         .saturating_add(u64::from(checked.elapsed().subsec_nanos() > 0));
+    if last_history
+        .valid_until_us
+        .is_some_and(|until| now.saturating_add(elapsed).saturating_mul(1_000_000) >= until as u64)
+    {
+        return Err(Error::Forbidden);
+    }
     let assessment = evidence::assess(
         &last.snapshot,
         now.saturating_add(elapsed),
@@ -407,7 +448,11 @@ async fn consult(
         } else {
             "explained"
         },
-        explanation: explanation(&assessment, wanted),
+        explanation: if wanted == Intent::History {
+            history_explanation(&last_history)
+        } else {
+            explanation(&assessment, wanted)
+        },
         assessment,
         unavailable_sources: [
             "production_traffic",
@@ -417,6 +462,11 @@ async fn consult(
         preview: None,
         preview_reason: reason,
         provider_failure: proposed.err(),
+        operation_history: OperationHistoryView {
+            scope: "catalog_trial",
+            downstream_status: "unavailable",
+            history: last_history,
+        },
     })
 }
 async fn turn(
@@ -489,7 +539,7 @@ mod tests {
             },
         }
     }
-    struct Sequenced(Mutex<std::collections::VecDeque<Result<(VerifiedSnapshot, u64), Error>>>);
+    struct Sequenced(Mutex<std::collections::VecDeque<Result<ConsultationRead, Error>>>);
     impl Reader for Sequenced {
         fn targets<'a>(
             &'a self,
@@ -503,7 +553,8 @@ mod tests {
             &'a self,
             _: &'a RequestIdentity,
             _: &'a Id,
-        ) -> ResultFuture<'a, (VerifiedSnapshot, u64)> {
+            _: Option<OperationWindow>,
+        ) -> ResultFuture<'a, ConsultationRead> {
             Box::pin(async {
                 self.0
                     .lock()
@@ -527,7 +578,12 @@ mod tests {
         provider: impl Provider + 'static,
     ) -> TrustedConsultation {
         TrustedConsultation {
-            reader: Arc::new(Sequenced(Mutex::new(reads.into()))),
+            reader: Arc::new(Sequenced(Mutex::new(
+                reads
+                    .into_iter()
+                    .map(|r| r.map(|(s, n)| (s, OperationHistory::unavailable(), n)))
+                    .collect(),
+            ))),
             responder: Arc::new(Adapter(provider)),
         }
     }
@@ -540,6 +596,94 @@ mod tests {
     }
     fn who() -> RequestIdentity {
         RequestIdentity::from_cookie(&"a".repeat(64)).unwrap()
+    }
+    fn operation_history() -> OperationHistory {
+        OperationHistory {
+            status: OperationHistoryStatus::Available,
+            window: Some(OperationWindow {
+                start_us: 1,
+                end_us: 999_000_000,
+            }),
+            events: vec![api_manger_ops_assistant::store::OperationEvent {
+                reference: Id::new("quality-operation:opaque").unwrap(),
+                action: api_manger_ops_assistant::store::QualityOperation::Enqueue,
+                occurred_at_us: 900_000_000,
+            }],
+            checked_rows: vec![],
+            valid_until_us: Some(2_000_000_000),
+        }
+    }
+    struct PrivateHistory;
+    impl Provider for PrivateHistory {
+        async fn respond(&self, input: ProviderInput) -> Result<Vec<u8>, ProviderFailure> {
+            let serialized = serde_json::to_string(&input).unwrap();
+            assert!(!serialized.contains("quality-operation"));
+            assert!(!serialized.contains("operation_history"));
+            LocalResponder.respond(input).await
+        }
+    }
+    fn history_service(
+        first: OperationHistory,
+        last: OperationHistory,
+        now: u64,
+    ) -> TrustedConsultation {
+        TrustedConsultation {
+            reader: Arc::new(Sequenced(Mutex::new(
+                vec![Ok((facts(), first, 1000)), Ok((facts(), last, now))].into(),
+            ))),
+            responder: Arc::new(Adapter(PrivateHistory)),
+        }
+    }
+    #[tokio::test]
+    async fn history_is_separate_bounded_and_never_provider_or_approval_input() {
+        let s = history_service(operation_history(), operation_history(), 1000);
+        let mut q = question();
+        q.question = "操作历史".into();
+        let a = consult(&s, &who(), q).await.unwrap();
+        assert!(a.explanation.contains("重复"));
+        assert!(a.preview.is_none());
+        assert_eq!(a.assessment.evidence.len(), 1);
+        let value = serde_json::to_value(a).unwrap();
+        assert_eq!(
+            value["operation_history"]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(value["operation_history"].get("checked_rows").is_none());
+        assert!(value["operation_history"].get("valid_until_us").is_none());
+    }
+    #[tokio::test]
+    async fn withdrawal_changed_window_and_expiry_cannot_return_old_history() {
+        let mut withdrawn = OperationHistory::unavailable();
+        withdrawn.status = OperationHistoryStatus::NotAuthorized;
+        let mut changed = operation_history();
+        changed.window.as_mut().unwrap().end_us += 1;
+        let mut replay = operation_history();
+        replay.checked_rows.push((124, replay.events[0].clone()));
+        for last in [withdrawn, changed, replay] {
+            let s = history_service(operation_history(), last, 1000);
+            assert!(matches!(
+                consult(&s, &who(), question()).await,
+                Err(Error::Conflict)
+            ));
+        }
+        let s = history_service(operation_history(), operation_history(), 2000);
+        assert!(matches!(
+            consult(&s, &who(), question()).await,
+            Err(Error::Forbidden)
+        ));
+    }
+    #[test]
+    fn unavailable_history_is_not_a_verified_empty_window() {
+        let mut h = OperationHistory::unavailable();
+        assert!(history_explanation(&h).contains("暂不可用"));
+        h.status = OperationHistoryStatus::NotAuthorized;
+        assert!(history_explanation(&h).contains("未读取"));
+        assert!(h.window.is_none() && h.events.is_empty());
+        h.status = OperationHistoryStatus::NoMatchingEvents;
+        assert!(history_explanation(&h).contains("不表示"));
     }
     #[tokio::test]
     async fn checked_quality_explains_without_action_or_question_echo() {
@@ -801,7 +945,8 @@ mod pagination_tests {
             &'a self,
             _: &'a RequestIdentity,
             _: &'a Id,
-        ) -> ResultFuture<'a, (VerifiedSnapshot, u64)> {
+            _: Option<OperationWindow>,
+        ) -> ResultFuture<'a, ConsultationRead> {
             Box::pin(async { Err(Error::Forbidden) })
         }
     }

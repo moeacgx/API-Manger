@@ -163,7 +163,7 @@ Evidence/Actor/授权/业务版本证明。历史 evidence.source 可新增 `Cat
   总请求体最多2048字节，不接受控制字符。business_version 来自刚选择目标时的值，
   只是过期检测栅栏，不能作为授权证明。禁止附加 actor/evidence/credentials/tool 等字段。
 - 成功响应：`{selector,business_version,evidence_version,intent,status,explanation,assessment,
-  unavailable_sources,preview,preview_reason,provider_failure}`。assessment 保留原结构化来源、
+  unavailable_sources,preview,preview_reason,provider_failure,operation_history}`。assessment 保留原结构化来源、
   稳定引用、窗口、样本覆盖、固定结论及 flags；最多32条域证据，当前适配器最多20轮。
   不回显问题，不返回端点、原始模型描述、正文、凭据、任意 Provider 文本。
 - intent 固定为 overview/quality/traffic/cost/history/routing/intake/cleanup。
@@ -177,8 +177,10 @@ Evidence/Actor/授权/业务版本证明。历史 evidence.source 可新增 `Cat
 审计、队列、审批或业务命令。绝对会话超时合同不变。
 
 窗口过期、低覆盖、矛盾、未知、模拟分别由领域 assess 判断并保留 flags。流量、已对账
-财务和操作历史尚无已核实精确对象接点，因此 unavailable_sources 始终明确列出三者，
-不得从目录行、名字或已有 home 聚合行猜测连接。
+财务和下游操作历史尚无已核实精确对象接点，因此 unavailable_sources 仍列出
+production_traffic、reconciled_finance、operation_history；其中 operation_history 保持表示
+下游业务操作历史。新增的目录试测命令审计单独放在 operation_history 片段，不能从目录行、
+名字或已有 home 聚合行猜测下游连接。
 
 响应者只收到固定分类意图、已核验且获准披露的结构化 assessment、业务版本和2048字节
 输出预算；原始短问题仅用于服务器局部分类，既不传入响应者也不持久化。
@@ -241,3 +243,76 @@ Home 后续同时合入224时，才将纯清单数量窄同步为34。没有修�
 不可变以及无会话活动/业务副作用反例；本轮仅编译列名，未执行 PostgreSQL。
 正式启用仍欠隔离 PostgreSQL 执行和独立审查、可信安装生命周期/跨进程秘密端口接线。
 本片不会把固定合成数据签收为生产调用，也不代表完整 Issue #20 完成。
+
+## 目录试测咨询附属操作历史（227）
+
+本片仅扩展已安装的 `TrustedConsultation::registered_quality`；普通组合入口仍未安装，
+合规请求返回503。没有新 HTTP、运行配置、权限安装或用户可写登记入口。
+旧咨询字段、错误码、Cookie/Origin、质量评估和 `preview:null` 保持；人类知识写入、
+回退、Agent 用途与 `VerifiedSnapshot` 的含义不变。
+
+新表 `ops_knowledge_quality_operation_grants` 的许可绑定不可变 selector、actor 与固定
+`disclose_quality_operations` 用途，默认 enabled=false 且没有种子行，由受信安装方独立维护
+启用和截止时间。实例 Read、知识 read、目录激活、真实质量当前绑定、质量 disclose 仍全部
+必需；use、rollback、管理员角色、Agent Cookie 或只有 quality disclose 都不能替代新许可。
+授权链锁序沿用身份/会话 → 实例/知识 read → 登记/质量来源和资源 → 新披露许可，持锁至提交。
+新许可缺失/停用/到期时不查询 quality_audit，返回 not_authorized 而不是空历史。
+现有来源或会话核验失败则继续403/401，不会降级成“已核实为空”。
+
+`KnowledgeStore::consultation_with_operations` 在现有短事务内读取质量材料和附属片段，
+读后重核完整质量快照、新许可及数据库真实时限；原 `consultation` 接口继续返回原两项。
+附属审计不进入 Assessment、知识支持引用或 ProviderInput。响应者等待期间无数据库事务；
+之后新事务核对当前全部权限、业务/证据版本、原窗口和内部审计行栅栏，返回前再次检查时限。
+撤权/到期不携带原历史；快照变化或窗口截止后出现匹配新审计返回409 context_changed。
+内部行号与许可截止栅栏不序列化，不能作为客户端凭证。
+
+只接既存 quality_audit 写入：手动 enqueue 在成功命令及幂等重放时都记录 operation ID，
+cancel 成功状态变更记录 job ID，定时 schedule 调用 enqueue_on 不写 enqueue 审计。
+读取必须通过当前精确单线路 plan/spec/scope/version、目录/model/registration 和注册 job
+完整核验，并确认 operation 属于同一计划版本且只有该作业。排除 plan 级 save、其他作业、
+同名模型、错误资源类型或版本、多线路计划，以及任何外部确认或路由记录。
+排队审计仅证明命令被接受；作业可能被阻断，不能据此宣称实际发送、运行、完成或实测通过。
+取消缺审计时不由 status 生成事件。重复 enqueue 只显示同一条排队命令，不当成新建多次作业。
+
+首次读以数据库时间确定最近30天闭区间；等待后沿用相同微秒窗口。按 occurred_at、内部 id
+稳定升序最多读取21行，前20行用于白名单投影，第21行仅标记 partial。窗口之外的新匹配记录
+使本轮过期，不默默延展窗口。投影合并同一动作/资源；精确单作业目前最多有 enqueue/cancel
+两种命令，多次重放仍可能触发原始审计覆盖上限。reference 是按 selector、固定动作、精确
+资源生成的稳定摘要，仅为本目标事件标识，不是认证材料，不输出可枚举审计ID或资源ID。
+没有 actor、operation_key、原始审计行、URL、凭据或正文；没有历史游标/查询参数入口。
+
+新增成功响应片段（字段示意，非实际数据）：
+
+```json
+{
+  "operation_history": {
+    "scope": "catalog_trial",
+    "downstream_status": "unavailable",
+    "status": "available",
+    "window": {"start_us": 1000000, "end_us": 2592001000000},
+    "events": [{"reference": "quality-operation:opaque", "action": "enqueue", "occurred_at_us": 2000000}]
+  }
+}
+```
+
+status 固定为 available / partial / no_matching_events / not_authorized / unavailable。
+available 表示本窗口内已核验的命令记录，不保证完整生命周期；partial 表示原始行超限、
+定时排队无此审计或已见取消但缺排队审计；no_matching_events 仅表示获准范围与窗口内无记录，
+不是“从未发生”。not_authorized/unavailable 的 window=null、events=[]，UI 必须保留状态差异。
+History 意图使用服务器固定中文解释，Provider 不接收该片段，也不能生成事件或执行命令。
+
+前端后续可在运营咨询页现有结果中显示目录试测历史区块，不新增交互命令。本片没有 Vue。
+验证路径：同一已可见目标首次无新许可时显示未获准；受信安装新许可后显示窗口内事件或
+无匹配事件；撤销新许可后应清空旧片段并显示未获准。在等待中撤销则409且无历史，基础来源
+撤销403、会话失效401，页面均清除上一轮材料；事件版本变化409要求重新咨询。
+查询和提问不刷新会话 idle、不保存问题、不追加任何知识/业务审计、规则、审批或队列。
+
+迁移集合保留父提交35份 SQL bytes，新增202612070227，共36份最高227；migration-apply
+只同步精确集合数量/版本和逐份 checksum 回归，不改执行逻辑。真实 schema 合成回归留在
+既有 knowledge_quality_postgres 目标，覆盖新许可默认关闭、主体隔离、重复/错资源/同名异作业、
+空记录、取消、超限、第二池撤权/时限/新事件，以及现有Cookie和无活动/无业务写入检查；
+本轮仅编译及列名，未启动PostgreSQL，不能作为数据库执行通过或生产验收。
+
+下一条事实依赖是隔离 PostgreSQL 执行这些门禁及可信安装方的独立许可发放；定时排队若需
+完整命令历史，须由质量写入模块另行建立真实不可变事件。下游路由/清理、流量、已对账财务
+仍须独立精确映射与授权，不能用本目录审计替代；真实 Provider、审批命令和 Vue 对话不在本片。

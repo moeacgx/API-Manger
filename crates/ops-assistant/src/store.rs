@@ -57,6 +57,16 @@ impl StoreClock for DatabaseClock {
 /// 不允许网络请求；#17/#18/#19/操作历史适配器须分别验证来源、权限与不可变引用。
 /// 未接线时使用 Unconfigured，禁止把浏览器 JSON 或模型输出作为此端口实现。
 pub trait VerifiedEvidence: Send + Sync {
+    /// 独立披露的附属材料，不参与实测评估。窗口只能由服务上一次读取提供。
+    fn lock_consultation_operations(
+        &self,
+        _conn: &mut PgConnection,
+        _target: &Target,
+        _access: &EvidenceAccess,
+        _window: Option<OperationWindow>,
+    ) -> impl Future<Output = Result<OperationHistory, Error>> + Send {
+        async { Ok(OperationHistory::unavailable()) }
+    }
     /// 当前咨询只披露已获许可的事实，不借用编辑/确认权限，不写活动时间。
     fn lock_consultation(
         &self,
@@ -132,6 +142,54 @@ pub struct HistoryRange {
 pub struct VerifiedSnapshot {
     pub snapshot: Snapshot,
     pub evidence_version: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OperationWindow {
+    pub start_us: i64,
+    pub end_us: i64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationHistoryStatus {
+    Unavailable,
+    NotAuthorized,
+    NoMatchingEvents,
+    Available,
+    Partial,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityOperation {
+    Enqueue,
+    Cancel,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OperationEvent {
+    pub reference: Id,
+    pub action: QualityOperation,
+    pub occurred_at_us: i64,
+}
+/// 仅目录试测命令审计；内部栅栏不序列化，不能进入 Assessment 或提供方输入。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OperationHistory {
+    pub status: OperationHistoryStatus,
+    pub window: Option<OperationWindow>,
+    pub events: Vec<OperationEvent>,
+    #[serde(skip)]
+    pub checked_rows: Vec<(i64, OperationEvent)>,
+    #[serde(skip)]
+    pub valid_until_us: Option<i64>,
+}
+impl OperationHistory {
+    pub fn unavailable() -> Self {
+        Self {
+            status: OperationHistoryStatus::Unavailable,
+            window: None,
+            events: Vec::new(),
+            checked_rows: Vec::new(),
+            valid_until_us: None,
+        }
+    }
 }
 /// 注册 Agent 的身份验证不接受 Cookie；实现必须先锁登记主体、用途和实例授权。
 /// 每次只能授予指定四段范围的 Hypothesis；认证材料应由适配器私有持有。
@@ -238,6 +296,30 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         enrollment: &impl KnowledgeEnrollment,
         selector: &Id,
     ) -> Result<(VerifiedSnapshot, u64), Error> {
+        let (snapshot, _, now) = self
+            .consultation_read(identity, enrollment, selector, false, None)
+            .await?;
+        Ok((snapshot, now))
+    }
+    /// 咨询附属历史共享现有事务。等待响应者后须以原窗口重读，不能沿用授权。
+    pub async fn consultation_with_operations(
+        &self,
+        identity: &RequestIdentity,
+        enrollment: &impl KnowledgeEnrollment,
+        selector: &Id,
+        window: Option<OperationWindow>,
+    ) -> Result<(VerifiedSnapshot, OperationHistory, u64), Error> {
+        self.consultation_read(identity, enrollment, selector, true, window)
+            .await
+    }
+    async fn consultation_read(
+        &self,
+        identity: &RequestIdentity,
+        enrollment: &impl KnowledgeEnrollment,
+        selector: &Id,
+        operations: bool,
+        window: Option<OperationWindow>,
+    ) -> Result<(VerifiedSnapshot, OperationHistory, u64), Error> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         configure(&mut tx).await?;
         if identity.lock(&mut tx).await.map_err(auth_error)?.role == Role::Agent {
@@ -260,11 +342,50 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
             .snapshot
             .evidence
             .sort_by(|a, b| a.reference.cmp(&b.reference));
+        let history = if operations {
+            let first = self
+                .evidence
+                .lock_consultation_operations(&mut tx, &target, &access, window)
+                .await?;
+            // 附属读取之后重核完整来源，再核新许可的真实时限；不沿用较早资格。
+            let mut current = self
+                .evidence
+                .lock_consultation(&mut tx, &target, &access)
+                .await?;
+            current
+                .snapshot
+                .evidence
+                .sort_by(|a, b| a.reference.cmp(&b.reference));
+            if current != verified {
+                return Err(Error::Conflict);
+            }
+            let last = self
+                .evidence
+                .lock_consultation_operations(&mut tx, &target, &access, first.window)
+                .await?;
+            if first != last {
+                return Err(Error::Conflict);
+            }
+            last
+        } else {
+            OperationHistory::unavailable()
+        };
         let now = self.clock.now(&mut tx).await?;
         evidence::assess(&verified.snapshot, now, Policy::default())?;
         authorize(identity, &mut tx, &target, "read").await?;
+        if let Some(until) = history.valid_until_us {
+            let current: i64 = sqlx::query_scalar(
+                "SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+            if current >= until {
+                return Err(Error::Forbidden);
+            }
+        }
         tx.commit().await.map_err(db)?;
-        Ok((verified, now))
+        Ok((verified, history, now))
     }
     /// 正式人类入口。目标登记、权限、证据、CAS 和审计共用同一短事务。
     pub async fn command_enrolled(

@@ -15,8 +15,8 @@ pub use postgres::*;
 pub const MAX_APPROVED_ITEMS: usize = 100;
 pub const MAX_STEP: usize = 20;
 pub const MAX_BATCH_BYTES: usize = 256 * 1024;
-/// 本候选包含 33 份既有迁移及 225/226 两项许可与观察关联迁移，共 35 份。
-pub const SCHEMA_VERSION: i64 = 202612070226;
+/// 本候选保留 35 份既有迁移，追加 227 目录试测操作披露许可，共 36 份。
+pub const SCHEMA_VERSION: i64 = 202612070227;
 pub const LEDGER_MIGRATION_VERSION: i64 = 202612070121;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

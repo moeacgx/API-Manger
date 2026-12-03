@@ -17,6 +17,8 @@ use sqlx::PgPool;
 pub mod auth;
 pub mod credential_commands;
 mod intake_http;
+#[cfg(feature = "migration-control")]
+mod migration_http;
 pub mod static_assets;
 
 #[cfg(test)]
@@ -30,6 +32,10 @@ struct AppState {
     discovery: api_manger_discovery::Discovery,
     discovery_sources: Arc<Vec<api_manger_discovery::SourceConfig>>,
     auth: auth::AuthConfig,
+    #[cfg(feature = "migration-control")]
+    migration_scope: Option<String>,
+    #[cfg(feature = "migration-control")]
+    migration: Option<api_manger_migration_apply::IsolatedMigration>,
     #[cfg(test)]
     admin_token: Option<Arc<str>>,
     #[cfg(test)]
@@ -115,6 +121,8 @@ pub fn router_with_auth(pool: PgPool, config: auth::AuthConfig) -> Router {
         pool,
         config,
         sources,
+        #[cfg(feature = "migration-control")]
+        None,
         #[cfg(test)]
         None,
     )
@@ -130,9 +138,31 @@ pub fn router_with_sources(
         pool,
         config,
         sources,
+        #[cfg(feature = "migration-control")]
+        None,
         #[cfg(test)]
         None,
     )
+}
+
+/// 仅供明确的隔离候选装配；生产 `router`/`router_with_auth` 永不挂载迁移路由。
+#[cfg(feature = "migration-control")]
+pub fn router_with_migration_control(
+    pool: PgPool,
+    config: auth::AuthConfig,
+    scope: &str,
+) -> Result<Router, &'static str> {
+    if !api_manger_catalog::domain::valid_key(scope) {
+        return Err("隔离迁移 scope 必须是固定稳定键");
+    }
+    Ok(router_configured(
+        pool,
+        config,
+        Vec::new(),
+        Some(scope.to_owned()),
+        #[cfg(test)]
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -154,6 +184,8 @@ fn router_with_discovery(
         )
         .unwrap(),
         sources,
+        #[cfg(feature = "migration-control")]
+        None,
         admin_token,
     )
 }
@@ -161,6 +193,7 @@ fn router_configured(
     pool: PgPool,
     config: auth::AuthConfig,
     sources: Vec<api_manger_discovery::SourceConfig>,
+    #[cfg(feature = "migration-control")] migration_scope: Option<String>,
     #[cfg(test)] admin_token: Option<Arc<str>>,
 ) -> Router {
     let state = AppState {
@@ -170,6 +203,10 @@ fn router_configured(
         discovery_sources: Arc::new(sources),
         pool: pool.clone(),
         auth: config.clone(),
+        #[cfg(feature = "migration-control")]
+        migration_scope: migration_scope.clone(),
+        #[cfg(feature = "migration-control")]
+        migration: None,
         #[cfg(test)]
         admin_token,
         #[cfg(test)]
@@ -211,6 +248,12 @@ fn router_configured(
         .route("/api/v1/catalog/sites/{id}/groups", post(create_group))
         .route("/api/v1/catalog/groups/{id}/suggestions", post(suggest))
         .route("/api/v1/catalog/groups/{group_id}/lines", post(insert_line));
+    #[cfg(feature = "migration-control")]
+    let admin = if migration_scope.is_some() {
+        admin.merge(migration_http::routes().layer(DefaultBodyLimit::max(1_600_000)))
+    } else {
+        admin
+    };
     let admin = admin.route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
         .route("/api/v1/health/live", get(live))
@@ -310,7 +353,13 @@ async fn require_admin(
     state.catalog = Catalog::authorized(state.pool.clone(), identity.clone());
     state.discovery =
         api_manger_discovery::Discovery::authorized(state.pool.clone(), identity.clone());
-    state.intake = api_manger_intake::Intake::authorized(state.pool.clone(), identity);
+    state.intake = api_manger_intake::Intake::authorized(state.pool.clone(), identity.clone());
+    #[cfg(feature = "migration-control")]
+    {
+        state.migration = state.migration_scope.clone().map(|scope| {
+            api_manger_migration_apply::IsolatedMigration::new(state.pool.clone(), identity, scope)
+        });
+    }
     request.extensions_mut().insert(state);
     let mut response = next.run(request).await;
     response.headers_mut().insert(

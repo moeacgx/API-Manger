@@ -64,7 +64,7 @@ impl IsolatedMigration {
     async fn guard(
         &self,
         conn: &mut PgConnection,
-        write: bool,
+        require_enabled: bool,
         version: Option<i64>,
     ) -> Result<(i64, i64), Error> {
         let actor = self.identity.lock(conn).await?;
@@ -78,7 +78,7 @@ impl IsolatedMigration {
         if !allowed.contains(&row.try_get::<i64, _>("instance_id")?) {
             return Err(Error::Forbidden);
         }
-        if write && !row.try_get::<bool, _>("enabled")? {
+        if require_enabled && !row.try_get::<bool, _>("enabled")? {
             return Err(Error::Disabled);
         }
         if version.is_some_and(|v| v != current) {
@@ -95,22 +95,36 @@ impl IsolatedMigration {
     }
 
     fn synthetic(input: &[u8]) -> Result<(), Error> {
-        let value: Value = serde_json::from_slice(input).map_err(|_| Error::Input)?;
-        for source in value["sources"].as_array().ok_or(Error::Input)? {
-            for name in ["channels", "targets"] {
-                for row in source[name].as_array().ok_or(Error::Input)? {
-                    let url = url::Url::parse(row["official_url"].as_str().ok_or(Error::Input)?)
-                        .map_err(|_| Error::Input)?;
-                    if !url
-                        .host_str()
-                        .is_some_and(|host| host.ends_with(".invalid"))
-                    {
-                        return Err(Error::Forbidden);
+        fn visit(value: &Value) -> Result<(), Error> {
+            match value {
+                Value::Object(fields) => {
+                    for (key, child) in fields {
+                        if key.to_ascii_lowercase().contains("url")
+                            && let Some(raw) = child.as_str()
+                        {
+                            let url = url::Url::parse(raw).map_err(|_| Error::Input)?;
+                            if !matches!(url.scheme(), "http" | "https")
+                                || !url
+                                    .host_str()
+                                    .is_some_and(|host| host.ends_with(".invalid"))
+                            {
+                                return Err(Error::Forbidden);
+                            }
+                        }
+                        visit(child)?;
                     }
                 }
+                Value::Array(values) => {
+                    for child in values {
+                        visit(child)?;
+                    }
+                }
+                _ => {}
             }
+            Ok(())
         }
-        Ok(())
+        let value: Value = serde_json::from_slice(input).map_err(|_| Error::Input)?;
+        visit(&value)
     }
 
     async fn preview_on(
@@ -145,7 +159,7 @@ impl IsolatedMigration {
         let plan = prepare(input, &self.scope)?;
         Self::synthetic(input)?;
         let mut tx = self.tx().await?;
-        let (_, version) = self.guard(&mut tx, false, None).await?;
+        let (_, version) = self.guard(&mut tx, true, None).await?;
         let preview = self.preview_on(&mut tx, plan, version).await?;
         tx.rollback().await?;
         Ok(preview)
@@ -168,7 +182,8 @@ impl IsolatedMigration {
         {
             return Err(Error::Limit);
         }
-        let request_hash = hash(&(&plan.plan_id, &self.scope, &approval));
+        let input_sha256 = hash(&input);
+        let request_hash = hash(&(&plan.plan_id, &self.scope, &approval, &input_sha256));
         let mut tx = self.tx().await?;
         let (actor, version) = self.guard(&mut tx, true, None).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(20021)")
@@ -216,7 +231,7 @@ impl IsolatedMigration {
             }
         }
         sqlx::query("INSERT INTO legacy_migration_batches(operation_key,plan_id,input_sha256,approved_item_keys,scope,control_version,actor_id,approval_sha256,preview_id,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'applying')")
-            .bind(&approval.operation_key).bind(&preview.plan_id).bind(hash(&preview.plan_id)).bind(json!(approval.approved_item_keys))
+            .bind(&approval.operation_key).bind(&preview.plan_id).bind(&input_sha256).bind(json!(approval.approved_item_keys))
             .bind(&self.scope).bind(version).bind(actor).bind(request_hash).bind(preview.id).execute(&mut *tx).await?;
         for (ordinal, item) in selected.iter().enumerate() {
             let receipt = Receipt {

@@ -47,4 +47,21 @@ cargo test -p api-manger-migration-plan -p api-manger-migration-apply --all-feat
 
 正式应用入口尚未连接：需在候选中设计经过审核的输入来源、管理员批准 UI/CLI、受控作用域配置和兼容版本合同，不得简单开放隔离服务。稳定运行账户、正式标签人工确认、停用规则的实例映射、绑定所有权仍待对应候选组合。后续另验独立恢复库、同候选安装、影子运行与切换；本片不完成 #21 整体验收，不合并、不部署、不评论或关闭 Issue。
 
+## 隔离候选 HTTP 合同（仅内部装配）
+
+迁移控制 API 仅在显式 `router_with_migration_control(pool, auth, fixed_scope)` 装配且启用 `migration-control` 编译特性时挂载。标准 `router`、`router_with_auth` 和部署启动器均不挂载。服务端固定作用域必须对应控制表已配置且启用的行；每次请求校验当前管理员会话、Configure 权限、控制版本、隔离数据库名及最高迁移版本。预演及回退预演也要求控制开关启用。所有写方法仍受父路由已有精确 Origin/同源会话门禁和短请求体限制。
+
+```text
+POST /api/v1/legacy-migration/previews
+POST /api/v1/legacy-migration/approvals
+POST /api/v1/legacy-migration/batches/{operation}/step
+GET  /api/v1/legacy-migration/batches/{operation}/receipts
+POST /api/v1/legacy-migration/batches/{operation}/rollback-previews
+POST /api/v1/legacy-migration/batches/{operation}/rollbacks
+```
+
+预演请求只含 `{ "input": "<白名单规范 JSON 原文>" }`。批准请求还需给出 `preview_id`、稳定 `operation_key` 和 `approved_item_keys`；预演输入须随请求重传。服务端重算计划和目标状态，绑定原始输入摘要、完整批准集、预演、管理员、来源和控制版本；审批时间、actor、scope、数据库、权限和回调地址都由服务端掌握，客户端多传字段会被拒绝。逐步及回退请求仅可提供 `limit`（1 至 20）和对应只读预演 ID。响应只返回稳定旧键、对象键、状态、固定原因和版本，不返回行内容或凭据证据。批准最多 100 项，原始输入最多 256 KiB，HTTP JSON 包装最多 1.6 MiB；同操作重放原回执，原始输入任意改动均冲突。
+
+回退需先获取回退预演，再提交其 ID；一次仅处理最多 20 项。它重新检查完整对象状态、批次归属和外部使用；不可证明时保留并返回固定原因。专用 `migration-ledger-ci.yml` 将在新分支运行真实 Axum handler 与合成隔离 PostgreSQL 测试，并额外连接一个临时非隔离命名数据库验证在账本写入之前拒绝。
+
 清理：隔离测试 schema 在结束时删除，CI 服务随作业销毁；本机保留正常 Cargo 缓存及交付分支，没有后台服务或数据库。证据报告只放工作树 `.tmp/`。

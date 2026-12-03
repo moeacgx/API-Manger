@@ -3,10 +3,14 @@ name: Migration ledger isolated CI
 on:
   workflow_dispatch:
   push:
-    branches: ['feat/issue-21-migration-ledger']
+    branches: ['feat/issue-21-migration-ledger', 'feat/issue-21-migration-control']
     paths:
       - 'crates/migration-plan/**'
       - 'crates/migration-apply/**'
+      - 'apps/api-server/src/migration_http.rs'
+      - 'apps/api-server/src/lib.rs'
+      - 'apps/api-server/tests/migration_control.rs'
+      - 'apps/api-server/Cargo.toml'
       - 'migrations/**'
       - '.github/workflows/migration-ledger-ci.yml'
       - 'Cargo.toml'
@@ -46,7 +50,14 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy -p api-manger-migration-plan -p api-manger-migration-apply --all-targets --all-features --locked -- -D warnings
+          cargo clippy -p api-server --features migration-control-test --all-targets --locked -- -D warnings
       - name: 编译隔离测试
         run: cargo test -p api-manger-migration-plan -p api-manger-migration-apply --all-features --locked --no-run
       - name: 执行合成计划与账本测试（最多 60 秒）
         run: timeout --signal=TERM --kill-after=5s 55s cargo test -p api-manger-migration-plan -p api-manger-migration-apply --all-features --locked -- --test-threads=2
+      - name: 编译受控路由隔离测试
+        run: cargo test -p api-server --features migration-control-test --test migration_control --locked --no-run
+      - name: 执行受控 API 合成隔离路径（最多 55 秒）
+        env:
+          MIGRATION_CONTROL_ISOLATED: '1'
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test -p api-server --features migration-control-test --test migration_control --locked -- --test-threads=1

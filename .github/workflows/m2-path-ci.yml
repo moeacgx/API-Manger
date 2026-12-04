@@ -184,3 +184,45 @@ jobs:
             exit 1
           fi
           echo '隔离凭据浏览器路径通过且服务正常退出'
+  finance-native-boundary:
+    if: >-
+      github.event.repository.private && github.event_name == 'workflow_dispatch' &&
+      inputs.candidate_sha == github.sha &&
+      (github.ref == 'refs/heads/feat/integration-m2-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-operations-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-browser-ready-local')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: m2_fixture
+          POSTGRES_PASSWORD: m2_native_boundary_only
+          POSTGRES_DB: m2_fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U m2_fixture -d m2_fixture"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://m2_fixture:m2_native_boundary_only@127.0.0.1:5432/m2_fixture
+      M2_ISOLATED_FIXTURE: '1'
+      HTTP_ADDR: 127.0.0.1:8080
+      AUTH_ORIGIN: http://127.0.0.1:8080
+      AUTH_INSECURE_LOOPBACK: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 独立原生财务边界（单次测试，55秒及5秒退出宽限）
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          M2_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          python3 .github/scripts/verify-finance-native-boundary.py

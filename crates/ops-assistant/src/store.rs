@@ -105,6 +105,17 @@ pub trait VerifiedEvidence: Send + Sync {
     ) -> impl Future<Output = Result<bool, Error>> + Send {
         async { Ok(false) }
     }
+    /// 人类写入完成所有可能等待的读写后，在同一事务重核来源使用许可。
+    /// use 对应已比对的快照；回退还须核对已验证旧引用的 rollback 许可。
+    /// 只复用已持锁，不重读证据或延长许可；缺少最终证明默认拒绝。
+    fn recheck_human_use(
+        &self,
+        _conn: &mut PgConnection,
+        _target: &Target,
+        _access: &EvidenceAccess,
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        async { Ok(false) }
+    }
     /// 回退写入只能引用明确选中的旧版本；不以本次快照中的新引用替代。
     fn lock_historical_use(
         &self,
@@ -457,7 +468,7 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
                 operation: command.operation,
             },
             tx,
-            true,
+            Some((enrollment, selector)),
         )
         .await
     }
@@ -599,7 +610,8 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
     ) -> Result<WriteReceipt, Error> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         configure(&mut tx).await?;
-        self.write_locked(human, agent, write, tx, false).await
+        self.write_locked(human, agent, write, tx, None::<(&Unconfigured, &Id)>)
+            .await
     }
     async fn write_locked(
         &self,
@@ -607,7 +619,7 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         agent: &impl RegisteredAgent,
         write: Write,
         mut tx: Transaction<'_, Postgres>,
-        current_versions: bool,
+        enrollment: Option<(&impl KnowledgeEnrollment, &Id)>,
     ) -> Result<WriteReceipt, Error> {
         Id::new(write.id.as_str())?;
         validate_target(&write.target)?;
@@ -649,7 +661,7 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         if verified.snapshot.target != write.target {
             return Err(Error::Forbidden);
         }
-        if !current_versions
+        if enrollment.is_none()
             && (verified.snapshot.business_version != write.expected_business_version
                 || verified.evidence_version != write.expected_evidence_version)
         {
@@ -782,7 +794,34 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
             return Err(Error::Forbidden);
         }
         if let Some(identity) = human {
+            // 修订、审计、头的写入可能等待；最终门禁失败使这些写入及新条目全部回滚。
+            let current = identity.lock(&mut tx).await.map_err(auth_error)?;
+            if current.role == Role::Agent || Id::new(&current.id.to_string())? != principal {
+                return Err(Error::Forbidden);
+            }
+            if let Some((enrollment, selector)) = enrollment
+                && enrollment.lock_target(&mut tx, identity, selector).await? != write.target
+            {
+                return Err(Error::Forbidden);
+            }
+            if authorize_operation(identity, &mut tx, &write.target, write.operation).await?
+                != principal
+            {
+                return Err(Error::Forbidden);
+            }
+            require_human_use(self.evidence.recheck_human_use(
+                &mut tx,
+                &write.target,
+                &source_access,
+            ))
+            .await?;
+            // 自然会话失效仍为 401；来源最终证明不能刷新或替代会话核验。
+            let current = identity.lock(&mut tx).await.map_err(auth_error)?;
+            if current.role == Role::Agent || Id::new(&current.id.to_string())? != principal {
+                return Err(Error::Forbidden);
+            }
             // 显式成功命令才计入活动；与知识修订、审计一起提交或回滚。
+            // 会话从入口即持更新锁；活动更新不获取新资源锁，也不能代替上述资格核对。
             identity.activity(&mut tx).await.map_err(auth_error)?;
         }
         tx.commit().await.map_err(db)?;
@@ -900,6 +939,13 @@ fn operation_kind(operation: Operation) -> OperationKind {
             Status::NeedsCheck => OperationKind::Check,
             Status::Invalidated => OperationKind::Invalidate,
         },
+    }
+}
+async fn require_human_use(proof: impl Future<Output = Result<bool, Error>>) -> Result<(), Error> {
+    if proof.await? {
+        Ok(())
+    } else {
+        Err(Error::Forbidden)
     }
 }
 fn domain_permissions(operation: Operation) -> Vec<Permission> {
@@ -1194,6 +1240,23 @@ impl CommandAuthorizer for TransactionGrant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn human_use_final_denial_and_unavailability_never_allow_commit() {
+        assert_eq!(require_human_use(async { Ok(true) }).await, Ok(()));
+        assert_eq!(
+            require_human_use(async { Ok(false) }).await,
+            Err(Error::Forbidden)
+        );
+        assert_eq!(
+            require_human_use(async { Err(Error::Unavailable) }).await,
+            Err(Error::Unavailable)
+        );
+        assert_eq!(
+            require_human_use(async { Err(Error::Unauthenticated) }).await,
+            Err(Error::Unauthenticated)
+        );
+    }
 
     #[test]
     fn session_failure_is_not_an_authorization_denial() {

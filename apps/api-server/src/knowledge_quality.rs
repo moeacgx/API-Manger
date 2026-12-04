@@ -510,6 +510,33 @@ async fn snapshot(
     })
 }
 impl VerifiedEvidence for CatalogQuality {
+    async fn recheck_human_use(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, Error> {
+        let Principal::Human(actor) = access.principal() else {
+            return Ok(false);
+        };
+        let EvidencePurpose::UseKnowledge(kind) = access.purpose() else {
+            return Ok(false);
+        };
+        if kind == OperationKind::Hypothesis {
+            return Ok(false);
+        }
+        let actor: i64 = actor.as_str().parse().map_err(|_| Error::Forbidden)?;
+        let r = registration(conn, target_selector(target)?).await?;
+        if r.target()? != *target {
+            return Err(Error::Forbidden);
+        }
+        // use 与 rollback 的行已由快照和旧引用核验持锁；同一数据库时点判定两种用途。
+        // 不查询新快照，不用 disclose 许可替代任一写入用途。
+        let allowed: bool = sqlx::query_scalar("WITH moment AS MATERIALIZED (SELECT clock_timestamp() AS now) SELECT EXISTS(SELECT 1 FROM ops_knowledge_quality_grants, moment WHERE selector::text=$1 AND actor_id=$2 AND purpose='use' AND enabled AND expires_at>moment.now) AND (NOT $3 OR EXISTS(SELECT 1 FROM ops_knowledge_quality_grants, moment WHERE selector::text=$1 AND actor_id=$2 AND purpose='rollback' AND enabled AND expires_at>moment.now))")
+            .bind(&r.selector).bind(actor).bind(kind == OperationKind::Rollback)
+            .fetch_one(conn).await.map_err(db)?;
+        Ok(allowed)
+    }
     async fn lock_consultation_operations(
         &self,
         conn: &mut PgConnection,

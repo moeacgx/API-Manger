@@ -6,8 +6,8 @@ use api_manger_ops_assistant::{
     evidence::EvidenceRef,
     knowledge::{Change, Lesson, Reason, Status},
     store::{
-        EvidenceAccess, HistoryRange, KnowledgeStore, Operation, VerifiedEvidence,
-        VerifiedSnapshot, Write,
+        EvidenceAccess, HistoryRange, HumanCommand, KnowledgeEnrollment, KnowledgeStore, Operation,
+        StoreClock, VerifiedEvidence, VerifiedSnapshot, Write,
     },
 };
 use api_server::knowledge_quality::{CatalogQuality, trusted_catalog_quality};
@@ -26,6 +26,310 @@ use std::sync::{
 use tower::ServiceExt;
 const SELECTOR: &str = "11111111-1111-4111-8111-111111111111";
 const SECOND: &str = "22222222-2222-4222-8222-222222222222";
+
+// 第二次时钟读取发生在最终快照相等比较之后；固定数据库期限是明确门限。
+struct CommandClock {
+    calls: AtomicUsize,
+    deadline: chrono::DateTime<chrono::Utc>,
+    wait: bool,
+}
+impl StoreClock for CommandClock {
+    async fn now(&self, conn: &mut PgConnection) -> Result<u64, KnowledgeError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 1 && self.wait {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let expired: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
+                        .bind(self.deadline)
+                        .fetch_one(&mut *conn)
+                        .await
+                        .unwrap();
+                    if expired {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("最终快照通过后数据库时钟必须到达固定期限");
+        }
+        let now: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+                .fetch_one(conn)
+                .await
+                .map_err(|_| KnowledgeError::Unavailable)?;
+        Ok(now as u64)
+    }
+}
+struct CommandEvidence {
+    snapshots: Arc<AtomicUsize>,
+    historical: Arc<AtomicUsize>,
+    final_checks: Arc<AtomicUsize>,
+    unavailable: bool,
+}
+impl VerifiedEvidence for CommandEvidence {
+    async fn lock_snapshot(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<VerifiedSnapshot, KnowledgeError> {
+        let result = CatalogQuality.lock_snapshot(conn, target, access).await?;
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        Ok(result)
+    }
+    async fn lock_historical_use(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+        refs: &[EvidenceRef],
+    ) -> Result<bool, KnowledgeError> {
+        let allowed = CatalogQuality
+            .lock_historical_use(conn, target, access, refs)
+            .await?;
+        assert!(allowed, "初次旧引用 rollback 许可必须有效");
+        self.historical.fetch_add(1, Ordering::SeqCst);
+        Ok(allowed)
+    }
+    async fn recheck_human_use(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, KnowledgeError> {
+        self.final_checks.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(self.snapshots.load(Ordering::SeqCst), 2);
+        if self.unavailable {
+            return Err(KnowledgeError::Unavailable);
+        }
+        CatalogQuality.recheck_human_use(conn, target, access).await
+    }
+}
+struct CommandEnrollment {
+    calls: AtomicUsize,
+    remap: bool,
+}
+impl KnowledgeEnrollment for CommandEnrollment {
+    async fn lock_target(
+        &self,
+        conn: &mut PgConnection,
+        identity: &RequestIdentity,
+        selector: &Id,
+    ) -> Result<Target, KnowledgeError> {
+        assert_eq!(selector.as_str(), SELECTOR);
+        let mut value = CatalogQuality.lock_target(conn, identity, selector).await?;
+        if self.calls.fetch_add(1, Ordering::SeqCst) > 0 && self.remap {
+            value.model = Id::new("changed-model").unwrap();
+        }
+        Ok(value)
+    }
+}
+
+#[tokio::test]
+async fn human_commands_recheck_registration_actions_use_and_rollback_after_final_snapshot() {
+    run_contract(false, false, true).await;
+}
+
+async fn human_command_final_contract(
+    pool: &PgPool,
+    app: &Router,
+    user: &(i64, String),
+    instance: i64,
+) {
+    assert_eq!(
+        call(
+            app,
+            &user.1,
+            SELECTOR,
+            "rollback-final",
+            "POST",
+            "revisions",
+            Some(append(0))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let digest = format!("{:x}", Sha256::digest(&user.1));
+    for rollback in [false, true] {
+        for scenario in [
+            "active",
+            "registration",
+            "action",
+            "edit",
+            "use",
+            "rollback-source",
+            "session",
+            "remap",
+            "unavailable",
+        ] {
+            if !rollback && matches!(scenario, "edit" | "rollback-source") {
+                continue;
+            }
+            // 每次恢复合成资格后再取快照；失败必须连新条目与活动一起回滚。
+            let deadline: chrono::DateTime<chrono::Utc> =
+                sqlx::query_scalar("SELECT clock_timestamp()+interval '1 second'")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            let future = deadline + chrono::Duration::hours(1);
+            sqlx::query("UPDATE ops_knowledge_catalog_activation SET enabled=true,expires_at=$1")
+                .bind(if scenario == "registration" {
+                    deadline
+                } else {
+                    future
+                })
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE ops_knowledge_grants SET enabled=true,expires_at=$1 WHERE actor_id=$2",
+            )
+            .bind(future)
+            .bind(user.0)
+            .execute(pool)
+            .await
+            .unwrap();
+            if matches!(scenario, "action" | "edit") {
+                let action = if scenario == "edit" {
+                    "edit"
+                } else if rollback {
+                    "rollback"
+                } else {
+                    "confirm"
+                };
+                sqlx::query(
+                    "UPDATE ops_knowledge_grants SET expires_at=$1 WHERE actor_id=$2 AND action=$3",
+                )
+                .bind(deadline)
+                .bind(user.0)
+                .bind(action)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query("UPDATE ops_knowledge_quality_grants SET enabled=true,expires_at=$1 WHERE actor_id=$2")
+                .bind(future).bind(user.0).execute(pool).await.unwrap();
+            // disclose 无效仍允许有 use/rollback 的命令，不能借披露许可替代写入用途。
+            sqlx::query("UPDATE ops_knowledge_quality_grants SET enabled=false WHERE actor_id=$1 AND purpose='disclose'")
+                .bind(user.0).execute(pool).await.unwrap();
+            if matches!(scenario, "use" | "rollback-source") {
+                sqlx::query("UPDATE ops_knowledge_quality_grants SET expires_at=$1 WHERE actor_id=$2 AND purpose=$3")
+                    .bind(deadline).bind(user.0).bind(if scenario == "use" { "use" } else { "rollback" }).execute(pool).await.unwrap();
+            }
+            sqlx::query("UPDATE access_sessions SET created_at=clock_timestamp(),last_seen_at=$1 WHERE token_digest=$2")
+                .bind(if scenario == "session" { deadline - chrono::Duration::minutes(30) } else { deadline - chrono::Duration::minutes(3) })
+                .bind(&digest).execute(pool).await.unwrap();
+            let before = disclosure_state(pool).await;
+            let snapshots = Arc::new(AtomicUsize::new(0));
+            let historical = Arc::new(AtomicUsize::new(0));
+            let final_checks = Arc::new(AtomicUsize::new(0));
+            let store = KnowledgeStore::with_trusted_ports(
+                pool.clone(),
+                CommandEvidence {
+                    snapshots: snapshots.clone(),
+                    historical: historical.clone(),
+                    final_checks: final_checks.clone(),
+                    unavailable: scenario == "unavailable",
+                },
+                CommandClock {
+                    calls: AtomicUsize::new(0),
+                    deadline,
+                    wait: !matches!(scenario, "active" | "remap" | "unavailable"),
+                },
+            );
+            let identity = RequestIdentity::from_cookie(&user.1).unwrap();
+            let head: i64 = if rollback {
+                sqlx::query_scalar(
+                    "SELECT head FROM ops_knowledge_entries WHERE id='rollback-final'",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            } else {
+                0
+            };
+            let operation = if rollback {
+                Operation::Rollback { source: 1 }
+            } else {
+                Operation::Append(Change {
+                    lesson: Lesson::ReviewQuality,
+                    status: Status::Reviewed,
+                    reason: Reason::UserConfirmation,
+                })
+            };
+            let result = store
+                .command_enrolled(
+                    &identity,
+                    &CommandEnrollment {
+                        calls: AtomicUsize::new(0),
+                        remap: scenario == "remap",
+                    },
+                    &Id::new(SELECTOR).unwrap(),
+                    HumanCommand {
+                        id: Id::new(if rollback { "rollback-final" } else { scenario }).unwrap(),
+                        expected_head: head as u64,
+                        operation,
+                    },
+                )
+                .await;
+            assert_eq!(
+                snapshots.load(Ordering::SeqCst),
+                2,
+                "初次许可及最终快照都已通过：{scenario}"
+            );
+            assert_eq!(historical.load(Ordering::SeqCst), usize::from(rollback));
+            if scenario == "active" {
+                assert_eq!(result.unwrap().number, head as u64 + 1);
+                assert_eq!(final_checks.load(Ordering::SeqCst), 1);
+            } else {
+                let expected = match scenario {
+                    "session" => KnowledgeError::Unauthenticated,
+                    "unavailable" => KnowledgeError::Unavailable,
+                    _ => KnowledgeError::Forbidden,
+                };
+                assert_eq!(result.unwrap_err(), expected, "{rollback}/{scenario}");
+                assert_eq!(
+                    final_checks.load(Ordering::SeqCst),
+                    usize::from(matches!(
+                        scenario,
+                        "use" | "rollback-source" | "unavailable"
+                    ))
+                );
+                assert_eq!(
+                    disclosure_state(pool).await,
+                    before,
+                    "拒绝后修订、头、新条目、审计、活动均回滚"
+                );
+            }
+        }
+    }
+    // 内部显式目标写入仍不要求 selector，使用相同人类最终来源门禁。
+    let store = KnowledgeStore::with_trusted_evidence(pool.clone(), CatalogQuality);
+    let identity = RequestIdentity::from_cookie(&user.1).unwrap();
+    let write = || Write {
+        id: Id::new("internal-final").unwrap(),
+        target: target(instance),
+        expected_head: 0,
+        expected_business_version: 1,
+        expected_evidence_version: 1,
+        operation: Operation::Append(Change {
+            lesson: Lesson::ReviewQuality,
+            status: Status::Reviewed,
+            reason: Reason::UserConfirmation,
+        }),
+    };
+    assert_eq!(
+        store.write_human(&identity, write()).await.unwrap().number,
+        1
+    );
+    let before = disclosure_state(pool).await;
+    assert_eq!(
+        store.write_human(&identity, write()).await.unwrap_err(),
+        KnowledgeError::Conflict
+    );
+    assert_eq!(disclosure_state(pool).await, before);
+}
 
 #[derive(Default)]
 struct DisclosureProbe {
@@ -345,17 +649,17 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
 }
 #[tokio::test]
 async fn registered_quality_schema_permissions_history_and_fences() {
-    run_contract(false, false).await;
+    run_contract(false, false, false).await;
 }
 #[tokio::test]
 async fn catalog_history_page_rechecks_disclose_after_late_wait() {
-    run_contract(true, false).await;
+    run_contract(true, false, false).await;
 }
 #[tokio::test]
 async fn installed_read_only_catalog_reads_disclosure_revocation_and_no_command_writes() {
-    run_contract(false, true).await;
+    run_contract(false, true, false).await;
 }
-async fn run_contract(disclosure_only: bool, read_only: bool) {
+async fn run_contract(disclosure_only: bool, read_only: bool, command_only: bool) {
     assert!(
         cfg!(target_os = "linux") && std::env::var_os("CI").is_some(),
         "仅后续 Linux 隔离运行"
@@ -396,7 +700,9 @@ async fn run_contract(disclosure_only: bool, read_only: bool) {
     let p = pool.clone();
     let p2 = pool2.clone();
     let mut handle =
-        tokio::spawn(async move { contract(&p, &p2, disclosure_only, read_only).await });
+        tokio::spawn(
+            async move { contract(&p, &p2, disclosure_only, read_only, command_only).await },
+        );
     let result = tokio::time::timeout(std::time::Duration::from_secs(50), &mut handle).await;
     if result.is_err() {
         handle.abort();
@@ -411,7 +717,13 @@ async fn run_contract(disclosure_only: bool, read_only: bool) {
     root.close().await;
     result.expect("最多50秒").expect("合成 schema 合同");
 }
-async fn contract(pool: &PgPool, second_pool: &PgPool, disclosure_only: bool, read_only: bool) {
+async fn contract(
+    pool: &PgPool,
+    second_pool: &PgPool,
+    disclosure_only: bool,
+    read_only: bool,
+    command_only: bool,
+) {
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     let mut users = Vec::new();
@@ -535,6 +847,10 @@ async fn contract(pool: &PgPool, second_pool: &PgPool, disclosure_only: bool, re
         StatusCode::SERVICE_UNAVAILABLE
     );
     let app = trusted_catalog_quality(pool.clone()).install(api_server::router(pool.clone()));
+    if command_only {
+        human_command_final_contract(pool, &app, &users[0], instance).await;
+        return;
+    }
     if read_only {
         installed_read_only_contract(pool, &app, &users[0], instance).await;
         return;

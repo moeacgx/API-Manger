@@ -156,6 +156,17 @@ impl KnowledgeEnrollment for ExpiringEnrollment {
     }
 }
 impl VerifiedEvidence for Fixture {
+    async fn recheck_human_use(
+        &self,
+        _: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, Error> {
+        // 合成端口无期限，范围及用途仍必须匹配；不代表生产来源证明。
+        Ok(target == &self.target
+            && matches!(access.principal(), Principal::Human(_))
+            && matches!(access.purpose(), EvidencePurpose::UseKnowledge(_)))
+    }
     async fn recheck_history_disclosure(
         &self,
         conn: &mut PgConnection,

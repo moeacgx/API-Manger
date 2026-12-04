@@ -347,7 +347,7 @@ impl QualityJobs {
             lock_plan(&mut tx, &claim.key).await?
         };
         let row_query = if formal_claim {
-            "SELECT j.fence,j.status,j.round,j.plan_key,j.plan_version,j.line_id,j.target_version,j.snapshot,j.lease_until>clock_timestamp() lease_valid,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.id=$1 FOR UPDATE OF j NOWAIT FOR SHARE OF o NOWAIT"
+            "SELECT j.fence,j.status,j.round,j.plan_key,j.plan_version,j.line_id,j.target_version,j.snapshot,j.lease_until,j.lease_until>clock_timestamp() lease_valid,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.id=$1 FOR UPDATE OF j NOWAIT FOR SHARE OF o NOWAIT"
         } else {
             "SELECT j.fence,j.status,j.round,j.plan_key,j.plan_version,j.line_id,j.target_version,j.snapshot,j.lease_until>clock_timestamp() lease_valid,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.id=$1 FOR UPDATE OF j FOR SHARE OF o"
         };
@@ -383,6 +383,12 @@ impl QualityJobs {
             tx.commit().await?;
             return Ok(());
         }
+        #[cfg(feature = "trusted-model-test")]
+        let original_lease_until = if formal_claim {
+            row.try_get::<Option<chrono::DateTime<Utc>>, _>("lease_until")?
+        } else {
+            None
+        };
         if !formal_claim
             && (plan_version != claim.version || encode(&plan_spec)? != encode(&claim.spec)?)
         {
@@ -491,14 +497,24 @@ impl QualityJobs {
                     .bind(&claim.id).bind(status).bind(reason).bind(i64::from(claim.spec.interval_seconds)).execute(&mut *tx).await?;
                 #[cfg(feature = "trusted-model-test")]
                 if formal_claim && let Some(delegation) = formal_delegation {
-                    // 写入证据后再读墙钟；超时则整体回滚，另以精确claim将已发送轮次标为unknown。
-                    let still_live: bool =
-                        sqlx::query_scalar("SELECT clock_timestamp()<$1 AND clock_timestamp()<$2")
-                            .bind(delegation.expires_at())
-                            .bind(claim.snapshot.expires_at)
-                            .fetch_one(&mut *tx)
-                            .await?;
-                    if !still_live || !current_quote_is_live(&mut tx, &claim.snapshot).await? {
+                    let quote_live = current_quote_is_live(&mut tx, &claim.snapshot).await?;
+                    // 写入及可能等待的复核结束后，用数据库时钟检查锁定原行的严格截止。
+                    // 新任务行已清空租约，不能再从它推断原领取仍有效。
+                    let (lease_live, authority_live): (bool, bool) = sqlx::query_as(
+                        "SELECT coalesce(clock_timestamp()<$1,false),
+                         clock_timestamp()<$2 AND clock_timestamp()<$3",
+                    )
+                    .bind(original_lease_until)
+                    .bind(delegation.expires_at())
+                    .bind(claim.snapshot.expires_at)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if !lease_live {
+                        // 过期领取只回滚；由 claim_on 恢复，不能用旧 claim 再改状态。
+                        tx.rollback().await?;
+                        return Ok(());
+                    }
+                    if !authority_live || !quote_live {
                         tx.rollback().await?;
                         self.mark_formal_round_unknown(claim).await?;
                         return Ok(());

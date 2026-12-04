@@ -140,12 +140,7 @@ async fn initialize() -> Result<(), &'static str> {
     }
     let raw = Secret::new(std::env::var("DATABASE_URL").map_err(|_| "必须设置 DATABASE_URL")?);
     let url = url::Url::parse(&raw).map_err(|_| "初始化数据库配置无效")?;
-    let local = match url.host() {
-        Some(url::Host::Domain("localhost")) => true,
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        _ => false,
-    };
+    let local = is_local_database_host(&url);
     // SQLx URL 额外参数可覆盖主机，初始化命令一律不接受查询串。
     if !local || url.query().is_some() {
         return Err("初始化仅允许不含查询参数的本机回环 PostgreSQL URL");
@@ -183,5 +178,55 @@ async fn initialize() -> Result<(), &'static str> {
         Ok(Err(Error::AlreadyInitialized)) => Err("安装已初始化，禁止再次创建首个管理员"),
         Ok(Err(Error::InvalidInput)) => Err("登录名或密码不符合规则"),
         _ => Err("初始化失败或超时，请检查显式迁移状态；重试前核对初始化标记"),
+    }
+}
+
+fn is_local_database_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Domain(host)) => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_local_database_host;
+
+    #[test]
+    fn postgres_uri_numeric_loopback_is_local_even_when_url_crate_labels_it_domain() {
+        let url = url::Url::parse("postgres://user:password@127.0.0.1/database").unwrap();
+        assert!(matches!(url.host(), Some(url::Host::Domain("127.0.0.1"))));
+        assert!(is_local_database_host(&url));
+    }
+
+    #[test]
+    fn localhost_ipv6_loopback_and_non_loopback_keep_existing_boundary() {
+        for value in [
+            "postgres://user:password@localhost/database",
+            "postgres://user:password@[::1]/database",
+            "postgres://user:password@127.0.0.2/database",
+        ] {
+            let url = url::Url::parse(value).unwrap();
+            assert!(
+                is_local_database_host(&url),
+                "expected local host for {value}"
+            );
+        }
+        for value in [
+            "postgres://user:password@example.com/database",
+            "postgres://user:password@192.0.2.10/database",
+            "postgres://user:password@127.1/database",
+        ] {
+            let url = url::Url::parse(value).unwrap();
+            assert!(
+                !is_local_database_host(&url),
+                "expected rejection for {value}"
+            );
+        }
     }
 }

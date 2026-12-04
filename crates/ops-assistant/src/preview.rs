@@ -133,6 +133,11 @@ impl Preview {
         if eligible(&assessment, self.action, access.now, access.policy) != self.eligible_evidence {
             return Err(Error::EvidenceInsufficient);
         }
+        // 保留资格失效的原错误；完整材料包括已展示但不合格的说明证据。
+        // flags 随时间重新计算，不是来源内容，不能仅因时间推进判冲突。
+        if assessment.evidence != self.assessment.evidence {
+            return Err(Error::Conflict);
+        }
         Ok(())
     }
 }
@@ -275,6 +280,10 @@ pub async fn preview<R: EvidenceRead, A: CommandAuthorizer>(
     ) != eligible_evidence
     {
         return Err(Error::EvidenceInsufficient);
+    }
+    // 绑定提供方实际看到的全部规范排序材料，不能仅凭同引用替换内容。
+    if current_assessment.evidence != assessment.evidence {
+        return Err(Error::Conflict);
     }
     if issued.elapsed() >= Duration::from_secs(request.ttl_seconds) {
         return Ok(Outcome::ManualTakeover(ProviderFailure::TimedOut));

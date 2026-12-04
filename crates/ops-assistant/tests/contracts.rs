@@ -170,6 +170,256 @@ impl Provider for UpdateDuringCall<'_> {
 }
 const VALID: &[u8] = br#"{"action":"review_routing","evidence_indices":[0],"used_tokens":20}"#;
 
+struct ChangeContents<'a> {
+    reader: &'a Reader,
+    change: fn(&mut Snapshot),
+}
+impl Provider for ChangeContents<'_> {
+    async fn propose(&self, input: ProviderInput) -> Result<Vec<u8>, ProviderFailure> {
+        assert_eq!(
+            input
+                .assessment
+                .evidence
+                .iter()
+                .find(|e| e.reference.id == id("traffic"))
+                .unwrap()
+                .summary,
+            Summary::Available
+        );
+        self.reader.update(self.change);
+        Ok(serde_json::to_vec(&serde_json::json!({
+            "action":"review_routing",
+            "evidence_indices":(0..input.assessment.evidence.len()).collect::<Vec<_>>(),
+            "used_tokens":20
+        }))
+        .unwrap())
+    }
+}
+
+#[tokio::test]
+async fn full_evidence_summary_change_after_provider_is_conflict() {
+    let reader = Reader::new(vec![traffic()]);
+    let grants = Grants::default();
+    let actor = Actor::User(id("operator"));
+    let result = preview(
+        &access(&reader, &grants, &actor),
+        request(),
+        &ChangeContents {
+            reader: &reader,
+            change: |s| s.evidence[0].summary = Summary::Unavailable,
+        },
+    )
+    .await;
+    assert_eq!(result, Err(Error::Conflict));
+}
+
+#[tokio::test]
+async fn full_evidence_coverage_change_before_use_is_conflict() {
+    let reader = Reader::new(vec![traffic()]);
+    let grants = Grants::default();
+    let actor = Actor::User(id("operator"));
+    let access = access(&reader, &grants, &actor);
+    let Outcome::Preview(result) = preview(&access, request(), &Reply(VALID)).await.unwrap() else {
+        panic!("应为预览")
+    };
+    reader.update(|s| s.evidence[0].coverage = Some(90));
+    assert_eq!(result.revalidate(&access), Err(Error::Conflict));
+}
+
+#[tokio::test]
+async fn full_evidence_ineligible_explanation_changes_at_both_fences_are_conflicts() {
+    let changes: [fn(&mut Evidence); 6] = [
+        |e| e.source = Source::ManualRecord,
+        |e| e.resource = id("another-resource"),
+        |e| e.window.as_mut().unwrap().start -= 1,
+        |e| e.observed_at = Some(996),
+        |e| e.coverage = Some(90),
+        |e| e.summary = Summary::Unknown,
+    ];
+    for mutate in changes {
+        for during_provider in [true, false] {
+            let reader = Reader::new(vec![
+                traffic(),
+                evidence("estimate", Source::Estimate, Summary::CostEstimated),
+            ]);
+            let grants = Grants::default();
+            let actor = Actor::User(id("operator"));
+            let access = access(&reader, &grants, &actor);
+            if during_provider {
+                struct ChangeExplanation<'a> {
+                    reader: &'a Reader,
+                    mutate: fn(&mut Evidence),
+                }
+                impl Provider for ChangeExplanation<'_> {
+                    async fn propose(
+                        &self,
+                        input: ProviderInput,
+                    ) -> Result<Vec<u8>, ProviderFailure> {
+                        assert_eq!(input.eligible_indices, vec![1]);
+                        self.reader.update(|s| (self.mutate)(&mut s.evidence[1]));
+                        Ok(br#"{"action":"review_routing","evidence_indices":[0,1],"used_tokens":20}"#.to_vec())
+                    }
+                }
+                assert_eq!(
+                    preview(
+                        &access,
+                        request(),
+                        &ChangeExplanation {
+                            reader: &reader,
+                            mutate
+                        }
+                    )
+                    .await,
+                    Err(Error::Conflict)
+                );
+            } else {
+                let Outcome::Preview(result) = preview(
+                    &access,
+                    request(),
+                    &Reply(
+                        br#"{"action":"review_routing","evidence_indices":[0,1],"used_tokens":20}"#,
+                    ),
+                )
+                .await
+                .unwrap() else {
+                    panic!("应为预览")
+                };
+                reader.update(|s| mutate(&mut s.evidence[1]));
+                assert_eq!(result.revalidate(&access), Err(Error::Conflict));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_evidence_unchanged_reordered_and_normal_time_progress_are_valid() {
+    for reorder in [false, true] {
+        let reader = Reader::new(vec![
+            traffic(),
+            evidence("estimate", Source::Estimate, Summary::CostEstimated),
+        ]);
+        let grants = Grants::default();
+        let actor = Actor::User(id("operator"));
+        let access = access(&reader, &grants, &actor);
+        let provider = ChangeContents {
+            reader: &reader,
+            change: if reorder {
+                |s| s.evidence.reverse()
+            } else {
+                |_| {}
+            },
+        };
+        let Outcome::Preview(result) = preview(&access, request(), &provider).await.unwrap() else {
+            panic!("应为预览")
+        };
+        reader.update(|s| s.evidence.reverse());
+        assert_eq!(
+            result.revalidate(&Access {
+                now: 1001,
+                ..access
+            }),
+            Ok(())
+        );
+    }
+}
+
+#[tokio::test]
+async fn full_evidence_time_derived_flags_do_not_change_bound_content() {
+    let mut live = traffic();
+    live.window.as_mut().unwrap().end = 995;
+    let reader = Reader::new(vec![
+        live,
+        evidence("estimate", Source::Estimate, Summary::CostEstimated),
+    ]);
+    let grants = Grants::default();
+    let actor = Actor::User(id("operator"));
+    let context = Access {
+        policy: Policy {
+            max_age_seconds: 10,
+            ..Policy::default()
+        },
+        ..access(&reader, &grants, &actor)
+    };
+    let Outcome::Preview(result) = preview(
+        &context,
+        request(),
+        &Reply(br#"{"action":"review_routing","evidence_indices":[0,1],"used_tokens":20}"#),
+    )
+    .await
+    .unwrap() else {
+        panic!("应为预览")
+    };
+    assert!(!result.assessment().flags.contains(&Flag::Stale));
+    assert!(
+        assess(&reader.snapshot(), 1001, context.policy)
+            .unwrap()
+            .flags
+            .contains(&Flag::Stale)
+    );
+    assert_eq!(
+        result.revalidate(&Access {
+            now: 1001,
+            ..context
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        result.revalidate(&Access {
+            now: 1006,
+            ..context
+        }),
+        Err(Error::EvidenceInsufficient)
+    );
+    assert_eq!(
+        result.revalidate(&Access {
+            now: 1010,
+            ..context
+        }),
+        Err(Error::Expired)
+    );
+}
+
+#[tokio::test]
+async fn full_evidence_preserves_authorization_and_lost_qualification_errors() {
+    let reader = Reader::new(vec![traffic()]);
+    let grants = Grants::default();
+    let actor = Actor::User(id("operator"));
+    let context = access(&reader, &grants, &actor);
+    let Outcome::Preview(result) = preview(&context, request(), &Reply(VALID)).await.unwrap()
+    else {
+        panic!("应为预览")
+    };
+    reader.update(|s| s.evidence[0].coverage = Some(1));
+    assert_eq!(
+        result.revalidate(&context),
+        Err(Error::EvidenceInsufficient)
+    );
+    let revoked = Grants {
+        denied: Some(Permission::PreviewRouting),
+        ..Grants::default()
+    };
+    assert_eq!(
+        result.revalidate(&Access {
+            authorizer: &revoked,
+            ..context
+        }),
+        Err(Error::Forbidden)
+    );
+    reader.update(|s| s.evidence[0] = traffic());
+    assert_eq!(
+        preview(
+            &context,
+            request(),
+            &ChangeContents {
+                reader: &reader,
+                change: |s| s.evidence[0].coverage = Some(1),
+            }
+        )
+        .await,
+        Err(Error::EvidenceInsufficient)
+    );
+}
+
 #[test]
 fn successful_trial_does_not_hide_production_loss_or_failure() {
     let reader = Reader::new(vec![

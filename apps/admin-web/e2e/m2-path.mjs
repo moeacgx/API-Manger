@@ -19,6 +19,17 @@ async function api(path,data,method=data===undefined?'GET':'POST') {
   return r.status()===204?null:r.json()
 }
 async function eventually(read,predicate){let value;await expect.poll(async()=>{value=await read();return predicate(value)},{timeout:8000,intervals:[100,200,400]}).toBe(true);return value}
+// 服务端十进制等价表示（4 与 4.00）视为同一值；只做字符串规范化，不转浮点。
+function decimalText(value){
+  assert.equal(typeof value,'string','金额必须是十进制字符串')
+  const match=/^(-?)(\d+)(?:\.(\d+))?$/.exec(value)
+  assert.ok(match,'金额必须是十进制字符串')
+  const fraction=(match[3]??'').replace(/0+$/,'')
+  const integer=match[2].replace(/^0+(?=\d)/,'')
+  return `${match[1]==='-'&&(integer!=='0'||fraction!=='')?'-':''}${integer}${fraction?`.${fraction}`:''}`
+}
+function assertDecimal(actual,expected,label){assert.equal(decimalText(actual),decimalText(expected),label)}
+
 async function login(account){
   await page.goto(origin)
   await expect(page.locator('#login-account')).toBeVisible()
@@ -150,6 +161,104 @@ try {
   await expect(recentPanel).toContainText('服务端还没有可验证的来源，历史覆盖未知');await expect(recentPanel).toContainText('原因 verified_first_publication_source_missing')
   await expect(recentPanel.getByTestId('ops-recent-items')).toHaveCount(0);await expect(recentPanel.getByTestId('ops-recent-classification')).toHaveCount(0)
   proved('operations_home.dom_synthetic_pending_catalog_quote_real_listing_unverified')
+  stage='运营首页页面/财务块默认收起'
+  const financeBlock=page.getByTestId('ops-finance');await expect(financeBlock).toBeVisible()
+  await expect(financeBlock.getByTestId('ops-finance-idle')).toBeVisible()
+  await expect(financeBlock.getByTestId('ops-finance-open')).toHaveAttribute('aria-expanded','false')
+  await expect(financeBlock.getByTestId('ops-finance-region')).toHaveCount(0);await expect(financeBlock.getByRole('checkbox')).toHaveCount(0)
+  proved('operations_home.finance_collapsed_no_target_selection')
+  stage='运营首页页面/财务目标读取'
+  // 原独立财务页面的 m2-fixture 空记录读取已通过；此处才写入独立账本实例的合成账单证据。
+  seed('finance-loss-seed')
+  let lossDetailGets=0
+  page.on('request',r=>{if(new URL(r.url()).pathname==='/api/v1/finance/targets/m2-reconciled-loss')lossDetailGets++})
+  const isFinanceTargets=r=>{const u=new URL(r.url());const q=u.searchParams;return r.request().method()==='GET'&&u.origin===origin&&u.pathname==='/api/v1/finance/targets'&&[...q.keys()].length===1&&q.getAll('limit').length===1&&q.get('limit')==='20'}
+  const opsTargetsReply=page.waitForResponse(isFinanceTargets)
+  await financeBlock.getByTestId('ops-finance-open').click()
+  const opsTargetsResponse=await opsTargetsReply
+  stage='运营首页页面/财务目标 GET 契约'
+  assert.equal(opsTargetsResponse.status(),200);assert.equal(opsTargetsResponse.headers()['cache-control'],'no-store')
+  const opsTargets=await opsTargetsResponse.json()
+  assert.deepEqual(opsTargets.items.map(i=>i.selector),['m2-fixture','m2-reconciled-loss'])
+  const lossChoice=opsTargets.items[1]
+  assert.equal(lossChoice.instance_label,'隔离模拟实例');assert.equal(lossChoice.group_label,'no-downstream');assert.equal(lossChoice.requested_model_label,'simulation/pass')
+  assert.equal(lossChoice.purpose,'chat');assert.equal(lossChoice.billing_unit,'million_tokens');assert.equal(lossChoice.currency,'CNY')
+  assert.deepEqual(lossChoice.comparison_window,{start:100,end:200})
+  await expect(financeBlock.getByTestId('ops-finance-prompt')).toBeVisible();assert.equal(lossDetailGets,0)
+  const lossChoiceRow=financeBlock.getByTestId('target-list').locator('li').filter({hasText:'m2-reconciled-loss'})
+  await expect(lossChoiceRow).toHaveCount(1)
+  for(const text of ['no-downstream','用途 chat','百万 Token','CNY','m2-reconciled-loss'])await expect(lossChoiceRow).toContainText(text)
+  proved('operations_home.finance_targets_exact_loss_scope_without_detail_prefetch')
+  stage='运营首页页面/财务账本目标详情'
+  const isLossDetail=r=>{const u=new URL(r.url());return r.request().method()==='GET'&&u.origin===origin&&u.pathname==='/api/v1/finance/targets/m2-reconciled-loss'&&u.search===''}
+  const lossReply=page.waitForResponse(isLossDetail)
+  await lossChoiceRow.getByRole('checkbox').click()
+  const lossResponse=await lossReply
+  assert.equal(lossDetailGets,1)
+  stage='运营首页页面/财务账本详情契约'
+  assert.equal(lossResponse.status(),200);assert.equal(lossResponse.headers()['cache-control'],'no-store')
+  const loss=await lossResponse.json()
+  assert.equal(loss.target,'m2-reconciled-loss');assert.equal(loss.provenance,'synthetic')
+  assert.equal(loss.scope_complete,true);assert.equal(loss.state,'Complete')
+  assert.deepEqual(loss.basis.scope,{instance_id:'m2-loss-ledger',binding_generation:1,channel_id:'m2-loss-channel',group_id:'no-downstream',model:'simulation/pass',purpose:'chat',unit:'million_tokens',window:{start:100,end:200}})
+  assert.equal(loss.basis.upstream_model,'simulation/pass');assert.equal(loss.basis.currency,'CNY')
+  const lossReport=loss.report;assert.ok(lossReport)
+  assert.equal(lossReport.provenance,'synthetic');assert.equal(lossReport.currency,'CNY');assert.deepEqual(lossReport.window,{start:100,end:200})
+  assert.equal(lossReport.request_count,1);assert.equal(lossReport.attempt_count,2)
+  assertDecimal(lossReport.revenue.total,'3');assertDecimal(lossReport.actual_cost.total,'4');assertDecimal(lossReport.reconciled_cost.total,'4')
+  assertDecimal(lossReport.gross_profit,'-1')
+  assert.equal(lossReport.multiplier.state,'Complete');assert.equal(lossReport.multiplier.currency,'CNY')
+  assertDecimal(lossReport.multiplier.value,'4');assertDecimal(lossReport.multiplier.numerator,'4');assertDecimal(lossReport.multiplier.denominator,'1')
+  assert.equal(lossReport.multiplier.included_requests,1);assert.equal(lossReport.multiplier.eligible_requests,1)
+  assert.equal(lossReport.requests.length,1)
+  const lossRequest=lossReport.requests[0]
+  assert.equal(lossRequest.attempts,2);assert.equal(lossRequest.expected_attempts,2)
+  assert.equal(lossRequest.coverage,'complete');assertDecimal(lossRequest.coverage_ratio,'1')
+  assertDecimal(lossRequest.actual_components.cache_read,'1');assertDecimal(lossRequest.actual_components.cache_write,'0.5')
+  assertDecimal(lossRequest.revenue,'3');assertDecimal(lossRequest.actual_cost,'4');assertDecimal(lossRequest.reconciled_cost,'4')
+  assertDecimal(lossRequest.reference_cost,'1');assertDecimal(lossRequest.gross_profit,'-1')
+  assert.deepEqual(lossRequest.bill_evidence.map(e=>e.record_id).sort(),['m2-loss-bill-failed','m2-loss-bill-success'])
+  const lossEvidenceIds=new Set(loss.evidence.map(e=>e.record_id))
+  for(const id of ['m2-loss-bill-failed','m2-loss-bill-success','m2-loss-attempt-failed','m2-loss-attempt-success'])assert.ok(lossEvidenceIds.has(id),'证据必须包含固定记录键')
+  assert.ok(lossRequest.bill_evidence.every(e=>e.source==='m2-loss-fixture'&&e.instance_id==='m2-loss-ledger'&&e.binding_generation===1&&e.side==='downstream'))
+  assert.ok(loss.evidence.every(e=>e.instance_id==='m2-loss-ledger'&&e.binding_generation===1))
+  assert.ok(loss.suggestions.some(s=>s.kind==='ReviewLoss'&&s.requires_human_review===true&&s.reason==='confirmed_cost_exceeds_final_revenue'))
+  proved('operations_home.finance_detail_exact_loss_contract')
+  stage='运营首页页面/财务完整封窗 DOM'
+  const lossDetail=financeBlock.getByTestId('finance-detail');await expect(lossDetail).toBeVisible()
+  await expect(lossDetail).toContainText('m2-reconciled-loss');await expect(lossDetail).toContainText('完整封窗')
+  await expect(lossDetail).toContainText('证据完整（服务端封窗）');await expect(lossDetail).toContainText('合成数据')
+  await expect(lossDetail.getByTestId('finance-partial')).toHaveCount(0);await expect(lossDetail).toContainText('m2-loss-ledger · m2-loss-channel · no-downstream')
+  const lossTotals=lossDetail.getByTestId('finance-totals')
+  const totalRow=label=>lossTotals.locator('div').filter({has:page.locator('dt',{hasText:label})})
+  await expect(totalRow('收入（最终请求金额）')).toContainText(/完整总额 3(\.0+)?/)
+  await expect(totalRow('实际成本')).toContainText(/完整总额 4(\.0+)?/)
+  await expect(totalRow('已对账成本')).toContainText(/完整总额 4(\.0+)?/)
+  await expect(totalRow('已对账成本')).not.toContainText('完整总额未知')
+  const marginCard=lossDetail.locator('div').filter({has:page.locator('dt',{hasText:/^毛利$/})})
+  await expect(marginCard).toContainText(/-1(\.0+)?/);await expect(marginCard).not.toContainText('未知（未封窗或证据不完整）')
+  const multiplierPanel=lossDetail.getByTestId('finance-multiplier')
+  await expect(multiplierPanel).toContainText('基准成本倍率（实际成本 / 基准成本）')
+  await expect(multiplierPanel).toContainText(/4(\.0+)?\s*×\s*CNY/);await expect(multiplierPanel).toContainText(/4(\.0+)? \/ 1(\.0+)?/)
+  await expect(multiplierPanel).not.toContainText('0.2');await expect(pricePanel).toContainText('0.2×');await expect(pricePanel).toContainText('目录报价')
+  const lossSuggestions=lossDetail.getByTestId('finance-suggestions')
+  await expect(lossSuggestions).toContainText('确认亏损');await expect(lossSuggestions).toContainText('需人工复核')
+  proved('operations_home.finance_sealed_loss_dom_separate_from_catalog_quote')
+  stage='运营首页页面/财务账单证据'
+  const requestsSection=lossDetail.locator('section[aria-labelledby="finance-requests-m2-reconciled-loss"]')
+  await requestsSection.getByRole('button',{name:'展开',exact:true}).click()
+  await expect(requestsSection.getByTestId('finance-request-row')).toHaveCount(1)
+  for(const text of ['尝试覆盖完整','缓存读','缓存写','2 条'])await expect(requestsSection).toContainText(text)
+  const evidenceSection=lossDetail.locator('section[aria-labelledby="finance-evidence-m2-reconciled-loss"]')
+  await evidenceSection.getByRole('button',{name:'展开',exact:true}).click()
+  assert.ok((await evidenceSection.locator('li').count())>=4)
+  for(const id of ['m2-loss-bill-failed','m2-loss-bill-success','m2-loss-attempt-failed','m2-loss-attempt-success'])await expect(evidenceSection).toContainText(id)
+  await expect(evidenceSection).toContainText(/m2-loss-fixture · m2-loss-ledger · g1 ·/)
+  proved('operations_home.finance_bill_evidence_source_and_ids_visible')
+  stage='运营首页页面/试测通过不冒充线上健康'
+  await expect(pendingPanel.getByRole('listitem').filter({hasText:passed.id})).toHaveCount(1)
+  await expect(lossDetail).toContainText('（合成样本，非生产损益）')
+  proved('operations_home.trial_pass_coexists_with_synthetic_loss_not_online_health')
   stage='运营首页页面/前往渠道入库'
   await page.getByTestId('ops-open-intake').click()
   await expect(page.getByRole('heading',{level:1,name:'渠道入库',exact:true})).toBeVisible();await expect(page.getByTestId('job-approval')).toBeVisible()

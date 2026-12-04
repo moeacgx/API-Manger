@@ -13,6 +13,7 @@ import {
   type SourceHistoryItem,
   type SourceReceipts,
 } from '@/api/sources'
+import { decodeFetchOperation, UNKNOWN_FETCH_STATES } from '@/lib/source-fetch-operation'
 
 // 来源状态：能力清单、回执、固定路径刷新与站点来源历史。
 // - 是否可刷新只看服务端声明，不推断；没有声明就不提供可执行的刷新。
@@ -74,7 +75,7 @@ export interface UseSourcesOptions {
   newOperationId?: () => string
 }
 
-const UNKNOWN_STATES: readonly FetchState[] = ['reserved', 'unknown', 'blocked_unknown']
+const UNKNOWN_STATES: readonly FetchState[] = UNKNOWN_FETCH_STATES
 
 function defaultOperationId(): string {
   const random = Math.random().toString(36).slice(2, 10)
@@ -189,15 +190,45 @@ export function useSources(options: UseSourcesOptions = {}) {
     attempts.value = { ...attempts.value, [sourceId]: next }
   }
 
-  function applyOperation(base: RefreshAttempt, operation: FetchOperation): RefreshAttempt {
-    const unknown = UNKNOWN_STATES.includes(operation.state)
+  interface AppliedOperation {
+    attempt: RefreshAttempt
+    accepted: FetchOperation | null
+  }
+
+  /**
+   * POST 与 GET 共用同一解码：串来源/操作、未知状态、无界字段、缺失或错误的
+   * 同身份成功回执都只能保持结果未知，不能显示成功、刷新回执或解锁再次提交。
+   */
+  function applyOperation(base: RefreshAttempt, operation: FetchOperation): AppliedOperation {
+    const decoded = decodeFetchOperation(operation, {
+      sourceId: base.sourceId,
+      operationId: base.operationId,
+    })
+    if (!decoded.ok) {
+      return {
+        attempt: {
+          ...base,
+          phase: 'unknown',
+          state: null,
+          failureCode: null,
+          error: new CatalogApiError('invalid_response', undefined, decoded.reason),
+          checking: false,
+        },
+        accepted: null,
+      }
+    }
+    const trusted = decoded.operation
+    const unknown = UNKNOWN_STATES.includes(trusted.state)
     return {
-      ...base,
-      phase: unknown ? 'unknown' : 'done',
-      state: operation.state,
-      failureCode: operation.failure_code,
-      error: null,
-      checking: false,
+      attempt: {
+        ...base,
+        phase: unknown ? 'unknown' : 'done',
+        state: trusted.state,
+        failureCode: trusted.failure_code,
+        error: null,
+        checking: false,
+      },
+      accepted: trusted,
     }
   }
 
@@ -224,10 +255,12 @@ export function useSources(options: UseSourcesOptions = {}) {
     try {
       const operation = await api.refreshSource(sourceId, base.operationId, {})
       if (stopped) return cancelled()
-      const next = applyOperation(base, operation)
-      setAttempt(sourceId, next)
-      if (next.phase === 'done') void loadReceipts(sourceId)
-      return { ok: true, value: operation }
+      const applied = applyOperation(base, operation)
+      setAttempt(sourceId, applied.attempt)
+      if (applied.attempt.phase === 'done') void loadReceipts(sourceId)
+      return applied.accepted
+        ? { ok: true, value: applied.accepted }
+        : { ok: false, error: applied.attempt.error }
     } catch (error) {
       if (stopped) return cancelled()
       setAttempt(sourceId, {
@@ -248,10 +281,12 @@ export function useSources(options: UseSourcesOptions = {}) {
     try {
       const operation = await api.fetchFetchOperation(sourceId, current.operationId, {})
       if (stopped) return cancelled()
-      const next = applyOperation(current, operation)
-      setAttempt(sourceId, next)
-      if (next.phase === 'done') void loadReceipts(sourceId)
-      return { ok: true, value: operation }
+      const applied = applyOperation(current, operation)
+      setAttempt(sourceId, applied.attempt)
+      if (applied.attempt.phase === 'done') void loadReceipts(sourceId)
+      return applied.accepted
+        ? { ok: true, value: applied.accepted }
+        : { ok: false, error: applied.attempt.error }
     } catch (error) {
       if (stopped) return cancelled()
       if (error instanceof CatalogApiError && error.kind === 'not_found') {

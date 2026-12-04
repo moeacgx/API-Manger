@@ -6,6 +6,7 @@ import type {
   FetchState,
   SourceHistoryItem,
   SourceHistoryPage,
+  SourceReceipt,
 } from '@/api/sources'
 import { useSources, type SourcesApi } from './useSources'
 
@@ -22,16 +23,45 @@ function source(over: Partial<DiscoverySource> = {}): DiscoverySource {
   }
 }
 
-function op(state: FetchState, operationId = 'refresh_1'): FetchOperation {
+function receipt(operationId: string, over: Partial<SourceReceipt> = {}): SourceReceipt {
+  return {
+    source_id: 'approved_origin',
+    operation_id: operationId,
+    status: 'success',
+    captured_at: '2026-12-07T01:00:05Z',
+    source_kind: 'original_new_api',
+    permission: 'approved_export',
+    permission_reference: 'grant-1',
+    acquisition: 'server_fetch',
+    snapshots: [{ site_id: 's1', snapshot_id: 'n1', review_required: false }],
+    ...over,
+  }
+}
+
+function op(
+  state: FetchState,
+  operationId = 'refresh_1',
+  over: Partial<FetchOperation> = {},
+): FetchOperation {
+  const pending = state === 'reserved' || state === 'unknown'
+  const failure =
+    state === 'succeeded' || pending
+      ? null
+      : state === 'blocked_unknown'
+        ? 'unknown'
+        : state === 'failed'
+          ? 'network'
+          : state
   return {
     source_id: 'approved_origin',
     operation_id: operationId,
     state,
-    failure_code: null,
-    receipt: null,
+    failure_code: failure,
+    receipt: state === 'succeeded' ? receipt(operationId) : null,
     version: 1,
     started_at: '2026-12-07T01:00:00Z',
-    finished_at: null,
+    finished_at: pending ? null : '2026-12-07T01:00:05Z',
+    ...over,
   }
 }
 
@@ -185,6 +215,84 @@ describe('固定路径刷新', () => {
     const attempt = sources.attempts.value.approved_origin!
     expect(attempt.phase).toBe('done')
     expect(attempt.state).toBe('rate_limited')
+  })
+
+  it.each<[string, Partial<FetchOperation>]>([
+    ['串到别的来源', { source_id: 'other_source' }],
+    ['串到别的操作', { operation_id: 'refresh_other' }],
+    ['成功却缺少同身份回执', { receipt: null }],
+    ['成功回执属于别的操作', { receipt: receipt('refresh_other') }],
+  ])('POST %s：按未知处理，不刷新回执，也不再 POST', async (_label, over) => {
+    const { api, sources } = await setup()
+    api.refreshSource.mockResolvedValue({ ...op('succeeded'), ...over })
+    const result = await sources.refresh('approved_origin')
+    const attempt = sources.attempts.value.approved_origin!
+
+    expect(attempt.phase).toBe('unknown')
+    expect(attempt.state).toBeNull()
+    expect((attempt.error as CatalogApiError).kind).toBe('invalid_response')
+    expect(api.fetchReceipts).not.toHaveBeenCalled()
+    expect(result.ok).toBe(false)
+
+    const again = await sources.refresh('approved_origin')
+    expect(again.ok).toBe(false)
+    expect(api.refreshSource).toHaveBeenCalledTimes(1)
+  })
+
+  it('外层仍未知、内层已有同键成功回执：不升级为成功，也不解锁再次 POST', async () => {
+    const { api, sources } = await setup()
+    api.refreshSource.mockResolvedValue({ ...op('unknown'), receipt: receipt('refresh_1') })
+    const result = await sources.refresh('approved_origin')
+    const attempt = sources.attempts.value.approved_origin!
+
+    expect(result.ok).toBe(true)
+    expect(attempt.phase).toBe('unknown')
+    expect(attempt.state).toBe('unknown')
+    expect(api.fetchReceipts).not.toHaveBeenCalled()
+
+    const again = await sources.refresh('approved_origin')
+    expect(again.ok).toBe(false)
+    expect(api.refreshSource).toHaveBeenCalledTimes(1)
+  })
+
+  it('GET 回执串到别的来源或操作：保持未知，只查询同一操作，不刷新回执', async () => {
+    const { api, sources } = await setup()
+    api.refreshSource.mockRejectedValue(new CatalogApiError('network'))
+    await sources.refresh('approved_origin')
+    api.fetchFetchOperation.mockResolvedValue({
+      ...op('succeeded'),
+      operation_id: 'refresh_other',
+    })
+
+    const result = await sources.checkOperation('approved_origin')
+    const attempt = sources.attempts.value.approved_origin!
+    expect(attempt.phase).toBe('unknown')
+    expect((attempt.error as CatalogApiError).kind).toBe('invalid_response')
+    expect(api.fetchReceipts).not.toHaveBeenCalled()
+    expect(result.ok).toBe(false)
+    expect(api.refreshSource).toHaveBeenCalledTimes(1)
+    expect(api.fetchFetchOperation).toHaveBeenCalledTimes(1)
+  })
+
+  it('invalid_response 属于结果未知，不是明确拒绝', async () => {
+    const { api, sources } = await setup()
+    api.refreshSource.mockRejectedValue(new CatalogApiError('invalid_response'))
+    await sources.refresh('approved_origin')
+    expect(sources.attempts.value.approved_origin!.phase).toBe('unknown')
+    expect(api.refreshSource).toHaveBeenCalledTimes(1)
+  })
+
+  it('blocked_unknown 带结束时间仍按未知处理，只允许同一操作查询', async () => {
+    const { api, sources } = await setup()
+    api.refreshSource.mockResolvedValue(op('blocked_unknown'))
+    await sources.refresh('approved_origin')
+    const attempt = sources.attempts.value.approved_origin!
+    expect(attempt.phase).toBe('unknown')
+    expect(attempt.state).toBe('blocked_unknown')
+
+    const again = await sources.refresh('approved_origin')
+    expect(again.ok).toBe(false)
+    expect(api.refreshSource).toHaveBeenCalledTimes(1)
   })
 })
 

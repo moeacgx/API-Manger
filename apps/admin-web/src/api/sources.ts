@@ -14,6 +14,7 @@ import {
   catalogRequest,
   type CatalogRequestOptions,
 } from './catalog'
+import { decodeFetchOperation } from '@/lib/source-fetch-operation'
 
 export const DISCOVERY_BASE = '/api/v1/discovery'
 
@@ -288,6 +289,19 @@ export function importSource(
   })
 }
 
+/** 刷新与回查共用同一解码：只接受本次来源与操作号绑定、字段有界的结果。 */
+function decodeRefreshOperation(
+  raw: unknown,
+  sourceId: string,
+  operationId: string,
+): FetchOperation {
+  const decoded = decodeFetchOperation(raw, { sourceId, operationId })
+  if (!decoded.ok) {
+    throw new CatalogApiError('invalid_response', undefined, decoded.reason)
+  }
+  return decoded.operation
+}
+
 /**
  * 固定路径刷新：只发 operation_id。操作号无效时不发请求；
  * 失败原样抛出，不重试、不换号。
@@ -306,11 +320,14 @@ export function refreshSource(
       ),
     )
   }
-  return catalogRequest<FetchOperation>(`/sources/${encodeURIComponent(sourceId)}/refresh`, {
+  return catalogRequest<unknown>(`/sources/${encodeURIComponent(sourceId)}/refresh`, {
     ...discovery(options),
     method: 'POST',
     body: { operation_id: operationId },
-  })
+    // 固定刷新只以 200 证明结果；201/202 等其它 2xx 一律结果未知，
+    // 即使正文是合法操作也不能当成功。放在展开之后，调用方选项不能覆盖。
+    successStatus: 200,
+  }).then((raw) => decodeRefreshOperation(raw, sourceId, operationId))
 }
 
 /** 结果未知时只查这个专用操作；它是 GET，不会触发新的刷新。 */
@@ -319,10 +336,23 @@ export function fetchFetchOperation(
   operationId: string,
   options: CatalogRequestOptions = {},
 ): Promise<FetchOperation> {
-  return catalogRequest<FetchOperation>(
+  if (!isUsableOperationId(operationId)) {
+    return Promise.reject(
+      new CatalogApiError(
+        'invalid',
+        undefined,
+        '刷新操作号无效：需以小写字母开头，仅含小写字母、数字、下划线，最多 64 字符。',
+      ),
+    )
+  }
+  return catalogRequest<unknown>(
     `/sources/${encodeURIComponent(sourceId)}/operations/${encodeURIComponent(operationId)}`,
-    discovery(options),
-  )
+    {
+      ...discovery(options),
+      // 回查与刷新同一合同：只有 200 是结果，其它 2xx 不能当成可展示的成功。
+      successStatus: 200,
+    },
+  ).then((raw) => decodeRefreshOperation(raw, sourceId, operationId))
 }
 
 export function fetchSiteSources(

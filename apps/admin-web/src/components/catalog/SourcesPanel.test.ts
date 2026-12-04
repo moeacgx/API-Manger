@@ -42,16 +42,39 @@ function receipt(status: ReceiptStatus): SourceReceipt {
   }
 }
 
+function refreshReceipt(operationId = 'refresh_1'): SourceReceipt {
+  return {
+    source_id: 'approved_origin',
+    operation_id: operationId,
+    status: 'success',
+    captured_at: '2026-12-07T01:00:05Z',
+    source_kind: 'original_new_api',
+    permission: 'approved_export',
+    permission_reference: 'grant-1',
+    acquisition: 'server_fetch',
+    snapshots: [{ site_id: 's1', snapshot_id: 'n1', review_required: false }],
+  }
+}
+
 function op(state: FetchOperation['state']): FetchOperation {
+  const pending = state === 'reserved' || state === 'unknown'
+  const failure =
+    state === 'succeeded' || pending
+      ? null
+      : state === 'blocked_unknown'
+        ? 'unknown'
+        : state === 'failed'
+          ? 'network'
+          : state
   return {
     source_id: 'approved_origin',
     operation_id: 'refresh_1',
     state,
-    failure_code: null,
-    receipt: null,
+    failure_code: failure,
+    receipt: state === 'succeeded' ? refreshReceipt() : null,
     version: 1,
     started_at: '2026-12-07T01:00:00Z',
-    finished_at: null,
+    finished_at: pending ? null : '2026-12-07T01:00:05Z',
   }
 }
 
@@ -128,6 +151,27 @@ describe('来源面板', () => {
     expect(api.refreshSource).toHaveBeenCalledTimes(1)
     expect(api.fetchFetchOperation).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('刷新已完成')
+  })
+
+  it('刷新回执串到别的来源或操作：显示结果未知与脱敏原因，只保留查询同一操作', async () => {
+    const { api, wrapper } = await setup()
+    const receiptReads = api.fetchReceipts.mock.calls.length
+    api.refreshSource.mockResolvedValue({ ...op('succeeded'), source_id: 'other_source' })
+    await wrapper.get('button[data-action=refresh]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('button[data-action=refresh]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('等待核对')
+    expect(wrapper.text()).toContain('后端返回的内容不符合约定')
+    expect(api.refreshSource).toHaveBeenCalledTimes(1)
+    expect(api.fetchReceipts.mock.calls.length).toBe(receiptReads)
+
+    api.fetchFetchOperation.mockResolvedValue({ ...op('succeeded'), operation_id: 'refresh_other' })
+    await wrapper.get('button[data-action=check-op]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('后端返回的内容不符合约定')
+    expect(api.refreshSource).toHaveBeenCalledTimes(1)
+    expect(api.fetchFetchOperation).toHaveBeenCalledTimes(1)
   })
 
   it('来源记录：缺字段显示未公开／待核对，待核对标记可见，游标翻页带上游标', async () => {

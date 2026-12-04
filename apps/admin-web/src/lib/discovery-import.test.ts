@@ -575,6 +575,44 @@ describe('回执校验', () => {
     }
   })
 
+  it('固定路径刷新的 server_fetch 回执需要显式声明获取方式，默认仍是管理员导入', () => {
+    const serverFetch = validReceipt({
+      source_id: 'approved_origin',
+      operation_id: 'refresh_1',
+      source_kind: 'original_new_api',
+      acquisition: 'server_fetch',
+    })
+    const serverExpectation = {
+      sourceId: 'approved_origin',
+      operationId: 'refresh_1',
+      sourceKind: 'original_new_api' as const,
+      acquisition: 'server_fetch' as const,
+    }
+    const accepted = validateSourceReceipt(serverFetch, serverExpectation)
+    expect(accepted.ok).toBe(true)
+    if (accepted.ok) expect(accepted.receipt.acquisition).toBe('server_fetch')
+
+    // 不显式声明时仍按管理员结构化导入校验，不能放松导入合同。
+    expect(
+      validateSourceReceipt(serverFetch, {
+        sourceId: 'approved_origin',
+        operationId: 'refresh_1',
+        sourceKind: 'original_new_api',
+      }).ok,
+    ).toBe(false)
+    // 显式要求 server_fetch 时，管理员导入回执同样不符。
+    expect(
+      validateSourceReceipt(
+        validReceipt({
+          source_id: 'approved_origin',
+          operation_id: 'refresh_1',
+          source_kind: 'original_new_api',
+        }),
+        serverExpectation,
+      ).ok,
+    ).toBe(false)
+  })
+
   it('拒绝超过 100 个快照和超长快照标识', () => {
     const many = Array.from({ length: MAX_RECEIPT_SNAPSHOTS + 1 }, (_, index) => ({
       site_id: `s${index}`,

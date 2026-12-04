@@ -825,6 +825,8 @@ export interface ReceiptExpectation {
   operationId?: string
   /** POST 回执必须与所选来源类型一致。 */
   sourceKind?: SourceKind
+  /** 默认仍是管理员结构化导入；固定路径刷新显式要求 server_fetch。 */
+  acquisition?: 'administrator_import' | 'server_fetch'
 }
 
 export type ReceiptValidation =
@@ -886,8 +888,9 @@ export function validateSourceReceipt(
   ) {
     return { ok: false, reason: '回执获取方式无法识别。' }
   }
-  if (raw.acquisition !== 'administrator_import') {
-    return { ok: false, reason: '回执不是管理员结构化导入。' }
+  const acquisition = expected.acquisition ?? 'administrator_import'
+  if (raw.acquisition !== acquisition) {
+    return { ok: false, reason: '回执获取方式与预期不一致。' }
   }
   if (!Array.isArray(raw.snapshots)) {
     return { ok: false, reason: '回执快照列表不合法。' }
@@ -931,7 +934,7 @@ export function validateSourceReceipt(
       source_kind: raw.source_kind as SourceKind,
       permission: raw.permission,
       permission_reference: raw.permission_reference,
-      acquisition: 'administrator_import',
+      acquisition,
       snapshots,
     },
   }

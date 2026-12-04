@@ -77,16 +77,35 @@ HTML 按不透明数据保存，不解析、不执行脚本、不跟随外链、
 样本许可、bank/detector摘要、精确built_at、受限模型表与SDK交叉校验规则见后文“已核验
 参考字节与SDK加载边界”。没有合法库/许可或私有Linux工作区时明确缺失/未配置，不声称排名可用。
 
-然后以 `FingerprintRegistration::trusted` 绑定完整ModelBinding、计划key/version、轮次、
-到期时间、显式max_output_tokens和已批准的token ceiling、cost、billing_version，交给
-`QualityExecutor::with_fingerprint`。正式登记只允许AuthorizedTrial；合成来源切换仅存在
-内部cfg(test)测试代码。quality-jobs的Guard给出当前精确snapshot预算，原持久gate继续
-核对完整登记/凭据/租约/预算；没有修改背景凭据、迁移或正式Worker组合。
+然后以 `FingerprintRegistration::trusted` 绑定完整ModelBinding、计划key/规范正整数
+version、轮次、到期时间、显式max_output_tokens和已批准的token ceiling、cost、
+billing_version。正式宿主将其显式挂载到该线路的受信端点，并将该端点交给
+`ApprovedRegistration::new`；合成来源不能挂载。最小装配形态如下：
 
-排程器调用 `configure_registered_fingerprint` 只对这个登记精确匹配的旧未配置
-model_authenticity占位（version=1，bank=fixed-v1）激活运行时合同，写入
-`lmfpd-strict-three-59ce13d-v1` 和受审本地参考版本；不修改持久计划，不改变其它测项，
-没有登记时旧计划仍未配置。直接QualityPlan必须明确这两个版本和samples=minimum_samples=3。
+```rust
+let endpoint = RegisteredEndpoint::trusted(scope, binding, registration_version,
+    Source::AuthorizedTrial, registered_base)?
+    .register_fingerprint(fingerprint_registration)?;
+let approved = ApprovedRegistration::new(endpoint, model_test_reference, permission)?;
+let scheduler = TrustedScheduler::new(jobs, vec![approved], credentials, executor)?;
+```
+
+批准模板核对线路/模型映射、计划key、精确规范版本、1～20轮及登记到期不越过模板
+期限。持久授权摘要在既有endpoint_digest中追加域分隔的指纹承诺，覆盖完整绑定、计划、
+轮次、期限、参考库版本与两个摘要、检测/挑战协议版本、输出上限和逐请求计费口径；
+不包含路径或参考/样本正文。无指纹登记时既有摘要逐字节不变，作品摘要仍使用其原有
+字段和隔离。
+
+每次 `BackgroundTrial.execute` 都从本次委托端点挑选许可，并要求其完整绑定、计划key/
+版本/轮次、有效期、当前snapshot逐请求预算和计费版本精确匹配。执行器视图只替换指纹
+许可，继续共享同一HTTP客户端、解析器和Arc并发闸门；不会继承调用方executor上另一个
+任务的指纹。其它获准计划版本/轮次可执行既有普通测项，但不启用指纹；缺登记、过期、
+预算变化或错线时旧 `model_authenticity` 占位保持未配置，不发指纹样本。每个样本仍经
+原持久gate核对登记、凭据、租约与预算，不改变撤销边界或已提交意图的计费。
+
+排程器只对本次精确匹配的旧未配置model_authenticity占位（version=1，bank=fixed-v1）
+激活运行时合同，写入 `lmfpd-strict-three-59ce13d-v1` 和受审本地参考版本，不修改持久
+计划或其它测项。直接QualityPlan必须明确这两个版本和samples=minimum_samples=3。
 
 在任何指纹请求前检查文本能力、登记/许可/覆盖/期限/版本、三题计数、剩余请求数、响应
 上限及预算口径；三题无法覆盖则零意图零请求。指纹输出额外需求只在上述显式登记下

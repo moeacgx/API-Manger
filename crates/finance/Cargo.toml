@@ -12,6 +12,7 @@ isolated-loss-fixture = []
 [dependencies]
 api-manger-access.workspace = true
 sha2 = "0.10"
+ring = "=0.17.14"
 sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true

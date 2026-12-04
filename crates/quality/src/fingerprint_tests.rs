@@ -5,11 +5,18 @@ struct FpPort {
     base: String,
     intents: AtomicUsize,
     available: bool,
+    changed_budget: bool,
     text: bool,
 }
 impl AuthorizedTargetPort for FpPort {
     fn fingerprint_budget(&self, _: &ModelBinding) -> Option<FingerprintRequestBudget> {
-        self.available.then(budget)
+        self.available.then(|| {
+            let mut current = budget();
+            if self.changed_budget {
+                current.cost_micros_cny += 1;
+            }
+            current
+        })
     }
     async fn authorize(&self, b: &ModelBinding) -> Result<AuthorizedTarget, Reason> {
         AuthorizedTarget::protocol_fixture(
@@ -78,6 +85,7 @@ async fn server(mode: &'static str) -> Server {
             base: format!("http://{addr}/v1"),
             intents: AtomicUsize::new(0),
             available: true,
+            changed_budget: false,
             text: true,
         },
         received,
@@ -156,24 +164,42 @@ async fn missing_detector_wrong_scope_counts_budget_and_text_capability_send_not
     for case in [
         "absent",
         "wrong_line",
+        "wrong_group",
+        "wrong_request_model",
+        "wrong_expected_model",
+        "wrong_mapping_version",
         "wrong_plan",
+        "wrong_plan_key",
         "wrong_version",
         "two_samples",
         "two_requests",
         "no_budget",
+        "changed_budget",
         "no_text",
+        "expired_registration",
+        "wrong_round",
     ] {
         let mut server = server("valid").await;
         let mut executor = QualityExecutor::new(1).unwrap();
         if case != "absent" {
-            executor = executor.with_fingerprint(registration(&fixture).fixture_only());
+            let registration = if case == "expired_registration" {
+                registration(&fixture).expire_for_test()
+            } else {
+                registration(&fixture)
+            };
+            executor = executor.with_fingerprint(registration.fixture_only());
         }
         let mut binding = crate::fingerprint::tests::binding();
         let mut p = crate::fingerprint::tests::plan();
         let mut l = limits(3);
         match case {
             "wrong_line" => binding.line_id = "other".into(),
+            "wrong_group" => binding.group_id = "other".into(),
+            "wrong_request_model" => binding.request_model = "other".into(),
+            "wrong_expected_model" => binding.expected_model = "other".into(),
+            "wrong_mapping_version" => binding.mapping_version = "other".into(),
             "wrong_plan" => p.version = "2".into(),
+            "wrong_plan_key" => p.key = "other".into(),
             "wrong_version" => p.checks[0].sample_bank_version = "wrong".into(),
             "two_samples" => {
                 p.checks[0].samples = 2;
@@ -181,7 +207,9 @@ async fn missing_detector_wrong_scope_counts_budget_and_text_capability_send_not
             }
             "two_requests" => l.maximum_requests = 2,
             "no_budget" => server.port.available = false,
+            "changed_budget" => server.port.changed_budget = true,
             "no_text" => server.port.text = false,
+            "wrong_round" => p.round = 2,
             _ => {}
         }
         let evidence = executor
@@ -193,6 +221,42 @@ async fn missing_detector_wrong_scope_counts_budget_and_text_capability_send_not
         assert_eq!(server.received.load(Ordering::SeqCst), 0);
         assert!(evidence.checks[0].statistics.fingerprint.is_none());
     }
+}
+
+#[tokio::test]
+async fn scoped_registration_never_inherits_another_lines_fingerprint() {
+    let fixture = Fixture::new();
+    let server = server("valid").await;
+    let original = QualityExecutor::new(1)
+        .unwrap()
+        .with_fingerprint(registration(&fixture));
+    let mut other_binding = crate::fingerprint::tests::binding();
+    other_binding.line_id = "other-line".into();
+    let other_registration = FingerprintRegistration::trusted(
+        fixture.detector(),
+        other_binding,
+        "plan".into(),
+        "1".into(),
+        1,
+        crate::executor::now_ms() + 60_000,
+        2048,
+        budget(),
+    )
+    .unwrap();
+    let scoped = original.scoped_registered_fingerprint(Some(Arc::new(other_registration)));
+    let evidence = scoped
+        .run_round(
+            &server.port,
+            crate::fingerprint::tests::binding(),
+            crate::fingerprint::tests::plan(),
+            limits(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evidence.requests_used, 0);
+    assert_eq!(server.port.intents.load(Ordering::SeqCst), 0);
+    assert_eq!(server.received.load(Ordering::SeqCst), 0);
+    assert_eq!(evidence.checks[0].outcome, Outcome::NotConfigured);
 }
 #[test]
 fn explicit_registration_only_configures_matching_legacy_authenticity_placeholder() {

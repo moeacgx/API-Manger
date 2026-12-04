@@ -4,6 +4,7 @@ use crate::{executor::now_ms, *};
 use lmfpd::LoadOptions;
 use lmfpd::{Analysis, Decision, Detector, Output};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -468,11 +469,86 @@ impl FingerprintRegistration {
         self.source = EvidenceSource::ProtocolFixture;
         self
     }
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(mut self) -> Self {
+        self.expires_at_ms = now_ms().saturating_sub(1);
+        self
+    }
     pub(crate) fn matches(&self, binding: &ModelBinding, plan: &QualityPlan) -> bool {
         &self.binding == binding
             && self.plan_key == plan.key
             && self.plan_version == plan.version
             && self.round == plan.round
+    }
+    /// 精确核对受信排程模板与逐轮登记；版本必须是正整数的规范十进制字符串。
+    pub fn matches_registered_plan(
+        &self,
+        binding: &ModelBinding,
+        plan_key: &str,
+        plan_version: i64,
+        round: u32,
+    ) -> bool {
+        plan_version > 0
+            && &self.binding == binding
+            && self.plan_key == plan_key
+            && self.plan_version == plan_version.to_string()
+            && self.round == round
+            && (1..=20).contains(&self.round)
+    }
+    pub fn matches_registered_binding(&self, binding: &ModelBinding) -> bool {
+        &self.binding == binding
+    }
+    pub fn plan_key(&self) -> &str {
+        &self.plan_key
+    }
+    pub fn round(&self) -> u32 {
+        self.round
+    }
+    pub fn plan_version_number(&self) -> Option<i64> {
+        let parsed = self.plan_version.parse::<i64>().ok()?;
+        (parsed > 0 && self.plan_version == parsed.to_string()).then_some(parsed)
+    }
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+    pub fn within_approval_expiry(&self, approval_expires_at_ms: u64) -> bool {
+        self.expires_at_ms > now_ms() && self.expires_at_ms <= approval_expires_at_ms
+    }
+    pub fn matches_request_budget(&self, budget: &FingerprintRequestBudget) -> bool {
+        &self.budget == budget
+    }
+    /// 不含路径或样本内容的定序许可摘要，纳入持久 endpoint_digest。
+    pub fn authority_digest(&self) -> [u8; 32] {
+        fn text(hash: &mut Sha256, value: &str) {
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value.as_bytes());
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"quality-model-authenticity-registration-v1\0");
+        for value in [
+            self.binding.line_id.as_str(),
+            self.binding.group_id.as_str(),
+            self.binding.request_model.as_str(),
+            self.binding.expected_model.as_str(),
+            self.binding.mapping_version.as_str(),
+            self.plan_key.as_str(),
+            self.plan_version.as_str(),
+        ] {
+            text(&mut hash, value);
+        }
+        hash.update(self.round.to_be_bytes());
+        hash.update(self.expires_at_ms.to_be_bytes());
+        hash.update(self.max_output_tokens.to_be_bytes());
+        text(&mut hash, &self.detector.registration.version);
+        text(&mut hash, &self.detector.registration.bank_sha256);
+        text(&mut hash, &self.detector.registration.detector_sha256);
+        hash.update([u8::from(self.detector.registration.license_approved)]);
+        text(&mut hash, FINGERPRINT_CHECK_VERSION);
+        text(&mut hash, FINGERPRINT_CHALLENGE_VERSION);
+        hash.update(self.budget.token_ceiling.to_be_bytes());
+        hash.update(self.budget.cost_micros_cny.to_be_bytes());
+        text(&mut hash, &self.budget.billing_version);
+        hash.finalize().into()
     }
     pub(crate) fn preflight(
         &self,
@@ -563,7 +639,7 @@ impl FingerprintRegistration {
         })
     }
     pub(crate) fn configure(&self, binding: &ModelBinding, plan: &mut QualityPlan) {
-        if self.matches(binding, plan) {
+        if self.expires_at_ms > now_ms() && self.matches(binding, plan) {
             for check in &mut plan.checks {
                 if check.kind == CheckKind::ModelAuthenticity
                     && !check.configured

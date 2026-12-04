@@ -3,6 +3,7 @@
 use api_manger_access::{Access, Secret, authorization::RequestIdentity, postgres::PostgresStore};
 use api_manger_finance::{closure::*, ledger::*, *};
 use chrono::Utc;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{
@@ -72,6 +73,55 @@ fn proof(m: &Material, key: &str) -> SealProof {
             })
             .collect(),
     }
+}
+fn signed_verifier(m: &Material, proof: &SealProof) -> closure::signed::SignedStatements {
+    use closure::signed::{PinnedSources, SCHEMA, SourceSignature, TrustedSource, signing_message};
+    let keys: Vec<_> = m
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            let key = Ed25519KeyPair::from_seed_unchecked(&[51 + i as u8; 32]).unwrap();
+            (source.clone(), key)
+        })
+        .collect();
+    let trusted = keys
+        .iter()
+        .map(|(source, key)| {
+            TrustedSource::install(
+                &source.namespace,
+                source.side.clone(),
+                key.public_key().as_ref().try_into().unwrap(),
+                source.record_count == 0,
+            )
+            .unwrap()
+        })
+        .collect();
+    let pins = Arc::new(PinnedSources::install(&m.target_key, &m.registration, trusted).unwrap());
+    let signatures = proof
+        .statements
+        .iter()
+        .map(|statement| {
+            let (_, key) = keys
+                .iter()
+                .find(|(source, _)| source == &statement.source)
+                .unwrap();
+            let message = signing_message(
+                m,
+                proof,
+                &statement.source.namespace,
+                &statement.source.side,
+            )
+            .unwrap();
+            SourceSignature::new(
+                &statement.source.namespace,
+                statement.source.side.clone(),
+                key.sign(&message).as_ref(),
+            )
+            .unwrap()
+        })
+        .collect();
+    pins.receipt(SCHEMA, signatures).unwrap()
 }
 async fn current(pool: &PgPool, target: &str) -> bool {
     let mut tx = pool.begin().await.unwrap();
@@ -252,9 +302,7 @@ async fn exercise(pool: PgPool) {
     );
     let writer = ClosureWriter::new(
         pool.clone(),
-        Some(Arc::new(FixtureVerifier {
-            expected: original.clone(),
-        })),
+        Some(Arc::new(signed_verifier(&material, &original))),
     );
     for change in 0..5 {
         let mut bad = original.clone();

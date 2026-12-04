@@ -16,8 +16,8 @@ use api_manger_access::credentials::{
     CredentialStore, Credentials, Purpose, Reference, Scope, TrustedModelTestJob, Validator,
 };
 use api_manger_quality::{
-    ArtifactAdapters, AuthorizedTarget, AuthorizedTargetPort, Capabilities, HtmlAdapter,
-    ImageAdapter, ModelBinding, Reason,
+    ArtifactAdapters, AuthorizedTarget, AuthorizedTargetPort, Capabilities,
+    FingerprintRegistration, HtmlAdapter, ImageAdapter, ModelBinding, Reason,
 };
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
@@ -35,6 +35,7 @@ pub struct RegisteredEndpoint {
     source: Source,
     base: String,
     artifacts: Option<RegisteredArtifacts>,
+    fingerprint: Option<Arc<FingerprintRegistration>>,
 }
 #[derive(Clone)]
 struct RegisteredArtifacts {
@@ -86,6 +87,7 @@ impl RegisteredEndpoint {
             source,
             base,
             artifacts: None,
+            fingerprint: None,
         };
         if scope.instance_id <= 0
             || scope.upstream_target_id.is_none_or(|id| id <= 0)
@@ -98,6 +100,44 @@ impl RegisteredEndpoint {
             .target("registration-check-only".into())
             .map_err(|_| Error::Invalid)?;
         Ok(endpoint)
+    }
+    /// 受信安装宿主可显式挂载唯一指纹登记；不从 Claim、计划 DTO 或 executor 继承。
+    pub fn register_fingerprint(
+        mut self,
+        registration: FingerprintRegistration,
+    ) -> Result<Self, Error> {
+        if self.source != Source::AuthorizedTrial
+            || self.fingerprint.is_some()
+            || !registration.matches_registered_binding(&self.binding)
+        {
+            return Err(Error::Invalid);
+        }
+        self.fingerprint = Some(Arc::new(registration));
+        Ok(self)
+    }
+    fn fingerprint_for_claim(
+        &self,
+        claim: &Claim,
+        authority_expires: DateTime<Utc>,
+        budget: Option<api_manger_quality::FingerprintRequestBudget>,
+    ) -> Option<Arc<FingerprintRegistration>> {
+        let registration = self.fingerprint.as_ref()?;
+        let expires_ms = u64::try_from(authority_expires.timestamp_millis()).ok()?;
+        let snapshot_expires_ms =
+            u64::try_from(claim.snapshot.expires_at.timestamp_millis()).ok()?;
+        let budget = budget?;
+        (self.source == Source::AuthorizedTrial
+            && self.matches(&claim.snapshot)
+            && registration.matches_registered_plan(
+                &claim.snapshot.binding,
+                &claim.key,
+                claim.version,
+                claim.round,
+            )
+            && registration.matches_request_budget(&budget)
+            && registration.expires_at_ms() <= snapshot_expires_ms
+            && registration.within_approval_expiry(expires_ms))
+        .then(|| registration.clone())
     }
     /// 仅安装方将独立 ModelTest 登记与封闭协议及有界存储策略一并登记。
     /// 必须在 issue 前调用；Worker、计划和 HTTP DTO 不接收此配置。
@@ -394,9 +434,19 @@ impl<S: CredentialStore, V: Validator> BackgroundTrial<'_, S, V> {
         &self,
         executor: &api_manger_quality::QualityExecutor,
     ) -> Result<(), Error> {
+        let delegation = self.port.jobs.delegation.as_ref();
+        let fingerprint = delegation.and_then(|delegation| {
+            delegation.endpoint.fingerprint_for_claim(
+                self.port.claim,
+                delegation.expires,
+                self.port
+                    .fingerprint_budget(&self.port.claim.snapshot.binding),
+            )
+        });
+        let scoped = executor.scoped_registered_fingerprint(fingerprint);
         self.port
             .jobs
-            .execute_registered(self.port.claim, executor, &self.port)
+            .execute_registered(self.port.claim, &scoped, &self.port)
             .await
     }
 }

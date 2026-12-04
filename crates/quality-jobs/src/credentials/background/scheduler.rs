@@ -41,6 +41,19 @@ impl ApprovedRegistration {
         {
             return Err(Error::Invalid);
         }
+        if let Some(fingerprint) = &endpoint.fingerprint {
+            let plan_version = fingerprint.plan_version_number().ok_or(Error::Invalid)?;
+            let approval_expires_ms = u64::try_from(permission.expires_at.timestamp_millis())
+                .map_err(|_| Error::Invalid)?;
+            if !fingerprint.matches_registered_binding(&endpoint.binding)
+                || fingerprint.plan_key() != permission.plan_key
+                || !permission.plan_versions.contains(&plan_version)
+                || !(1..=20).contains(&fingerprint.round())
+                || !fingerprint.within_approval_expiry(approval_expires_ms)
+            {
+                return Err(Error::Invalid);
+            }
+        }
         Ok(Self {
             endpoint,
             reference,

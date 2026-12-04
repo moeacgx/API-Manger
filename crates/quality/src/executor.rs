@@ -59,6 +59,19 @@ impl QualityExecutor {
         self.fingerprint = Some(Arc::new(registration));
         self
     }
+    /// 为一次受信登记创建隔离视图；客户端、解析器和同一并发闸门保持共享，
+    /// 且不会继承调用者 executor 上为另一任务安装的指纹许可。
+    pub fn scoped_registered_fingerprint(
+        &self,
+        registration: Option<Arc<FingerprintRegistration>>,
+    ) -> Self {
+        Self {
+            fingerprint: registration,
+            client: self.client.clone(),
+            permits: self.permits.clone(),
+            resolver: self.resolver.clone(),
+        }
+    }
     /// 只激活已显式登记且精确匹配的旧计划占位；不改变其它测项或默认配置。
     pub fn configure_registered_fingerprint(&self, binding: &ModelBinding, plan: &mut QualityPlan) {
         if let Some(reg) = &self.fingerprint {

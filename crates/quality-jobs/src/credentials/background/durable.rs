@@ -132,7 +132,7 @@ impl TrustedInstallation {
     }
 }
 impl Delegation {
-    fn endpoint_digest(&self) -> Vec<u8> {
+    pub(super) fn endpoint_digest(&self) -> Vec<u8> {
         let mut hash = Sha256::new();
         hash.update(b"quality-model-test-endpoint-v2\0");
         hash.update(self.endpoint.base.as_bytes());
@@ -153,6 +153,10 @@ impl Delegation {
             }
         } else {
             hash.update(b"no-artifact-registration\0");
+        }
+        // 保持无指纹登记时旧摘要逐字节不变；有指纹时追加独立域和定长承诺。
+        if let Some(fingerprint) = &self.endpoint.fingerprint {
+            append_fingerprint_commitment(&mut hash, Some(fingerprint.authority_digest()));
         }
         hash.finalize().to_vec()
     }
@@ -203,6 +207,13 @@ impl Delegation {
         .fetch_optional(conn)
         .await?;
         Ok(found.is_some())
+    }
+}
+
+pub(super) fn append_fingerprint_commitment(hash: &mut Sha256, commitment: Option<[u8; 32]>) {
+    if let Some(commitment) = commitment {
+        hash.update(b"fingerprint-registration-v1\0");
+        hash.update(commitment);
     }
 }
 
@@ -283,6 +294,7 @@ mod tests {
             assert_ne!(digest(html, baseline), digest(html, changed));
         }
     }
+
     #[tokio::test]
     async fn memory_fixture_path_cannot_issue_trial_authority_even_without_database() {
         let pool = sqlx::postgres::PgPoolOptions::new()

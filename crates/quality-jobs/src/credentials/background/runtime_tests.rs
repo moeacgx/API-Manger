@@ -126,6 +126,53 @@ fn trial_without_durable_permit_is_not_configured_and_cannot_match_claim() {
 }
 
 #[test]
+fn no_fingerprint_preserves_legacy_endpoint_digest_and_fingerprint_is_separate() {
+    use sha2::{Digest, Sha256};
+    let mut delegation = delegation();
+    let mut legacy = Sha256::new();
+    legacy.update(b"quality-model-test-endpoint-v2\0");
+    legacy.update(delegation.endpoint.base.as_bytes());
+    legacy.update(b"no-artifact-registration\0");
+    assert_eq!(
+        delegation.endpoint_digest(),
+        legacy.clone().finalize().to_vec()
+    );
+
+    // 作品登记仍保留自身字段，指纹许可承诺另用独立域追加。
+    delegation.endpoint.artifacts = Some(RegisteredArtifacts {
+        adapters: ArtifactAdapters {
+            html: None,
+            image: Some(ImageAdapter::ImagesGenerateBase64PngV1),
+        },
+        policy: ArtifactPolicy::bounded(65536, 65536, 65536, 60).unwrap(),
+    });
+    let mut legacy_with_artifacts = Sha256::new();
+    legacy_with_artifacts.update(b"quality-model-test-endpoint-v2\0");
+    legacy_with_artifacts.update(delegation.endpoint.base.as_bytes());
+    legacy_with_artifacts.update(b"registered-artifacts\0");
+    legacy_with_artifacts.update(b"html:none\0");
+    legacy_with_artifacts.update(b"image:generate-base64-png-v1\0");
+    for value in [65536i64, 65536, 65536, 60] {
+        legacy_with_artifacts.update(value.to_be_bytes());
+    }
+    assert_eq!(
+        delegation.endpoint_digest(),
+        legacy_with_artifacts.finalize().to_vec()
+    );
+
+    let base = Sha256::digest(b"quality-model-test-endpoint-v2\0https://x\0");
+    let append = |commitment| {
+        let mut hash = Sha256::new();
+        hash.update(b"quality-model-test-endpoint-v2\0https://x\0");
+        super::durable::append_fingerprint_commitment(&mut hash, commitment);
+        hash.finalize().to_vec()
+    };
+    assert_eq!(append(None), base.to_vec());
+    assert_ne!(append(Some([1; 32])), append(None));
+    assert_ne!(append(Some([1; 32])), append(Some([2; 32])));
+}
+
+#[test]
 fn registered_artifacts_default_closed_and_single_media_registration_is_exact() {
     let base = "https://approved.invalid/v1";
     let closed = endpoint(base, Source::AuthorizedTrial).unwrap();

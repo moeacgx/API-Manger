@@ -1,4 +1,6 @@
 //! 原生逐记录完整账单封窗。仅内部可信适配器可写，无默认来源、HTTP 写入口或网络操作。
+pub mod signed;
+
 use crate::{Side, ledger::FinanceEvent};
 use api_manger_access::{Permission, Role, authorization::RequestIdentity};
 use serde::{Deserialize, Serialize};

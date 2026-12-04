@@ -118,6 +118,91 @@ pub(crate) fn plan() -> QualityPlan {
         }],
     }
 }
+
+#[test]
+fn trusted_registration_commitment_and_plan_binding_cover_all_authority_fields() {
+    let fixture = Fixture::new();
+    let base = registration(&fixture);
+    assert!(base.matches_registered_plan(&binding(), "plan", 1, 1));
+    assert!(!base.matches_registered_plan(&binding(), "plan", 2, 1));
+    assert!(!base.matches_registered_plan(&binding(), "plan", 1, 2));
+    let mut other_line = binding();
+    other_line.line_id.push_str("-other");
+    assert!(!base.matches_registered_plan(&other_line, "plan", 1, 1));
+    assert_eq!(base.plan_version_number(), Some(1));
+    assert!(base.within_approval_expiry(base.expires_at_ms() + 1));
+    assert!(!base.within_approval_expiry(base.expires_at_ms() - 1));
+    assert!(base.matches_request_budget(&budget()));
+    let mut changed_budget = budget();
+    changed_budget.cost_micros_cny += 1;
+    assert!(!base.matches_request_budget(&changed_budget));
+
+    let expected = base.authority_digest();
+    let mut variants = Vec::new();
+    for field in 0..17 {
+        let mut changed = registration(&fixture);
+        match field {
+            0 => changed.binding.line_id.push('x'),
+            1 => changed.binding.group_id.push('x'),
+            2 => changed.binding.request_model.push('x'),
+            3 => changed.binding.expected_model.push('x'),
+            4 => changed.binding.mapping_version.push('x'),
+            5 => changed.plan_key.push('x'),
+            6 => changed.plan_version.push('0'),
+            7 => changed.round += 1,
+            8 => changed.expires_at_ms += 1,
+            9 => changed.max_output_tokens -= 1,
+            10 => changed.budget.token_ceiling += 1,
+            11 => changed.budget.cost_micros_cny += 1,
+            12 => changed.budget.billing_version.push('x'),
+            13 => {
+                let detector = Arc::get_mut(&mut changed.detector).unwrap();
+                detector.registration.version.push('x');
+            }
+            14 => {
+                let detector = Arc::get_mut(&mut changed.detector).unwrap();
+                detector.registration.bank_sha256 = "0".repeat(64);
+            }
+            15 => {
+                let detector = Arc::get_mut(&mut changed.detector).unwrap();
+                detector.registration.detector_sha256 = "0".repeat(64);
+            }
+            _ => {
+                let detector = Arc::get_mut(&mut changed.detector).unwrap();
+                detector.registration.license_approved = false;
+            }
+        }
+        variants.push(changed.authority_digest());
+    }
+    assert!(variants.iter().all(|digest| digest != &expected));
+
+    let mut path_only = registration(&fixture);
+    path_only.expires_at_ms = base.expires_at_ms;
+    Arc::get_mut(&mut path_only.detector)
+        .unwrap()
+        .registration
+        .path = PathBuf::from("ignored-private-reference-path");
+    assert_eq!(path_only.authority_digest(), expected);
+
+    let noncanonical = FingerprintRegistration::trusted(
+        fixture.detector(),
+        binding(),
+        "plan".into(),
+        "01".into(),
+        1,
+        now_ms() + 60_000,
+        2048,
+        budget(),
+    )
+    .unwrap();
+    assert_eq!(noncanonical.plan_version_number(), None);
+    assert!(!noncanonical.matches_registered_plan(&binding(), "plan", 1, 1));
+    assert!(
+        !registration(&fixture)
+            .expire_for_test()
+            .within_approval_expiry(now_ms() + 60_000)
+    );
+}
 fn target() -> AuthorizedTarget {
     AuthorizedTarget::registered_https(
         binding(),

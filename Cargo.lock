@@ -111,6 +111,7 @@ dependencies = [
  "api-manger-access",
  "api-manger-runtime",
  "chrono",
+ "ring",
  "rust_decimal",
  "serde",
  "serde_json",

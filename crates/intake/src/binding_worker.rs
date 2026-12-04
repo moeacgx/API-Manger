@@ -125,6 +125,7 @@ impl BindingQueue {
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         limits(&mut tx).await?;
+        lock_task(&mut tx, claim).await?;
         let saved=sqlx::query("UPDATE intake_binding_tasks SET status=CASE WHEN attempts>=3 AND $4 IN ('retryable','readback') THEN 'review' ELSE $4 END,reason=$5,result=$6,claim_token=NULL,claim_until=NULL,updated_at=clock_timestamp() WHERE job_id=$1 AND approval_version=$2 AND claim_token=$3 AND status='running' AND claim_until>clock_timestamp()")
             .bind(&claim.job_id).bind(claim.version).bind(&claim.token).bind(status).bind(reason).bind(result.map(serde_json::to_value).transpose().map_err(|_|Error::Invalid)?).execute(&mut *tx).await?;
         if saved.rows_affected() != 1 {
@@ -154,10 +155,21 @@ impl BindingQueue {
         Ok(())
     }
     pub async fn release(&self, claim: &BindingTaskClaim) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        limits(&mut tx).await?;
+        lock_task(&mut tx, claim).await?;
         sqlx::query("UPDATE intake_binding_tasks SET status=CASE WHEN attempts>=3 THEN 'review' ELSE 'readback' END,reason='worker_released',claim_token=NULL,claim_until=NULL,updated_at=clock_timestamp() WHERE job_id=$1 AND approval_version=$2 AND claim_token=$3 AND claim_until>clock_timestamp()")
-            .bind(&claim.job_id).bind(claim.version).bind(&claim.token).execute(&self.pool).await?;
+            .bind(&claim.job_id).bind(claim.version).bind(&claim.token).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
+}
+/// 先锁定精确工作片；后续语句才按数据库当前时钟判断令牌与期限。
+/// 无匹配行不在这里报错，由完成和释放各自保留冲突或幂等语义。
+async fn lock_task(conn: &mut PgConnection, claim: &BindingTaskClaim) -> Result<(), Error> {
+    sqlx::query("SELECT job_id FROM intake_binding_tasks WHERE job_id=$1 AND approval_version=$2 AND claim_token=$3 FOR UPDATE")
+        .bind(&claim.job_id).bind(claim.version).bind(&claim.token).fetch_optional(conn).await?;
+    Ok(())
 }
 async fn limits(conn: &mut PgConnection) -> Result<(), Error> {
     sqlx::query("SET LOCAL statement_timeout='5s'")
@@ -217,6 +229,51 @@ struct GuardedStore {
     task: BindingTaskClaim,
     core: PostgresBindingStore,
 }
+impl GuardedStore {
+    /// 调用方已按原锁序持有审批事实、工作片和意图行锁。
+    async fn check_submit(
+        &self,
+        conn: &mut PgConnection,
+        claim: &OperationClaim,
+        request: &BindingRequest,
+    ) -> Result<(), Error> {
+        if claim.mode != ClaimMode::Submit
+            || request.approval_ref != self.task.job_id
+            || request.approval_version != self.task.version
+            || current_request(conn, &self.task).await? != *request
+        {
+            return Err(Error::Conflict);
+        }
+        let key = serde_json::to_value(&request.key).map_err(|_| Error::Invalid)?;
+        let write = request.write_snapshot().map_err(|_| Error::Invalid)?;
+        // 单独语句检查两份租约，不能把期限谓词并入可能等待的加锁语句。
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM intake_binding_tasks t JOIN downstream_binding_intents i ON i.approval_ref=t.job_id AND i.approval_version=t.approval_version \
+             WHERE t.job_id=$1 AND t.approval_version=$2 AND t.claim_token=$3 AND t.status='running' AND t.claim_until>clock_timestamp() \
+             AND i.id=$4 AND i.current_operation_id=$5 AND i.claim_token=$6 AND i.state='submitting' AND i.claim_mode='submit' AND i.claim_until>clock_timestamp() \
+             AND i.key_snapshot=$7 AND i.binding_key=$8 AND i.write_snapshot=$9 AND i.rule_version=$10 AND i.plan_version=$11 AND i.quote_id=$12 AND i.request_id=$13)",
+        )
+        .bind(&self.task.job_id)
+        .bind(self.task.version)
+        .bind(&self.task.token)
+        .bind(&claim.binding_id)
+        .bind(&claim.operation_id)
+        .bind(&claim.fencing_token)
+        .bind(&key)
+        .bind(key.to_string())
+        .bind(write)
+        .bind(request.rule_version)
+        .bind(request.plan_version)
+        .bind(&request.quote_id)
+        .bind(&request.request_id)
+        .fetch_one(conn)
+        .await?;
+        if !valid {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
 impl BindingStore for GuardedStore {
     async fn reserve(
         &self,
@@ -238,11 +295,15 @@ impl BindingStore for GuardedStore {
     ) -> Result<(), api_manger_downstream::BindingError> {
         async{let mut tx=self.queue.pool.begin().await?;limits(&mut tx).await?;
             if current_request(&mut tx,&self.task).await?!=*r{return Err(Error::Conflict)}
-            let task:Option<String>=sqlx::query_scalar("SELECT job_id FROM intake_binding_tasks WHERE job_id=$1 AND approval_version=$2 AND claim_token=$3 AND status='running' AND claim_until>clock_timestamp() FOR SHARE").bind(&self.task.job_id).bind(self.task.version).bind(&self.task.token).fetch_optional(&mut *tx).await?;
-            let intent:Option<String>=sqlx::query_scalar("SELECT id FROM downstream_binding_intents WHERE id=$1 AND current_operation_id=$2 AND claim_token=$3 AND state='submitting' AND claim_mode='submit' AND claim_until>clock_timestamp() AND approval_ref=$4 AND approval_version=$5 FOR UPDATE").bind(&c.binding_id).bind(&c.operation_id).bind(&c.fencing_token).bind(&self.task.job_id).bind(self.task.version).fetch_optional(&mut *tx).await?;
+            let task:Option<String>=sqlx::query_scalar("SELECT job_id FROM intake_binding_tasks WHERE job_id=$1 AND approval_version=$2 FOR SHARE").bind(&self.task.job_id).bind(self.task.version).fetch_optional(&mut *tx).await?;
+            let intent:Option<String>=sqlx::query_scalar("SELECT id FROM downstream_binding_intents WHERE id=$1 FOR UPDATE").bind(&c.binding_id).fetch_optional(&mut *tx).await?;
             if task.is_none()||intent.is_none(){return Err(Error::Conflict)}
+            self.check_submit(&mut tx,c,r).await?;
             let instance:i64=sqlx::query_scalar("SELECT instance_id FROM intake_approval_versions WHERE job_id=$1 AND version=$2").bind(&self.task.job_id).bind(self.task.version).fetch_one(&mut *tx).await?;
-            audit(&mut tx,&self.task.job_id,self.task.version,instance,"submit_permitted",json!({"binding_id":c.binding_id,"operation_id":c.operation_id,"rule_version":r.rule_version,"plan_version":r.plan_version,"quote_id":r.quote_id,"key":r.key,"simulated":true})).await?;tx.commit().await?;Ok::<(),Error>(())
+            audit(&mut tx,&self.task.job_id,self.task.version,instance,"submit_permitted",json!({"binding_id":c.binding_id,"operation_id":c.operation_id,"rule_version":r.rule_version,"plan_version":r.plan_version,"quote_id":r.quote_id,"key":r.key,"simulated":true})).await?;
+            // 审计也可能等待：提交前仍在同一组行锁下做最后复核，失败由事务回滚。
+            self.check_submit(&mut tx,c,r).await?;
+            tx.commit().await?;Ok::<(),Error>(())
         }.await.map_err(|_|api_manger_downstream::BindingError::Conflict)
     }
 }

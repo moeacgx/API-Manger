@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
+#[path = "support/approval_lock_leases.rs"]
+mod approval_lock_leases;
+
 async fn call(
     app: &Router,
     method: &str,
@@ -92,6 +95,10 @@ async fn grant(pool: &PgPool, actor: i64, instance: i64, permission: &str) {
 
 #[tokio::test]
 async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
+    business_access_case(None).await;
+}
+
+async fn business_access_case(case: Option<approval_lock_leases::Case>) {
     let root = DatabaseConfig::from_env()
         .expect("CI 专用库不可省略")
         .pool();
@@ -114,6 +121,40 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         .await
         .unwrap();
     sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+    // 新合同复用正式路由、规则执行及审批；失败时也回收本用例的隔离模式。
+    use futures_util::FutureExt;
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        std::panic::AssertUnwindSafe(business_access_body(&pool, case)).catch_unwind(),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), pool.close())
+        .await
+        .expect("关闭合同连接池超时");
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let mut cleanup = root.acquire().await.unwrap();
+        sqlx::query("SET statement_timeout='3s'")
+            .execute(&mut *cleanup)
+            .await
+            .unwrap();
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&mut *cleanup)
+            .await
+            .unwrap();
+        drop(cleanup);
+        root.close().await;
+    })
+    .await
+    .expect("隔离模式清理超时");
+    match outcome.expect("业务合同超过 45 秒") {
+        Ok(()) => {}
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+async fn business_access_body(pool: &PgPool, case: Option<approval_lock_leases::Case>) {
+    // 保留原用例的连接池调用方式，所有场景使用自己的隔离模式。
+    let pool = pool.clone();
     let access = Access::new(PostgresStore::new(pool.clone()));
     let admin = access
         .initialize(
@@ -858,6 +899,10 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     assert_eq!(approval_status, StatusCode::OK);
     assert_eq!(approved["task"]["status"], "queued");
     let queue = api_manger_intake::binding_worker::BindingQueue::new(pool.clone());
+    if let Some(case) = case {
+        approval_lock_leases::run(&pool, &queue, &passed_job_id, case).await;
+        return;
+    }
     let claim = queue.claim().await.unwrap().expect("审批绑定任务");
     assert_eq!(claim.job_id, passed_job_id);
     assert_eq!(claim.version, 1);
@@ -1360,10 +1405,4 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
             .unwrap();
     assert!(!audit.to_string().contains("synthetic-ci-passphrase-only"));
     assert!(!audit.to_string().contains(token));
-    pool.close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&root)
-        .await
-        .unwrap();
-    root.close().await;
 }

@@ -141,6 +141,30 @@ describe('低倍率比较', () => {
     }
   })
 
+  it('非字符串倍率不纳入同口径比较：数字、数组与可转字符串对象都被排除', () => {
+    const probes: [string, unknown][] = [
+      ['number', 0.2],
+      ['array', [0.2]],
+      ['object', { toString: () => '0.2' }],
+    ]
+    for (const [label, value] of probes) {
+      expect(
+        lowRateComparisons([
+          line('probe', 'gpt-5', quote(value as unknown as string)),
+          line('ref', 'gpt-5', quote('0.5')),
+        ]),
+        label,
+      ).toEqual([])
+    }
+
+    // 合法等价字符串仍接受并保持并列。
+    const groups = lowRateComparisons([
+      line('a', 'gpt-5', quote('0.20')),
+      line('b', 'gpt-5', quote('0.2')),
+    ])
+    expect(groups[0]!.lines.map((entry) => entry.id)).toEqual(['a', 'b'])
+  })
+
   it('过滤掉的线路让一个口径只剩一条时，不出比较结果', () => {
     expect(
       lowRateComparisons([

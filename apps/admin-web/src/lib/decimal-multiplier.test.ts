@@ -81,6 +81,36 @@ describe('折算倍率的十进制解析边界', () => {
     })
   })
 
+  it('非字符串输入在访问属性或做任何转换之前就被拒绝', () => {
+    const stringifiable = { toString: () => '0.2', valueOf: () => '0.2' }
+    const hostile = {
+      get length(): number {
+        throw new Error('不应读取 length')
+      },
+      toString(): string {
+        throw new Error('不应做字符串转换')
+      },
+    }
+    const probes: [string, unknown][] = [
+      ['number', 0.2],
+      ['integer', 2],
+      ['array', [0.2]],
+      ['string-array', ['0.2']],
+      ['object', stringifiable],
+      ['boxed string', new String('0.2')],
+      ['hostile', hostile],
+    ]
+    for (const [label, value] of probes) {
+      expect(() => parsePositiveDecimal(value as unknown as string), label).not.toThrow()
+      expect(parsePositiveDecimal(value as unknown as string), label).toBeNull()
+    }
+
+    // 合法等价字符串仍接受并判为并列。
+    expect(parsePositiveDecimal('0.20')).toEqual({ int: '', frac: '2' })
+    expect(parsePositiveDecimal('0.2')).toEqual({ int: '', frac: '2' })
+    expect(compareDecimal(parsePositiveDecimal('0.20')!, parsePositiveDecimal('0.2')!)).toBe(0)
+  })
+
   it('数值相同返回并列，不同则给出精确十进制顺序', () => {
     const scaled = parsePositiveDecimal(MAX_SCALED)!
     const max = parsePositiveDecimal(MAX_COEFFICIENT)!

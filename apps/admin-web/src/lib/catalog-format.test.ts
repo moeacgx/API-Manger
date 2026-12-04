@@ -35,6 +35,9 @@ function quote(overrides: Partial<Quote> = {}): Quote {
   }
 }
 
+/** 运行时 JSON 可能给出数字、数组或对象；这里故意绕过类型断言，验证解析器的实值门禁。 */
+const rawMultiplier = (value: unknown): string => value as unknown as string
+
 describe('报价口径', () => {
   it('折算倍率优先，标称倍率与币种/单位只作解释', () => {
     const value = quote()
@@ -137,6 +140,20 @@ describe('排序与计数', () => {
     const ranked = rankLines(items)
     expect(ranked.map((item) => item.id)).toEqual(['first', 'second', 'third'])
     expect(ranked.map((item) => item.quote.effective_multiplier)).toEqual(['0.20', '0.2', '0.200'])
+  })
+
+  it('非字符串倍率不参与排序：数字、数组与可转字符串对象都留在原序后面', () => {
+    const items = [
+      { id: 'num', quote: quote({ effective_multiplier: rawMultiplier(0.2) }) },
+      { id: 'arr', quote: quote({ effective_multiplier: rawMultiplier([0.2]) }) },
+      {
+        id: 'obj',
+        quote: quote({ effective_multiplier: rawMultiplier({ toString: () => '0.2' }) }),
+      },
+      { id: 'str', quote: quote({ effective_multiplier: '0.3' }) },
+      { id: 'high', quote: quote({ effective_multiplier: '0.5' }) },
+    ]
+    expect(rankLines(items).map((item) => item.id)).toEqual(['str', 'high', 'num', 'arr', 'obj'])
   })
 
   it('位数不同、小数长度不同的倍率按数值而不是字符串顺序比较，并列保序', () => {

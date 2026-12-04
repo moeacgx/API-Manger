@@ -358,7 +358,8 @@ seam，随后以 unknown 结清本次尝试，不解密、不解析主机、不�
 
 批准文件使用 UTF-8 JSON，最多 65536 字节，根字段仅允许：
 
-- `format`：整数 1。
+- `format`：整数 1 或 2。Format 1 是原封闭纯文本合同，登记中出现 `artifacts` 键
+  （包括 `null`）均拒绝；原始 format 1 文件不需要任何修改。
 - `maximum_concurrency`：明确的整数 1–8，约束共享执行器；队列仍沿用原八任务上限。
 - `registrations`：1–64 份批准登记；同一 `plan_key` 和 `binding.line_id` 只允许一份。
 
@@ -374,6 +375,64 @@ seam，随后以 unknown 结清本次尝试，不解密、不解析主机、不�
   `plan_version_min` / `plan_version_max` 为明确的正整数闭区间。
 - `allow_periodic`：必须明确提供的布尔值；`expires_at`：以 `Z` 结尾的 RFC3339 UTC
   绝对截止时间，装配时已到期即拒绝，匹配及数据库发放时继续复核，永不滚动续期。
+
+Format 2 仍使用同一根结构和相同完整登记字段，仅允许逐条增加可选 `artifacts` 对象。
+整个文件至少要有一条显式作品登记；其它登记可以省略 `artifacts` 并保持纯文本。
+对象缺失表示该登记不启用作品，`null`、空对象、全空适配器或任意子字段为 `null`
+均拒绝。字段只允许：
+
+- `html`：可省略；唯一可选值 `chat_completions_v1`。
+- `image`：可省略；唯一可选值 `images_generate_base64_png_v1`。
+- `policy`：必须完整且只允许四个正整数：`maximum_bytes`、`job_bytes`、
+  `instance_bytes`、`retention_seconds`。直接交给既有 `ArtifactPolicy::bounded`，
+  因而范围分别是 128 B–4 MiB、前项–64 MiB、前项–1 GiB 和 1–604800 秒。
+
+至少显式选择一个适配器；HTML 与 PNG 可以单独或同时选择。协议名称不互换，未知值、
+重复字段/JSON 键和未知键均关闭解析。有效对象使用同一 `RegisteredEndpoint` 的
+`register_artifacts` 再传入既有 `ApprovedRegistration::new`；适配器、四项策略和完整
+绑定继续由原持久授权摘要/门禁负责。许可仍逐登记，不从 plan、Claim、HTTP、普通环境
+变量或另一个登记推导。作品存储和现有作品取用链可用；本配置不提供渲染器、自动评分、
+指纹登记、原生凭据验证或新用户界面。
+
+Format 2 登记示例（仅作格式说明，ID、主机和许可均为合成值）：
+
+```json
+{
+  "format": 2,
+  "maximum_concurrency": 2,
+  "registrations": [{
+    "instance_id": 7,
+    "upstream_target_id": 8,
+    "credential_id": 9,
+    "credential_version": 10,
+    "binding": {
+      "line_id": "line",
+      "group_id": "group",
+      "request_model": "alias",
+      "expected_model": "canonical",
+      "mapping_version": "v1"
+    },
+    "registration_version": 3,
+    "endpoint": "https://approved.invalid/v1",
+    "actors": [11],
+    "plan_key": "plan",
+    "plan_version_min": 1,
+    "plan_version_max": 2,
+    "allow_periodic": false,
+    "expires_at": "2099-01-01T00:00:00Z",
+    "artifacts": {
+      "html": "chat_completions_v1",
+      "image": "images_generate_base64_png_v1",
+      "policy": {
+        "maximum_bytes": 1024,
+        "job_bytes": 4096,
+        "instance_bytes": 8192,
+        "retention_seconds": 3600
+      }
+    }
+  }]
+}
+```
 
 没有可配置的来源或凭据用途：宿主始终构造 `AuthorizedTrial` 和 `ModelTest`。
 登记必须由安装方依据独立服务方授权维护；文件保护并不替代授权证据，也不验证外部签名。
@@ -395,8 +454,8 @@ root 或运行用户且 group/other 不可写，包括 sticky `/tmp` 也不豁�
 取消回收和关闭连接池维持原流程。配置只在启动读取，更新文件需重启；紧急撤销使用
 既有数据库权限/许可撤销栅栏，不能仅靠删除已加载的文件。
 
-本次验证仅使用合成文件和关闭的惰性池：严格解析、默认关闭、精确装配、内部拒绝验证器、
-立即退出无网络，以及安装器只传 Worker 路径。Windows 可执行元数据策略与模拟句柄
-测试；Linux 的真实 open/chmod/符号链接/路径替换测试保留在代码中，本机未执行。
+本次验证仅使用合成文件和关闭的惰性池：format 1 兼容、format 2 单/双媒介与逐登记
+纯文本、严格键/类型/重复项、策略界限、精确绑定、默认关闭和立即退出无网络。Windows
+可执行元数据策略与模拟句柄测试；Linux 真实文件句柄测试由最终固定候选另行安排。
 没有运行真实 PostgreSQL、正式 Worker、TLS 供应商或独立服务方许可实测；安装接线
 不能代替这些验收，也不能把已有模拟试测结果当作真实授权成功。

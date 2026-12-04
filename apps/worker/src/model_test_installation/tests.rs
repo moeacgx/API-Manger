@@ -25,6 +25,16 @@ fn parse(value: &Value) -> Result<Approved, &'static str> {
     parse_registrations(&serde_json::to_vec(value).unwrap(), Utc::now())
 }
 
+fn format_two() -> Value {
+    let mut value = document();
+    value["format"] = json!(2);
+    value["registrations"][0]["artifacts"] = json!({
+        "html":"chat_completions_v1",
+        "policy":{"maximum_bytes":1024,"job_bytes":4096,"instance_bytes":8192,"retention_seconds":3600}
+    });
+    value
+}
+
 struct SyntheticKeyFile(PathBuf);
 impl SyntheticKeyFile {
     fn new() -> Self {
@@ -98,6 +108,8 @@ fn exact_registration_bounds_and_absolute_expiration() {
     assert!(parse_registrations(&bytes, deadline + chrono::Duration::seconds(1)).is_err());
     for (key, value) in [
         ("format", json!(2)),
+        ("format", json!(0)),
+        ("format", json!(3)),
         ("maximum_concurrency", json!(0)),
         ("maximum_concurrency", json!(9)),
         ("registrations", json!([])),
@@ -111,6 +123,203 @@ fn exact_registration_bounds_and_absolute_expiration() {
     too_many["registrations"] = json!(vec![document()["registrations"][0].clone(); 65]);
     assert!(parse(&too_many).is_err());
     assert!(parse_registrations(&vec![b' '; MAX_REGISTRATION_BYTES + 1], Utc::now()).is_err());
+}
+
+#[test]
+fn format_one_remains_text_only_and_format_two_requires_an_explicit_artifact() {
+    let version_one = parse(&document()).unwrap();
+    assert_eq!(version_one.artifact_modes, vec![None]);
+    let version_two = format_two();
+    assert_eq!(
+        parse(&version_two).unwrap().artifact_modes,
+        vec![Some(ArtifactMode::Html)]
+    );
+
+    let mut forbidden_v1 = document();
+    forbidden_v1["registrations"][0]["artifacts"] = json!(null);
+    assert!(parse(&forbidden_v1).is_err());
+    forbidden_v1["registrations"][0]["artifacts"] = json!({
+        "html":"chat_completions_v1",
+        "policy":{"maximum_bytes":1024,"job_bytes":4096,"instance_bytes":8192,"retention_seconds":3600}
+    });
+    assert!(parse(&forbidden_v1).is_err());
+    let mut missing_v2 = document();
+    missing_v2["format"] = json!(2);
+    assert!(parse(&missing_v2).is_err());
+    let mut null_v2 = format_two();
+    null_v2["registrations"][0]["artifacts"] = json!(null);
+    assert!(parse(&null_v2).is_err());
+    let mut empty_v2 = format_two();
+    empty_v2["registrations"][0]["artifacts"] = json!({
+        "policy":{"maximum_bytes":1024,"job_bytes":4096,"instance_bytes":8192,"retention_seconds":3600}
+    });
+    assert!(parse(&empty_v2).is_err());
+
+    // format 2 只给所选登记启用作品；另一条精确登记仍保持纯文本。
+    let mut mixed = format_two();
+    let mut text_registration = document()["registrations"][0].clone();
+    text_registration["plan_key"] = json!("other-plan");
+    text_registration["binding"]["line_id"] = json!("other-line");
+    mixed["registrations"]
+        .as_array_mut()
+        .unwrap()
+        .push(text_registration);
+    assert_eq!(
+        parse(&mixed).unwrap().artifact_modes,
+        vec![Some(ArtifactMode::Html), None]
+    );
+
+    let mut duplicate_registration = format_two();
+    let repeated = duplicate_registration["registrations"][0].clone();
+    duplicate_registration["registrations"]
+        .as_array_mut()
+        .unwrap()
+        .push(repeated);
+    assert!(parse(&duplicate_registration).is_err());
+}
+
+#[test]
+fn format_two_selects_only_closed_protocols_and_independent_media() {
+    let mut html = format_two();
+    html["registrations"][0]["artifacts"]
+        .as_object_mut()
+        .unwrap()
+        .remove("image");
+    assert_eq!(
+        parse(&html).unwrap().artifact_modes,
+        vec![Some(ArtifactMode::Html)]
+    );
+
+    let mut image = format_two();
+    image["registrations"][0]["artifacts"] = json!({
+        "image":"images_generate_base64_png_v1",
+        "policy":{"maximum_bytes":128,"job_bytes":128,"instance_bytes":128,"retention_seconds":1}
+    });
+    assert_eq!(
+        parse(&image).unwrap().artifact_modes,
+        vec![Some(ArtifactMode::Image)]
+    );
+
+    let mut both = format_two();
+    both["registrations"][0]["artifacts"]["image"] = json!("images_generate_base64_png_v1");
+    assert_eq!(
+        parse(&both).unwrap().artifact_modes,
+        vec![Some(ArtifactMode::HtmlAndImage)]
+    );
+
+    for (key, value) in [
+        ("html", json!("images_generate_base64_png_v1")),
+        ("image", json!("chat_completions_v1")),
+        ("html", json!("unknown")),
+        ("image", json!("unknown")),
+        ("extra", json!(true)),
+    ] {
+        let mut invalid = format_two();
+        invalid["registrations"][0]["artifacts"][key] = value;
+        assert!(parse(&invalid).is_err(), "作品登记字段 {key}");
+    }
+
+    // null 不是显式关闭或省略，不能与一份有效作品许可并存。
+    let mut null_image = format_two();
+    null_image["registrations"][0]["artifacts"]["image"] = json!(null);
+    assert!(parse(&null_image).is_err());
+    let mut null_html = format_two();
+    null_html["registrations"][0]["artifacts"]["html"] = json!(null);
+    assert!(parse(&null_html).is_err());
+}
+
+#[test]
+fn artifact_budgets_and_duplicate_or_unknown_keys_are_closed() {
+    let valid = format_two();
+    let policy = valid["registrations"][0]["artifacts"]["policy"].clone();
+    for (key, value) in [
+        ("maximum_bytes", json!(127)),
+        ("maximum_bytes", json!(4_194_305)),
+        ("maximum_bytes", json!("1024")),
+        ("job_bytes", json!(1023)),
+        ("job_bytes", json!(67_108_865)),
+        ("instance_bytes", json!(4095)),
+        ("instance_bytes", json!(1_073_741_825)),
+        ("retention_seconds", json!(0)),
+        ("retention_seconds", json!(604801)),
+        ("retention_seconds", json!(1.5)),
+        ("extra", json!(1)),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["registrations"][0]["artifacts"]["policy"][key] = value;
+        assert!(parse(&invalid).is_err(), "预算字段 {key}");
+    }
+    for key in policy.as_object().unwrap().keys() {
+        let mut missing = valid.clone();
+        missing["registrations"][0]["artifacts"]["policy"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(parse(&missing).is_err(), "预算缺字段 {key}");
+    }
+
+    let raw = serde_json::to_string(&valid).unwrap();
+    for duplicate in [
+        raw.replacen(
+            "\"artifacts\":{",
+            "\"artifacts\":{\"html\":\"chat_completions_v1\",",
+            1,
+        ),
+        raw.replacen(
+            "\"maximum_bytes\":1024",
+            "\"maximum_bytes\":1024,\"maximum_bytes\":1024",
+            1,
+        ),
+        raw.replacen("\"policy\":{", "\"policy\":{\"job_bytes\":4096,", 1),
+    ] {
+        assert!(parse_registrations(duplicate.as_bytes(), Utc::now()).is_err());
+    }
+}
+
+#[test]
+fn artifact_permission_does_not_relax_exact_binding_or_other_registration_fields() {
+    let original = format_two();
+    for (path, value) in [
+        ("binding.line_id", json!("other")),
+        ("binding.group_id", json!("other")),
+        ("binding.request_model", json!("other")),
+        ("binding.expected_model", json!("other")),
+        ("binding.mapping_version", json!("other")),
+        ("registration_version", json!(4)),
+        ("credential_id", json!(10)),
+        ("credential_version", json!(11)),
+    ] {
+        let mut changed = original.clone();
+        let (parent, key) = path.split_once('.').unwrap_or(("", path));
+        if parent.is_empty() {
+            changed["registrations"][0][key] = value;
+        } else {
+            changed["registrations"][0][parent][key] = value;
+        }
+        // 每份仍须自身完整有效；不得用作品声明使错形/非精确输入通过。
+        if path.starts_with("binding.") {
+            let parsed = parse(&changed).unwrap();
+            let expected = serde_json::from_value::<ModelBinding>(
+                changed["registrations"][0]["binding"].clone(),
+            )
+            .unwrap();
+            assert_eq!(parsed.bindings[0], expected);
+        } else {
+            assert!(parse(&changed).is_ok()); // 数据库当前版本仍由既有栅栏复核。
+        }
+    }
+    for (path, value) in [
+        ("binding.line_id", json!("")),
+        ("binding.group_id", json!(" ")),
+        ("binding.request_model", json!("alias\n")),
+        ("binding.expected_model", json!("x".repeat(201))),
+        ("binding.mapping_version", json!(null)),
+    ] {
+        let mut changed = original.clone();
+        let (_, key) = path.split_once('.').unwrap();
+        changed["registrations"][0]["binding"][key] = value;
+        assert!(parse(&changed).is_err());
+    }
 }
 
 #[test]

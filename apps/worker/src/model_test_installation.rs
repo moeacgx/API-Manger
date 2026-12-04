@@ -6,9 +6,12 @@ use api_manger_access::{
     credentials::{Credentials, KeyRing, Purpose, Reference, Scope, Validator, Verdict},
     postgres::PostgresStore,
 };
-use api_manger_quality::{ModelBinding, QualityExecutor};
+use api_manger_quality::{
+    ArtifactAdapters, HtmlAdapter, ImageAdapter, ModelBinding, QualityExecutor,
+};
 use api_manger_quality_jobs::{
     QualityJobs,
+    artifacts::ArtifactPolicy,
     credentials::background::{
         ApprovedRegistration, RegisteredEndpoint, SchedulePermission, TrustedScheduler,
     },
@@ -49,12 +52,129 @@ struct Registration {
     plan_version_max: i64,
     allow_periodic: bool,
     expires_at: String,
+    #[serde(default)]
+    artifacts: ArtifactField,
+}
+
+#[derive(Default)]
+enum ArtifactField {
+    #[default]
+    Missing,
+    Null,
+    Value(ArtifactRegistration),
+}
+
+impl<'de> Deserialize<'de> for ArtifactField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FieldVisitor;
+        impl<'de> serde::de::Visitor<'de> for FieldVisitor {
+            type Value = ArtifactField;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("null or an artifact registration object")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ArtifactField::Null)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ArtifactField::Null)
+            }
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                ArtifactRegistration::deserialize(deserializer).map(ArtifactField::Value)
+            }
+        }
+        deserializer.deserialize_option(FieldVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactRegistration {
+    #[serde(default)]
+    html: AdapterField,
+    #[serde(default)]
+    image: AdapterField,
+    policy: ArtifactLimits,
+}
+
+#[derive(Default)]
+enum AdapterField {
+    #[default]
+    Missing,
+    Null,
+    Value(String),
+}
+
+impl<'de> Deserialize<'de> for AdapterField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct AdapterVisitor;
+        impl<'de> serde::de::Visitor<'de> for AdapterVisitor {
+            type Value = AdapterField;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("null or an artifact protocol name")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(AdapterField::Null)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(AdapterField::Null)
+            }
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                String::deserialize(deserializer).map(AdapterField::Value)
+            }
+        }
+        deserializer.deserialize_option(AdapterVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactLimits {
+    maximum_bytes: i64,
+    job_bytes: i64,
+    instance_bytes: i64,
+    retention_seconds: i64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArtifactMode {
+    Html,
+    Image,
+    HtmlAndImage,
 }
 
 struct Approved {
     registrations: Vec<ApprovedRegistration>,
     maximum_concurrency: usize,
     earliest_expiration: DateTime<Utc>,
+    #[cfg(test)]
+    artifact_modes: Vec<Option<ArtifactMode>>,
+    #[cfg(test)]
+    bindings: Vec<ModelBinding>,
 }
 
 fn exact_text(value: &str, maximum: usize) -> bool {
@@ -70,7 +190,7 @@ fn parse_registrations(bytes: &[u8], now: DateTime<Utc>) -> Result<Approved, &'s
     }
     // 直接反序列化到封闭结构：重复键与所有嵌套多余字段均拒绝。
     let document: Document = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-    if document.format != 1
+    if !(1..=2).contains(&document.format)
         || !(1..=8).contains(&document.maximum_concurrency)
         || document.registrations.is_empty()
         || document.registrations.len() > 64
@@ -80,6 +200,11 @@ fn parse_registrations(bytes: &[u8], now: DateTime<Utc>) -> Result<Approved, &'s
     let mut seen = HashSet::new();
     let mut registrations = Vec::with_capacity(document.registrations.len());
     let mut earliest_expiration = DateTime::<Utc>::MAX_UTC;
+    #[cfg(test)]
+    let mut artifact_modes = Vec::with_capacity(document.registrations.len());
+    #[cfg(test)]
+    let mut bindings = Vec::with_capacity(document.registrations.len());
+    let mut has_artifact_registration = false;
     for r in document.registrations {
         if !seen.insert((r.plan_key.clone(), r.binding.line_id.clone()))
             || !exact_text(&r.plan_key, 200)
@@ -114,14 +239,61 @@ fn parse_registrations(bytes: &[u8], now: DateTime<Utc>) -> Result<Approved, &'s
             instance_id: r.instance_id,
             upstream_target_id: Some(r.upstream_target_id),
         };
+        let binding = r.binding;
         let endpoint = RegisteredEndpoint::trusted(
             scope,
-            r.binding,
+            binding.clone(),
             r.registration_version,
             Source::AuthorizedTrial,
             r.endpoint,
         )
         .map_err(|_| INVALID)?;
+        let (endpoint, _html_enabled, _image_enabled) = match (document.format, r.artifacts) {
+            (1, ArtifactField::Missing) => (endpoint, false, false),
+            // Format 1 是冻结的纯文本合同；即使显式 null 也不接受作品字段。
+            (1, _) => return Err(INVALID),
+            (2, ArtifactField::Missing) => (endpoint, false, false),
+            // null 不是明确许可，不能与省略字段等价。
+            (2, ArtifactField::Null) => return Err(INVALID),
+            (2, ArtifactField::Value(artifacts)) => {
+                let html = match artifacts.html {
+                    AdapterField::Missing => None,
+                    AdapterField::Null => return Err(INVALID),
+                    AdapterField::Value(protocol) if protocol == "chat_completions_v1" => {
+                        Some(HtmlAdapter::ChatCompletionsV1)
+                    }
+                    AdapterField::Value(_) => return Err(INVALID),
+                };
+                let image = match artifacts.image {
+                    AdapterField::Missing => None,
+                    AdapterField::Null => return Err(INVALID),
+                    AdapterField::Value(protocol)
+                        if protocol == "images_generate_base64_png_v1" =>
+                    {
+                        Some(ImageAdapter::ImagesGenerateBase64PngV1)
+                    }
+                    AdapterField::Value(_) => return Err(INVALID),
+                };
+                let html_enabled = html.is_some();
+                let image_enabled = image.is_some();
+                if !html_enabled && !image_enabled {
+                    return Err(INVALID);
+                }
+                let policy = ArtifactPolicy::bounded(
+                    artifacts.policy.maximum_bytes,
+                    artifacts.policy.job_bytes,
+                    artifacts.policy.instance_bytes,
+                    artifacts.policy.retention_seconds,
+                )
+                .map_err(|_| INVALID)?;
+                let endpoint = endpoint
+                    .register_artifacts(ArtifactAdapters { html, image }, policy)
+                    .map_err(|_| INVALID)?;
+                has_artifact_registration = true;
+                (endpoint, html_enabled, image_enabled)
+            }
+            _ => return Err(INVALID),
+        };
         let registration = ApprovedRegistration::new(
             endpoint,
             Reference {
@@ -140,11 +312,28 @@ fn parse_registrations(bytes: &[u8], now: DateTime<Utc>) -> Result<Approved, &'s
         )
         .map_err(|_| INVALID)?;
         registrations.push(registration);
+        #[cfg(test)]
+        {
+            artifact_modes.push(match (_html_enabled, _image_enabled) {
+                (true, true) => Some(ArtifactMode::HtmlAndImage),
+                (true, false) => Some(ArtifactMode::Html),
+                (false, true) => Some(ArtifactMode::Image),
+                (false, false) => None,
+            });
+            bindings.push(binding);
+        }
+    }
+    if document.format == 2 && !has_artifact_registration {
+        return Err(INVALID);
     }
     Ok(Approved {
         registrations,
         maximum_concurrency: document.maximum_concurrency,
         earliest_expiration,
+        #[cfg(test)]
+        artifact_modes,
+        #[cfg(test)]
+        bindings,
     })
 }
 

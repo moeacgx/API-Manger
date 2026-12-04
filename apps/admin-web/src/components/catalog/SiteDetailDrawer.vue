@@ -44,7 +44,7 @@ import type { ModelLine } from '@/api/catalog'
 import type { FavoriteStatus } from '@/composables/useFavorites'
 import { useGroupAnalysis } from '@/composables/useGroupAnalysis'
 import { useGroupIntake, type GateSite } from '@/composables/useGroupIntake'
-import { useTaxonomyPreview } from '@/composables/useTaxonomyPreview'
+import { useTaxonomyPreview, type PreviewExpectation } from '@/composables/useTaxonomyPreview'
 import type { useSources } from '@/composables/useSources'
 
 const props = defineProps<{
@@ -101,7 +101,22 @@ const editing = ref<string | null>(null)
 const intake = useGroupIntake()
 const analysis = useGroupAnalysis()
 const analysisOpen = ref<string | null>(null)
-const preview = useTaxonomyPreview()
+
+// 预览绑定当前详情：响应提交前以最新的站点、分组与版本复核。
+// 详情暂不可判定时返回 null，不据此作废在途请求。
+function currentPreviewBinding(expected: PreviewExpectation): PreviewExpectation | null {
+  const state = props.state
+  if (state.phase !== 'ready') return null
+  const group = state.detail.groups.find((entry) => entry.id === expected.groupId)
+  return {
+    siteId: state.detail.site.id,
+    groupId: expected.groupId,
+    groupVersion: group?.version ?? 0,
+    policyVersion: props.policyVersion ?? 0,
+  }
+}
+
+const preview = useTaxonomyPreview({ current: currentPreviewBinding })
 
 watch(
   () => (props.state.phase === 'closed' ? null : props.state.id),
@@ -128,6 +143,30 @@ watch(
 watch(
   () => props.policyVersion,
   () => preview.close(),
+)
+
+// 同一站点刷新后，预览仍须绑定当前分组与当前分组版本；版本变化或分组移除时收起。
+// 同版本的同范围刷新不清掉已显示内容，也不触发新请求。
+watch(
+  () => {
+    const state = props.state
+    if (state.phase !== 'ready') return null
+    const versions = state.detail.groups.map((group) => `${group.id}:${group.version ?? 0}`).join(',')
+    return `${state.detail.site.id}|${versions}|${props.policyVersion ?? 0}`
+  },
+  () => {
+    const expected = preview.state.value.expected
+    if (!expected || props.state.phase !== 'ready') return
+    const group = props.state.detail.groups.find((entry) => entry.id === expected.groupId)
+    if (
+      props.state.detail.site.id !== expected.siteId ||
+      !group ||
+      (group.version ?? 0) !== expected.groupVersion ||
+      (props.policyVersion ?? 0) !== expected.policyVersion
+    ) {
+      preview.close()
+    }
+  },
 )
 
 const gate = computed<GateSite>(() => ({

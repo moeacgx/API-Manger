@@ -41,6 +41,8 @@ export type PreviewPhase = 'idle' | 'loading' | 'ready' | 'stale' | 'forbidden' 
 export interface PreviewState {
   phase: PreviewPhase
   groupId: string | null
+  /** 本次预览请求的完整绑定；用于详情刷新后复核站点、分组、分组版本与政策。 */
+  expected?: PreviewExpectation | null
   view: PreviewView | null
   error: unknown
 }
@@ -51,6 +53,8 @@ export interface TaxonomyPreviewApi {
 
 export interface UseTaxonomyPreviewOptions {
   api?: TaxonomyPreviewApi
+  /** 响应提交前复核的当前绑定；返回 null 表示详情暂不可判定，不据此作废。 */
+  current?: (expected: PreviewExpectation) => PreviewExpectation | null
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -124,17 +128,35 @@ export function validatePreviewFor(body: unknown, expected: PreviewExpectation):
 
 export function useTaxonomyPreview(options: UseTaxonomyPreviewOptions = {}) {
   const api: TaxonomyPreviewApi = options.api ?? { fetchTaxonomyPreview }
-  const state = shallowRef<PreviewState>({ phase: 'idle', groupId: null, view: null, error: null })
+  const state = shallowRef<PreviewState>({
+    phase: 'idle',
+    groupId: null,
+    expected: null,
+    view: null,
+    error: null,
+  })
 
   let stopped = false
   let controller: AbortController | null = null
   let sequence = 0
 
+  /** 响应提交前的复核：调用方给出当前详情绑定的最新版本。 */
+  function bindingChanged(expected: PreviewExpectation): boolean {
+    const current = options.current?.(expected)
+    if (!current) return false
+    return (
+      current.siteId !== expected.siteId ||
+      current.groupId !== expected.groupId ||
+      current.groupVersion !== expected.groupVersion ||
+      current.policyVersion !== expected.policyVersion
+    )
+  }
+
   function close() {
     controller?.abort()
     controller = null
     sequence++
-    state.value = { phase: 'idle', groupId: null, view: null, error: null }
+    state.value = { phase: 'idle', groupId: null, expected: null, view: null, error: null }
   }
 
   function open(expected: PreviewExpectation) {
@@ -150,29 +172,38 @@ export function useTaxonomyPreview(options: UseTaxonomyPreviewOptions = {}) {
       controller?.abort()
       controller = null
       sequence++
-      state.value = { phase: 'stale', groupId: expected.groupId || null, view: null, error: null }
+      state.value = { phase: 'stale', groupId: expected.groupId || null, expected, view: null, error: null }
       return
     }
     controller?.abort()
     const current = new AbortController()
     controller = current
     const id = ++sequence
-    state.value = { phase: 'loading', groupId: expected.groupId, view: null, error: null }
+    state.value = { phase: 'loading', groupId: expected.groupId, expected, view: null, error: null }
     api.fetchTaxonomyPreview(expected.groupId, { signal: current.signal }).then(
       (body) => {
         if (stopped || id !== sequence) return
         const result = validatePreviewFor(body, expected)
         if (!result.ok) {
-          state.value = { phase: result.reason, groupId: expected.groupId, view: null, error: null }
+          state.value = { phase: result.reason, groupId: expected.groupId, expected, view: null, error: null }
           return
         }
-        state.value = { phase: 'ready', groupId: expected.groupId, view: result.view, error: null }
+        // 详情刷新可能已经换了分组版本：旧响应即使后来成功，也不能提交为可显示视图。
+        if (bindingChanged(expected)) {
+          state.value = { phase: 'stale', groupId: expected.groupId, expected, view: null, error: null }
+          return
+        }
+        state.value = { phase: 'ready', groupId: expected.groupId, expected, view: result.view, error: null }
       },
       (error: unknown) => {
         if (stopped || id !== sequence) return
         if (error instanceof CatalogApiError && error.kind === 'cancelled') return
+        if (bindingChanged(expected)) {
+          state.value = { phase: 'stale', groupId: expected.groupId, expected, view: null, error: null }
+          return
+        }
         const phase = error instanceof CatalogApiError && error.kind === 'forbidden' ? 'forbidden' : 'error'
-        state.value = { phase, groupId: expected.groupId, view: null, error }
+        state.value = { phase, groupId: expected.groupId, expected, view: null, error }
       },
     )
   }

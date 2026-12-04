@@ -163,4 +163,45 @@ describe('预览状态与竞态', () => {
     preview.open(expected)
     expect(preview.state.value.phase).toBe('idle')
   })
+
+  it('state 记录完整绑定，关闭后清空', async () => {
+    const { fetchTaxonomyPreview, preview } = setup()
+    fetchTaxonomyPreview.mockResolvedValueOnce(body())
+    preview.open(expected)
+    await flushPromises()
+    expect(preview.state.value.expected).toEqual(expected)
+    preview.close()
+    expect(preview.state.value.expected).toBeNull()
+  })
+
+  it('响应提交前当前绑定已换成新分组版本时不显示，标为版本不匹配', async () => {
+    const fetchTaxonomyPreview = vi.fn<
+      (groupId: string, options?: { signal?: AbortSignal }) => Promise<PreviewResponse>
+    >()
+    const current = vi.fn<(binding: PreviewExpectation) => PreviewExpectation | null>(() => ({
+      ...expected,
+      groupVersion: 4,
+    }))
+    const preview = useTaxonomyPreview({ api: { fetchTaxonomyPreview }, current })
+    const pending = deferred<PreviewResponse>()
+    fetchTaxonomyPreview.mockReturnValue(pending.promise)
+    preview.open(expected)
+    pending.resolve(body())
+    await flushPromises()
+    expect(preview.state.value.phase).toBe('stale')
+    expect(preview.state.value.view).toBeNull()
+  })
+
+  it('提交前当前绑定仍是同一版本时正常显示', async () => {
+    const fetchTaxonomyPreview = vi.fn<
+      (groupId: string, options?: { signal?: AbortSignal }) => Promise<PreviewResponse>
+    >()
+    const current = vi.fn<(binding: PreviewExpectation) => PreviewExpectation | null>(() => expected)
+    const preview = useTaxonomyPreview({ api: { fetchTaxonomyPreview }, current })
+    fetchTaxonomyPreview.mockResolvedValueOnce(body())
+    preview.open(expected)
+    await flushPromises()
+    expect(preview.state.value.phase).toBe('ready')
+    expect(preview.state.value.view?.groupVersion).toBe(3)
+  })
 })

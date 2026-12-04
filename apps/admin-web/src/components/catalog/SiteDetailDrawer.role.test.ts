@@ -7,33 +7,37 @@ function json(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
 }
 
-const detail: SiteDetail = {
-  site: {
-    id: 's1',
-    name: '隔离验收站',
-    entry_url: 'https://m2-fixture.example.test',
-    collection_state: 'collected',
-    authorization_state: 'authorized',
-    group_count: 1,
-  },
-  groups: [
-    {
-      id: 'g1',
-      name: '同一上游分组',
-      description: '',
-      category_key: 'codex',
-      confirmed_tag_keys: ['m2_fixture'],
-      suggested_tag_keys: [],
-      version: 3,
-      lines: [],
+function makeDetail(groupVersion: number): SiteDetail {
+  return {
+    site: {
+      id: 's1',
+      name: '隔离验收站',
+      entry_url: 'https://m2-fixture.example.test',
+      collection_state: 'collected',
+      authorization_state: 'authorized',
+      group_count: 1,
     },
-  ],
-  sources: [],
+    groups: [
+      {
+        id: 'g1',
+        name: '同一上游分组',
+        description: '',
+        category_key: 'codex',
+        confirmed_tag_keys: ['m2_fixture'],
+        suggested_tag_keys: [],
+        version: groupVersion,
+        lines: [],
+      },
+    ],
+    sources: [],
+  }
 }
+
+const detail = makeDetail(3)
 
 const tags = [{ key: 'm2_fixture', name: '隔离标签', category_key: 'codex', active: true }]
 
-function previewBody() {
+function previewBody(groupVersion = 3) {
   return {
     preview: {
       context_digest: 'd',
@@ -44,7 +48,7 @@ function previewBody() {
         site_id: 's1',
         site_version: 1,
         group_id: 'g1',
-        group_version: 3,
+        group_version: groupVersion,
         group_name: '同一上游分组',
         group_description: '',
         confirmed_category_key: 'codex',
@@ -85,6 +89,20 @@ function byLabel(label: string): HTMLButtonElement | undefined {
   return Array.from(document.body.querySelectorAll('button')).find(
     (entry) => entry.getAttribute('aria-label') === label,
   )
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function previewCalls(calls: string[]): string[] {
+  return calls.filter((url) => url.includes('/taxonomy/preview'))
 }
 
 afterEach(() => {
@@ -143,6 +161,91 @@ describe('站点抽屉角色：分类写入口与只读摘要', () => {
     expect(document.body.textContent).not.toContain('分类变量预览')
     expect(byText('确认 / 修订分类')).toBeUndefined()
     expect(document.body.textContent).toContain('隔离标签')
+    wrapper.unmount()
+  })
+
+  it('同站点刷新只改分组版本时收起已显示预览且不自动重发，同版本刷新保留，点击新版本可重新展示', async () => {
+    const calls: string[] = []
+    let currentVersion = 3
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        calls.push(String(input))
+        return json(previewBody(currentVersion))
+      }),
+    )
+    const wrapper = mountDrawer(true)
+    await flushPromises()
+    byLabel('预览分类变量：同一上游分组')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('分组版本 v3')
+    expect(previewCalls(calls)).toHaveLength(1)
+
+    // 同版本的同范围刷新：保留已显示预览，也不发新请求。
+    await wrapper.setProps({ state: { phase: 'ready', id: 's1', detail: makeDetail(3) } })
+    await flushPromises()
+    expect(document.body.textContent).toContain('分组版本 v3')
+    expect(previewCalls(calls)).toHaveLength(1)
+
+    // 仅分组版本变化：收起，且不自动重发。
+    await wrapper.setProps({ state: { phase: 'ready', id: 's1', detail: makeDetail(4) } })
+    await flushPromises()
+    expect(document.body.textContent).not.toContain('分类变量预览')
+    expect(previewCalls(calls)).toHaveLength(1)
+
+    // 手动点击当前版本：重新读取并显示新版本。
+    currentVersion = 4
+    byLabel('预览分类变量：同一上游分组')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('分类变量预览')
+    expect(document.body.textContent).toContain('分组版本 v4')
+    expect(previewCalls(calls)).toHaveLength(2)
+
+    // 分组被移除：同样收起。
+    await wrapper.setProps({ state: { phase: 'ready', id: 's1', detail: { ...makeDetail(4), groups: [] } } })
+    await flushPromises()
+    expect(document.body.textContent).not.toContain('分类变量预览')
+    wrapper.unmount()
+  })
+
+  it('在途旧请求遇到分组版本变化后即使成功也不显示，重新点击当前版本才展示', async () => {
+    const calls: string[] = []
+    const pending = deferred<Response>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        calls.push(String(input))
+        return pending.promise
+      }),
+    )
+    const wrapper = mountDrawer(true)
+    await flushPromises()
+    byLabel('预览分类变量：同一上游分组')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('正在读取分类预览')
+
+    await wrapper.setProps({ state: { phase: 'ready', id: 's1', detail: makeDetail(4) } })
+    await flushPromises()
+    expect(document.body.textContent).not.toContain('分类变量预览')
+    expect(previewCalls(calls)).toHaveLength(1)
+
+    // 旧请求后来成功，也不能重新渲染。
+    pending.resolve(json(previewBody(3)))
+    await flushPromises()
+    expect(document.body.textContent).not.toContain('分类变量预览')
+    expect(document.body.textContent).not.toContain('分组版本 v3')
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        calls.push(String(input))
+        return json(previewBody(4))
+      }),
+    )
+    byLabel('预览分类变量：同一上游分组')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('分组版本 v4')
+    expect(previewCalls(calls)).toHaveLength(2)
     wrapper.unmount()
   })
 })

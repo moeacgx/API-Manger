@@ -29,6 +29,11 @@ import type { MetadataTarget } from '@/composables/useCatalogMetadata'
 import type { ManualTarget } from '@/composables/useCatalogManualCreate'
 import { bumpSiteIcon } from '@/lib/site-icon-refresh'
 
+// 角色来自 App.vue 已由服务端会话确认的身份，不额外请求、不从本地存储推断。
+// 只有精确 administrator 显示分类写入口；其余角色或角色丢失时隐藏，只读摘要与收藏不受影响。
+const props = defineProps<{ role?: string | null }>()
+const canManageTaxonomy = computed(() => props.role === 'administrator')
+
 const {
   view,
   lines,
@@ -190,6 +195,14 @@ const addOpen = ref(false)
 const tagOpen = ref(false)
 const addError = ref<string | null>(null)
 const tagError = ref<string | null>(null)
+
+// 角色丢失（reader、未知或读不到）时立刻收起分类写对话框；迟到响应不会重开。
+watch(canManageTaxonomy, (can) => {
+  if (can) return
+  taxonomyOpen.value = false
+  tagOpen.value = false
+  tagError.value = null
+})
 /** 手动加入试测的目标线路；为 null 时对话框关闭。 */
 const manualLine = ref<LineItem | null>(null)
 /**
@@ -218,6 +231,7 @@ async function submitAddSite(input: CreateSiteInput) {
 }
 
 async function submitTag(input: CreateTagInput) {
+  if (!canManageTaxonomy.value) return
   tagError.value = null
   const result = await createTag(input)
   if (result.ok) {
@@ -257,7 +271,7 @@ function onSourceImported() {
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
-        <Button variant="outline" @click="taxonomyOpen = true">
+        <Button v-if="canManageTaxonomy" variant="outline" @click="taxonomyOpen = true">
           <Settings aria-hidden="true" />
           分类配置
         </Button>
@@ -265,7 +279,7 @@ function onSourceImported() {
           <Star aria-hidden="true" />
           我的收藏
         </Button>
-        <Button variant="outline" @click="tagOpen = true">
+        <Button v-if="canManageTaxonomy" variant="outline" @click="tagOpen = true">
           <Tags aria-hidden="true" />
           稳定标签
         </Button>
@@ -429,6 +443,7 @@ function onSourceImported() {
       :favorite-pending="favoritePending"
       :sources="sources"
       :policy-version="taxonomy.policyVersion.value"
+      :can-write-taxonomy="canManageTaxonomy"
       :can-edit-metadata="canEditMetadata"
       @favorite-add="addFavorite"
       @favorite-remove="removeFavorite"

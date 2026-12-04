@@ -195,7 +195,7 @@ describe('分类编辑：页面内流程', () => {
   }
 
   async function openEditor() {
-    const wrapper = mount(ChannelCatalog, { attachTo: document.body })
+    const wrapper = mount(ChannelCatalog, { props: { role: 'administrator' }, attachTo: document.body })
     await flushPromises()
     await wrapper
       .findAll('tbody tr button')

@@ -64,7 +64,7 @@ function openHealth() {
     <!-- 保留目录页的筛选条件，切换页面后返回仍停在原来的视图。 -->
     <KeepAlive>
       <ReadinessPanel v-if="page === 'readiness'" :view="state" @retry="check" />
-      <ChannelCatalog v-else-if="page === 'catalog'" />
+      <ChannelCatalog v-else-if="page === 'catalog'" :role="session.user.role" />
       <SetupPage v-else-if="page === 'setup'" />
       <IntakePage v-else-if="page === 'intake'" :role="session.user.role" />
       <QualityPage v-else-if="page === 'quality'" />

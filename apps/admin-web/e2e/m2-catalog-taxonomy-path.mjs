@@ -240,6 +240,8 @@ async function main() {
   let dialogs = 0
   let jsErrors = 0
   let external = 0
+  let analysisPosts = 0
+  let previewGets = 0
   const origins = new Set()
   const contexts = []
   const pass = () => {
@@ -289,6 +291,8 @@ async function main() {
     page.on('request', (request) => {
       const url = new URL(request.url())
       if (url.pathname.startsWith('/api/')) origins.add(url.origin)
+      if (request.method() === 'POST' && url.pathname.endsWith('/taxonomy/analyses')) analysisPosts += 1
+      if (request.method() === 'GET' && url.pathname.endsWith('/taxonomy/preview')) previewGets += 1
     })
     return { context, page }
   }
@@ -500,12 +504,19 @@ async function main() {
     await expect(panel).not.toContainText('置信度')
     pass()
 
-    stage = '只读预览实读且无实测'
-    const previewResponse = await admin.context.request.get(
-      `${origin}/api/v1/catalog/groups/${group.id}/taxonomy/preview`,
-      { headers: { Origin: origin } },
+    stage = '只读预览页面点击且无实测'
+    const previewButton = groupItem.getByRole('button', { name: `预览分类变量：${GROUP_NAME}`, exact: true })
+    await expect(previewButton).toBeVisible()
+    await expect(previewButton).toHaveAttribute('aria-expanded', 'false')
+    assert.equal(previewGets, 0)
+    const analysisPostsBefore = analysisPosts
+    const previewReply = admin.page.waitForResponse((r) =>
+      hit(r, 'GET', `/api/v1/catalog/groups/${group.id}/taxonomy/preview`),
     )
+    await previewButton.click()
+    const previewResponse = await previewReply
     assert.equal(previewResponse.status(), 200)
+    assert.equal(new URL(previewResponse.url()).origin, origin)
     const preview = await previewResponse.json()
     assert.ok(validPreview(preview))
     assert.equal(preview.preview.data.group_id, group.id)
@@ -514,6 +525,24 @@ async function main() {
     assert.ok(preview.preview.data.confirmed_tag_keys.includes(TAG_KEY))
     assert.equal(preview.preview.data.policy.version, after.policy.version)
     assert.ok(preview.preview.data.policy.rules.some((r) => r.kind === 'tag' && r.key === PROBE_KEY))
+    assert.equal(previewGets, 1)
+    assert.equal(analysisPosts, analysisPostsBefore)
+    const previewPanel = groupItem.getByRole('region', { name: '分类变量预览' })
+    await expect(previewPanel).toBeVisible()
+    await expect(previewPanel).toContainText(`分组版本 v${group.version}`)
+    await expect(previewPanel).toContainText(`政策 v${after.policy.version}`)
+    await expect(previewPanel).toContainText(TAG_KEY)
+    await expect(previewPanel).toContainText('仅预览、不是实测')
+    await expect(previewPanel).not.toContainText('context_digest')
+    await expect(previewButton).toHaveAttribute('aria-expanded', 'true')
+    pass()
+
+    stage = '只读预览收起'
+    await previewButton.click()
+    await expect(previewPanel).toHaveCount(0)
+    await expect(previewButton).toHaveAttribute('aria-expanded', 'false')
+    assert.equal(previewGets, 1)
+    assert.equal(analysisPosts, analysisPostsBefore)
     pass()
 
     stage = '关闭站点抽屉'
@@ -636,6 +665,30 @@ async function main() {
     stage = '读者没有管理标签写入口'
     await expect(reader.page.getByRole('button', { name: '分类配置', exact: true })).toHaveCount(0)
     await expect(reader.page.getByRole('button', { name: '稳定标签', exact: true })).toHaveCount(0)
+    pass()
+
+    stage = '读者站点详情只读摘要'
+    await readerDialog.getByRole('button', { name: '关闭', exact: true }).click()
+    await expect(readerDialog).toHaveCount(0)
+    const readerSitesReply = reader.page.waitForResponse((r) => hit(r, 'GET', '/api/v1/catalog/sites'))
+    await reader.page.getByRole('tab', { name: '已收录', exact: true }).click()
+    const readerSitesResponse = await readerSitesReply
+    assert.equal(readerSitesResponse.status(), 200)
+    const readerSites = await readerSitesResponse.json()
+    const readerSite = Array.isArray(readerSites.items) ? readerSites.items.find((item) => item.name === SITE_NAME) : null
+    assert.ok(readerSite && readerSite.entry_url === SITE_ENTRY)
+    const readerDetailReply = reader.page.waitForResponse((r) => hit(r, 'GET', `/api/v1/catalog/sites/${readerSite.id}`))
+    await reader.page.getByRole('button', { name: '打开分组', exact: true }).first().click()
+    assert.equal((await readerDetailReply).status(), 200)
+    const readerDrawer = reader.page.getByRole('dialog', { name: SITE_NAME, exact: true })
+    await expect(readerDrawer).toBeVisible()
+    const readerGroups = readerDrawer.locator('section[aria-labelledby="groups-title"]')
+    const readerGroup = readerGroups.getByRole('listitem').filter({ hasText: GROUP_NAME }).first()
+    await expect(readerGroup).toContainText('codex')
+    await expect(readerGroup).toContainText(TAG_NAME)
+    await expect(readerGroup.getByRole('button', { name: '确认 / 修订分类', exact: true })).toHaveCount(0)
+    await expect(readerGroup.getByRole('button', { name: '分类分析（离线夹具）', exact: true })).toHaveCount(0)
+    await expect(readerGroup.getByRole('button', { name: `预览分类变量：${GROUP_NAME}`, exact: true })).toHaveCount(0)
     pass()
 
     stage = '无原生弹窗、无脚本错误、无外部请求、API 同源'

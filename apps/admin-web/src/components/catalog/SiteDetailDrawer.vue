@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import {
   ArrowLeft,
+  Eye,
   FlaskConical,
   LoaderCircle,
   PackageCheck,
@@ -35,6 +36,7 @@ import StatusBadge from './StatusBadge.vue'
 import FavoriteButton from './FavoriteButton.vue'
 import GroupAnalysisPanel from './GroupAnalysisPanel.vue'
 import GroupLinesPanel from './GroupLinesPanel.vue'
+import GroupTaxonomyPreview from './GroupTaxonomyPreview.vue'
 import SiteIcon from './SiteIcon.vue'
 import LowRatePanel from './LowRatePanel.vue'
 import SourcesPanel from './SourcesPanel.vue'
@@ -42,6 +44,7 @@ import type { ModelLine } from '@/api/catalog'
 import type { FavoriteStatus } from '@/composables/useFavorites'
 import { useGroupAnalysis } from '@/composables/useGroupAnalysis'
 import { useGroupIntake, type GateSite } from '@/composables/useGroupIntake'
+import { useTaxonomyPreview } from '@/composables/useTaxonomyPreview'
 import type { useSources } from '@/composables/useSources'
 
 const props = defineProps<{
@@ -60,6 +63,8 @@ const props = defineProps<{
   sources?: ReturnType<typeof useSources>
   /** 分类政策版本，显式分析要带上；未读到时为 null。 */
   policyVersion?: number | null
+  /** 只有服务端确认的管理员才看到分类写入口与只读预览；只读摘要始终可见。 */
+  canWriteTaxonomy?: boolean
   /** 只有服务端确认当前管理员时显示展示资料编辑入口；写权限仍由服务端裁决。 */
   canEditMetadata?: boolean
 }>()
@@ -96,6 +101,7 @@ const editing = ref<string | null>(null)
 const intake = useGroupIntake()
 const analysis = useGroupAnalysis()
 const analysisOpen = ref<string | null>(null)
+const preview = useTaxonomyPreview()
 
 watch(
   () => (props.state.phase === 'closed' ? null : props.state.id),
@@ -103,7 +109,25 @@ watch(
     intake.reset()
     analysis.reset()
     analysisOpen.value = null
+    preview.close()
   },
+)
+
+// 角色丢失时收起所有分类写入口与预览；迟到响应不能使它们重开。
+watch(
+  () => props.canWriteTaxonomy,
+  (can) => {
+    if (can) return
+    editing.value = null
+    analysisOpen.value = null
+    preview.close()
+  },
+)
+
+// 政策版本变化会使已显示的预览过期，直接收起，避免展示旧模板。
+watch(
+  () => props.policyVersion,
+  () => preview.close(),
 )
 
 const gate = computed<GateSite>(() => ({
@@ -121,9 +145,21 @@ function attemptFor(groupId: string) {
 }
 
 function runAnalysis(group: GroupInfo, fresh: boolean) {
+  if (!props.canWriteTaxonomy) return
   const version = group.version ?? 0
   const policy = props.policyVersion ?? 0
   void (fresh ? analysis.startNew(group.id, version, policy) : analysis.run(group.id, version, policy))
+}
+
+/** 只读预览：点击才发同源 GET，不调用分析或任何写命令。 */
+function togglePreview(group: GroupInfo) {
+  if (!props.canWriteTaxonomy) return
+  preview.toggle({
+    siteId: site.value?.id ?? '',
+    groupId: group.id,
+    groupVersion: group.version ?? 0,
+    policyVersion: props.policyVersion ?? 0,
+  })
 }
 
 watch(
@@ -159,6 +195,7 @@ const rateLines = computed(() =>
 )
 
 function toggleEditor(groupId: string) {
+  if (!props.canWriteTaxonomy) return
   editing.value = editing.value === groupId ? null : groupId
 }
 
@@ -363,8 +400,25 @@ function errorCopy() {
 
                 <GroupClassificationSummary :group="group" :tags="tags" />
 
+                <div v-if="canWriteTaxonomy" class="mt-3">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    :aria-expanded="preview.state.value.groupId === group.id && preview.state.value.phase !== 'idle'"
+                    :aria-label="`预览分类变量：${group.name}`"
+                    @click="togglePreview(group)"
+                  >
+                    <Eye aria-hidden="true" />
+                    预览分类变量
+                  </Button>
+                  <GroupTaxonomyPreview
+                    v-if="preview.state.value.groupId === group.id && preview.state.value.phase !== 'idle'"
+                    :state="preview.state.value"
+                  />
+                </div>
+
                 <div class="mt-3 flex flex-wrap gap-2">
-                  <Button variant="outline" size="sm" @click="toggleEditor(group.id)">
+                  <Button v-if="canWriteTaxonomy" variant="outline" size="sm" @click="toggleEditor(group.id)">
                     <SquarePen aria-hidden="true" />
                     {{ editing === group.id ? '收起分类编辑' : '确认 / 修订分类' }}
                   </Button>
@@ -393,7 +447,7 @@ function errorCopy() {
                 </div>
 
                 <ClassificationEditor
-                  v-if="editing === group.id"
+                  v-if="editing === group.id && canWriteTaxonomy"
                   :group="group"
                   :categories="categories"
                   :tags="tags"
@@ -418,7 +472,7 @@ function errorCopy() {
                   "
                 />
 
-                <div class="mt-3">
+                <div v-if="canWriteTaxonomy" class="mt-3">
                   <Button
                     variant="outline"
                     size="sm"

@@ -251,7 +251,7 @@ async fn list_targets(
                     skipped_after_anchor = skipped_after_anchor.checked_add(1).ok_or(FinanceError::Limit)?;
                     continue;
                 }
-                match FinancePorts
+                match FinancePorts::default()
                     .resolve(&mut tx, identity, &target_key)
                     .await
                 {
@@ -339,6 +339,9 @@ pub(super) async fn home(
     State(state): State<super::AppState>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
+    #[cfg(feature = "isolated-loss-fixture")] isolated: Option<
+        axum::Extension<api_manger_finance::closure::isolated_loss::Capability>,
+    >,
 ) -> Response {
     let response = async {
         state
@@ -347,8 +350,20 @@ pub(super) async fn home(
             .map_err(|e| e.into_response())?;
         let identity = identity(&state, &headers).map_err(|e| e.into_response())?;
         let targets = selected_targets(query.as_deref()).map_err(http_error)?;
-        state
-            .finance
+        #[cfg(feature = "isolated-loss-fixture")]
+        let isolated_reader = isolated.map(|axum::Extension(capability)| {
+            home::HomeReader::new(
+                capability.pool().clone(),
+                Some(FinancePorts {
+                    isolated: Some(capability),
+                }),
+            )
+        });
+        #[cfg(feature = "isolated-loss-fixture")]
+        let finance = isolated_reader.as_ref().unwrap_or(&state.finance);
+        #[cfg(not(feature = "isolated-loss-fixture"))]
+        let finance = &state.finance;
+        finance
             .home(&identity, &targets)
             .await
             .map(Json)
@@ -364,6 +379,9 @@ pub(super) async fn detail(
     headers: HeaderMap,
     Path(target): Path<String>,
     RawQuery(query): RawQuery,
+    #[cfg(feature = "isolated-loss-fixture")] isolated: Option<
+        axum::Extension<api_manger_finance::closure::isolated_loss::Capability>,
+    >,
 ) -> Response {
     let response = async {
         state
@@ -374,8 +392,20 @@ pub(super) async fn detail(
         if query.is_some() {
             return Err(http_error(FinanceError::Invalid));
         }
-        state
-            .finance
+        #[cfg(feature = "isolated-loss-fixture")]
+        let isolated_reader = isolated.map(|axum::Extension(capability)| {
+            home::HomeReader::new(
+                capability.pool().clone(),
+                Some(FinancePorts {
+                    isolated: Some(capability),
+                }),
+            )
+        });
+        #[cfg(feature = "isolated-loss-fixture")]
+        let finance = isolated_reader.as_ref().unwrap_or(&state.finance);
+        #[cfg(not(feature = "isolated-loss-fixture"))]
+        let finance = &state.finance;
+        finance
             .detail(&identity, &target)
             .await
             .map(Json)
@@ -415,8 +445,34 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
-#[derive(Clone)]
-pub(super) struct FinancePorts;
+#[derive(Clone, Default)]
+pub(super) struct FinancePorts {
+    #[cfg(feature = "isolated-loss-fixture")]
+    isolated: Option<api_manger_finance::closure::isolated_loss::Capability>,
+}
+
+impl FinancePorts {
+    async fn current_seal_on(
+        &self,
+        tx: &mut PgConnection,
+        subject: &RequestIdentity,
+        target: &str,
+    ) -> Result<bool, FinanceError> {
+        #[cfg(feature = "isolated-loss-fixture")]
+        if target == api_manger_finance::closure::isolated_loss::TARGET
+            && let Some(capability) = &self.isolated
+        {
+            return capability
+                .current_seal_on(tx, subject, target)
+                .await
+                .map_err(|_| FinanceError::Denied);
+        }
+        let _ = subject;
+        api_manger_finance::closure::current_seal_on(tx, target)
+            .await
+            .map_err(|_| FinanceError::Unavailable)
+    }
+}
 
 impl TrustedHomePorts for FinancePorts {
     type Subject = RequestIdentity;
@@ -544,9 +600,7 @@ impl TrustedHomePorts for FinancePorts {
     ) -> Result<Snapshot, FinanceError> {
         // resolve 已持有当前用户→会话→实例→许可→登记→来源锁；同事务比较完整记录摘要。
         let mut snapshot = self.load(tx, registration).await?;
-        snapshot.scope_complete = api_manger_finance::closure::current_seal_on(tx, target)
-            .await
-            .map_err(|_| FinanceError::Unavailable)?;
+        snapshot.scope_complete = self.current_seal_on(tx, subject, target).await?;
         snapshot.traffic = traffic::load_optional(tx, subject, target, registration, as_of).await?;
         Ok(snapshot)
     }

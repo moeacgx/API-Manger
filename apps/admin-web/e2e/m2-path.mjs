@@ -1,7 +1,8 @@
 // 仅固定候选的一次隔离路径；不录 trace、截图、请求正文或密码。
 import { chromium, expect } from '@playwright/test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { performance } from 'node:perf_hooks'
 const origin='http://127.0.0.1:8080'
 const secret=process.env.M2_FIXTURE_PASSWORD
 const workerPid=Number(process.env.M2_WORKER_PID)
@@ -13,6 +14,59 @@ function proved(label){evidence.push(label);console.log(`通过：${label}`)}
 function approvalProof(){return JSON.parse(execFileSync('target/debug/m2-seed',['approval-proof'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:5000}))}
 async function deniedWrite(path,data,status){const response=await context.request.post(`${origin}/api/v1/${path}`,{data,headers:{Origin:origin}});assert.equal(response.status(),status)}
 function seed(mode){execFileSync('target/debug/m2-seed',[mode],{stdio:'ignore',timeout:5000})}
+// seed-budget:begin 仅财务合成种子使用；expire / revoke / approval-proof 仍是上面的 5 秒同步合同。
+// 预算以进程内单调时钟 performance.now()（自 Node 进程启动）计；外层 timeout 55s 才是硬限，这里不放宽。
+const TOTAL_BUDGET_MS=55000,SEED_RUN_MS=35000,SEED_MIN_RUN_MS=22000,SEED_TERM_GRACE_MS=2000,SEED_KILL_WAIT_MS=1000,SEED_TAIL_RESERVE_MS=10000
+// 外部运行预算减去 2s 给种子内部的注销与关闭池，得到传给种子的内部预算（规范十进制 20000..=33000）。
+const SEED_INTERNAL_MARGIN_MS=2000,SEED_INTERNAL_MIN_MS=20000,SEED_INTERNAL_MAX_MS=33000,SEED_SIGNAL_WAIT_MS=1500
+const SEED_BUDGET_ENV='M2_FINANCE_LOSS_SEED_BUDGET_MS'
+let seedChild=null
+// 外层 timeout 的 SIGTERM 到达时只回收自己的种子：先 SIGKILL，再有界等待 close 确认；确认或超时后才退出，不在发信号后同步退出。
+process.once('SIGTERM',()=>{
+  const child=seedChild
+  const finish=()=>process.exit(143)
+  if(!child||child.exitCode!==null||child.signalCode!==null)return finish()
+  const waitTimer=setTimeout(finish,SEED_SIGNAL_WAIT_MS)
+  child.once('close',()=>{clearTimeout(waitTimer);finish()})
+  try{child.kill('SIGKILL')}catch{}
+})
+// 剩余时间扣除后续浏览器阶段与原清理的余量、TERM/KILL 回收宽限后，给种子的外部运行预算（取整）；不足 22 秒返回 0（固定失败且不启动）。
+function seedRunBudget(elapsedMs){
+  const usable=TOTAL_BUDGET_MS-elapsedMs-SEED_TAIL_RESERVE_MS-SEED_TERM_GRACE_MS-SEED_KILL_WAIT_MS
+  const run=Math.floor(Math.min(SEED_RUN_MS,usable))
+  return run>=SEED_MIN_RUN_MS?run:0
+}
+// 内部预算 = 外部运行预算 - 2000；超出 20000..=33000 或非整数返回 null，不启动。
+function seedInternalBudget(runMs){
+  if(!Number.isInteger(runMs))return null
+  const internal=runMs-SEED_INTERNAL_MARGIN_MS
+  return internal>=SEED_INTERNAL_MIN_MS&&internal<=SEED_INTERNAL_MAX_MS?String(internal):null
+}
+// 单次真实子进程；不重试。返回固定类别 ok / exit / timeout / spawn / unreaped / budget，不携带任何输出。
+// 预算环境变量只放进该子进程的 env 副本，不改父进程 process.env，也不输出环境内容。
+function runSeedOnce(mode,runMs,spawnImpl=spawn,baseEnv=process.env){
+  return new Promise(resolve=>{
+    const internal=seedInternalBudget(runMs)
+    if(internal===null)return resolve('budget')
+    let settled=false,timedOut=false,runTimer,killTimer,reapTimer
+    // unreaped 时子进程仍未确认关闭：保留引用，供 finally 与外部 SIGTERM 继续回收。
+    const done=kind=>{if(settled)return;settled=true;for(const t of [runTimer,killTimer,reapTimer])clearTimeout(t);if(kind!=='unreaped')seedChild=null;resolve(kind)}
+    let child
+    try{child=spawnImpl('target/debug/m2-seed',[mode],{stdio:'ignore',env:{...baseEnv,[SEED_BUDGET_ENV]:internal}})}catch{return done('spawn')}
+    seedChild=child
+    child.once('error',()=>{if(!timedOut)done('spawn')})
+    child.once('close',(code,signal)=>{if(seedChild===child)seedChild=null;done(timedOut?'timeout':code===0&&signal===null?'ok':'exit')})
+    runTimer=setTimeout(()=>{
+      timedOut=true
+      try{child.kill('SIGTERM')}catch{}
+      killTimer=setTimeout(()=>{
+        try{child.kill('SIGKILL')}catch{}
+        reapTimer=setTimeout(()=>done('unreaped'),SEED_KILL_WAIT_MS)
+      },SEED_TERM_GRACE_MS)
+    },runMs)
+  })
+}
+// seed-budget:end
 async function api(path,data,method=data===undefined?'GET':'POST') {
   const r=await context.request.fetch(`${origin}/api/v1/${path}`,{method,data,headers:{Origin:origin}})
   assert.ok(r.ok(),`固定 API 状态 ${r.status()}`)
@@ -169,7 +223,17 @@ try {
   proved('operations_home.finance_collapsed_no_target_selection')
   stage='运营首页页面/财务目标读取'
   // 原独立财务页面的 m2-fixture 空记录读取已通过；此处才写入独立账本实例的合成账单证据。
-  seed('finance-loss-seed')
+  // 财务种子独立预算：单次执行、不重试；外部运行预算不足 22 秒时固定失败且不启动，也不放宽 55 秒硬限。
+  stage='运营首页页面/财务种子/预算'
+  const financeSeedMs=seedRunBudget(performance.now())
+  if(financeSeedMs===0)throw new Error('finance_seed_budget')
+  stage='运营首页页面/财务种子/执行'
+  const financeSeedKind=await runSeedOnce('finance-loss-seed',financeSeedMs)
+  if(financeSeedKind!=='ok'){
+    stage=`运营首页页面/财务种子/${{exit:'非零退出',timeout:'超时已回收',spawn:'启动失败',unreaped:'超时未回收',budget:'预算无效'}[financeSeedKind]}`
+    throw new Error('finance_seed_failed')
+  }
+  stage='运营首页页面/财务目标读取'
   let lossDetailGets=0
   page.on('request',r=>{if(new URL(r.url()).pathname==='/api/v1/finance/targets/m2-reconciled-loss')lossDetailGets++})
   const isFinanceTargets=r=>{const u=new URL(r.url());const q=u.searchParams;return r.request().method()==='GET'&&u.origin===origin&&u.pathname==='/api/v1/finance/targets'&&[...q.keys()].length===1&&q.getAll('limit').length===1&&q.get('limit')==='20'}
@@ -218,10 +282,18 @@ try {
   assertDecimal(lossRequest.revenue,'3');assertDecimal(lossRequest.actual_cost,'4');assertDecimal(lossRequest.reconciled_cost,'4')
   assertDecimal(lossRequest.reference_cost,'1');assertDecimal(lossRequest.gross_profit,'-1')
   assert.deepEqual(lossRequest.bill_evidence.map(e=>e.record_id).sort(),['m2-loss-bill-failed','m2-loss-bill-success'])
-  const lossEvidenceIds=new Set(loss.evidence.map(e=>e.record_id))
-  for(const id of ['m2-loss-bill-failed','m2-loss-bill-success','m2-loss-attempt-failed','m2-loss-attempt-success'])assert.ok(lossEvidenceIds.has(id),'证据必须包含固定记录键')
-  assert.ok(lossRequest.bill_evidence.every(e=>e.source==='m2-loss-fixture'&&e.instance_id==='m2-loss-ledger'&&e.binding_generation===1&&e.side==='downstream'))
-  assert.ok(loss.evidence.every(e=>e.instance_id==='m2-loss-ledger'&&e.binding_generation===1))
+  // 账单来自上游结算侧，尝试/请求/覆盖来自下游采集侧；两侧共用同一来源、实例与绑定代数。
+  assert.ok(lossRequest.bill_evidence.every(e=>e.source==='m2-loss-fixture'&&e.instance_id==='m2-loss-ledger'&&e.binding_generation===1&&e.side==='upstream'))
+  assert.ok(lossRequest.evidence.side==='downstream'&&lossRequest.evidence.source==='m2-loss-fixture'&&lossRequest.evidence.instance_id==='m2-loss-ledger'&&lossRequest.evidence.binding_generation===1)
+  assert.ok(loss.evidence.every(e=>e.source==='m2-loss-fixture'&&e.instance_id==='m2-loss-ledger'&&e.binding_generation===1))
+  const lossEvidenceByKey=new Map(loss.evidence.map(e=>[e.record_id,e]))
+  for(const id of ['m2-loss-bill-failed','m2-loss-bill-success']){
+    const entry=lossEvidenceByKey.get(id);assert.ok(entry,`证据必须包含账单键 ${id}`);assert.equal(entry.side,'upstream',`账单 ${id} 必须来自上游结算侧`)
+  }
+  for(const id of ['m2-loss-attempt-failed','m2-loss-attempt-success']){
+    const entry=lossEvidenceByKey.get(id);assert.ok(entry,`证据必须包含尝试键 ${id}`);assert.equal(entry.side,'downstream',`尝试 ${id} 必须来自下游采集侧`)
+  }
+  assert.equal(lossReport.multiplier.real_coverage,null);assert.equal(lossReport.multiplier.provenance,'synthetic')
   assert.ok(loss.suggestions.some(s=>s.kind==='ReviewLoss'&&s.requires_human_review===true&&s.reason==='confirmed_cost_exceeds_final_revenue'))
   proved('operations_home.finance_detail_exact_loss_contract')
   stage='运营首页页面/财务完整封窗 DOM'
@@ -240,6 +312,9 @@ try {
   const multiplierPanel=lossDetail.getByTestId('finance-multiplier')
   await expect(multiplierPanel).toContainText('基准成本倍率（实际成本 / 基准成本）')
   await expect(multiplierPanel).toContainText(/4(\.0+)?\s*×\s*CNY/);await expect(multiplierPanel).toContainText(/4(\.0+)? \/ 1(\.0+)?/)
+  // 合成样本没有真实覆盖：真实覆盖必须是“未知”口径，不能写成观测覆盖。
+  const realCoverageCell=multiplierPanel.locator('div').filter({has:page.locator('dt',{hasText:'覆盖 / 真实覆盖'})})
+  await expect(realCoverageCell).toHaveCount(1);await expect(realCoverageCell).toContainText(/1(\.0+)? \/ 合成数据无真实覆盖/)
   await expect(multiplierPanel).not.toContainText('0.2');await expect(pricePanel).toContainText('0.2×');await expect(pricePanel).toContainText('目录报价')
   const lossSuggestions=lossDetail.getByTestId('finance-suggestions')
   await expect(lossSuggestions).toContainText('确认亏损');await expect(lossSuggestions).toContainText('需人工复核')
@@ -251,9 +326,15 @@ try {
   for(const text of ['尝试覆盖完整','缓存读','缓存写','2 条'])await expect(requestsSection).toContainText(text)
   const evidenceSection=lossDetail.locator('section[aria-labelledby="finance-evidence-m2-reconciled-loss"]')
   await evidenceSection.getByRole('button',{name:'展开',exact:true}).click()
+  // 每条证据按自身记录键唯一命中一行，再核对该行的来源侧、来源、实例与代数。
+  const evidenceLine=id=>evidenceSection.getByRole('listitem').filter({hasText:id})
+  for(const id of ['m2-loss-bill-failed','m2-loss-bill-success']){
+    const line=evidenceLine(id);await expect(line).toHaveCount(1);await expect(line).toContainText(`upstream · m2-loss-fixture · m2-loss-ledger · g1 · ${id}`)
+  }
+  for(const id of ['m2-loss-attempt-failed','m2-loss-attempt-success']){
+    const line=evidenceLine(id);await expect(line).toHaveCount(1);await expect(line).toContainText(`downstream · m2-loss-fixture · m2-loss-ledger · g1 · ${id}`)
+  }
   assert.ok((await evidenceSection.locator('li').count())>=4)
-  for(const id of ['m2-loss-bill-failed','m2-loss-bill-success','m2-loss-attempt-failed','m2-loss-attempt-success'])await expect(evidenceSection).toContainText(id)
-  await expect(evidenceSection).toContainText(/m2-loss-fixture · m2-loss-ledger · g1 ·/)
   proved('operations_home.finance_bill_evidence_source_and_ids_visible')
   stage='运营首页页面/试测通过不冒充线上健康'
   await expect(pendingPanel.getByRole('listitem').filter({hasText:passed.id})).toHaveCount(1)
@@ -356,5 +437,7 @@ try {
   process.exitCode=1
 } finally {
   try{process.kill(workerPid,'SIGCONT')}catch{}
+  // 只回收本脚本自己启动且仍在运行的财务种子子进程；不触碰其它进程。
+  try{seedChild?.kill('SIGKILL')}catch{}
   await context?.close();await browser?.close()
 }

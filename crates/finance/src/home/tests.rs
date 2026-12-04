@@ -621,3 +621,63 @@ fn independent_observation_never_changes_financial_report_or_bill_evidence() {
         Error::ScopeMismatch
     );
 }
+#[cfg(feature = "isolated-loss-fixture")]
+#[test]
+fn isolated_loss_complete_projection_preserves_synthetic_provenance() {
+    use crate::{closure::isolated_loss, ledger::FinanceEvent};
+    let registration = isolated_loss::registration();
+    let batch = isolated_loss::batch();
+    let mut input = Input {
+        provenance: batch.provenance,
+        currency: batch.currency,
+        window: batch.scope.window,
+        minimum_samples: registration.minimum_samples,
+        low_margin: registration.low_margin,
+        cache_deviation: registration.cache_deviation,
+        rules: registration.billing_rules.clone(),
+        exchange_rates: registration.exchange_rates.clone(),
+        requests: vec![],
+        attempt_coverage: vec![],
+        attempts: vec![],
+        bills: vec![],
+    };
+    for event in batch.events {
+        match event {
+            FinanceEvent::Request(r) => input.requests.push(r),
+            FinanceEvent::Coverage(c) => input.attempt_coverage.push(c),
+            FinanceEvent::Attempt(a) => input.attempts.push(a),
+            FinanceEvent::Bill(b) => input.bills.push(b),
+        }
+    }
+    let snapshot = Snapshot {
+        registration: registration.clone(),
+        input,
+        updated_at: 1000,
+        frozen_at: 200,
+        watermark: 200,
+        scope_complete: true,
+        traffic: None,
+    };
+    // 这里只测试已封窗投影合同；持久封窗正确性另由能力测试及待执行 PG 回归验证。
+    let detail = project(isolated_loss::TARGET.into(), &registration, snapshot, 1000).unwrap();
+    assert_eq!(detail.state, State::Complete);
+    assert!(detail.scope_complete);
+    assert_eq!(detail.provenance, Provenance::Synthetic);
+    let report = detail.report.as_ref().unwrap();
+    assert_eq!(report.actual_cost.total, Some(Decimal::from(4)));
+    assert_eq!(report.gross_profit, Some(Decimal::NEGATIVE_ONE));
+    assert_eq!(report.multiplier.value, Some(Decimal::from(4)));
+    assert_eq!(report.multiplier.real_coverage, None);
+    assert!(
+        report.requests[0]
+            .bill_evidence
+            .iter()
+            .all(|e| e.side == Side::Upstream)
+    );
+    let value = serde_json::to_value(&detail).unwrap();
+    assert!(value["provenance"] == "synthetic" && value["report"]["provenance"] == "synthetic");
+    assert!(
+        value["report"]["multiplier"]["provenance"] == "synthetic"
+            && value["report"]["multiplier"]["real_coverage"].is_null()
+    );
+}

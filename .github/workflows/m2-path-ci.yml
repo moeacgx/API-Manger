@@ -72,7 +72,7 @@ jobs:
           pnpm --dir apps/admin-web build
           pnpm --dir apps/admin-web exec playwright install --with-deps chromium
           cargo build --workspace --locked
-          cargo build -p api-server --bin m2-seed --bin m2-credential-api --features isolated-fixture --locked
+          cargo build -p api-server --bin api-server --bin m2-seed --bin m2-credential-api --features isolated-loss-fixture --locked
       - name: 生成一次性密码并屏蔽
         shell: bash
         run: |
@@ -104,7 +104,7 @@ jobs:
             unset M2_FIXTURE_PASSWORD
           }
           trap cleanup EXIT
-          target/debug/api-server > .tmp/m2-path/api.log 2>&1 & api_pid=$!
+          M2_FINANCE_LOSS_ISOLATED=1 target/debug/api-server > .tmp/m2-path/api.log 2>&1 & api_pid=$!
           target/debug/worker > .tmp/m2-path/worker.log 2>&1 & worker_pid=$!
           export M2_WORKER_PID="$worker_pid"
           for attempt in {1..20}; do

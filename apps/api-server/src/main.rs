@@ -62,9 +62,24 @@ async fn run() -> Result<(), &'static str> {
     let consultation = consultation_installation::Installation::from_env()?;
     let upstream_pat = upstream_pat_installation::Installation::from_env()?;
     let knowledge = knowledge_installation::Installation::from_env()?;
+    #[cfg(feature = "isolated-loss-fixture")]
+    let isolated_finance = api_server::isolated_finance::from_env().await?;
     let shutdown = Shutdown::install()?;
+    #[cfg(feature = "isolated-loss-fixture")]
+    let pool = isolated_finance
+        .as_ref()
+        .map(|capability| capability.pool().clone())
+        .unwrap_or_else(|| config.pool());
+    #[cfg(not(feature = "isolated-loss-fixture"))]
     let pool = config.pool();
-    let router = match upstream_pat.router(pool.clone(), auth) {
+    #[cfg(feature = "isolated-loss-fixture")]
+    let assembled = match isolated_finance {
+        Some(capability) => api_server::isolated_finance::router(capability),
+        None => upstream_pat.router(pool.clone(), auth),
+    };
+    #[cfg(not(feature = "isolated-loss-fixture"))]
+    let assembled = upstream_pat.router(pool.clone(), auth);
+    let router = match assembled {
         Ok(router) => router,
         Err(message) => {
             close_pool(&pool).await?;

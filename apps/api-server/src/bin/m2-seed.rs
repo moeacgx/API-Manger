@@ -5,32 +5,23 @@ use api_manger_intake::{Intake, postgres::UpdateRule};
 mod credential_fixture;
 #[path = "credential_fixture/seed.rs"]
 mod credential_modes;
+#[cfg(feature = "isolated-loss-fixture")]
 mod m2_finance_fixture {
-    //! 仅供隔离 M2 作业的一次性合成亏损样本；没有生产装配或外部账单输入。
+    //! 严格隔离模式使用非默认合成能力，不安装原生 verifier。
     use crate::credential_fixture::{self, Gate};
     use api_manger_access::{
         Access, Permission, Role, Secret, authorization::RequestIdentity, postgres::PostgresStore,
     };
     use api_manger_finance::{
-        Attempt, AttemptCoverage, Bill, BillState, BillingRule, Charge, Component, CoverageState,
-        Evidence, InputBasis, Meter, Money, Outcome, Provenance, Rate, Request, Scope, Side, Unit,
-        Usage, Version, Window,
-        closure::{
-            self, ClosureWriter, Material, NativeExtent, NativeStatement, NativeStatementVerifier,
-            SealProof, SourceSet,
+        Side,
+        closure::isolated_loss::{
+            Capability, LEDGER, SOURCE, TARGET, expected_material, registration, registration_value,
         },
-        home::{Basis, Namespace, Registration},
-        ledger::{self, AuthorizationState, Batch, FinanceEvent, Ledger, TrustedBillSource},
     };
-    use rust_decimal::Decimal;
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use sqlx::PgPool;
-    use std::{ffi::OsString, sync::Arc, time::Duration};
-
+    use std::{ffi::OsString, time::Duration};
     const MODE: &str = "finance-loss-seed";
-    const TARGET: &str = "m2-reconciled-loss";
-    const SOURCE: &str = "m2-loss-fixture";
-    const LEDGER: &str = "m2-loss-ledger";
     const FAILURE: &str = "隔离合成财务种子操作失败";
     const REPLAY: &str = "隔离合成财务种子为一次性操作，已有登记或账本，拒绝重放";
     type Result<T> = std::result::Result<T, &'static str>;
@@ -43,397 +34,167 @@ mod m2_finance_fixture {
         }
     }
 
+    const BUDGET_ENV: &str = "M2_FINANCE_LOSS_SEED_BUDGET_MS";
+    const CLEANUP_STAGE: Duration = Duration::from_secs(5);
+    const CLEANUP_RESERVE: Duration = Duration::from_secs(10);
+
+    #[derive(Clone, Copy)]
+    struct Budget {
+        work_deadline: tokio::time::Instant,
+    }
+    impl Budget {
+        fn parse(start: tokio::time::Instant, raw: Option<&str>) -> Result<Self> {
+            let raw = raw.ok_or(FAILURE)?;
+            // 仅规范 ASCII 十进制；范围内都是五位，不接受符号、前导零或空白。
+            if raw.len() != 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(FAILURE);
+            }
+            let millis: u64 = raw.parse().map_err(|_| FAILURE)?;
+            if !(20_000..=33_000).contains(&millis) {
+                return Err(FAILURE);
+            }
+            Ok(Self {
+                work_deadline: start + Duration::from_millis(millis) - CLEANUP_RESERVE,
+            })
+        }
+
+        fn stage_deadline(self, now: tokio::time::Instant, cap: Duration) -> tokio::time::Instant {
+            self.work_deadline.min(now + cap)
+        }
+
+        async fn work<T>(
+            self,
+            cap: Duration,
+            future: impl std::future::Future<Output = Result<T>>,
+        ) -> Result<T> {
+            let now = tokio::time::Instant::now();
+            // timeout 允许先轮询立即就绪的 future；过期后必须先拒绝，不能再开始操作。
+            if now >= self.work_deadline {
+                return Err(FAILURE);
+            }
+            tokio::time::timeout_at(self.stage_deadline(now, cap), future)
+                .await
+                .map_err(|_| FAILURE)
+                .and_then(std::convert::identity)
+        }
+    }
+
     pub async fn run(args: Vec<OsString>) -> Result<()> {
-        // 参数与门禁必须先于密码读取、连接池创建和任何数据库读取。
+        let start = tokio::time::Instant::now();
         invocation(&args)?;
-        let gate = Gate::from_env().map_err(|_| FAILURE)?;
+        let raw = std::env::var(BUDGET_ENV).map_err(|_| FAILURE)?;
+        let budget = Budget::parse(start, Some(&raw))?;
+        run_checked(budget).await
+    }
+
+    async fn run_checked(budget: Budget) -> Result<()> {
+        // 仅通过参数与预算校验后才读取原门禁、密码并创建独占池，预算不授予任何能力。
+        let _gate = Gate::from_env().map_err(|_| FAILURE)?;
         let secret = Secret::new(std::env::var("M2_FIXTURE_PASSWORD").map_err(|_| FAILURE)?);
-        let pool = gate.pool().map_err(|_| FAILURE)?;
-        let result = session(&pool, secret).await;
-        let closed = api_manger_runtime::close_pool(&pool)
-            .await
-            .map_err(|_| FAILURE);
+        let capability = Capability::from_env().map_err(|_| FAILURE)?;
+        let mut operations = FixtureOperations {
+            access: Access::new(PostgresStore::new(capability.pool().clone())),
+            capability: &capability,
+            secret: Some(secret),
+        };
+        let result = execute(budget, &mut operations).await;
         if result == Err(REPLAY) {
-            // 只输出固定拒绝原因；残留登记及账本保留在随作业销毁的 PG 中作为证据。
             eprintln!("{REPLAY}");
         }
         result?;
-        closed?;
         println!("隔离合成失败重试与缓存亏损样本已封窗（非真实供应方证据）");
         Ok(())
     }
 
-    async fn session(pool: &PgPool, secret: Secret) -> Result<()> {
-        let access = Access::new(PostgresStore::new(pool.clone()));
-        let token = tokio::time::timeout(Duration::from_secs(5), access.login("m2_admin", secret))
-            .await
-            .map_err(|_| FAILURE)?
-            .map_err(|_| FAILURE)?;
-        // 工作超时不包住注销；得到独立种子会话后，成功和失败均走正式注销。
-        let result = tokio::time::timeout(Duration::from_secs(20), async {
-            let identity = RequestIdentity::from_cookie(token.as_str()).map_err(|_| FAILURE)?;
-            seed(pool, &identity).await
-        })
-        .await
-        .map_err(|_| FAILURE)
-        .and_then(std::convert::identity);
-        let logout = tokio::time::timeout(Duration::from_secs(5), access.logout(token.as_str()))
+    // 私有端口仅用于把生产操作和无数据库顺序测试放在同一生命周期中，不提供外部安装入口。
+    trait Operations {
+        type Session;
+        async fn validate(&mut self) -> Result<()>;
+        async fn login(&mut self) -> Result<Self::Session>;
+        async fn seed(&mut self, session: &Self::Session) -> Result<()>;
+        async fn logout(&mut self, session: &Self::Session) -> Result<()>;
+        async fn close(&mut self) -> Result<()>;
+    }
+
+    async fn cleanup(future: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+        // 不沿用工作截止；注销和关池各自拥有完整五秒。Tokio 超时不是 OS 硬限。
+        tokio::time::timeout(CLEANUP_STAGE, future)
             .await
             .map_err(|_| FAILURE)
-            .and_then(|r| r.map_err(|_| FAILURE));
-        result.and(logout)
+            .and_then(std::convert::identity)
     }
 
-    fn money(amount: Decimal) -> Money {
-        Money {
-            amount,
-            currency: Some("CNY".into()),
-            fx: None,
+    async fn finish_session<O: Operations>(
+        budget: Budget,
+        operations: &mut O,
+        session: &O::Session,
+    ) -> Result<()> {
+        let work = budget
+            .work(Duration::from_secs(20), operations.seed(session))
+            .await;
+        let logout = cleanup(operations.logout(session)).await;
+        work.and(logout)
+    }
+
+    async fn execute<O: Operations>(budget: Budget, operations: &mut O) -> Result<()> {
+        let result = async {
+            budget
+                .work(Duration::from_secs(3), operations.validate())
+                .await?;
+            let session = budget
+                .work(Duration::from_secs(5), operations.login())
+                .await?;
+            finish_session(budget, operations, &session).await
+        }
+        .await;
+        // 无论验证、登录、种子或注销结果如何，池都进入独立关闭阶段。
+        let closed = cleanup(operations.close()).await;
+        result.and(closed)
+    }
+
+    struct FixtureOperations<'a> {
+        capability: &'a Capability,
+        access: Access<PostgresStore>,
+        secret: Option<Secret>,
+    }
+    impl Operations for FixtureOperations<'_> {
+        type Session = api_manger_access::SessionToken;
+        async fn validate(&mut self) -> Result<()> {
+            self.capability
+                .validate_database()
+                .await
+                .map_err(|_| FAILURE)
+        }
+        async fn login(&mut self) -> Result<Self::Session> {
+            self.access
+                .login("m2_admin", self.secret.take().ok_or(FAILURE)?)
+                .await
+                .map_err(|_| FAILURE)
+        }
+        async fn seed(&mut self, session: &Self::Session) -> Result<()> {
+            let identity = RequestIdentity::from_cookie(session.as_str()).map_err(|_| FAILURE)?;
+            seed(self.capability, &identity).await
+        }
+        async fn logout(&mut self, session: &Self::Session) -> Result<()> {
+            self.access
+                .logout(session.as_str())
+                .await
+                .map_err(|_| FAILURE)
+        }
+        async fn close(&mut self) -> Result<()> {
+            api_manger_runtime::close_pool(self.capability.pool())
+                .await
+                .map_err(|_| FAILURE)
         }
     }
 
-    fn scope() -> Scope {
-        Scope {
-            instance_id: LEDGER.into(),
-            binding_generation: 1,
-            channel_id: "m2-loss-channel".into(),
-            group_id: "no-downstream".into(),
-            model: "simulation/pass".into(),
-            purpose: "chat".into(),
-            unit: Unit::MillionTokens,
-            window: Window {
-                start: 100,
-                end: 200,
-            },
-        }
+    async fn seed(capability: &Capability, identity: &RequestIdentity) -> Result<()> {
+        let pool = capability.pool();
+        register(pool, identity).await?;
+        capability.ingest(identity).await.map_err(|_| FAILURE)?;
+        // 能力内部仍使用 prepare 与 ClosureWriter::seal 的同一事务授权和时效链。
+        capability.seal(identity).await.map_err(|_| FAILURE)
     }
-
-    fn version() -> Version {
-        Version {
-            id: "m2-loss-rule".into(),
-            revision: 1,
-        }
-    }
-
-    fn evidence(id: &str, side: Side) -> Evidence {
-        Evidence {
-            side,
-            source: SOURCE.into(),
-            instance_id: LEDGER.into(),
-            binding_generation: 1,
-            record_id: id.into(),
-        }
-    }
-
-    fn meter() -> Meter {
-        Meter {
-            input_basis: InputBasis::Exclusive,
-            items: [
-                (Component::InputMiss, 500_000),
-                (Component::CacheRead, 250_000),
-                (Component::CacheWrite, 250_000),
-            ]
-            .into_iter()
-            .map(|(component, quantity)| Usage {
-                component,
-                quantity: Decimal::from(quantity),
-            })
-            .collect(),
-        }
-    }
-
-    fn registration() -> Registration {
-        let scope = scope();
-        // 三个互斥组件均有估算价与基准价；每请求百万 token 的基准成本恰为 1。
-        let rates: Vec<_> = [
-            Component::InputMiss,
-            Component::CacheRead,
-            Component::CacheWrite,
-        ]
-        .into_iter()
-        .map(|component| Rate {
-            component,
-            price: money(Decimal::ONE),
-        })
-        .collect();
-        Registration {
-            basis: Basis {
-                scope: scope.clone(),
-                upstream_model: scope.model.clone(),
-                currency: "CNY".into(),
-            },
-            revision: 1,
-            namespaces: [Side::Downstream, Side::Upstream]
-                .into_iter()
-                .map(|side| Namespace {
-                    side,
-                    source: SOURCE.into(),
-                    instance_id: LEDGER.into(),
-                    binding_generation: 1,
-                })
-                .collect(),
-            // 只在此隔离二进制走正式状态机；不表示真实供应方观测或真实线上覆盖。
-            provenance: Provenance::Observed,
-            max_age_seconds: 3600,
-            billing_rules: vec![BillingRule {
-                version: version(),
-                model: scope.model,
-                purpose: scope.purpose,
-                unit: scope.unit,
-                valid: scope.window,
-                estimated: rates.clone(),
-                reference: rates,
-            }],
-            exchange_rates: vec![],
-            low_margin: Decimal::new(1, 1),
-            cache_deviation: Decimal::new(5, 1),
-            minimum_samples: 1,
-        }
-    }
-
-    fn batch() -> Batch {
-        let scope = scope();
-        let request = Request {
-            evidence: evidence("m2-loss-request", Side::Downstream),
-            scope: scope.clone(),
-            rule: version(),
-            authorized: true,
-            final_revenue: Some(money(Decimal::from(3))),
-            meter: meter(),
-        };
-        let attempts: Vec<_> = [
-            ("m2-loss-attempt-failed", Outcome::Failed),
-            ("m2-loss-attempt-success", Outcome::Success),
-        ]
-        .into_iter()
-        .map(|(id, outcome)| Attempt {
-            evidence: evidence(id, Side::Downstream),
-            request: request.evidence.clone(),
-            scope: scope.clone(),
-            rule: version(),
-            outcome,
-            meter: meter(),
-        })
-        .collect();
-        let coverage = AttemptCoverage {
-            evidence: evidence("m2-loss-coverage", Side::Downstream),
-            request: request.evidence.clone(),
-            scope: scope.clone(),
-            authorized: true,
-            state: CoverageState::Complete {
-                attempt_ids: attempts.iter().map(|a| a.evidence.clone()).collect(),
-            },
-        };
-        let bills = attempts
-            .iter()
-            .zip(["m2-loss-bill-failed", "m2-loss-bill-success"])
-            .map(|(attempt, id)| Bill {
-                evidence: evidence(id, Side::Upstream),
-                attempt: attempt.evidence.clone(),
-                scope: scope.clone(),
-                rule: version(),
-                settlement_id: id.into(),
-                revision: 1,
-                state: BillState::Reconciled,
-                complete: true,
-                charges: [
-                    (Component::InputMiss, 125),
-                    (Component::CacheRead, 50),
-                    (Component::CacheWrite, 25),
-                ]
-                .into_iter()
-                .map(|(component, cents)| Charge {
-                    component,
-                    money: money(Decimal::new(cents, 2)),
-                })
-                .collect(),
-            })
-            .collect::<Vec<_>>();
-        Batch {
-            stable_key: "m2-loss-batch".into(),
-            source_namespace: SOURCE.into(),
-            scope,
-            upstream_model: "simulation/pass".into(),
-            currency: "CNY".into(),
-            watermark_start: 100,
-            watermark_end: 200,
-            frozen_at: 200,
-            authorization: AuthorizationState::Authorized,
-            provenance: Provenance::Observed,
-            events: std::iter::once(FinanceEvent::Request(request))
-                .chain(std::iter::once(FinanceEvent::Coverage(coverage)))
-                .chain(attempts.into_iter().map(FinanceEvent::Attempt))
-                .chain(bills.into_iter().map(FinanceEvent::Bill))
-                .collect(),
-        }
-    }
-
-    struct FixedBillSource;
-    impl TrustedBillSource for FixedBillSource {
-        fn verify(&self, candidate: &Batch) -> std::result::Result<(), ledger::Error> {
-            if candidate == &batch() {
-                Ok(())
-            } else {
-                Err(ledger::Error::Denied)
-            }
-        }
-    }
-
-    fn registration_value(instance: i64) -> Value {
-        let r = registration();
-        let s = &r.basis.scope;
-        json!({
-            "target_key": TARGET, "instance_id": instance, "ledger_instance_id": s.instance_id,
-            "channel_id": s.channel_id, "group_id": s.group_id, "requested_model": s.model,
-            "upstream_model": r.basis.upstream_model, "purpose": s.purpose, "binding_generation": s.binding_generation,
-            "billing_unit": s.unit, "currency": r.basis.currency, "period_start": s.window.start, "period_end": s.window.end,
-            "registration_revision": r.revision, "provenance": r.provenance, "max_age_seconds": r.max_age_seconds,
-            "billing_rules": r.billing_rules, "exchange_rates": r.exchange_rates,
-            "low_margin": r.low_margin.to_string(), "cache_deviation": r.cache_deviation.to_string(), "minimum_samples": r.minimum_samples,
-        })
-    }
-
-    /// 由固定账单重建预期逐记录集合，不把 prepare 返回的任意快照当成可信声明。
-    fn expected_material(instance: i64, registered: Value) -> Result<Material> {
-        let mut contract = registered.clone();
-        let created = contract
-            .as_object_mut()
-            .ok_or(FAILURE)?
-            .remove("created_at")
-            .ok_or(FAILURE)?;
-        if !created.is_string() || contract != registration_value(instance) {
-            return Err(FAILURE);
-        }
-        let mut records = Vec::new();
-        let mut sides = std::collections::BTreeMap::new();
-        for event in batch().events {
-            let (ev, kind, at) = match &event {
-                FinanceEvent::Request(r) => (&r.evidence, "request", 100),
-                FinanceEvent::Coverage(r) => (&r.evidence, "coverage", 199),
-                FinanceEvent::Attempt(r) => (&r.evidence, "attempt", 100),
-                FinanceEvent::Bill(r) => (&r.evidence, "bill", 199),
-            };
-            let key = format!("{:?}:{}", ev.side, ev.record_id);
-            sides.insert(key.clone(), ev.side.clone());
-            records.push(json!({"source": SOURCE, "key": key, "kind": kind, "occurred_at": at, "payload": event}));
-        }
-        records.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
-        let sources = [Side::Downstream, Side::Upstream]
-            .into_iter()
-            .map(|side| {
-                let selected: Vec<_> = records
-                    .iter()
-                    .filter(|r| r["key"].as_str().and_then(|key| sides.get(key)) == Some(&side))
-                    .collect();
-                Ok(SourceSet {
-                    namespace: SOURCE.into(),
-                    side,
-                    record_count: selected.len(),
-                    records_digest: closure::digest(&json!(selected)).map_err(|_| FAILURE)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let snapshot_digest = closure::digest(&json!({
-            "format": "finance.native.window.v1", "registration": registered, "sources": sources,
-            "fences": [{"source": SOURCE, "epoch": 1}], "records": records,
-        }))
-        .map_err(|_| FAILURE)?;
-        Ok(Material {
-            target_key: TARGET.into(),
-            registration: registered,
-            snapshot_digest,
-            sources,
-            records,
-        })
-    }
-
-    struct FixedStatement {
-        material: Material,
-        proof: SealProof,
-    }
-    impl FixedStatement {
-        fn new(instance: i64, registered: Value, expires_at: i64) -> Result<Self> {
-            let material = expected_material(instance, registered)?;
-            let statements = material
-                .sources
-                .iter()
-                .map(|source| {
-                    Ok(NativeStatement {
-                        source: source.clone(),
-                        extent: NativeExtent::CompleteRecords,
-                        // 域分隔显式表明这是本作业合成声明，不冒充供应方签名或凭据。
-                        statement_identity_digest: closure::digest(&json!([
-                            "m2.isolated.synthetic.loss.identity.v1",
-                            TARGET,
-                            source.side
-                        ]))
-                        .map_err(|_| FAILURE)?,
-                        statement_evidence_digest: closure::digest(&json!([
-                            "m2.isolated.synthetic.loss.statement.v1",
-                            material.snapshot_digest,
-                            source,
-                            expires_at
-                        ]))
-                        .map_err(|_| FAILURE)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let proof = SealProof {
-                seal_key: "m2-loss-seal".into(),
-                snapshot_digest: material.snapshot_digest.clone(),
-                expires_at,
-                statements,
-            };
-            Ok(Self { material, proof })
-        }
-    }
-    impl NativeStatementVerifier for FixedStatement {
-        fn verifier_id(&self) -> &str {
-            "m2_isolated_synthetic_loss"
-        }
-        fn verify(
-            &self,
-            material: &Material,
-            proof: &SealProof,
-        ) -> std::result::Result<(), closure::Error> {
-            let actual = serde_json::to_value(material).map_err(|_| closure::Error::Invalid)?;
-            let expected =
-                serde_json::to_value(&self.material).map_err(|_| closure::Error::Invalid)?;
-            if actual == expected && proof == &self.proof {
-                Ok(())
-            } else {
-                Err(closure::Error::Denied)
-            }
-        }
-    }
-
-    async fn seed(pool: &PgPool, identity: &RequestIdentity) -> Result<()> {
-        let (instance, registered) = register(pool, identity).await?;
-        // 在摄取事务整个生命期持有当前用户、会话、实例和读写授权锁。
-        let mut permit = credential_fixture::transaction(pool, false)
-            .await
-            .map_err(|_| FAILURE)?;
-        authorize(&mut permit, identity, instance).await?;
-        Ledger::new(pool.clone())
-            .ingest(&batch(), &FixedBillSource)
-            .await
-            .map_err(|_| FAILURE)?;
-        permit.commit().await.map_err(|_| FAILURE)?;
-        let verifier =
-            FixedStatement::new(instance, registered, chrono::Utc::now().timestamp() + 600)?;
-        let material = closure::prepare(pool, identity, TARGET)
-            .await
-            .map_err(|_| FAILURE)?;
-        verifier
-            .verify(&material, &verifier.proof)
-            .map_err(|_| FAILURE)?;
-        let proof = verifier.proof.clone();
-        ClosureWriter::new(pool.clone(), Some(Arc::new(verifier)))
-            .seal(identity, TARGET, &proof)
-            .await
-            .map_err(|_| FAILURE)
-    }
-
     async fn authorize(
         conn: &mut sqlx::PgConnection,
         identity: &RequestIdentity,
@@ -499,42 +260,305 @@ mod m2_finance_fixture {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use api_manger_finance::{CoverageStatus, Input, MultiplierState, reconcile};
+        #[test]
+        fn budget_requires_canonical_ascii_and_reserves_ten_seconds() {
+            let start = tokio::time::Instant::now();
+            for millis in 20_000..=33_000 {
+                let raw = millis.to_string();
+                let budget = Budget::parse(start, Some(&raw)).expect("合法范围");
+                assert_eq!(
+                    budget.work_deadline + CLEANUP_RESERVE,
+                    start + Duration::from_millis(millis)
+                );
+            }
+            for raw in [
+                None,
+                Some(""),
+                Some("19999"),
+                Some("33001"),
+                Some("020000"),
+                Some("+20000"),
+                Some("-20000"),
+                Some("20000 "),
+                Some(" 20000"),
+                Some("20000\n"),
+                Some("20000\t"),
+                Some("20_000"),
+                Some("2e4"),
+                Some("20000.0"),
+                Some("２００００"),
+                Some("٢٠٠٠٠"),
+                Some("2000\0"),
+                Some("99999999999999999999"),
+            ] {
+                assert!(Budget::parse(start, raw).is_err());
+            }
+        }
 
-        fn input() -> Input {
-            let r = registration();
-            let b = batch();
-            let mut input = Input {
-                provenance: b.provenance,
-                currency: b.currency,
-                window: b.scope.window,
-                minimum_samples: r.minimum_samples,
-                low_margin: r.low_margin,
-                cache_deviation: r.cache_deviation,
-                rules: r.billing_rules,
-                exchange_rates: r.exchange_rates,
-                requests: vec![],
-                attempt_coverage: vec![],
-                attempts: vec![],
-                bills: vec![],
-            };
-            for event in b.events {
-                match event {
-                    FinanceEvent::Request(r) => input.requests.push(r),
-                    FinanceEvent::Coverage(c) => input.attempt_coverage.push(c),
-                    FinanceEvent::Attempt(a) => input.attempts.push(a),
-                    FinanceEvent::Bill(b) => input.bills.push(b),
+        #[test]
+        fn stages_share_work_deadline_without_consuming_cleanup_reserve() {
+            let start = tokio::time::Instant::now();
+            let budget = Budget::parse(start, Some("20000")).unwrap();
+            assert_eq!(
+                budget.stage_deadline(start, Duration::from_secs(3)),
+                start + Duration::from_secs(3)
+            );
+            assert_eq!(
+                budget.stage_deadline(start + Duration::from_secs(3), Duration::from_secs(5)),
+                start + Duration::from_secs(8)
+            );
+            assert_eq!(
+                budget.stage_deadline(start + Duration::from_secs(8), Duration::from_secs(20)),
+                start + Duration::from_secs(10)
+            );
+            let maximum = Budget::parse(start, Some("33000")).unwrap();
+            assert_eq!(
+                maximum.stage_deadline(start, Duration::from_secs(20)),
+                start + Duration::from_secs(20)
+            );
+            assert_eq!(
+                maximum.stage_deadline(start + Duration::from_secs(8), Duration::from_secs(20)),
+                start + Duration::from_secs(23)
+            );
+            assert_eq!(CLEANUP_STAGE + CLEANUP_STAGE, CLEANUP_RESERVE);
+        }
+
+        #[derive(Default)]
+        struct Fake {
+            events: Vec<&'static str>,
+            fail: Option<&'static str>,
+        }
+        impl Fake {
+            fn step(&mut self, name: &'static str) -> Result<()> {
+                self.events.push(name);
+                if self.fail == Some(name) {
+                    Err(if name == "seed" { REPLAY } else { FAILURE })
+                } else {
+                    Ok(())
                 }
             }
-            input
+        }
+        impl Operations for Fake {
+            type Session = ();
+            async fn validate(&mut self) -> Result<()> {
+                self.step("validate")
+            }
+            async fn login(&mut self) -> Result<()> {
+                self.step("login")
+            }
+            async fn seed(&mut self, _: &()) -> Result<()> {
+                self.step("seed")
+            }
+            async fn logout(&mut self, _: &()) -> Result<()> {
+                self.step("logout")
+            }
+            async fn close(&mut self) -> Result<()> {
+                self.step("close")
+            }
         }
 
-        fn registered() -> Value {
-            let mut value = registration_value(42);
-            value["created_at"] = json!("2026-12-04T00:00:00+00:00");
-            value
+        #[tokio::test]
+        async fn every_returned_session_is_logged_out_and_pool_always_closes() {
+            for fail in [
+                None,
+                Some("validate"),
+                Some("login"),
+                Some("seed"),
+                Some("logout"),
+                Some("close"),
+            ] {
+                let budget = Budget::parse(tokio::time::Instant::now(), Some("20000")).unwrap();
+                let mut fake = Fake {
+                    fail,
+                    ..Default::default()
+                };
+                let result = execute(budget, &mut fake).await;
+                assert_eq!(result.is_ok(), fail.is_none());
+                let expected: &[&str] = match fail {
+                    Some("validate") => &["validate", "close"],
+                    Some("login") => &["validate", "login", "close"],
+                    _ => &["validate", "login", "seed", "logout", "close"],
+                };
+                assert_eq!(fake.events, expected);
+                if fail == Some("seed") {
+                    assert_eq!(result, Err(REPLAY));
+                }
+            }
         }
 
+        #[tokio::test]
+        async fn expired_work_never_polls_but_existing_session_still_gets_cleanup() {
+            let budget = Budget {
+                work_deadline: tokio::time::Instant::now() - Duration::from_secs(1),
+            };
+            let mut fake = Fake::default();
+            assert_eq!(finish_session(budget, &mut fake, &()).await, Err(FAILURE));
+            assert_eq!(cleanup(fake.close()).await, Ok(()));
+            assert_eq!(fake.events, ["logout", "close"]);
+            let mut fake = Fake::default();
+            assert_eq!(execute(budget, &mut fake).await, Err(FAILURE));
+            assert_eq!(fake.events, ["close"]);
+        }
+
+        /// 只允许在已经完成默认 seed 的一次性 GitHub PG 夹具运行；本轮只预编译并列名。
+        #[tokio::test]
+        #[ignore = "需要固定 GitHub Actions 合成 PG 夹具，本轮禁止执行"]
+        async fn isolated_loss_pg_seed_seal_projection_and_native_rejection() {
+            use api_manger_finance::closure::{self, ClosureWriter, NativeStatementVerifier};
+            use axum::{body::Body, http::Request};
+            use futures_util::FutureExt;
+            use tower::ServiceExt;
+            struct NeverNative;
+            impl NativeStatementVerifier for NeverNative {
+                fn verifier_id(&self) -> &str {
+                    "isolated_test_never_native"
+                }
+                fn verify(
+                    &self,
+                    _: &closure::Material,
+                    _: &closure::SealProof,
+                ) -> std::result::Result<(), closure::Error> {
+                    panic!("原生入口必须在 verifier 前拒绝合成登记")
+                }
+            }
+            invocation(&[MODE.into()]).expect("精确模式");
+            let budget = Budget::parse(tokio::time::Instant::now(), Some("33000"))
+                .expect("同一受检预算合同");
+            run_checked(budget)
+                .await
+                .expect("固定种子应走完整摄取与封窗链");
+            let capability = Capability::from_env().expect("严格作业门禁");
+            capability
+                .validate_database()
+                .await
+                .expect("实际隔离数据库身份");
+            let pool = capability.pool().clone();
+            let access = Access::new(PostgresStore::new(pool.clone()));
+            let token = access
+                .login(
+                    "m2_admin",
+                    Secret::new(std::env::var("M2_FIXTURE_PASSWORD").expect("作业密码")),
+                )
+                .await
+                .expect("独立测试会话");
+            let identity = RequestIdentity::from_cookie(token.as_str()).expect("会话身份");
+            let outcome = std::panic::AssertUnwindSafe(async {
+                let material = capability
+                    .prepare(&identity)
+                    .await
+                    .expect("实际 SQL 快照必须匹配固定构造");
+                assert_eq!(material.records.len(), 6);
+                assert_eq!(
+                    material
+                        .sources
+                        .iter()
+                        .map(|s| s.record_count)
+                        .collect::<Vec<_>>(),
+                    vec![4, 2]
+                );
+                assert!(matches!(
+                    closure::prepare(&pool, &identity, TARGET).await,
+                    Err(closure::Error::Denied)
+                ));
+                let value: Value = sqlx::query_scalar(
+                    "SELECT proof FROM finance_window_seals WHERE target_key=$1",
+                )
+                .bind(TARGET)
+                .fetch_one(&pool)
+                .await
+                .expect("持久封窗由正式写入器创建");
+                let proof = serde_json::from_value(value).expect("正式声明格式");
+                assert_eq!(
+                    ClosureWriter::new(pool.clone(), Some(std::sync::Arc::new(NeverNative)))
+                        .seal(&identity, TARGET, &proof)
+                        .await,
+                    Err(closure::Error::Denied)
+                );
+                let mut tx = pool.begin().await.expect("读事务");
+                identity
+                    .instance(
+                        &mut tx,
+                        material.registration["instance_id"].as_i64().expect("实例"),
+                        Permission::Read,
+                    )
+                    .await
+                    .expect("当前读授权");
+                assert!(
+                    !closure::current_seal_on(&mut tx, TARGET)
+                        .await
+                        .expect("原生不接收合成封窗")
+                );
+                tx.rollback().await.expect("结束读事务");
+                let app =
+                    api_server::isolated_finance::router(capability.clone()).expect("隔离读取装配");
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v1/finance/targets/m2-reconciled-loss")
+                            .header("origin", "http://127.0.0.1:8080")
+                            .header(
+                                "cookie",
+                                format!("api_manger_local_session={}", token.as_str()),
+                            )
+                            .body(Body::empty())
+                            .expect("固定请求"),
+                    )
+                    .await
+                    .expect("本地 Router 调用");
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                let value: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), 100000)
+                        .await
+                        .expect("有界响应"),
+                )
+                .expect("响应 JSON");
+                assert!(value["scope_complete"] == true && value["state"] == "Complete");
+                assert!(
+                    value["provenance"] == "synthetic"
+                        && value["report"]["provenance"] == "synthetic"
+                );
+                assert!(
+                    value["report"]["multiplier"]["provenance"] == "synthetic"
+                        && value["report"]["multiplier"]["real_coverage"].is_null()
+                );
+                for (field, expected) in
+                    [("actual_cost", 4), ("reconciled_cost", 4), ("revenue", 3)]
+                {
+                    assert_eq!(
+                        value["report"][field]["total"]
+                            .as_str()
+                            .expect("金额")
+                            .parse::<rust_decimal::Decimal>()
+                            .expect("十进制"),
+                        rust_decimal::Decimal::from(expected)
+                    );
+                }
+                assert_eq!(
+                    value["report"]["gross_profit"]
+                        .as_str()
+                        .expect("毛利")
+                        .parse::<rust_decimal::Decimal>()
+                        .expect("十进制"),
+                    rust_decimal::Decimal::NEGATIVE_ONE
+                );
+                assert_eq!(
+                    value["report"]["multiplier"]["value"]
+                        .as_str()
+                        .expect("倍率")
+                        .parse::<rust_decimal::Decimal>()
+                        .expect("十进制"),
+                    rust_decimal::Decimal::from(4)
+                );
+            })
+            .catch_unwind()
+            .await;
+            let logout = access.logout(token.as_str()).await;
+            let closed = api_manger_runtime::close_pool(&pool).await;
+            assert!(logout.is_ok() && closed.is_ok(), "必须正常注销和关闭连接池");
+            if let Err(panic) = outcome {
+                std::panic::resume_unwind(panic);
+            }
+        }
         #[test]
         fn exact_mode_and_argument_count() {
             assert!(invocation(&[MODE.into()]).is_ok());
@@ -548,144 +572,9 @@ mod m2_finance_fixture {
                 assert_eq!(invocation(&args), Err(FAILURE));
             }
         }
-
-        #[test]
-        fn actual_reconcile_proves_retry_cache_loss_and_multiplier() {
-            let data = input();
-            assert_eq!(
-                data.attempts
-                    .iter()
-                    .map(|a| a.outcome.clone())
-                    .collect::<Vec<_>>(),
-                vec![Outcome::Failed, Outcome::Success]
-            );
-            let result = reconcile(&data).expect("固定样本应可对账");
-            assert!(result.issues.is_empty());
-            assert_eq!((result.request_count, result.attempt_count), (1, 2));
-            assert_eq!(result.revenue.total, Some(Decimal::from(3)));
-            assert_eq!(result.actual_cost.total, Some(Decimal::from(4)));
-            assert_eq!(result.reconciled_cost.total, Some(Decimal::from(4)));
-            assert_eq!(result.estimated_cost.total, Some(Decimal::from(2)));
-            assert_eq!(result.gross_profit, Some(Decimal::NEGATIVE_ONE));
-            let row = &result.requests[0];
-            assert_eq!(row.coverage, CoverageStatus::Complete);
-            assert_eq!(row.expected_attempts, Some(2));
-            assert_eq!(row.coverage_ratio, Some(Decimal::ONE));
-            assert_eq!(
-                row.actual_components[&Component::InputMiss],
-                Decimal::new(25, 1)
-            );
-            assert_eq!(row.actual_components[&Component::CacheRead], Decimal::ONE);
-            assert_eq!(
-                row.actual_components[&Component::CacheWrite],
-                Decimal::new(5, 1)
-            );
-            assert_eq!(row.reference_cost, Some(Decimal::ONE));
-            assert_eq!(
-                row.bill_evidence,
-                vec![
-                    evidence("m2-loss-bill-failed", Side::Upstream),
-                    evidence("m2-loss-bill-success", Side::Upstream)
-                ]
-            );
-            assert_eq!(result.multiplier.state, MultiplierState::Complete);
-            assert_eq!(result.multiplier.minimum_samples, 1);
-            assert_eq!(result.multiplier.numerator, Decimal::from(4));
-            assert_eq!(result.multiplier.denominator, Decimal::ONE);
-            assert_eq!(result.multiplier.value, Some(Decimal::from(4)));
-            // 少一个失败尝试账单就不能声称全额成本和倍率，证明测试并非仅检查常量。
-            let mut missing = data.clone();
-            missing.bills.remove(0);
-            let partial = reconcile(&missing).expect("缺账应产生不完整报告");
-            assert_eq!(partial.actual_cost.total, None);
-            assert_eq!(partial.gross_profit, None);
-            assert_eq!(partial.multiplier.value, None);
-        }
-
-        #[test]
-        fn batch_verifier_rejects_changed_content_even_with_same_totals() {
-            let fixed = batch();
-            assert_eq!(FixedBillSource.verify(&fixed), Ok(()));
-            for index in 0..9 {
-                let mut changed = fixed.clone();
-                match index {
-                    0 => changed.stable_key.push('x'),
-                    1 => changed.source_namespace.push('x'),
-                    2 => changed.authorization = AuthorizationState::Revoked,
-                    3 => changed.provenance = Provenance::Synthetic,
-                    4 => changed.scope.binding_generation += 1,
-                    5 => {
-                        changed.events.pop();
-                    }
-                    6 => changed.events.swap(0, 1),
-                    7 => {
-                        if let FinanceEvent::Coverage(c) = &mut changed.events[1] {
-                            c.state = CoverageState::NoBillableAttempts;
-                        }
-                    }
-                    _ => {
-                        if let FinanceEvent::Bill(b) = &mut changed.events[4] {
-                            b.charges[0].money.amount += Decimal::new(25, 2);
-                            b.charges[2].money.amount -= Decimal::new(25, 2);
-                        }
-                    }
-                }
-                assert_eq!(FixedBillSource.verify(&changed), Err(ledger::Error::Denied));
-            }
-        }
-
-        #[test]
-        fn statement_is_bound_to_exact_material_registration_and_proof() {
-            let fixed = FixedStatement::new(42, registered(), 1000).expect("固定声明");
-            assert_eq!(fixed.verify(&fixed.material, &fixed.proof), Ok(()));
-            assert_eq!(
-                fixed
-                    .material
-                    .sources
-                    .iter()
-                    .map(|s| s.record_count)
-                    .collect::<Vec<_>>(),
-                vec![4, 2]
-            );
-            for index in 0..10 {
-                let mut m = fixed.material.clone();
-                let mut p = fixed.proof.clone();
-                match index {
-                    0 => m.target_key.push('x'),
-                    1 => m.registration["instance_id"] = json!(43),
-                    2 => m.registration["minimum_samples"] = json!(3),
-                    3 => {
-                        m.records.pop();
-                    }
-                    4 => m.sources[0].records_digest = "a".repeat(64),
-                    5 => {
-                        m.snapshot_digest = "b".repeat(64);
-                        p.snapshot_digest = m.snapshot_digest.clone();
-                    }
-                    6 => p.expires_at += 1,
-                    7 => p.statements[0].extent = NativeExtent::ExplicitlyEmpty,
-                    8 => p.statements[1].statement_evidence_digest = "c".repeat(64),
-                    _ => p.statements[0].statement_identity_digest = "d".repeat(64),
-                }
-                assert_eq!(fixed.verify(&m, &p), Err(closure::Error::Denied));
-            }
-            for key in [
-                "minimum_samples",
-                "binding_generation",
-                "registration_revision",
-                "period_start",
-                "instance_id",
-            ] {
-                let mut registration = registered();
-                registration[key] = json!(99);
-                assert!(FixedStatement::new(42, registration, 1000).is_err());
-            }
-            let mut registration = registered();
-            registration["billing_rules"][0]["reference"][0]["price"]["amount"] = json!("2");
-            assert!(FixedStatement::new(42, registration, 1000).is_err());
-        }
     }
 }
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     if std::env::args()
@@ -704,9 +593,16 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "seed".into());
     if mode.starts_with("finance-") {
-        return m2_finance_fixture::run(std::env::args_os().skip(1).collect())
-            .await
-            .map_err(Into::into);
+        #[cfg(feature = "isolated-loss-fixture")]
+        {
+            return m2_finance_fixture::run(std::env::args_os().skip(1).collect())
+                .await
+                .map_err(Into::into);
+        }
+        #[cfg(not(feature = "isolated-loss-fixture"))]
+        {
+            return Err("隔离合成财务模式未编译".into());
+        }
     }
     if credential_modes::is_mode(&mode) {
         if std::env::args_os().len() != 2 {

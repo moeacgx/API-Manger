@@ -19,6 +19,8 @@ pub mod consultation_http;
 pub mod credential_commands;
 mod finance_http;
 mod intake_http;
+#[cfg(feature = "isolated-loss-fixture")]
+pub mod isolated_finance;
 pub mod knowledge_http;
 pub mod knowledge_quality;
 mod metadata_http;
@@ -380,7 +382,7 @@ fn router_configured(
         discovery_sources: Arc::new(sources),
         finance: api_manger_finance::home::HomeReader::new(
             pool.clone(),
-            finance_enabled.then_some(finance_http::FinancePorts),
+            finance_enabled.then_some(finance_http::FinancePorts::default()),
         ),
         finance_enabled,
         pool: pool.clone(),

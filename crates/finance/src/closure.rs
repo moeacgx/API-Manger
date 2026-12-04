@@ -8,6 +8,34 @@ use sqlx::{PgConnection, PgPool, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+#[cfg(feature = "isolated-loss-fixture")]
+pub mod isolated_loss;
+
+// 策略不可由调用方构造或更改；所有原生公开入口固定使用 Native。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Native,
+    #[cfg(feature = "isolated-loss-fixture")]
+    IsolatedLoss,
+}
+impl Policy {
+    fn accepts_provenance(self, value: &str) -> bool {
+        value
+            == match self {
+                Self::Native => "observed",
+                #[cfg(feature = "isolated-loss-fixture")]
+                Self::IsolatedLoss => "synthetic",
+            }
+    }
+    fn format(self) -> &'static str {
+        match self {
+            Self::Native => "finance.native.window.v1",
+            #[cfg(feature = "isolated-loss-fixture")]
+            Self::IsolatedLoss => "finance.isolated.loss.window.v1",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Disabled,
@@ -68,10 +96,15 @@ pub trait NativeStatementVerifier: Send + Sync {
 pub struct ClosureWriter {
     pool: PgPool,
     verifier: Option<Arc<dyn NativeStatementVerifier>>,
+    policy: Policy,
 }
 impl ClosureWriter {
     pub fn new(pool: PgPool, verifier: Option<Arc<dyn NativeStatementVerifier>>) -> Self {
-        Self { pool, verifier }
+        Self {
+            pool,
+            verifier,
+            policy: Policy::Native,
+        }
     }
     pub async fn seal(
         &self,
@@ -100,7 +133,7 @@ impl ClosureWriter {
         if !valid_verifier(verifier.verifier_id()) {
             return Err(Error::Invalid);
         }
-        let material = material_on(&mut tx, target).await?;
+        let material = material_on(&mut tx, target, self.policy).await?;
         let now: i64 =
             sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
                 .fetch_one(&mut *tx)
@@ -174,6 +207,14 @@ pub async fn prepare(
     identity: &RequestIdentity,
     target: &str,
 ) -> Result<Material, Error> {
+    prepare_with_policy(pool, identity, target, Policy::Native).await
+}
+async fn prepare_with_policy(
+    pool: &PgPool,
+    identity: &RequestIdentity,
+    target: &str,
+    policy: Policy,
+) -> Result<Material, Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL statement_timeout='4s'")
         .execute(&mut *tx)
@@ -182,7 +223,7 @@ pub async fn prepare(
         .execute(&mut *tx)
         .await?;
     authorize(&mut tx, identity, target).await?;
-    let material = material_on(&mut tx, target).await?;
+    let material = material_on(&mut tx, target, policy).await?;
     tx.commit().await?;
     Ok(material)
 }
@@ -259,14 +300,24 @@ fn validate_proof(material: &Material, proof: &SealProof, now: i64) -> Result<()
     }
     Ok(())
 }
-async fn material_on(conn: &mut PgConnection, target: &str) -> Result<Material, Error> {
+async fn material_on(
+    conn: &mut PgConnection,
+    target: &str,
+    policy: Policy,
+) -> Result<Material, Error> {
     if target.is_empty() || target.len() > 160 {
         return Err(Error::Invalid);
     }
+    #[cfg(feature = "isolated-loss-fixture")]
+    let fixture_instance = if policy == Policy::IsolatedLoss {
+        Some(isolated_loss::context_on(conn, target).await?)
+    } else {
+        None
+    };
     // 与正式读取相同：身份/实例/许可先于目标，再按来源字典序持有摄取使用的 fence。
     let registration:Value=sqlx::query_scalar("SELECT CASE WHEN octet_length(to_jsonb(t)::text)<=131072 THEN (to_jsonb(t)-'low_margin'-'cache_deviation') || jsonb_build_object('low_margin',t.low_margin::text,'cache_deviation',t.cache_deviation::text) END FROM finance_read_targets t JOIN access_instance_targets a ON a.stable_key=t.target_key AND a.instance_id=t.instance_id WHERE t.target_key=$1 FOR SHARE OF t,a")
         .bind(target).fetch_optional(&mut *conn).await?.ok_or(Error::Denied)?;
-    if registration["provenance"] != "observed" {
+    if !policy.accepts_provenance(field(&registration, "provenance")?) {
         return Err(Error::Denied);
     }
     let rows=sqlx::query("SELECT source_namespace,evidence_side FROM finance_read_sources WHERE target_key=$1 ORDER BY source_namespace COLLATE \"C\",evidence_side COLLATE \"C\" LIMIT 9 FOR SHARE")
@@ -302,7 +353,7 @@ async fn material_on(conn: &mut PgConnection, target: &str) -> Result<Material, 
         return Err(Error::Denied);
     }
     let fence_values:Vec<Value>=fences.into_iter().map(|r|Ok(json!({"source":r.try_get::<String,_>("source_namespace")?,"epoch":r.try_get::<i64,_>("closure_epoch")?}))).collect::<Result<_,sqlx::Error>>()?;
-    let rows=sqlx::query("SELECT e.source_namespace,e.record_kind,e.stable_record_key,e.occurred_at,e.provenance,b.authorization_state,b.source_verification,CASE WHEN octet_length(e.payload::text)<=32768 AND sum(octet_length(e.payload::text)::bigint) OVER ()<=2097152 THEN e.payload END payload FROM finance_ledger_events e JOIN finance_ledger_batches b ON b.id=e.batch_id WHERE e.instance_id=$1 AND e.channel_id=$2 AND e.group_id=$3 AND e.requested_model=$4 AND e.upstream_model=$5 AND e.binding_generation=$6 AND e.currency=$7 AND e.billing_unit=$8 AND e.period_start=$9 AND e.period_end=$10 AND e.payload->'data'->'scope'->>'purpose'=$11 AND e.source_namespace=ANY($12) ORDER BY e.source_namespace COLLATE \"C\",e.stable_record_key COLLATE \"C\" LIMIT 5001")
+    let rows=sqlx::query("SELECT e.source_namespace,e.record_kind,e.stable_record_key,e.occurred_at,e.provenance,b.content->>'provenance' AS batch_provenance,b.authorization_state,b.source_verification,CASE WHEN octet_length(e.payload::text)<=32768 AND sum(octet_length(e.payload::text)::bigint) OVER ()<=2097152 THEN e.payload END payload FROM finance_ledger_events e JOIN finance_ledger_batches b ON b.id=e.batch_id WHERE e.instance_id=$1 AND e.channel_id=$2 AND e.group_id=$3 AND e.requested_model=$4 AND e.upstream_model=$5 AND e.binding_generation=$6 AND e.currency=$7 AND e.billing_unit=$8 AND e.period_start=$9 AND e.period_end=$10 AND e.payload->'data'->'scope'->>'purpose'=$11 AND e.source_namespace=ANY($12) ORDER BY e.source_namespace COLLATE \"C\",e.stable_record_key COLLATE \"C\" LIMIT 5001")
         .bind(instance).bind(field(&registration,"channel_id")?).bind(field(&registration,"group_id")?).bind(field(&registration,"requested_model")?).bind(field(&registration,"upstream_model")?).bind(generation).bind(field(&registration,"currency")?).bind(field(&registration,"billing_unit")?).bind(number(&registration,"period_start")?).bind(number(&registration,"period_end")?).bind(field(&registration,"purpose")?).bind(&namespaces).fetch_all(&mut *conn).await?;
     if rows.len() > 5000 {
         return Err(Error::Limit);
@@ -310,7 +361,13 @@ async fn material_on(conn: &mut PgConnection, target: &str) -> Result<Material, 
     let mut records = vec![];
     let mut bytes = 0;
     for row in rows {
-        if row.get::<&str, _>("provenance") != "observed"
+        #[cfg(feature = "isolated-loss-fixture")]
+        if policy == Policy::IsolatedLoss
+            && !policy.accepts_provenance(row.try_get("batch_provenance")?)
+        {
+            return Err(Error::Denied);
+        }
+        if !policy.accepts_provenance(row.get::<&str, _>("provenance"))
             || row.get::<&str, _>("authorization_state") != "authorized"
             || row.get::<&str, _>("source_verification") != "verified"
         {
@@ -372,22 +429,36 @@ async fn material_on(conn: &mut PgConnection, target: &str) -> Result<Material, 
         })
         .collect::<Result<_, Error>>()?;
     let snapshot_digest = digest(
-        &json!({"format":"finance.native.window.v1","registration":registration,"sources":sources,"fences":fence_values,"records":records}),
+        &json!({"format":policy.format(),"registration":registration,"sources":sources,"fences":fence_values,"records":records}),
     )?;
-    Ok(Material {
+    let material = Material {
         target_key: target.into(),
         registration,
         snapshot_digest,
         sources,
         records,
-    })
+    };
+    #[cfg(feature = "isolated-loss-fixture")]
+    if let Some(instance) = fixture_instance {
+        isolated_loss::check_material(&material, instance)?;
+    }
+    Ok(material)
 }
 /// 只能在现有当前身份/读许可 resolve 之后、同一个事务里调用；不提供浏览器直接入口。
 /// 不存在或失效的证明只降低完整性，保留原有已知小计。
 pub async fn current_seal_on(conn: &mut PgConnection, target: &str) -> Result<bool, Error> {
-    let material = match material_on(conn, target).await {
+    current_seal_with_policy(conn, target, Policy::Native).await
+}
+async fn current_seal_with_policy(
+    conn: &mut PgConnection,
+    target: &str,
+    policy: Policy,
+) -> Result<bool, Error> {
+    let material = match material_on(conn, target, policy).await {
         Ok(m) => m,
-        Err(Error::Denied | Error::Invalid | Error::Limit) => return Ok(false),
+        Err(Error::Denied | Error::Invalid | Error::Limit) if policy == Policy::Native => {
+            return Ok(false);
+        }
         Err(e) => return Err(e),
     };
     let now: i64 =
@@ -398,12 +469,24 @@ pub async fn current_seal_on(conn: &mut PgConnection, target: &str) -> Result<bo
         .bind(target).bind(&material.snapshot_digest).bind(now).fetch_optional(conn).await?;
     let Some(proof) = proof else { return Ok(false) };
     let proof: SealProof = serde_json::from_value(proof).map_err(|_| Error::Invalid)?;
+    #[cfg(feature = "isolated-loss-fixture")]
+    if policy == Policy::IsolatedLoss {
+        isolated_loss::check_proof(&material, &proof)?;
+    }
     Ok(validate_proof(&material, &proof, now).is_ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_provenance_policy_remains_observed_only() {
+        assert!(Policy::Native.accepts_provenance("observed"));
+        for value in ["synthetic", "Observed", "", "unknown"] {
+            assert!(!Policy::Native.accepts_provenance(value));
+        }
+        assert_eq!(Policy::Native.format(), "finance.native.window.v1");
+    }
     fn fixture() -> (Material, SealProof) {
         let sources = vec![
             SourceSet {

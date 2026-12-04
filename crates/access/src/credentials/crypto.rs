@@ -37,7 +37,7 @@ impl KeyRing {
 
     /// 受信 Linux 宿主负责无链接地打开并验证包外父目录；接管同一句柄，绝不重开路径。
     /// 仅供已有 ModelTest 引用的宿主装配，不接受正文或环境密钥替代。
-    #[cfg(all(target_os = "linux", feature = "trusted-model-test"))]
+    #[cfg(target_os = "linux")]
     pub fn from_opened_file(mut file: std::fs::File) -> Result<Self, Reason> {
         use std::io::Seek;
         use std::os::unix::fs::MetadataExt;
@@ -216,7 +216,7 @@ fn aad(reference: Reference, key_version: i32) -> Vec<u8> {
     bytes
 }
 
-#[cfg(all(test, target_os = "linux", feature = "trusted-model-test"))]
+#[cfg(all(test, target_os = "linux"))]
 mod opened_file_tests {
     use super::*;
     use std::{

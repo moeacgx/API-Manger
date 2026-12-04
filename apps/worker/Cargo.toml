@@ -27,8 +27,6 @@ zeroize = "=1.8.2"
 
 serde_json.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "=0.2.191"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

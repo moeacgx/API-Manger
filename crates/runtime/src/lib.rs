@@ -175,3 +175,6 @@ mod tests {
         }
     }
 }
+
+/// Linux 受信路径打开器：无链接逐层打开、验证父链及目标并返回同一句柄。
+pub mod protected_file;

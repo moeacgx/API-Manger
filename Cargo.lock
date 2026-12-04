@@ -215,6 +215,7 @@ dependencies = [
 name = "api-manger-runtime"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sqlx",
  "tokio",
  "url",
@@ -3149,7 +3150,6 @@ dependencies = [
  "api-manger-traffic",
  "api-manger-traffic-store",
  "chrono",
- "libc",
  "reqwest",
  "serde",
  "serde_json",

@@ -5,6 +5,441 @@ use api_manger_intake::{Intake, postgres::UpdateRule};
 mod credential_fixture;
 #[path = "credential_fixture/seed.rs"]
 mod credential_modes;
+mod catalog_rank_fixture {
+    //! 一次性目录报价合成夹具；只在原隔离 seed 完整存在时追加，不产生稳定样本。
+    use crate::credential_fixture::Gate;
+    use api_manger_catalog::domain::QuoteInput;
+    use chrono::{DateTime, Duration, Utc};
+    use rust_decimal::Decimal;
+    use sqlx::{PgConnection, PgPool, Row};
+    use std::{ffi::OsString, time::Duration as Timeout};
+
+    const MODE: &str = "catalog-rank-fixture";
+    pub const FAILURE: &str = "M2_CATALOG_RANK_REJECTED";
+    pub const SUCCESS: &str = "M2_CATALOG_RANK_CREATED";
+    const MODEL: &str = "simulation/pass";
+    const SITE_URL: &str = "https://m2-fixture.example.test";
+    const NOTE: &str = "隔离报价测试；不代表稳定样本";
+    type Result<T> = std::result::Result<T, &'static str>;
+
+    struct Entry {
+        key: &'static str,
+        name: &'static str,
+        model: &'static str,
+        quote: QuoteInput,
+    }
+
+    pub fn handles(mode: &std::ffi::OsStr) -> bool {
+        // 非 Unicode 模式同样固定拒绝，不能落入旧 args() 的带参数 panic 输出。
+        mode.to_str()
+            .is_none_or(|mode| mode.starts_with("catalog-"))
+    }
+
+    fn invocation(args: &[OsString]) -> Result<()> {
+        if args.len() == 1 && args[0] == MODE {
+            Ok(())
+        } else {
+            Err(FAILURE)
+        }
+    }
+
+    fn entries(now: DateTime<Utc>) -> [Entry; 2] {
+        let quote = |nominal, checked_at, valid_until| QuoteInput {
+            nominal_multiplier: Some(nominal),
+            paid_cny: Some(Decimal::ONE),
+            credited_usd: Some(Decimal::TEN),
+            already_effective: false,
+            currency: Some("CNY".into()),
+            billing_unit: Some("token_reference".into()),
+            checked_at: Some(checked_at),
+            valid_until: Some(valid_until),
+        };
+        [
+            Entry {
+                key: "m2-catalog-rank-cheap",
+                name: "隔离低倍率组",
+                model: MODEL,
+                quote: quote(Decimal::ONE, now, now + Duration::hours(1)),
+            },
+            Entry {
+                key: "m2-catalog-rank-stale",
+                name: "隔离过期倍率组",
+                model: MODEL,
+                quote: quote(
+                    Decimal::new(5, 1),
+                    now - Duration::hours(2),
+                    now - Duration::hours(1),
+                ),
+            },
+        ]
+    }
+
+    pub async fn run(args: Vec<OsString>) -> Result<()> {
+        // 参数在门禁和数据库配置之前校验；任何错误只向入口返回固定脱敏码。
+        invocation(&args)?;
+        let gate = Gate::from_env().map_err(|_| FAILURE)?;
+        let pool = gate.pool().map_err(|_| FAILURE)?;
+        let work = tokio::time::timeout(Timeout::from_secs(20), seed(&pool))
+            .await
+            .map_err(|_| FAILURE)
+            .and_then(std::convert::identity);
+        let close = tokio::time::timeout(Timeout::from_secs(5), pool.close())
+            .await
+            .map_err(|_| FAILURE);
+        work.and(close)
+    }
+
+    async fn seed(pool: &PgPool) -> Result<()> {
+        let mut tx = pool.begin().await.map_err(|_| FAILURE)?;
+        // 全部前置核对、两组和报价在同一可串行化事务中；失败不提交任何一组。
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| FAILURE)?;
+        sqlx::query("SET LOCAL lock_timeout='3s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| FAILURE)?;
+        sqlx::query("SET LOCAL statement_timeout='5s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| FAILURE)?;
+        let result = seed_on(&mut tx).await;
+        if result.is_err() {
+            tx.rollback().await.map_err(|_| FAILURE)?;
+            return result;
+        }
+        tx.commit().await.map_err(|_| FAILURE)
+    }
+
+    fn actual_database_allowed(
+        database: &str,
+        session_role: &str,
+        current_role: &str,
+        server_port: Option<i32>,
+        ssl: bool,
+    ) -> bool {
+        database == "m2_fixture"
+            && session_role == "m2_fixture"
+            && current_role == "m2_fixture"
+            && server_port == Some(5432)
+            && !ssl
+    }
+
+    async fn seed_on(conn: &mut PgConnection) -> Result<()> {
+        // 回环目标由 Gate 自建池的严格 URL 证明；服务容器接收地址不代表宿主连接地址。
+        // 与正式财务隔离能力一致，另核对实际库、原角色、当前角色、TCP 端口及无 SSL。
+        let (database, session_role, current_role, port, ssl): (String, String, String, Option<i32>, bool) = sqlx::query_as(
+            "SELECT current_database()::text,session_user::text,current_user::text,inet_server_port(),EXISTS(SELECT 1 FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl)",
+        ).fetch_one(&mut *conn).await.map_err(|_| FAILURE)?;
+        if !actual_database_allowed(&database, &session_role, &current_role, port, ssl) {
+            return Err(FAILURE);
+        }
+        // 固定事务锁仅串行化此夹具；不建立共享引用，不自动重试不确定提交。
+        sqlx::query("SELECT pg_advisory_xact_lock(20016)")
+            .execute(&mut *conn)
+            .await
+            .map_err(|_| FAILURE)?;
+        let residue: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM catalog_groups WHERE id LIKE 'm2-catalog-rank-%' OR upstream_key LIKE 'm2-catalog-rank-%' OR name IN ('隔离低倍率组','隔离过期倍率组') OR description=$1 UNION ALL SELECT 1 FROM catalog_lines WHERE id LIKE 'm2-catalog-rank-%' OR group_id LIKE 'm2-catalog-rank-%' UNION ALL SELECT 1 FROM catalog_quotes WHERE id LIKE 'm2-catalog-rank-%' OR line_id LIKE 'm2-catalog-rank-%' UNION ALL SELECT 1 FROM catalog_publication_events WHERE group_id LIKE 'm2-catalog-rank-%')",
+        ).bind(NOTE).fetch_one(&mut *conn).await.map_err(|_| FAILURE)?;
+        if residue {
+            return Err(FAILURE);
+        }
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| FAILURE)?;
+        let site = validate_seed(conn, now).await?;
+        for entry in entries(now) {
+            insert_entry(conn, &site, entry, now).await?;
+        }
+        Ok(())
+    }
+
+    async fn validate_seed(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<String> {
+        let users: Vec<(i64, String, String, bool)> = sqlx::query_as(
+            "SELECT id,login,role,enabled FROM access_users WHERE login IN ('m2_admin','m2_reader') ORDER BY login FOR SHARE",
+        ).fetch_all(&mut *conn).await.map_err(|_| FAILURE)?;
+        let [
+            (admin, admin_name, admin_role, true),
+            (reader, reader_name, reader_role, true),
+        ] = users.as_slice()
+        else {
+            return Err(FAILURE);
+        };
+        if admin_name != "m2_admin"
+            || admin_role != "administrator"
+            || reader_name != "m2_reader"
+            || reader_role != "reader"
+        {
+            return Err(FAILURE);
+        }
+        let sites: Vec<(String, String, String, bool, bool, String)> = sqlx::query_as(
+            "SELECT id,name,entry_url,collected,review_required,authorization_state FROM catalog_sites WHERE entry_url=$1 OR name='隔离验收站' FOR SHARE",
+        ).bind(SITE_URL).fetch_all(&mut *conn).await.map_err(|_| FAILURE)?;
+        let [(site, name, url, true, false, auth)] = sites.as_slice() else {
+            return Err(FAILURE);
+        };
+        if name != "隔离验收站" || url != SITE_URL || auth != "authorized" {
+            return Err(FAILURE);
+        }
+        let identity: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM catalog_identities WHERE entry_url=$1 AND site_id=$2 AND confirmed_by='entry')",
+        ).bind(SITE_URL).bind(site).fetch_one(&mut *conn).await.map_err(|_| FAILURE)?;
+        let favorites: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM catalog_favorites WHERE actor_id=$1 AND site_id=$2) AND NOT EXISTS(SELECT 1 FROM catalog_favorites WHERE actor_id=$3)",
+        ).bind(admin).bind(site).bind(reader).fetch_one(&mut *conn).await.map_err(|_| FAILURE)?;
+        if !identity || !favorites {
+            return Err(FAILURE);
+        }
+        let groups: Vec<(String, String, String, bool, Option<String>)> = sqlx::query_as(
+            "SELECT id,upstream_key,name,listed,category_key FROM catalog_groups WHERE site_id=$1 FOR SHARE",
+        ).bind(site).fetch_all(&mut *conn).await.map_err(|_| FAILURE)?;
+        let [(group, key, name, true, Some(category))] = groups.as_slice() else {
+            return Err(FAILURE);
+        };
+        if key != "same-group" || name != "同一上游分组" || category != "codex" {
+            return Err(FAILURE);
+        }
+        let taxonomy: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM catalog_group_tags gt JOIN catalog_tags t ON t.key=gt.tag_key JOIN catalog_categories c ON c.key=t.category_key WHERE gt.group_id=$1 AND t.key='m2_fixture' AND t.name='隔离标签' AND t.category_key='codex' AND t.active AND c.active)",
+        ).bind(group).fetch_one(&mut *conn).await.map_err(|_| FAILURE)?;
+        if !taxonomy {
+            return Err(FAILURE);
+        }
+        let rows = sqlx::query(
+            "SELECT l.listed,l.model_name,q.nominal_multiplier,q.paid_cny,q.credited_usd,q.already_effective,q.currency,q.billing_unit,q.checked_at,q.valid_until,q.rank_ready,q.rank_multiplier FROM catalog_lines l JOIN catalog_quotes q ON q.id=l.current_quote_id AND q.line_id=l.id WHERE l.group_id=$1 AND l.model_key=$2 FOR SHARE OF l,q",
+        ).bind(group).bind(MODEL).fetch_all(&mut *conn).await.map_err(|_| FAILURE)?;
+        let [row] = rows.as_slice() else {
+            return Err(FAILURE);
+        };
+        let quote = QuoteInput {
+            nominal_multiplier: row.try_get("nominal_multiplier").map_err(|_| FAILURE)?,
+            paid_cny: row.try_get("paid_cny").map_err(|_| FAILURE)?,
+            credited_usd: row.try_get("credited_usd").map_err(|_| FAILURE)?,
+            already_effective: row.try_get("already_effective").map_err(|_| FAILURE)?,
+            currency: row.try_get("currency").map_err(|_| FAILURE)?,
+            billing_unit: row.try_get("billing_unit").map_err(|_| FAILURE)?,
+            checked_at: row.try_get("checked_at").map_err(|_| FAILURE)?,
+            valid_until: row.try_get("valid_until").map_err(|_| FAILURE)?,
+        };
+        if !row.try_get::<bool, _>("listed").map_err(|_| FAILURE)?
+            || row
+                .try_get::<String, _>("model_name")
+                .map_err(|_| FAILURE)?
+                != "首模型通过"
+            || !row.try_get::<bool, _>("rank_ready").map_err(|_| FAILURE)?
+            || row
+                .try_get::<Option<Decimal>, _>("rank_multiplier")
+                .map_err(|_| FAILURE)?
+                != Some(Decimal::new(2, 1))
+            || quote.nominal_multiplier != Some(Decimal::from(2))
+            || quote.paid_cny != Some(Decimal::ONE)
+            || quote.credited_usd != Some(Decimal::TEN)
+            || quote.already_effective
+            || quote.validate(now).is_err()
+            || quote.evaluate(now).effective_multiplier.as_deref() != Some("0.2")
+        {
+            return Err(FAILURE);
+        }
+        Ok(site.clone())
+    }
+
+    async fn insert_entry(
+        conn: &mut PgConnection,
+        site: &str,
+        entry: Entry,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        entry.quote.validate(now).map_err(|_| FAILURE)?;
+        let rank = entry.quote.evaluate(now).effective_multiplier;
+        let line = format!("{}-line", entry.key);
+        let quote_id = format!("{}-quote", entry.key);
+        // 不调用逐次提交的 Catalog 写接口；确定性主键和普通 INSERT 拒绝重放，不使用 upsert。
+        sqlx::query("INSERT INTO catalog_groups(id,site_id,upstream_key,name,description,listed,category_key) VALUES($1,$2,$1,$3,$4,true,'codex')")
+            .bind(entry.key).bind(site).bind(entry.name).bind(NOTE)
+            .execute(&mut *conn).await.map_err(|_| FAILURE)?;
+        sqlx::query("INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) VALUES($1,$2,$3,$4,true)")
+            .bind(&line).bind(entry.key).bind(entry.model).bind(NOTE)
+            .execute(&mut *conn).await.map_err(|_| FAILURE)?;
+        let q = entry.quote;
+        sqlx::query("INSERT INTO catalog_quotes(id,line_id,nominal_multiplier,paid_cny,credited_usd,already_effective,currency,billing_unit,checked_at,valid_until,rank_multiplier,rank_ready) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::numeric,true)")
+            .bind(&quote_id).bind(&line).bind(q.nominal_multiplier).bind(q.paid_cny).bind(q.credited_usd)
+            .bind(q.already_effective).bind(q.currency).bind(q.billing_unit).bind(q.checked_at).bind(q.valid_until).bind(rank)
+            .execute(&mut *conn).await.map_err(|_| FAILURE)?;
+        // 只更新本事务刚插入的线路，遵守 current_quote 外键与 add_quote 的版本语义。
+        let updated = sqlx::query("UPDATE catalog_lines SET current_quote_id=$1,version=2 WHERE id=$2 AND group_id=$3 AND version=1 AND current_quote_id IS NULL")
+            .bind(quote_id).bind(line).bind(entry.key).execute(conn).await.map_err(|_| FAILURE)?;
+        if updated.rows_affected() != 1 {
+            return Err(FAILURE);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use chrono::Duration;
+
+        fn now() -> DateTime<Utc> {
+            DateTime::from_timestamp(1_800_000_000, 0).expect("固定时间")
+        }
+
+        #[test]
+        fn actual_identity_accepts_the_service_container_contract() {
+            // 宿主回环由 Gate 的严格 URL 和自建池证明；容器内部 bridge 地址不参与此判断。
+            assert!(actual_database_allowed(
+                "m2_fixture",
+                "m2_fixture",
+                "m2_fixture",
+                Some(5432),
+                false,
+            ));
+        }
+
+        #[test]
+        fn actual_identity_rejects_each_wrong_field_and_missing_tcp_port() {
+            for (database, session, current, port, ssl) in [
+                ("other", "m2_fixture", "m2_fixture", Some(5432), false),
+                ("m2_fixture", "other", "m2_fixture", Some(5432), false),
+                ("m2_fixture", "m2_fixture", "other", Some(5432), false),
+                ("m2_fixture", "m2_fixture", "m2_fixture", Some(5433), false),
+                ("m2_fixture", "m2_fixture", "m2_fixture", None, false),
+                ("m2_fixture", "m2_fixture", "m2_fixture", Some(5432), true),
+            ] {
+                assert!(!actual_database_allowed(
+                    database, session, current, port, ssl
+                ));
+            }
+        }
+
+        #[test]
+        fn exact_explicit_mode_only() {
+            assert_eq!(invocation(&[MODE.into()]), Ok(()));
+            for args in [
+                vec![],
+                vec!["seed".into()],
+                vec!["catalog-rank-fixture ".into()],
+                vec!["CATALOG-RANK-FIXTURE".into()],
+                vec!["catalog-rank-fixture-x".into()],
+                vec![MODE.into(), "extra".into()],
+            ] {
+                assert_eq!(invocation(&args), Err(FAILURE));
+            }
+        }
+
+        #[test]
+        fn dispatch_keeps_existing_modes_and_rejects_catalog_typos() {
+            for mode in [MODE, "catalog-unknown", "catalog-rank-fixture "] {
+                assert!(handles(mode.as_ref()));
+            }
+            for mode in [
+                "seed",
+                "expire",
+                "revoke",
+                "restore",
+                "approval-proof",
+                "credential-seed",
+                "credential-proof",
+                "credential-revoke-grant",
+                "finance-loss-seed",
+            ] {
+                assert!(!handles(mode.as_ref()));
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn nonunicode_mode_uses_redacted_rejection_path() {
+            use std::os::windows::ffi::OsStringExt;
+            let mode = OsString::from_wide(&[0x0063, 0x0061, 0xd800]);
+            assert!(handles(&mode));
+            assert_eq!(invocation(&[mode]), Err(FAILURE));
+        }
+
+        #[test]
+        fn fixture_identity_and_comparison_units_are_exact() {
+            let pair = entries(now());
+            assert_eq!(
+                (pair[0].key, pair[0].name),
+                ("m2-catalog-rank-cheap", "隔离低倍率组")
+            );
+            assert_eq!(
+                (pair[1].key, pair[1].name),
+                ("m2-catalog-rank-stale", "隔离过期倍率组")
+            );
+            for entry in pair {
+                assert_eq!(entry.model, "simulation/pass");
+                assert_eq!(entry.quote.currency.as_deref(), Some("CNY"));
+                assert_eq!(entry.quote.billing_unit.as_deref(), Some("token_reference"));
+                assert!(!entry.quote.already_effective);
+                assert!(entry.quote.validate(now()).is_ok());
+            }
+        }
+
+        #[test]
+        fn live_quote_uses_real_balance_conversion() {
+            let [cheap, _] = entries(now());
+            assert_eq!(
+                cheap.quote.nominal_multiplier,
+                Some(rust_decimal::Decimal::ONE)
+            );
+            assert_eq!(cheap.quote.paid_cny, Some(rust_decimal::Decimal::ONE));
+            assert_eq!(cheap.quote.credited_usd, Some(rust_decimal::Decimal::TEN));
+            let result = cheap.quote.evaluate(now());
+            assert_eq!(result.state, "comparable");
+            assert_eq!(result.effective_multiplier.as_deref(), Some("0.1"));
+        }
+
+        #[test]
+        fn expired_quote_was_point_zero_five_but_is_not_rankable_now() {
+            let [_, stale] = entries(now());
+            assert!(stale.quote.validate(now()).is_ok());
+            let earlier = stale.quote.evaluate(now() - Duration::hours(2));
+            assert_eq!(earlier.effective_multiplier.as_deref(), Some("0.05"));
+            let result = stale.quote.evaluate(now());
+            assert_eq!(result.state, "stale");
+            assert_eq!(result.reason, Some("quote_stale"));
+            assert_eq!(result.effective_multiplier, None);
+            assert_eq!(
+                stale
+                    .quote
+                    .evaluate(stale.quote.valid_until.expect("截止"))
+                    .state,
+                "stale"
+            );
+        }
+
+        #[test]
+        fn missing_evidence_never_becomes_zero() {
+            let [mut cheap, _] = entries(now());
+            cheap.quote.credited_usd = None;
+            let result = cheap.quote.evaluate(now());
+            assert_eq!(result.state, "unverified");
+            assert_eq!(result.effective_multiplier, None);
+        }
+
+        #[test]
+        fn same_model_comparison_contains_only_point_one_then_original_point_two() {
+            let [cheap, stale] = entries(now());
+            // 与既有 seed 相同的原报价，不改原数据或以过期报价填零。
+            let mut original = cheap.quote.clone();
+            original.nominal_multiplier = Some(Decimal::from(2));
+            let mut values: Vec<Decimal> = [original.clone(), stale.quote, cheap.quote]
+                .into_iter()
+                .filter_map(|q| q.evaluate(now()).effective_multiplier)
+                .map(|value| value.parse().expect("十进制倍率"))
+                .collect();
+            values.sort();
+            assert_eq!(values, vec![Decimal::new(1, 1), Decimal::new(2, 1)]);
+            assert_eq!(
+                original.evaluate(now()).effective_multiplier.as_deref(),
+                Some("0.2")
+            );
+        }
+    }
+}
 #[cfg(feature = "isolated-loss-fixture")]
 mod m2_finance_fixture {
     //! 严格隔离模式使用非默认合成能力，不安装原生 verifier。
@@ -577,6 +1012,22 @@ mod m2_finance_fixture {
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|mode| catalog_rank_fixture::handles(&mode))
+    {
+        std::panic::set_hook(Box::new(|_| eprintln!("{}", catalog_rank_fixture::FAILURE)));
+        return match catalog_rank_fixture::run(std::env::args_os().skip(1).collect()).await {
+            Ok(()) => {
+                println!("{}", catalog_rank_fixture::SUCCESS);
+                std::process::ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("{}", catalog_rank_fixture::FAILURE);
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::args()
         .nth(1)
         .as_deref()

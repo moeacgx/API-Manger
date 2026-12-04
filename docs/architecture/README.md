@@ -1,6 +1,6 @@
 # 后端架构与模块交付约定
 
-部署基线是**一套安装一个组织，可登记多个 NewAPI 下游实例**，不承诺 SaaS 多租户。本页按源码 `41f5a284a67fda89926a0c8024eccaa0130ce9a4` 的 workspace、API/Worker 组合根及合同静态核对；它更新历史 M1 的说明，不把旧提交的 CI、模拟结果或独立分片的完成声明当成当前候选验收。
+部署基线是**一套安装一个组织，可登记多个 NewAPI 下游实例**。以下按本仓库的 API 和 Worker 装配入口描述模块所有权、默认行为与安装选项。验收结果须按实际运行的固定提交记录。
 
 ## 进程、依赖和组合根
 
@@ -44,7 +44,7 @@ flowchart TB
 
 - 财务 `API_MANGER_FINANCE_READ_ENABLED=true` 和流量历史 `API_MANGER_TRAFFIC_HISTORY_ENABLED=true` 只打开只读面，仍需当前会话、明确实例 Read 和受信目标/来源登记；缺省关闭，不能由客户端开启。
 - 公开来源通过 `API_MANGER_DISCOVERY_SOURCES_JSON` / `API_MANGER_DISCOVERY_FETCH_GRANTS_JSON` 的受信配置与许可激活；默认空配置不会产生外部采集。原站刷新仍须逐项核验许可、版本、截止时间及固定端点，不允许通用 URL 抓取。
-- 默认凭据接口可报告元数据和 `validator_unconfigured`，没有正文读取 HTTP；未配置验证器时创建/轮换失败，撤销仍按合同执行。`router_with_trusted_credentials` 或 `router_with_installed_upstream_pat` 必须由受信组合根显式使用，标准 `main` 仅在显式配置上游 PAT 安装密钥文件时选择后者；详见[安装合同](../installation.md)。
+- 默认凭据接口可报告元数据和 `validator_unconfigured`，没有读取凭据正文的 HTTP 入口；未配置该用途验证器时创建和轮换失败。标准 API 仅在显式配置受保护上游 PAT 密钥文件时装配 `upstream_admin` 验证。Worker 的 ModelTest 使用独立受保护文件和已登记引用；它不会验证、录入或轮换凭据。见 [安装合同](../installation.md)与 [质量排程](../quality-scheduler.md)。
 - 知识默认返回固定不可用。包外受保护 `operations_knowledge_mode` 缺省或精确 `off` 关闭；精确 `read_only` 由安装器仅向 API 白名单注入 `API_MANGER_OPS_KNOWLEDGE_MODE=read_only`，独立 serve 在监听前解释。标准组合根将同一池的 `trusted_catalog_quality` 收紧为 `TrustedKnowledge::read_only()`，仅启用现有授权列表/历史；追加与回退在原 Cookie/Origin 边界之后、正文解析和命令端口之前固定返回 `503 knowledge_not_configured`，不刷新会话。非法值和 `human_commands` 固定拒绝，不降格；不影响原隔离受信装配的权限及行为。所有角色不继承宿主同名变量。此配置不发放登记、来源许可、能力或写权，也不访问外部。咨询默认关闭；安装方包外受限 JSON 的可选布尔 `operations_consultation_enabled` 仅为 `true` 时，由 `install.py api` 白名单注入 `API_MANGER_OPS_CONSULTATION_ENABLED=true`。独立 serve 入口在监听前只解释未设置/精确 `false`/精确 `true`，其他值以固定 `OPS_CONSULTATION_CONFIG_INVALID` 拒绝。启用只在全局冷启动门禁之前向同一正式池的 `router_with_auth` 安装固定 `TrustedConsultation::registered_quality`（`Registered + LocalResponder`）；不创建许可，不接受 URL/任意 Provider/外部工具，不启用知识写入、Agent、动作预览/执行或其他来源。此配置不表示已登记、已获准或已验收；真实实例 Read、知识 Read、精确目录试测登记/激活、质量披露及操作历史的独立授权仍分别核验，未登记和撤权沿用现有合同，正式目标只能另经批准的登记流程提供，管理员会话不能造目标。
 - 完整知识页面须同时显式开启咨询读取和知识只读，并具备当前目标登记与各自权限；selector 必须取自咨询只读目标列表，前端不能猜测。知识只读、咨询和 PAT 可独立组合，知识开关不会顺带启用咨询；安装、冷启动与退出边界见[安装合同](../installation.md)。
 - `router_with_migration_control` 还要求 `migration-control-test`，执行服务要求隔离条件；默认主程序不调用。`isolated-fixture` / `m2-seed` 是内部合成夹具，不属于初始化路径。
@@ -55,7 +55,7 @@ flowchart TB
 
 正式业务身份为同源 HttpOnly Cookie；静态 Bearer 和授权假夹具仅在 `cfg(test)` 的历史内部构造器使用，正式 router 不回退。登录/退出要求精确 `AUTH_ORIGIN`，受保护命令在模块事务中复核会话、角色、实例、独立授权与版本；管理员没有全部实例的自动旁路。用户名/显示名称、浏览器角色、普通实例 Read 都不能充当凭据用途或外部写入授权。
 
-凭据仓已实现按 `upstream_admin`、`model_test`、`downstream_admin` 隔离的引用、信封加密、轮换和撤销。`CREDENTIAL_STORE_KEYS_FILE` 是受信组装首选，受控注入 `CREDENTIAL_STORE_KEYS` 为兼容入口，两者不能同时设置；密钥不在包内、不在网页/日志/Agent 上下文内。文件权限/Windows ACL、历史密钥恢复与部署注入需按 [安装设置](../installation-setup.md) 单独核验，现有能力不代表已有真实厂商许可、KMS 或批量重加密。
+凭据仓已实现按 `upstream_admin`、`model_test`、`downstream_admin` 隔离的引用、信封加密、轮换和撤销。标准安装不继承库层的 `CREDENTIAL_STORE_KEYS` 或 `CREDENTIAL_STORE_KEYS_FILE` 兼容变量。正式 Linux API 和 Worker 分别读取各自受保护的包外文件，使用已验证的同一文件句柄；明文不进入包、日志、前端或 Agent。权限与历史密钥恢复按 [安装合同](../installation.md)核验，另行核对厂商许可和用途范围。
 
 外部动作先核精确实例/目标/用途、受信登记和版本，事务外做有界网络验证，提交前重新锁定授权与版本。撤权、未知结果和过期证据不能被自动重授、重试或改名绕过。下游绑定按实例、渠道、分组和模型稳定 ID 定位；没有托管证据的手工对象不改不删。发现、收录、授权、质量、审批、实际同步是各自独立状态；真实流量、主动试测、目录报价和已对账成本分别记账。
 

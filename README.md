@@ -2,7 +2,7 @@
 
 渠道运营与模型质量管理系统。首发为**单组织独立安装、可连接多个 NewAPI 下游实例**；本阶段包含 API、Worker 与管理端应用，各自职责和启动步骤见下文。
 
-本文按源码基线 `41f5a284a67fda89926a0c8024eccaa0130ce9a4` 的入口核对。已存在 Cookie 身份、安装设置、目录、发现、模拟入库审批、质量排程及受限运营接口；默认挂载不代表已获外部许可或真实业务可用，具体开关和写入所有权见 [架构说明](docs/architecture/README.md)。本次文档核对不构成统一启动、安装恢复或正式验收。
+本仓库包含 Cookie 身份、安装设置、目录、发现、入库审批、质量排程及受限运营接口。页面可以显示尚未接通的能力；真实来源、供应商和下游操作仍分别要求明确登记与许可。具体开关和写入所有权见 [架构说明](docs/architecture/README.md)。
 
 ## 从干净克隆启动
 
@@ -158,7 +158,7 @@ pnpm exec vitest run --shard 3/3
 | [backend-ci.yml](.github/workflows/backend-ci.yml) | PR、main/Worktree/feat 推送及手动入口；独立静态作业和十组测试矩阵，PostgreSQL 18，精确参数先编译；执行 55 秒加 5 秒宽限，默认组检查迁移与两个角色退出，最终 backend 汇总必须全成功。 |
 | [admin-ci.yml](.github/workflows/admin-ci.yml) | PR 按管理端/本工作流路径筛选，push 按文件中列出的候选分支和路径筛选；三个 Vitest 分片、类型检查、构建。 |
 | [m1-path-ci.yml](.github/workflows/m1-path-ci.yml) | 历史 Bearer 与假授权网页流程，文件仍有自动触发条件；不适合作为当前 Cookie 候选的成功证明，也不能通过重新开放假接口使其通过。 |
-| [m2-path-ci.yml](.github/workflows/m2-path-ci.yml) | 实际执行仅限私有仓库、列明 ref、显式手动输入与运行 SHA 相等的候选；内部种子和浏览器路径是隔离证据，不是安装初始化或外部许可。 |
+| [m2-path-ci.yml](.github/workflows/m2-path-ci.yml) | 私有仓库、允许的 ref、手动触发及精确候选 SHA；正式登录和主业务、隔离凭据在同一作业内顺序证实，标签/收藏/有效倍率和原生财务拒绝分别使用独立数据库。只有各步骤有实际执行结果才算验收；合成种子不替代安装或外部许可。 |
 | [install-package-ci.yml](.github/workflows/install-package-ci.yml) | PR/指定 push 的离线防护；完整安装、备份及恢复仅显式手动确认且候选 SHA 相符时运行。 |
 
 这只是工作流静态选择说明，不报告本候选检查结果。本轮不触发任何工作流；历史 M1 或其他 head 的结果不覆盖当前候选。正式发布、外部接入和最终同一候选的真实验收仍须各自获准并验证。

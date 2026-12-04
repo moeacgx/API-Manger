@@ -1,6 +1,8 @@
 //! 固定 SDK 的本地严格三题协议；不使用 SDK 的网络采集或下载入口。
 use crate::{executor::now_ms, *};
-use lmfpd::{Analysis, Decision, Detector, LoadOptions, Output};
+#[cfg(any(target_os = "linux", test))]
+use lmfpd::LoadOptions;
+use lmfpd::{Analysis, Decision, Detector, Output};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -24,13 +26,36 @@ pub struct ReferenceRegistration {
     pub version: String,
     pub license_approved: bool,
 }
+
+/// 由受信安装器持有的专属私有工作目录句柄；绝不从环境变量或共享 temp 自动选择。
+pub struct ReferenceWorkspace {
+    #[cfg(target_os = "linux")]
+    root: std::fs::File,
+    #[cfg(all(test, not(target_os = "linux")))]
+    test_path: PathBuf,
+}
 pub struct LocalFingerprintDetector {
     registration: ReferenceRegistration,
     models: Vec<String>,
     detector: Detector,
 }
 impl LocalFingerprintDetector {
-    pub fn load(registration: ReferenceRegistration) -> Result<Self, Reason> {
+    pub fn load(
+        registration: ReferenceRegistration,
+        workspace: &ReferenceWorkspace,
+    ) -> Result<Self, Reason> {
+        Self::load_with(registration, workspace, |workspace, bank, data| {
+            workspace.load_snapshot(bank, data)
+        })
+    }
+    fn load_with<F>(
+        registration: ReferenceRegistration,
+        workspace: &ReferenceWorkspace,
+        load: F,
+    ) -> Result<Self, Reason>
+    where
+        F: FnOnce(&ReferenceWorkspace, &[u8], &[u8]) -> Result<Detector, Reason>,
+    {
         if !registration.license_approved {
             return Err(Reason::ReferenceUnlicensed);
         }
@@ -84,23 +109,9 @@ impl LocalFingerprintDetector {
             }
             ids.push(id.into());
         }
-        // SDK 单一本地目录分支，无 URL fallback、cache刷新或下载。安装器须保证目录不可变。
-        let detector = Detector::load(&LoadOptions {
-            sources: vec![
-                registration
-                    .path
-                    .to_str()
-                    .ok_or(Reason::ReferenceInvalid)?
-                    .into(),
-            ],
-            cache: PathBuf::new(),
-            ttl: 0.0,
-        })
-        .map_err(|_| Reason::ReferenceInvalid)?;
-        if detector.built_at() != registration.version
-            || digest(&read_reference(&bank_path)?) != registration.bank_sha256
-            || digest(&read_reference(&detector_path)?) != registration.detector_sha256
-        {
+        // SDK只接收由刚才摘要验证的同一缓冲区写成的私有快照，不再重新打开登记输入路径。
+        let detector = load(workspace, &bank, &data)?;
+        if detector.built_at() != registration.version {
             return Err(Reason::ReferenceInvalid);
         }
         Ok(Self {
@@ -110,6 +121,225 @@ impl LocalFingerprintDetector {
         })
     }
 }
+impl ReferenceWorkspace {
+    /// 安装方显式选定并预建专属目录；目录必须为当前用户私有且不是软链接。
+    /// Linux以打开的目录fd锚定后续子目录，忽略句柄取得后的路径替换。
+    pub fn open_private(path: impl AsRef<Path>) -> Result<Self, Reason> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path = path.as_ref();
+            if !path.is_absolute() {
+                return Err(Reason::ReferenceInvalid);
+            }
+            let before = fs::symlink_metadata(path).map_err(|_| Reason::ReferenceMissing)?;
+            if !before.is_dir() || before.file_type().is_symlink() {
+                return Err(Reason::ReferenceInvalid);
+            }
+            let root = fs::File::open(path).map_err(|_| Reason::ReferenceInvalid)?;
+            let opened = root.metadata().map_err(|_| Reason::ReferenceInvalid)?;
+            if before.dev() != opened.dev()
+                || before.ino() != opened.ino()
+                || opened.mode() & 0o777 != 0o700
+                || opened.uid() != linux_effective_uid()?
+            {
+                return Err(Reason::ReferenceInvalid);
+            }
+            // 以打开后的目录fd为后续唯一锚点；必须可在该权限下创建私有子目录。
+            static PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let probe = PathBuf::from(format!(
+                "/proc/self/fd/{}",
+                std::os::fd::AsRawFd::as_raw_fd(&root)
+            ))
+            .join(format!(
+                "probe-{}-{}",
+                std::process::id(),
+                PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::create_dir(&probe).map_err(|_| Reason::ReferenceInvalid)?;
+            if fs::remove_dir(&probe).is_err() {
+                let _ = fs::remove_dir(&probe);
+                return Err(Reason::ReferenceInvalid);
+            }
+            return Ok(Self { root });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            Err(Reason::CheckNotConfigured)
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn for_test(path: PathBuf) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                root: fs::File::open(path).expect("fixture private workspace"),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self { test_path: path }
+        }
+    }
+    fn load_snapshot(&self, bank: &[u8], detector: &[u8]) -> Result<Detector, Reason> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let root = PathBuf::from(format!("/proc/self/fd/{}", self.root.as_raw_fd()));
+            let guard = create_snapshot_dir(&root)?;
+            write_snapshot(&guard.path(), bank, detector)?;
+            let source = guard
+                .path()
+                .to_str()
+                .ok_or(Reason::ReferenceInvalid)?
+                .to_owned();
+            return Detector::load(&LoadOptions {
+                sources: vec![source],
+                cache: PathBuf::new(),
+                ttl: 0.0,
+            })
+            .map_err(|_| Reason::ReferenceInvalid);
+        }
+        #[cfg(all(test, not(target_os = "linux")))]
+        {
+            let guard = create_test_snapshot_dir(&self.test_path)?;
+            write_snapshot(&guard.path(), bank, detector)?;
+            let source = guard
+                .path()
+                .to_str()
+                .ok_or(Reason::ReferenceInvalid)?
+                .to_owned();
+            Detector::load(&LoadOptions {
+                sources: vec![source],
+                cache: PathBuf::new(),
+                ttl: 0.0,
+            })
+            .map_err(|_| Reason::ReferenceInvalid)
+        }
+        #[cfg(all(not(test), not(target_os = "linux")))]
+        {
+            let _ = (bank, detector);
+            Err(Reason::CheckNotConfigured)
+        }
+    }
+}
+#[cfg(any(target_os = "linux", test))]
+struct SnapshotGuard {
+    dir: PathBuf,
+    fd: Option<std::fs::File>,
+}
+#[cfg(any(target_os = "linux", test))]
+impl SnapshotGuard {
+    fn path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!(
+                "/proc/self/fd/{}",
+                self.fd.as_ref().expect("open snapshot").as_raw_fd()
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.dir.clone()
+        }
+    }
+}
+#[cfg(any(target_os = "linux", test))]
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        drop(self.fd.take());
+        let _ = fs::remove_file(self.dir.join("unified_bank.json"));
+        let _ = fs::remove_file(self.dir.join("shared_detector.bin"));
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+#[cfg(target_os = "linux")]
+fn linux_effective_uid() -> Result<u32, Reason> {
+    let status = fs::read_to_string("/proc/self/status").map_err(|_| Reason::CheckNotConfigured)?;
+    let line = status
+        .lines()
+        .find(|l| l.starts_with("Uid:"))
+        .ok_or(Reason::CheckNotConfigured)?;
+    line.split_whitespace()
+        .nth(2)
+        .and_then(|v| v.parse().ok())
+        .ok_or(Reason::CheckNotConfigured)
+}
+#[cfg(target_os = "linux")]
+fn create_snapshot_dir(root: &Path) -> Result<SnapshotGuard, Reason> {
+    use std::os::unix::fs::PermissionsExt;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    for _ in 0..64 {
+        let name = format!(
+            "load-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let dir = root.join(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                if fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err() {
+                    let _ = fs::remove_dir(&dir);
+                    return Err(Reason::ReferenceInvalid);
+                }
+                let fd = match fs::File::open(&dir) {
+                    Ok(fd) => fd,
+                    Err(_) => {
+                        let _ = fs::remove_dir(&dir);
+                        return Err(Reason::ReferenceInvalid);
+                    }
+                };
+                return Ok(SnapshotGuard { dir, fd: Some(fd) });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(Reason::ReferenceInvalid),
+        }
+    }
+    Err(Reason::ReferenceInvalid)
+}
+#[cfg(all(test, not(target_os = "linux")))]
+fn create_test_snapshot_dir(root: &Path) -> Result<SnapshotGuard, Reason> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    for _ in 0..64 {
+        let dir = root.join(format!(
+            "load-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(SnapshotGuard { dir, fd: None }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(Reason::ReferenceInvalid),
+        }
+    }
+    Err(Reason::ReferenceInvalid)
+}
+#[cfg(any(target_os = "linux", all(test, not(target_os = "linux"))))]
+fn write_snapshot(dir: &Path, bank: &[u8], detector: &[u8]) -> Result<(), Reason> {
+    for (name, bytes) in [
+        ("unified_bank.json", bank),
+        ("shared_detector.bin", detector),
+    ] {
+        if bytes.len() as u64 > MAX_REFERENCE_BYTES {
+            return Err(Reason::ReferenceInvalid);
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(dir.join(name))
+            .map_err(|_| Reason::ReferenceInvalid)?;
+        std::io::Write::write_all(&mut file, bytes).map_err(|_| Reason::ReferenceInvalid)?;
+    }
+    Ok(())
+}
+
 fn read_reference(path: &Path) -> Result<Vec<u8>, Reason> {
     let meta = fs::symlink_metadata(path).map_err(|_| Reason::ReferenceMissing)?;
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_REFERENCE_BYTES {

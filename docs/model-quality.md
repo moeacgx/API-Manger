@@ -72,11 +72,10 @@ HTML 按不透明数据保存，不解析、不执行脚本、不跟随外链、
 再用固定SDK的parse_numbers交叉校验，最后只调用本地`Detector::analyze(outputs,true)`。
 不调用SDK detect/request_sample/build_request、URL源、下载或缓存刷新。
 
-受信装配先用 `LocalFingerprintDetector::load(ReferenceRegistration)` 加载本机只读目录。
-必须单独审阅样本许可（代码开源许可证不能代替）、指定bank与detector的SHA-256以及
-精确built_at版本。单文件≤16MiB、完整模型表≤64项且精确标准模型在库中，SDK负责bank/
-detector完整一致性；加载前后复核摘要。目录必须由安装方保持不可变，不接受URL/UNC/
-直接符号链接，也不复制参考库。没有合法库时明确缺失/未许可，不声称真实排名可用。
+受信装配先用 `ReferenceWorkspace::open_private` 打开Linux安装方专属0700工作区句柄，
+再以 `LocalFingerprintDetector::load(ReferenceRegistration, &workspace)` 加载本机只读目录。
+样本许可、bank/detector摘要、精确built_at、受限模型表与SDK交叉校验规则见后文“已核验
+参考字节与SDK加载边界”。没有合法库/许可或私有Linux工作区时明确缺失/未配置，不声称排名可用。
 
 然后以 `FingerprintRegistration::trusted` 绑定完整ModelBinding、计划key/version、轮次、
 到期时间、显式max_output_tokens和已批准的token ceiling、cost、billing_version，交给
@@ -161,3 +160,31 @@ DNS和客户端准备不持数据库事务。合格地址后仍调用原before_r
 解析答案及固定解析器不实现Debug，证据不包含endpoint、IP答案、密钥或正文。本片仅用
 合成DNS、纯地址/固定解析测试和既有进程内回环协议测试验证，不真实解析域名或接供应商。
 主机安装批准、真实TLS/网络验收和组合验收仍由Home另行执行。
+
+
+## 已核验参考字节与 SDK 加载边界
+
+`LocalFingerprintDetector::load(registration, workspace)` 先从登记路径各读取一次有界字节，
+在内存中核摘要、许可、built_at与完整模型映射，再只把同一对不可变缓冲区交给SDK快照
+装载器。**SDK不再接触登记原路径**，不依赖加载前后重复摘要。加载失败没有原目录回退、
+网络源或旧缓存回退。
+
+产品装载要求Linux。受信安装器显式创建/提供自己的私有工作目录，调用方持有
+`ReferenceWorkspace::open_private(path)`返回的目录句柄；不从浏览器、环境变量或公共temp
+寻找位置。工作区必须是绝对路径、最终组件为真实目录且非符号链接、owner等于Linux有效
+UID、权限精确0700，并通过基于已打开目录FD的实际创建/删除检查。打开前后dev/inode一致；
+其后输入来源锚定于目录FD，原路径更名或替换不改变句柄所指目录。
+
+每次SDK加载以该FD为父目录，用独占 `create_dir` 生成进程号+原子序号子目录并设置0700，
+固定文件名以 `create_new` 写入已核验bank与detector快照。SDK通过保持打开的子目录
+`/proc/self/fd/<fd>` 同步读取确切快照；FD贯穿整个Detector::load返回，再RAII关闭并
+删除两个文件及子目录。不存在时不截断、不复用、不覆盖；并发加载使用不同目录；创建、
+写入、SDK解析任何一步失败都会回收本次创建物并失败关闭。根工作区句柄从调用者持有，
+不接受另一个进程传来的FD号字符串。
+
+非Linux正式构建的加载入口返回未配置，不退化为普通路径加载。Windows上的纯合成测试
+通过cfg(test)专用私有工作区运行同一字节快照装载流程，仅证明SDK输入绑定和回收行为；
+不把Windows ACL替身宣称为Linux产品目录权限证明。本机是Windows，所以Linux专用权限
+测试已编译条件之外、没有执行；Home需在Linux独立验收该产品安全落点。安装器如何以
+每租户/当前进程隔离创建、长期持有和销毁0700工作区仍需明确接线，但不存在普通temp
+或环境变量自动后备。

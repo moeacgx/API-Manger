@@ -5,9 +5,16 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// 完全构造的微型参考格式，只证明SDK算法可调用，不代表合法真实模型样本。
 pub(crate) struct Fixture {
     path: PathBuf,
+    workspace_path: PathBuf,
+    workspace: ReferenceWorkspace,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
+        assert_eq!(
+            fs::read_dir(&self.workspace_path).unwrap().count(),
+            0,
+            "temporary SDK snapshots must be removed"
+        );
         fs::remove_dir_all(&self.path).unwrap();
     }
 }
@@ -19,6 +26,9 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
         fs::create_dir(&path).unwrap();
+        let workspace_path = path.join("private-workspace");
+        fs::create_dir(&workspace_path).unwrap();
+        let workspace = ReferenceWorkspace::for_test(workspace_path.clone());
         let bank = json!({"built_at":"synthetic-v1","models":[{"id":"canonical","display_name":"synthetic only","family":"synthetic","family_name":"synthetic","response_count":3}]});
         let zero = |n| vec![0.0; n];
         let ones = |n| vec![1.0; n];
@@ -42,7 +52,11 @@ impl Fixture {
         )
         .unwrap();
         fs::write(path.join("shared_detector.bin"), data).unwrap();
-        Self { path }
+        Self {
+            path,
+            workspace_path,
+            workspace,
+        }
     }
     fn reference(&self) -> ReferenceRegistration {
         ReferenceRegistration {
@@ -54,7 +68,7 @@ impl Fixture {
         }
     }
     pub(crate) fn detector(&self) -> Arc<LocalFingerprintDetector> {
-        Arc::new(LocalFingerprintDetector::load(self.reference()).unwrap())
+        Arc::new(LocalFingerprintDetector::load(self.reference(), &self.workspace).unwrap())
     }
 }
 pub(crate) fn binding() -> ModelBinding {
@@ -186,15 +200,15 @@ fn reference_permission_digest_version_binding_and_budget_fail_closed() {
     let mut r = f.reference();
     r.license_approved = false;
     assert!(matches!(
-        LocalFingerprintDetector::load(r),
+        LocalFingerprintDetector::load(r, &f.workspace),
         Err(Reason::ReferenceUnlicensed)
     ));
     let mut r = f.reference();
     r.bank_sha256 = "a".repeat(64);
-    assert!(LocalFingerprintDetector::load(r).is_err());
+    assert!(LocalFingerprintDetector::load(r, &f.workspace).is_err());
     let mut r = f.reference();
     r.version = "wrong-v".into();
-    assert!(LocalFingerprintDetector::load(r).is_err());
+    assert!(LocalFingerprintDetector::load(r, &f.workspace).is_err());
     let reg = Arc::new(registration(&f));
     let p = plan();
     let mut wrong = target();
@@ -239,4 +253,69 @@ fn reference_permission_digest_version_binding_and_budget_fail_closed() {
             .start(&target(), &p, &p.checks[0], Some(budget()), 3, 8192)
             .is_err()
     );
+}
+
+#[test]
+fn sdk_load_uses_the_verified_byte_snapshot_after_registered_paths_are_replaced() {
+    let fixture = Fixture::new();
+    let registration = fixture.reference();
+    let workspace = &fixture.workspace;
+    let bank_path = registration.path.join("unified_bank.json");
+    let detector_path = registration.path.join("shared_detector.bin");
+    let good_bank = fs::read(&bank_path).unwrap();
+    let good_detector = fs::read(&detector_path).unwrap();
+    let loaded = LocalFingerprintDetector::load_with(
+        registration,
+        workspace,
+        |workspace, bank, detector| {
+            // 证明验证已结束后原始登记路径可以消失/变坏；SDK拿到的仍是传入的确切快照。
+            fs::remove_file(&bank_path).unwrap();
+            fs::remove_file(&detector_path).unwrap();
+            fs::write(&bank_path, b"replacement bank").unwrap();
+            fs::write(&detector_path, b"replacement detector").unwrap();
+            assert_eq!(bank, good_bank);
+            assert_eq!(detector, good_detector);
+            workspace.load_snapshot(bank, detector)
+        },
+    )
+    .unwrap();
+    assert_eq!(loaded.models, ["canonical"]);
+    assert_eq!(fs::read(&bank_path).unwrap(), b"replacement bank");
+}
+#[test]
+fn verified_snapshot_failure_is_closed_and_reclaims_the_private_child() {
+    let fixture = Fixture::new();
+    let registration = fixture.reference();
+    let bank_path = registration.path.join("unified_bank.json");
+    let data_path = registration.path.join("shared_detector.bin");
+    let result = LocalFingerprintDetector::load_with(
+        registration,
+        &fixture.workspace,
+        |workspace, bank, _data| {
+            fs::remove_file(&bank_path).unwrap();
+            fs::remove_file(&data_path).unwrap();
+            workspace.load_snapshot(bank, b"broken decoder input")
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(&fixture.workspace_path).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_product_workspace_rejects_shared_permissions_and_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    fs::set_permissions(&fixture.workspace_path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        ReferenceWorkspace::open_private(&fixture.workspace_path),
+        Err(Reason::ReferenceInvalid)
+    ));
+    fs::set_permissions(&fixture.workspace_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = fixture.path.join("workspace-link");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&fixture.workspace_path, &link).unwrap();
+    }
+    assert!(ReferenceWorkspace::open_private(&link).is_err());
 }

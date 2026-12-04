@@ -447,6 +447,12 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         if access.principal != Principal::Human(current_principal) {
             return Err(Error::Forbidden);
         }
+        require_consultation_disclosure(
+            self.evidence
+                .recheck_consultation(&mut tx, &target, &access),
+        )
+        .await?;
+        // 基础最终证明也可能等待；附属截止必须在它之后按数据库时间判定。
         if let Some(until) = history.valid_until_us {
             let current: i64 = sqlx::query_scalar(
                 "SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint",
@@ -458,11 +464,6 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
                 return Err(Error::Forbidden);
             }
         }
-        require_consultation_disclosure(
-            self.evidence
-                .recheck_consultation(&mut tx, &target, &access),
-        )
-        .await?;
         tx.commit().await.map_err(db)?;
         Ok((verified, history, now))
     }

@@ -20,12 +20,180 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicI32, AtomicUsize, Ordering},
 };
 use tower::ServiceExt;
 const SELECTOR: &str = "11111111-1111-4111-8111-111111111111";
 const SECOND: &str = "22222222-2222-4222-8222-222222222222";
+
+#[derive(Default)]
+struct HistoryFenceProbe {
+    base_reads: AtomicUsize,
+    history_reads: AtomicUsize,
+    final_checks: AtomicUsize,
+    checked_history: Mutex<Option<api_manger_ops_assistant::store::OperationHistory>>,
+}
+struct LateHistoryFence {
+    probe: Arc<HistoryFenceProbe>,
+    expire_during_final: bool,
+}
+impl VerifiedEvidence for LateHistoryFence {
+    async fn lock_snapshot(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<VerifiedSnapshot, KnowledgeError> {
+        CatalogQuality.lock_snapshot(conn, target, access).await
+    }
+    async fn lock_consultation(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<VerifiedSnapshot, KnowledgeError> {
+        let snapshot = CatalogQuality
+            .lock_consultation(conn, target, access)
+            .await?;
+        self.probe.base_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(snapshot)
+    }
+    async fn lock_consultation_operations(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+        window: Option<api_manger_ops_assistant::store::OperationWindow>,
+    ) -> Result<api_manger_ops_assistant::store::OperationHistory, KnowledgeError> {
+        let history = CatalogQuality
+            .lock_consultation_operations(conn, target, access, window)
+            .await?;
+        self.probe.history_reads.fetch_add(1, Ordering::SeqCst);
+        let mut previous = self.probe.checked_history.lock().unwrap();
+        if let Some(previous) = previous.as_ref() {
+            assert_eq!(&history, previous, "两次附属读取必须核准同一历史及截止");
+        }
+        *previous = Some(history.clone());
+        Ok(history)
+    }
+    async fn recheck_consultation(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, KnowledgeError> {
+        assert_eq!(self.probe.base_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(self.probe.history_reads.load(Ordering::SeqCst), 2);
+        self.probe.final_checks.fetch_add(1, Ordering::SeqCst);
+        let until = self
+            .probe
+            .checked_history
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .valid_until_us;
+        if let Some(until) = until {
+            let now: i64 = sqlx::query_scalar(
+                "SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+            assert!(now < until, "进入基础最终证明时附属期限尚未到达");
+            if self.expire_during_final {
+                tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                    loop {
+                        let reached: bool = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint >= $1")
+                            .bind(until).fetch_one(&mut *conn).await.unwrap();
+                        if reached { break; }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }).await.expect("基础最后证明期间明确观测数据库时钟达到附属原截止");
+            }
+        } else {
+            assert!(!self.expire_during_final);
+        }
+        let allowed = CatalogQuality
+            .recheck_consultation(conn, target, access)
+            .await?;
+        assert!(
+            allowed,
+            "仅附属截止过期，基础披露及登记、质量版本必须仍有效"
+        );
+        Ok(allowed)
+    }
+}
+
+async fn consultation_history_final_fence_contract(pool: &PgPool, user: &(i64, String)) {
+    // 合成既有审计，仅用于确保直接仓储返回中有真实可核的历史记录。
+    sqlx::query("INSERT INTO quality_audit(actor_id,plan_key,version,operation,resource_id) VALUES($1,'plan',1,'enqueue','operation')")
+        .bind(user.0).execute(pool).await.unwrap();
+    sqlx::query("UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '3 minutes' WHERE token_digest=$1")
+        .bind(format!("{:x}", Sha256::digest(&user.1))).execute(pool).await.unwrap();
+    let identity = RequestIdentity::from_cookie(&user.1).unwrap();
+    for scenario in ["active", "late-expiry", "not-authorized"] {
+        sqlx::query("DELETE FROM ops_knowledge_quality_operation_grants WHERE selector=$1::text::uuid AND actor_id=$2")
+            .bind(SELECTOR).bind(user.0).execute(pool).await.unwrap();
+        if scenario != "not-authorized" {
+            sqlx::query("INSERT INTO ops_knowledge_quality_operation_grants(selector,actor_id,purpose,enabled,expires_at) VALUES($1::text::uuid,$2,'disclose_quality_operations',true,clock_timestamp()+interval '2 seconds')")
+                .bind(SELECTOR).bind(user.0).execute(pool).await.unwrap();
+        }
+        let before = history_fence_state(pool).await;
+        let probe = Arc::new(HistoryFenceProbe::default());
+        let store = KnowledgeStore::with_trusted_evidence(
+            pool.clone(),
+            LateHistoryFence {
+                probe: probe.clone(),
+                expire_during_final: scenario == "late-expiry",
+            },
+        );
+        // 不借 HTTP 层的独立返回前检查；直接断言仓储出口。
+        let result = store
+            .consultation_with_operations(&identity, &CatalogQuality, &id(SELECTOR), None)
+            .await;
+        assert_eq!(probe.final_checks.load(Ordering::SeqCst), 1);
+        let checked = probe.checked_history.lock().unwrap().clone().unwrap();
+        if scenario == "late-expiry" {
+            assert_eq!(checked.events.len(), 1);
+            assert_eq!(result.unwrap_err(), KnowledgeError::Forbidden);
+        } else {
+            let (_, history, _) = result.unwrap();
+            assert_eq!(history, checked, "保留原窗口、记录与截止，不续期或重读替换");
+            if scenario == "active" {
+                assert_eq!(
+                    history.status,
+                    api_manger_ops_assistant::store::OperationHistoryStatus::Available
+                );
+                assert_eq!(history.events.len(), 1);
+                assert!(history.valid_until_us.is_some());
+            } else {
+                assert_eq!(
+                    history.status,
+                    api_manger_ops_assistant::store::OperationHistoryStatus::NotAuthorized
+                );
+                assert_eq!(history.valid_until_us, None);
+                assert!(history.events.is_empty());
+            }
+        }
+        assert_eq!(
+            history_fence_state(pool).await,
+            before,
+            "咨询不续活动、不写审计、许可或业务数据"
+        );
+    }
+}
+
+async fn history_fence_state(pool: &PgPool) -> Vec<Value> {
+    let mut state = disclosure_state(pool).await;
+    for table in ["quality_audit", "ops_knowledge_quality_operation_grants"] {
+        state.push(sqlx::query_scalar::<_, Value>(&format!(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text),'[]'::jsonb) FROM {table} t"
+        )).fetch_one(pool).await.unwrap());
+    }
+    state
+}
 
 // 第二次时钟读取发生在最终快照相等比较之后；固定数据库期限是明确门限。
 struct CommandClock {
@@ -1118,6 +1286,7 @@ async fn contract(
     );
     let app = trusted_catalog_quality(pool.clone()).install(api_server::router(pool.clone()));
     if consultation_only {
+        consultation_history_final_fence_contract(pool, &users[0]).await;
         consultation_final_disclosure_contract(pool, &users[0]).await;
         return;
     }

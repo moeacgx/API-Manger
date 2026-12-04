@@ -7,7 +7,7 @@
 ### 只读咨询的基础披露提交前复核
 
 `consultation` 与 `consultation_with_operations` 共用一个事务读取路径。基础快照、可选附属历史、
-证据评估、会话/原 selector 登记与完整 Target/精确 Read 的最终复核，以及已有附属历史期限检查
+证据评估、会话/原 selector 登记与完整 Target/精确 Read 的最终复核
 完成后，提交前必须调用 `VerifiedEvidence::recheck_consultation`。该端口默认拒绝，只能证明这次事务
 已经读取并评估的基础来源仍可披露；不能重新读快照、替换证据、刷新活动或延长许可。
 
@@ -16,7 +16,9 @@ CatalogQuality 在同一事务按既有锁序重核原 selector 对应的完整�
 许可、activation 有效期及固定 quality target version 的有效期和当前版本。判断不依赖可选附属操作
 历史许可，也不借 `use`、`rollback`、管理员角色或请求时间。缺少操作历史授权时仍可返回原来的
 `not_authorized` 附属状态；若基础披露最终失效，整次咨询拒绝。若附属历史已获授权，其原
-`valid_until_us` 截止检查继续生效。最终判定位于数据库事务提交前，不代表数据库时钟在 COMMIT 或
+`valid_until_us` 截止检查在基础最终证明完成之后、原事务提交前执行，以数据库时间大于或等于
+原截止时返回 `Forbidden`，不延长历史许可或替换已核历史；无截止时不增加来源读取。
+此仓储出口检查独立于 HTTP 层返回前检查，不代表已复现浏览器泄露。最终判定位于数据库事务提交前，不代表数据库时钟在 COMMIT 或
 HTTP 响应传输期间冻结；两次 HTTP 读取仍各自在自己的事务独立授权。
 
 真实 schema 合成候选 `consultation_rechecks_base_disclosure_activation_and_quality_expiry_at_commit_gate`
@@ -24,6 +26,11 @@ HTTP 响应传输期间冻结；两次 HTTP 读取仍各自在自己的事务独
 到期以及仍有效控制，并检查固定快照/作业绑定、无活动与审计写入。候选通过 StoreClock 在全部基础及
 附属读取之后观察数据库期限；本机仅编译/列名，不运行 PostgreSQL 测试体。纯 helper 测试和实际验证
 命令见本任务 `.tmp/report.md`。
+
+同一候选增加直接调用 `consultation_with_operations` 的附属截止回归：两次基础与历史读取
+成功后，在基础最后证明中观察数据库时间达到原附属截止，同时确认基础证明仍有效，仓储必须
+返回 `Forbidden`。有效控制保留相同窗口、记录和截止；无附属许可控制仍返回基础证据和
+`not_authorized`。三组均比较会话、审计、许可与业务状态不变；本机仅编译和列名，数据库正文未执行。
 
 ### 人类知识命令的最终授权判定
 

@@ -49,9 +49,66 @@ impl LocalFingerprintDetector {
             workspace.load_snapshot(bank, data)
         })
     }
+
+    /// Worker 仅将运行时受保护文件层已打开的包外普通文件句柄交给此入口。
+    /// 不按 ReferenceRegistration.path 重开；两份摘要仍以实际读取的缓冲区核对。
+    #[cfg(target_os = "linux")]
+    pub fn load_from_opened_files(
+        registration: ReferenceRegistration,
+        workspace: &ReferenceWorkspace,
+        bank_file: std::fs::File,
+        detector_file: std::fs::File,
+    ) -> Result<Self, Reason> {
+        if !registration.license_approved {
+            return Err(Reason::ReferenceUnlicensed);
+        }
+        let bank = read_opened_reference(bank_file)?;
+        let detector = read_opened_reference(detector_file)?;
+        Self::load_buffers(registration, workspace, bank, detector)
+    }
     fn load_with<F>(
         registration: ReferenceRegistration,
         workspace: &ReferenceWorkspace,
+        load: F,
+    ) -> Result<Self, Reason>
+    where
+        F: FnOnce(&ReferenceWorkspace, &[u8], &[u8]) -> Result<Detector, Reason>,
+    {
+        if !registration.path.is_absolute()
+            || registration.path.to_string_lossy().starts_with("\\\\")
+            || fs::symlink_metadata(&registration.path)
+                .map_err(|_| Reason::ReferenceMissing)?
+                .file_type()
+                .is_symlink()
+        {
+            return Err(Reason::ReferenceInvalid);
+        }
+        let bank = read_reference(&registration.path.join("unified_bank.json"))?;
+        let data = read_reference(&registration.path.join("shared_detector.bin"))?;
+        Self::load_buffers_with(registration, workspace, bank, data, load)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_buffers(
+        registration: ReferenceRegistration,
+        workspace: &ReferenceWorkspace,
+        bank: Vec<u8>,
+        data: Vec<u8>,
+    ) -> Result<Self, Reason> {
+        Self::load_buffers_with(
+            registration,
+            workspace,
+            bank,
+            data,
+            |workspace, bank, data| workspace.load_snapshot(bank, data),
+        )
+    }
+
+    fn load_buffers_with<F>(
+        registration: ReferenceRegistration,
+        workspace: &ReferenceWorkspace,
+        bank: Vec<u8>,
+        data: Vec<u8>,
         load: F,
     ) -> Result<Self, Reason>
     where
@@ -66,20 +123,11 @@ impl LocalFingerprintDetector {
         {
             return Err(Reason::ReferenceInvalid);
         }
-        // 安装目录必须本机绝对路径且不可被非受信进程改写，不接受 URL/UNC/符号链接。
         if !registration.path.is_absolute()
             || registration.path.to_string_lossy().starts_with("\\\\")
-            || fs::symlink_metadata(&registration.path)
-                .map_err(|_| Reason::ReferenceMissing)?
-                .file_type()
-                .is_symlink()
         {
             return Err(Reason::ReferenceInvalid);
         }
-        let bank_path = registration.path.join("unified_bank.json");
-        let detector_path = registration.path.join("shared_detector.bin");
-        let bank = read_reference(&bank_path)?;
-        let data = read_reference(&detector_path)?;
         if digest(&bank) != registration.bank_sha256
             || digest(&data) != registration.detector_sha256
         {
@@ -169,6 +217,34 @@ impl ReferenceWorkspace {
             let _ = path;
             Err(Reason::CheckNotConfigured)
         }
+    }
+    /// 接管已由受保护路径层验证的 0700 目录句柄；不重新打开原始路径。
+    #[cfg(target_os = "linux")]
+    pub fn from_opened_private(root: std::fs::File) -> Result<Self, Reason> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = root.metadata().map_err(|_| Reason::ReferenceInvalid)?;
+        if !metadata.is_dir()
+            || metadata.uid() != linux_effective_uid()?
+            || metadata.mode() & 0o7777 != 0o700
+        {
+            return Err(Reason::ReferenceInvalid);
+        }
+        static PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let probe = PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&root)
+        ))
+        .join(format!(
+            "probe-{}-{}",
+            std::process::id(),
+            PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&probe).map_err(|_| Reason::ReferenceInvalid)?;
+        if fs::remove_dir(&probe).is_err() {
+            let _ = fs::remove_dir(&probe);
+            return Err(Reason::ReferenceInvalid);
+        }
+        Ok(Self { root })
     }
     #[cfg(test)]
     pub(crate) fn for_test(path: PathBuf) -> Self {
@@ -393,6 +469,31 @@ fn read_reference(path: &Path) -> Result<Vec<u8>, Reason> {
         return Err(Reason::ReferenceInvalid);
     }
     Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn read_opened_reference(mut file: std::fs::File) -> Result<Vec<u8>, Reason> {
+    use std::io::Seek;
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().map_err(|_| Reason::ReferenceInvalid)?;
+    if !metadata.is_file()
+        || metadata.len() > MAX_REFERENCE_BYTES
+        || metadata.nlink() != 1
+        || metadata.uid() != linux_effective_uid()?
+        || metadata.mode() & 0o077 != 0
+        || metadata.mode() & 0o400 == 0
+    {
+        return Err(Reason::ReferenceInvalid);
+    }
+    file.rewind().map_err(|_| Reason::ReferenceInvalid)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_REFERENCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Reason::ReferenceInvalid)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_REFERENCE_BYTES {
+        return Err(Reason::ReferenceInvalid);
+    }
+    Ok(std::mem::take(&mut *bytes))
 }
 fn valid_hex(s: &str) -> bool {
     s.len() == 64

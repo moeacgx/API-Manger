@@ -31,6 +31,26 @@ pub fn open_external_file(_: &Path, _: u64) -> Result<std::fs::File, &'static st
 
 #[cfg(target_os = "linux")]
 pub fn open_external_file(path: &Path, maximum: u64) -> Result<std::fs::File, &'static str> {
+    open_external(path, maximum, false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_private_external_directory(_: &Path) -> Result<std::fs::File, &'static str> {
+    Err(INVALID)
+}
+
+/// 打开包外专属目录并验证实际句柄属于当前用户且模式精确为 0700。
+#[cfg(target_os = "linux")]
+pub fn open_private_external_directory(path: &Path) -> Result<std::fs::File, &'static str> {
+    open_external(path, 0, true)
+}
+
+#[cfg(target_os = "linux")]
+fn open_external(
+    path: &Path,
+    maximum: u64,
+    private_directory: bool,
+) -> Result<std::fs::File, &'static str> {
     use std::os::unix::fs::MetadataExt;
     parse_path(path.as_os_str())?;
     let executable = std::env::current_exe().map_err(|_| INVALID)?;
@@ -61,15 +81,29 @@ pub fn open_external_file(path: &Path, maximum: u64) -> Result<std::fs::File, &'
         };
         let child = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name);
         let last = components.peek().is_none();
+        let directory_object = private_directory && last;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(
-                libc::O_NOFOLLOW | libc::O_NONBLOCK | if last { 0 } else { libc::O_DIRECTORY },
+                libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | if !last || directory_object {
+                        libc::O_DIRECTORY
+                    } else {
+                        0
+                    },
             )
             .open(child)
             .map_err(|_| INVALID)?;
         if last {
             let metadata = file.metadata().map_err(|_| INVALID)?;
+            if directory_object {
+                if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700
+                {
+                    return Err(INVALID);
+                }
+                return Ok(file);
+            }
             if !metadata.is_file()
                 || !file_policy(
                     metadata.uid(),
@@ -163,6 +197,42 @@ mod tests {
             assert!(parse_path(OsStr::new(value)).is_err());
         }
         assert!(parse_path(std::env::current_dir().unwrap().join("keys").as_os_str()).is_ok());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_external_directory_returns_the_validated_handle() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let home = PathBuf::from(std::env::var_os("HOME").expect("Linux home"));
+        let base = home.join(".cache/api-manger-protected-file-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let directory = base.join(format!(
+            "directory-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let opened = open_private_external_directory(&directory).unwrap();
+        let metadata = opened.metadata().unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        assert_eq!(metadata.uid(), effective_uid().unwrap());
+        std::fs::rename(&directory, base.join("replaced-directory")).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(opened.metadata().unwrap().ino(), metadata.ino());
+        assert!(open_private_external_directory(&directory).is_err());
+        drop(opened);
+        std::fs::remove_dir(&directory).unwrap();
+        std::fs::rename(base.join("replaced-directory"), &directory).unwrap();
     }
     #[cfg(target_os = "linux")]
     #[test]

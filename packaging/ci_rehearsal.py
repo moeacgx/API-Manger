@@ -746,6 +746,26 @@ def fresh(state):
         demand(re.fullmatch(r"[0-9a-f]{40}", candidate) and candidate != BASE
                and identity["application_sha"] == candidate and identity["recipe_sha"] == candidate,
                "FRESH_IDENTITY")
+        def safe_id(value):
+            return type(value) is str and re.fullmatch(
+                r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value) is not None
+
+        def parent_metadata(value, kind, identity, name):
+            demand(value["id"] == identity and value["kind"] == kind
+                   and value["display_name"] == name and type(value["version"]) is int
+                   and 1 <= value["version"] <= 9_007_199_254_740_991, "FRESH_PARENT_METADATA")
+            return value["version"]
+
+        def manual_receipt(value, kind, parent_id, parent_version, entry, ancestors):
+            demand(safe_id(value.get("id")) and value["id"] not in ancestors, "FRESH_MANUAL_RECEIPT")
+            expected = {"kind": kind, "id": value["id"], "parent_id": parent_id,
+                        "parent_version": parent_version, "stable_key": entry["stable_key"],
+                        "display_name": entry["display_name"], "version": 1, "listed": False}
+            # 原八字段回执逐项且严格类型比较，不能把布尔当版本或数字当未上架。
+            demand(json.dumps(value, sort_keys=True) == json.dumps(expected, sort_keys=True),
+                   "FRESH_MANUAL_RECEIPT")
+            return value["id"]
+
         phase = "BLANK"
         demand(sql("SELECT count(*) FROM pg_tables WHERE schemaname NOT IN "
                    "('pg_catalog','information_schema');", "package_fresh") == "0", "FRESH_BLANK")
@@ -767,13 +787,48 @@ def fresh(state):
             server.login(state["fresh_admin_secret"], login="package_fresh_admin")
             phase = "WRITE"
             entry = {"name": "候选空库合成目录", "entry_url": "https://package-fresh.invalid"}
-            _, created = server.request("POST", "/api/v1/catalog/sites", entry, expected=201)
-            demand(isinstance(created.get("id"), str) and bool(created["id"]), "FRESH_WRITE")
+            status, created = server.request("POST", "/api/v1/catalog/sites", entry, expected=201)
+            demand(status == 201 and safe_id(created.get("id")), "FRESH_WRITE")
             phase = "READBACK"
             _, page = server.request("GET", "/api/v1/catalog/sites")
             demand(page["total"] == 1 and len(page["items"]) == 1
                    and page["items"][0]["id"] == created["id"]
                    and all(page["items"][0][key] == value for key, value in entry.items()), "FRESH_READBACK")
+            # 候选专有正式 Cookie 入口；父版本必须来自对应 metadata GET，不能猜测或用创建回执代替。
+            phase = "SITE_METADATA"
+            status, metadata = server.request("GET", "/api/v1/catalog/sites/" + created["id"] + "/metadata")
+            demand(status == 200, "FRESH_SITE_METADATA")
+            site_version = parent_metadata(metadata, "site", created["id"], entry["name"])
+            phase = "GROUP_WRITE"
+            group_entry = {"stable_key": "package-fresh-group", "display_name": "候选空库合成分组"}
+            status, group = server.request("POST", "/api/v1/catalog/sites/" + created["id"] + "/groups/manual",
+                                           dict(group_entry, expected_parent_version=site_version), expected=201)
+            demand(status == 201, "FRESH_GROUP_WRITE")
+            group_id = manual_receipt(group, "group", created["id"], site_version, group_entry, {created["id"]})
+            phase = "GROUP_METADATA"
+            status, metadata = server.request("GET", "/api/v1/catalog/groups/" + group_id + "/metadata")
+            demand(status == 200, "FRESH_GROUP_METADATA")
+            group_version = parent_metadata(metadata, "group", group_id, group_entry["display_name"])
+            demand(group_version == group["version"], "FRESH_GROUP_METADATA")
+            phase = "LINE_WRITE"
+            line_entry = {"stable_key": "package-fresh/model", "display_name": "候选空库合成模型"}
+            status, line = server.request("POST", "/api/v1/catalog/groups/" + group_id + "/lines/manual",
+                                          dict(line_entry, expected_parent_version=group_version), expected=201)
+            demand(status == 201, "FRESH_LINE_WRITE")
+            line_id = manual_receipt(line, "line", group_id, group_version, line_entry, {created["id"], group_id})
+            phase = "DETAIL_READBACK"
+            status, detail = server.request("GET", "/api/v1/catalog/sites/" + created["id"])
+            demand(status == 200, "FRESH_DETAIL_READBACK")
+            # 当前详情查询包含未上架记录；独立 GET 验证完整唯一关系，不读 SQL 或回退到测试入口。
+            catalog_rows([detail["site"]], [dict(entry, id=created["id"], group_count=1, version=site_version)],
+                         "FRESH_DETAIL_READBACK")
+            catalog_rows(detail["groups"], [{"id": group_id, "name": group_entry["display_name"],
+                         "version": 1, "listed": False, "description": "", "category_key": None,
+                         "confirmed_tag_keys": []}], "FRESH_DETAIL_READBACK")
+            catalog_rows(detail["groups"][0]["lines"], [{"id": line_id, "model_key": line_entry["stable_key"],
+                         "model_name": line_entry["display_name"], "listed": False, "site_id": created["id"],
+                         "group_id": group_id, "site_name": entry["name"], "group_name": group_entry["display_name"],
+                         "group_listed": False}], "FRESH_DETAIL_READBACK")
             phase = "LOGOUT"
             server.request("POST", "/api/v1/auth/logout", {}, expected=204)
             phase = "LOGOUT_DENIAL"
@@ -783,7 +838,9 @@ def fresh(state):
         emit("fresh", {"candidate_sha": candidate, "blank_database": True, "explicit_migrate": True,
                        "repeat_migrate": True, "package_check": True, "interactive_init": True,
                        "repeat_init_rejected": True, "unauthenticated": 401, "real_login": 200,
-                       "catalog_write": 201, "catalog_readback": 200, "logout": 204,
+                       "catalog_write": 201, "catalog_readback": 200, "group_write": 201, "line_write": 201,
+                       "catalog_detail_readback": 200, "site_readback": True, "group_readback": True,
+                       "line_readback": True, "manual_children_unlisted": True, "logout": 204,
                        "logout_denial": 401, "api_worker_clean_stop": True})
     except Exception as error:
         # 只允许初始化阶段产生且模式匹配的专用诊断穿透，拒绝仿造文本和其他阶段异常。

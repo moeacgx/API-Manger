@@ -1017,16 +1017,25 @@ impl Discovery {
         source_id: &str,
         operation_id: &str,
     ) -> Result<FetchOperation, Error> {
-        let row=sqlx::query("SELECT state,failure_code,version,started_at,finished_at FROM discovery_fetch_operations WHERE source_id=$1 AND operation_id=$2").bind(source_id).bind(operation_id).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)?;
-        let mut conn = self.pool.acquire().await?;
+        // 一个语句共用一个 MVCC 快照；双键连接避免同操作号跨来源拼接，且不加行锁。
+        let row = sqlx::query(
+            "SELECT f.state,f.failure_code,f.version,f.started_at,f.finished_at,o.receipt
+             FROM discovery_fetch_operations f
+             LEFT JOIN discovery_operations o
+               ON o.source_id=f.source_id AND o.operation_id=f.operation_id
+             WHERE f.source_id=$1 AND f.operation_id=$2",
+        )
+        .bind(source_id)
+        .bind(operation_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::NotFound)?;
         Ok(FetchOperation {
             source_id: source_id.into(),
             operation_id: operation_id.into(),
             state: parse_fetch_state(row.try_get::<&str, _>("state")?)?,
             failure_code: row.try_get("failure_code")?,
-            receipt: self
-                .fetch_receipt_in(&mut conn, source_id, operation_id)
-                .await?,
+            receipt: decode_fetch_receipt(row.try_get("receipt")?, source_id, operation_id)?,
             version: row.try_get("version")?,
             started_at: row.try_get("started_at")?,
             finished_at: row.try_get("finished_at")?,
@@ -1063,6 +1072,23 @@ impl Discovery {
     }
 }
 
+fn decode_fetch_receipt(
+    value: Option<Value>,
+    source_id: &str,
+    operation_id: &str,
+) -> Result<Option<ImportReceipt>, Error> {
+    value
+        .map(|value| {
+            let receipt: ImportReceipt =
+                serde_json::from_value(value).map_err(|_| Error::Unavailable)?;
+            if receipt.source_id != source_id || receipt.operation_id != operation_id {
+                return Err(Error::Unavailable);
+            }
+            Ok(receipt)
+        })
+        .transpose()
+}
+
 fn parse_fetch_state(state: &str) -> Result<FetchState, Error> {
     match state {
         "reserved" => Ok(FetchState::Reserved),
@@ -1086,5 +1112,78 @@ fn fetch_result(status: &Status) -> (&'static str, Option<&'static str>) {
         Status::Disabled => ("failed", Some("disabled")),
         Status::InvalidData => ("failed", Some("invalid_data")),
         Status::Failed => ("failed", Some("network")),
+    }
+}
+
+#[cfg(test)]
+mod fetch_read_tests {
+    use super::*;
+
+    fn receipt(status: Status) -> Value {
+        serde_json::json!({
+            "source_id": "read_source", "operation_id": "read_operation", "status": status,
+            "captured_at": "2026-12-01T00:00:00Z", "source_kind": "original_new_api",
+            "permission": "approved_export", "permission_reference": "synthetic-contract",
+            "acquisition": "server_fetch", "snapshots": []
+        })
+    }
+
+    #[test]
+    fn absent_receipt_stays_absent() {
+        assert!(
+            decode_fetch_receipt(None, "read_source", "read_operation")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn committed_failure_receipts_keep_their_status() {
+        for status in [
+            Status::Success,
+            Status::Forbidden,
+            Status::RateLimited,
+            Status::MissingPermission,
+            Status::Disabled,
+            Status::InvalidData,
+            Status::Failed,
+        ] {
+            let decoded = decode_fetch_receipt(
+                Some(receipt(status.clone())),
+                "read_source",
+                "read_operation",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(decoded.status, status);
+            assert!(decoded.snapshots.is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_receipt_is_a_fixed_unavailable_error() {
+        for value in [
+            Value::Null,
+            serde_json::json!({"diagnostic": "synthetic-private-marker"}),
+        ] {
+            assert_eq!(
+                decode_fetch_receipt(Some(value), "read_source", "read_operation").unwrap_err(),
+                Error::Unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_must_match_both_requested_keys() {
+        for (source, operation) in [
+            ("other_source", "read_operation"),
+            ("read_source", "other_operation"),
+        ] {
+            assert_eq!(
+                decode_fetch_receipt(Some(receipt(Status::Success)), source, operation)
+                    .unwrap_err(),
+                Error::Unavailable
+            );
+        }
     }
 }

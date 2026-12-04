@@ -4,6 +4,8 @@
 mod catalog_manual_create;
 #[path = "support/catalog_metadata.rs"]
 mod catalog_metadata;
+#[path = "support/discovery_fetch_read.rs"]
+mod discovery_fetch_read;
 use api_manger_access::{Access, Secret, authorization::RequestIdentity, postgres::PostgresStore};
 use api_manger_catalog::{Catalog, Snapshot};
 use api_manger_discovery::{
@@ -460,6 +462,8 @@ async fn refresh_reservation_is_single_use_revocation_fenced_and_same_origin_pro
     let icon_value: serde_json::Value = serde_json::from_slice(&icon_body).unwrap();
     assert_eq!(icon_value["fallback_initial"], "无");
     assert_eq!(fingerprint(&pool).await, before_fallback);
+
+    discovery_fetch_read::snapshot_contract(&pool, token.as_str()).await;
 
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))

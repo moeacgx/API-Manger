@@ -405,6 +405,65 @@ fn linux_product_workspace_rejects_shared_permissions_and_symlinks() {
     assert!(ReferenceWorkspace::open_private(&link).is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn opened_reference_files_are_verified_and_sdk_uses_the_same_handles_after_path_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    fs::set_permissions(
+        &fixture.path.join("unified_bank.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::set_permissions(
+        &fixture.path.join("shared_detector.bin"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let registration = fixture.reference();
+    let bank_path = fixture.path.join("unified_bank.json");
+    let detector_path = fixture.path.join("shared_detector.bin");
+    let bank_file = fs::File::open(&bank_path).unwrap();
+    let detector_file = fs::File::open(&detector_path).unwrap();
+    fs::rename(&bank_path, fixture.path.join("original-bank")).unwrap();
+    fs::rename(&detector_path, fixture.path.join("original-detector")).unwrap();
+    fs::write(&bank_path, b"replacement bank that must never be reopened").unwrap();
+    fs::write(&detector_path, b"replacement detector").unwrap();
+
+    let detector = LocalFingerprintDetector::load_from_opened_files(
+        registration,
+        &fixture.workspace,
+        bank_file,
+        detector_file,
+    )
+    .unwrap();
+    assert_eq!(detector.detector.built_at(), "fixture-v1");
+    assert_eq!(fs::read_dir(&fixture.workspace_path).unwrap().count(), 0);
+
+    let invalid = ReferenceRegistration {
+        path: fixture.path.clone(),
+        bank_sha256: "0".repeat(64),
+        detector_sha256: "0".repeat(64),
+        version: "fixture-v1".into(),
+        license_approved: true,
+    };
+    assert!(
+        LocalFingerprintDetector::load_from_opened_files(
+            invalid,
+            &fixture.workspace,
+            fs::File::open(fixture.path.join("original-bank")).unwrap(),
+            fs::File::open(fixture.path.join("original-detector")).unwrap(),
+        )
+        .is_err()
+    );
+    fs::set_permissions(&fixture.workspace_path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        ReferenceWorkspace::from_opened_private(fs::File::open(&fixture.workspace_path).unwrap())
+            .is_err()
+    );
+    fs::set_permissions(&fixture.workspace_path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn snapshot_cleanup_failure_discards_detector_cleans_known_files_and_preserves_unknown() {
     let fixture = Fixture::new();

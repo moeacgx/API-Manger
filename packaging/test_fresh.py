@@ -1,8 +1,9 @@
 """候选空库验收的离线顺序/隔离/失败回归，所有数据库与服务均模拟。"""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout, redirect_stderr
 import copy
 import json
+import io
 import os
 from pathlib import Path
 import unittest
@@ -12,8 +13,18 @@ import ci_rehearsal as rehearsal
 import ci_bridge
 
 
+SITE_ID = '11111111-1111-4111-8111-111111111111'
+GROUP_ID = '22222222-2222-4222-8222-222222222222'
+LINE_ID = '33333333-3333-4333-8333-333333333333'
+FRESH_ORDER = ['version', 'blank', 'migrate', 'migrate', 'check', 'init', 'repeat_init',
+               'start', 'unauthenticated', 'login', 'write', 'readback', 'site_metadata',
+               'group_write', 'group_metadata', 'line_write', 'detail_readback',
+               'logout', 'logout_denial', 'stop']
+
+
 class FreshTest(unittest.TestCase):
-    def exercise(self, fail=None, wrong_identity=False, dirty=False, drift=False, injected=None):
+    def exercise(self, fail=None, wrong_identity=False, dirty=False, drift=False, injected=None,
+                 changed=None, site_version=7):
         state = {'new_root': 'candidate-archive', 'old_root': 'old-archive',
                  'package_fresh': 'fresh-config', 'package_upgrade': 'upgrade-config',
                  'fresh_admin_secret': 'memory-only-fresh', 'admin_secret': 'memory-only-old'}
@@ -51,23 +62,60 @@ class FreshTest(unittest.TestCase):
         def login(secret, login):
             self.assertEqual((secret, login), ('memory-only-fresh', 'package_fresh_admin'))
             event('login')
+        def response(name, value, status=200):
+            event(name)
+            if changed is not None and name == changed[0]:
+                status, value = changed[1](status, copy.deepcopy(value))
+            return status, value
         def request(method, path, body=None, expected=200):
             if expected == 401:
                 event('logout_denial' if 'logout' in events else 'unauthenticated')
                 return 401, {}
-            if method == 'POST' and path.endswith('/sites'):
+            if method == 'POST' and path == '/api/v1/catalog/sites':
                 self.assertEqual(body['entry_url'], 'https://package-fresh.invalid')
                 self.assertEqual(expected, 201)
-                event('write')
-                return 201, {'id': 'fresh-id'}
+                return response('write', {'id': SITE_ID}, 201)
             if path.endswith('/logout'):
                 self.assertEqual(expected, 204)
                 event('logout')
                 return 204, {}
-            self.assertEqual((method, path), ('GET', '/api/v1/catalog/sites'))
-            event('readback')
-            return 200, {'total': 1, 'items': [{'id': 'wrong' if drift else 'fresh-id',
-                'name': '候选空库合成目录', 'entry_url': 'https://package-fresh.invalid'}]}
+            if path == '/api/v1/catalog/sites':
+                self.assertEqual(method, 'GET')
+                return response('readback', {'total': 1, 'items': [{'id': 'wrong' if drift else SITE_ID,
+                    'name': '候选空库合成目录', 'entry_url': 'https://package-fresh.invalid'}]})
+            if path == '/api/v1/catalog/sites/' + SITE_ID + '/metadata':
+                self.assertEqual((method, body, expected), ('GET', None, 200))
+                return response('site_metadata', {'id': SITE_ID, 'kind': 'site', 'version': site_version,
+                    'display_name': '候选空库合成目录', 'icon_mode': 'automatic'})
+            if path == '/api/v1/catalog/groups/' + GROUP_ID + '/metadata':
+                self.assertEqual((method, body, expected), ('GET', None, 200))
+                return response('group_metadata', {'id': GROUP_ID, 'kind': 'group', 'version': 1,
+                    'display_name': '候选空库合成分组'})
+            if path.endswith('/manual'):
+                is_group = path == '/api/v1/catalog/sites/' + SITE_ID + '/groups/manual'
+                if not is_group:
+                    self.assertEqual(path, '/api/v1/catalog/groups/' + GROUP_ID + '/lines/manual')
+                self.assertEqual((method, expected), ('POST', 201))
+                parent_version = site_version if is_group else 1
+                stable_key = 'package-fresh-group' if is_group else 'package-fresh/model'
+                name = '候选空库合成分组' if is_group else '候选空库合成模型'
+                self.assertEqual(body, {'expected_parent_version': parent_version,
+                                       'stable_key': stable_key, 'display_name': name})
+                return response('group_write' if is_group else 'line_write', {
+                    'kind': 'group' if is_group else 'line', 'id': GROUP_ID if is_group else LINE_ID,
+                    'parent_id': SITE_ID if is_group else GROUP_ID, 'parent_version': parent_version,
+                    'stable_key': stable_key, 'display_name': name, 'version': 1, 'listed': False}, 201)
+            self.assertEqual((method, path, body, expected), ('GET', '/api/v1/catalog/sites/' + SITE_ID, None, 200))
+            return response('detail_readback', {
+                'site': {'id': SITE_ID, 'name': '候选空库合成目录', 'entry_url': 'https://package-fresh.invalid',
+                         'group_count': 1, 'version': site_version},
+                'groups': [{'id': GROUP_ID, 'name': '候选空库合成分组', 'version': 1, 'listed': False,
+                            'description': '', 'category_key': None, 'confirmed_tag_keys': [],
+                            'lines': [{'id': LINE_ID, 'model_key': 'package-fresh/model',
+                                       'model_name': '候选空库合成模型', 'listed': False,
+                                       'site_id': SITE_ID, 'group_id': GROUP_ID,
+                                       'site_name': '候选空库合成目录', 'group_name': '候选空库合成分组',
+                                       'group_listed': False}]}]})
         server.request.side_effect = request
         server.login.side_effect = login
         server.__enter__.side_effect = enter
@@ -79,11 +127,15 @@ class FreshTest(unittest.TestCase):
             stack.enter_context(patch.object(rehearsal, 'initialize', side_effect=init))
             constructor = stack.enter_context(patch.object(rehearsal, 'Server', return_value=server))
             emit = stack.enter_context(patch.object(rehearsal, 'emit'))
+            output = io.StringIO()
+            stack.enter_context(redirect_stdout(output))
+            stack.enter_context(redirect_stderr(output))
             error = None
             try:
                 rehearsal.fresh(state)
             except RuntimeError as caught:
                 error = str(caught)
+            self.assertEqual(output.getvalue(), "")
             self.assertEqual(state, original)
             if 'start' in events:
                 constructor.assert_called_once_with('candidate-archive', 'fresh-config', 18085)
@@ -97,15 +149,19 @@ class FreshTest(unittest.TestCase):
                 self.assertTrue(payload['api_worker_clean_stop'])
                 self.assertNotIn('memory-only', json.dumps(payload))
                 self.assertNotIn('invalid', json.dumps(payload))
-                self.assertNotIn('fresh-id', json.dumps(payload))
+                for identity in (SITE_ID, GROUP_ID, LINE_ID):
+                    self.assertNotIn(identity, json.dumps(payload))
+                for key, value in {'catalog_write': 201, 'catalog_readback': 200,
+                                   'group_write': 201, 'line_write': 201, 'catalog_detail_readback': 200,
+                                   'site_readback': True, 'group_readback': True, 'line_readback': True,
+                                   'manual_children_unlisted': True}.items():
+                    self.assertEqual(payload[key], value)
             return events, error
 
     def test_exact_candidate_isolated_database_and_complete_order(self):
         events, error = self.exercise()
         self.assertIsNone(error)
-        self.assertEqual(events, ['version', 'blank', 'migrate', 'migrate', 'check', 'init', 'repeat_init',
-                                 'start', 'unauthenticated', 'login', 'write', 'readback', 'logout',
-                                 'logout_denial', 'stop'])
+        self.assertEqual(events, FRESH_ORDER)
 
     def test_wrong_archive_and_nonblank_database_stop_before_mutation(self):
         events, error = self.exercise(wrong_identity=True)
@@ -146,15 +202,98 @@ class FreshTest(unittest.TestCase):
         for point, code in [('version', 'IDENTITY'), ('blank', 'BLANK'), ('migrate', 'MIGRATE'),
                             ('check', 'CHECK'), ('init', 'INIT'), ('repeat_init', 'REPEAT_INIT'),
                             ('start', 'START'), ('unauthenticated', 'UNAUTHENTICATED'), ('login', 'LOGIN'),
-                            ('write', 'WRITE'), ('readback', 'READBACK'), ('logout', 'LOGOUT'),
+                            ('write', 'WRITE'), ('readback', 'READBACK'), ('site_metadata', 'SITE_METADATA'),
+                            ('group_write', 'GROUP_WRITE'), ('group_metadata', 'GROUP_METADATA'),
+                            ('line_write', 'LINE_WRITE'), ('detail_readback', 'DETAIL_READBACK'), ('logout', 'LOGOUT'),
                             ('logout_denial', 'LOGOUT_DENIAL'), ('stop', 'STOP')]:
             with self.subTest(point=point):
                 events, error = self.exercise(fail=point)
                 self.assertEqual(error, 'FRESH_' + code + '_FAILED')
-                if point in ('login', 'write', 'readback', 'logout', 'logout_denial'):
-                    self.assertEqual(events[-1], 'stop')
+                cutoff = FRESH_ORDER.index(point) + 1
+                expected = FRESH_ORDER[:cutoff]
+                if FRESH_ORDER.index(point) > FRESH_ORDER.index('start') and point != 'stop':
+                    expected = expected + ['stop']
+                self.assertEqual(events, expected)
         _, error = self.exercise(drift=True)
         self.assertEqual(error, 'FRESH_READBACK_FAILED')
+
+    def assert_rejected(self, point, mutate):
+        events, error = self.exercise(changed=(point, mutate))
+        self.assertEqual(error, 'FRESH_' + point.upper() + '_FAILED')
+        self.assertEqual(events, FRESH_ORDER[:FRESH_ORDER.index(point) + 1] + ['stop'])
+
+    def test_metadata_identity_and_safe_integer_parent_versions_are_required(self):
+        for point in ('site_metadata', 'group_metadata'):
+            for key, value in [('id', 'wrong'), ('kind', 'line'), ('display_name', 'wrong'),
+                               ('version', 0), ('version', -1), ('version', True), ('version', 1.0),
+                               ('version', '1'), ('version', None), ('version', 9_007_199_254_740_992)]:
+                with self.subTest(point=point, key=key, value=value):
+                    self.assert_rejected(point, lambda status, row: (status, {**row, key: value}))
+            self.assert_rejected(point, lambda status, row: (status, {}))
+        self.assert_rejected('group_metadata', lambda status, row: (status, {**row, 'version': 2}))
+        events, error = self.exercise(site_version=9_007_199_254_740_991)
+        self.assertIsNone(error)
+        self.assertEqual(events, FRESH_ORDER)
+
+    def test_both_receipts_require_exact_eight_fields_relationships_and_defaults(self):
+        for point in ('group_write', 'line_write'):
+            for key, value in [('kind', 'site'), ('id', ''), ('id', SITE_ID), ('id', '../secret'),
+                               ('parent_id', 'wrong'), ('parent_version', 8), ('parent_version', True),
+                               ('stable_key', 'wrong'), ('display_name', 'wrong'), ('version', 2),
+                               ('version', True), ('listed', True), ('listed', 0)]:
+                with self.subTest(point=point, key=key, value=value):
+                    self.assert_rejected(point, lambda status, row: (status, {**row, key: value}))
+            for missing in ('kind', 'id', 'parent_id', 'parent_version', 'stable_key', 'display_name', 'version', 'listed'):
+                with self.subTest(point=point, missing=missing):
+                    self.assert_rejected(point, lambda status, row: (status, {k: v for k, v in row.items() if k != missing}))
+            self.assert_rejected(point, lambda status, row: (status, {**row, 'extra': 'private'}))
+            self.assert_rejected(point, lambda status, row: (200, row))
+        self.assert_rejected('line_write', lambda status, row: (status, {**row, 'id': GROUP_ID}))
+
+    def test_independent_detail_read_rejects_missing_extra_moved_or_listed_records(self):
+        def change(target, key, value):
+            def mutate(status, detail):
+                row = detail['site'] if target == 'site' else detail['groups'][0]
+                if target == 'line':
+                    row = row['lines'][0]
+                row[key] = value
+                return status, detail
+            return mutate
+        for target, key, value in [('site', 'id', 'wrong'), ('site', 'group_count', 2), ('site', 'version', 8),
+                                    ('group', 'id', 'wrong'), ('group', 'version', 2), ('group', 'listed', True),
+                                    ('group', 'listed', 0), ('line', 'id', 'wrong'), ('line', 'model_key', 'wrong'),
+                                    ('line', 'model_name', 'wrong'), ('line', 'site_id', 'other-site'),
+                                    ('line', 'group_id', 'other-group'), ('line', 'listed', True),
+                                    ('line', 'group_listed', True)]:
+            with self.subTest(target=target, key=key):
+                self.assert_rejected('detail_readback', change(target, key, value))
+        for target in ('group', 'line'):
+            for count in (0, 2):
+                def resized(status, detail):
+                    if target == 'group':
+                        detail['groups'] *= count
+                    else:
+                        detail['groups'][0]['lines'] *= count
+                    return status, detail
+                with self.subTest(target=target, count=count):
+                    self.assert_rejected('detail_readback', resized)
+        self.assert_rejected('detail_readback', lambda status, row: (status, {}))
+
+    def test_site_receipt_must_be_201_and_have_safe_identity_before_parent_lookup(self):
+        for value in ('', '../private', SITE_ID + '/metadata', None, 1):
+            self.assert_rejected('write', lambda status, row: (status, {'id': value}))
+        self.assert_rejected('write', lambda status, row: (200, row))
+
+    def test_added_reads_require_200_and_errors_are_redacted_without_fallback(self):
+        for point in ('site_metadata', 'group_metadata', 'detail_readback'):
+            self.assert_rejected(point, lambda status, row: (404, row))
+        for point in ('site_metadata', 'group_write', 'group_metadata', 'line_write', 'detail_readback'):
+            for error in (RuntimeError('private body\nCookie=secret'), OSError('private database connection'),
+                          rehearsal.InitializationFailure('first', 'credentials_sent', 1)):
+                with self.subTest(point=point, kind=type(error).__name__):
+                    events, code = self.exercise(fail=point, injected=error)
+                    self.assertEqual(code, 'FRESH_' + point.upper() + '_FAILED')
+                    self.assertEqual(events, FRESH_ORDER[:FRESH_ORDER.index(point) + 1] + ['stop'])
 
 
 class FreshIsolationTest(unittest.TestCase):
@@ -216,6 +355,18 @@ class FreshIsolationTest(unittest.TestCase):
             for process in (api, worker):
                 process.terminate.assert_called_once()
                 process.wait.assert_called_once_with(timeout=7)
+
+    def test_failed_business_path_still_terminates_both_packaged_processes(self):
+        server = rehearsal.Server('unused', 'unused', 18085)
+        api, worker = MagicMock(), MagicMock()
+        for process in (api, worker):
+            process.poll.return_value = None
+            process.wait.return_value = 0
+        server.processes = [api, worker]
+        server.__exit__(RuntimeError, RuntimeError('fixed-test-failure'), None)
+        for process in (api, worker):
+            process.terminate.assert_called_once()
+            process.wait.assert_called_once_with(timeout=7)
 
 
 if __name__ == '__main__':

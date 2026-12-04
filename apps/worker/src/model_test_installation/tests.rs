@@ -35,6 +35,26 @@ fn format_two() -> Value {
     value
 }
 
+fn format_three_fingerprint() -> Value {
+    json!({
+        "license_approved":true,
+        "workspace_path":std::env::temp_dir().join("fp-workspace").to_string_lossy(),
+        "reference_path":std::env::temp_dir().join("fp-reference").to_string_lossy(),
+        "bank_sha256":"a".repeat(64),
+        "detector_sha256":"b".repeat(64),
+        "reference_version":"fixture-v1",
+        "binding":{"line_id":"line","group_id":"group","request_model":"alias",
+            "expected_model":"canonical","mapping_version":"v1"},
+        "plan_key":"plan", "plan_version":1, "round":1,
+        "expires_at":"2099-01-01T00:00:00Z", "max_output_tokens":2048,
+        "token_ceiling":8192, "cost_micros_cny":7, "billing_version":"bill-v1"
+    })
+}
+
+fn fingerprint_config(value: &Value) -> FingerprintConfig {
+    serde_json::from_value(value.clone()).unwrap()
+}
+
 struct SyntheticKeyFile(PathBuf);
 impl SyntheticKeyFile {
     fn new() -> Self {
@@ -320,6 +340,185 @@ fn artifact_permission_does_not_relax_exact_binding_or_other_registration_fields
         changed["registrations"][0]["binding"][key] = value;
         assert!(parse(&changed).is_err());
     }
+}
+
+#[test]
+fn format_three_has_explicit_isolated_fingerprint_without_fallback() {
+    let mut root = document();
+    root["format"] = json!(3);
+    root["registrations"][0]["fingerprint"] = format_three_fingerprint();
+    let decoded = decode_document(&serde_json::to_vec(&root).unwrap()).unwrap();
+    assert_eq!(decoded.format, 3);
+    assert!(matches!(
+        decoded.registrations[0].fingerprint,
+        FingerprintField::Value(_)
+    ));
+    let binding = ModelBinding {
+        line_id: "line".into(),
+        group_id: "group".into(),
+        request_model: "alias".into(),
+        expected_model: "canonical".into(),
+        mapping_version: "v1".into(),
+    };
+    let config = fingerprint_config(&format_three_fingerprint());
+    let expiration = DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(
+        validate_fingerprint_config(
+            &config,
+            &binding,
+            "plan",
+            1,
+            2,
+            DateTime::parse_from_rfc3339("2100-01-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            Utc::now()
+        )
+        .unwrap(),
+        (
+            expiration,
+            PathBuf::from(config.workspace_path),
+            PathBuf::from(config.reference_path)
+        )
+    );
+
+    let mut missing = document();
+    missing["format"] = json!(3);
+    assert!(decode_document(&serde_json::to_vec(&missing).unwrap()).is_err());
+    root["registrations"][0]["fingerprint"] = json!(null);
+    assert!(decode_document(&serde_json::to_vec(&root).unwrap()).is_err());
+    root["registrations"][0]["fingerprint"] = format_three_fingerprint();
+    root["registrations"][0]["fingerprint"]["extra"] = json!(1);
+    assert!(decode_document(&serde_json::to_vec(&root).unwrap()).is_err());
+    let raw = serde_json::to_string(&root).unwrap();
+    let clean = serde_json::to_string(&{
+        let mut root = document();
+        root["format"] = json!(3);
+        root["registrations"][0]["fingerprint"] = format_three_fingerprint();
+        root
+    })
+    .unwrap();
+    for duplicate in [
+        clean.replacen("\"format\":3", "\"format\":3,\"format\":3", 1),
+        clean.replacen(
+            "\"license_approved\":true",
+            "\"license_approved\":true,\"license_approved\":true",
+            1,
+        ),
+        clean.replacen(
+            "\"bank_sha256\":",
+            "\"bank_sha256\":\"a\",\"bank_sha256\":",
+            1,
+        ),
+    ] {
+        assert!(decode_document(duplicate.as_bytes()).is_err());
+    }
+    assert!(raw.contains("\"extra\""));
+}
+
+#[test]
+fn fingerprint_permit_is_exact_bounded_and_expires_before_the_parent_registration() {
+    let base = format_three_fingerprint();
+    let binding = ModelBinding {
+        line_id: "line".into(),
+        group_id: "group".into(),
+        request_model: "alias".into(),
+        expected_model: "canonical".into(),
+        mapping_version: "v1".into(),
+    };
+    let parent = DateTime::parse_from_rfc3339("2099-06-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let now = Utc::now();
+    for (key, value) in [
+        ("license_approved", json!(false)),
+        ("reference_version", json!("")),
+        ("bank_sha256", json!("A".repeat(64))),
+        ("detector_sha256", json!("z".repeat(64))),
+        ("plan_key", json!("other")),
+        ("plan_version", json!(3)),
+        ("plan_version", json!(0)),
+        ("round", json!(0)),
+        ("round", json!(21)),
+        ("max_output_tokens", json!(1327)),
+        ("max_output_tokens", json!(2049)),
+        ("token_ceiling", json!(0)),
+        ("cost_micros_cny", json!(0)),
+        ("billing_version", json!("bad\nvalue")),
+        ("workspace_path", json!("relative")),
+        ("expires_at", json!("2099-01-01T00:00:00+00:00")),
+        ("expires_at", json!("2000-01-01T00:00:00Z")),
+        ("expires_at", json!("2099-07-01T00:00:00Z")),
+    ] {
+        let mut invalid = base.clone();
+        invalid[key] = value;
+        assert!(
+            validate_fingerprint_config(
+                &fingerprint_config(&invalid),
+                &binding,
+                "plan",
+                1,
+                2,
+                parent,
+                now
+            )
+            .is_err(),
+            "invalid {key}"
+        );
+    }
+    for key in [
+        "line_id",
+        "group_id",
+        "request_model",
+        "expected_model",
+        "mapping_version",
+    ] {
+        let mut invalid = base.clone();
+        invalid["binding"][key] = json!("mismatch");
+        assert!(
+            validate_fingerprint_config(
+                &fingerprint_config(&invalid),
+                &binding,
+                "plan",
+                1,
+                2,
+                parent,
+                now
+            )
+            .is_err(),
+            "binding mismatch {key}"
+        );
+    }
+    let mut crossed = base.clone();
+    crossed["workspace_path"] = crossed["reference_path"].clone();
+    assert!(
+        validate_fingerprint_config(
+            &fingerprint_config(&crossed),
+            &binding,
+            "plan",
+            1,
+            2,
+            parent,
+            now
+        )
+        .is_err()
+    );
+    let mut crossed = base.clone();
+    crossed["plan_version"] = json!(1);
+    assert!(
+        validate_fingerprint_config(
+            &fingerprint_config(&crossed),
+            &binding,
+            "different-plan",
+            1,
+            2,
+            parent,
+            now
+        )
+        .is_err()
+    );
 }
 
 #[test]

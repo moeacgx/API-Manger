@@ -319,3 +319,52 @@ fn linux_product_workspace_rejects_shared_permissions_and_symlinks() {
     }
     assert!(ReferenceWorkspace::open_private(&link).is_err());
 }
+
+#[test]
+fn snapshot_cleanup_failure_discards_detector_cleans_known_files_and_preserves_unknown() {
+    let fixture = Fixture::new();
+    let bank = fs::read(fixture.path.join("unified_bank.json")).unwrap();
+    let detector = fs::read(fixture.path.join("shared_detector.bin")).unwrap();
+    let mut sdk_succeeded = false;
+    let result = fixture.workspace.load_snapshot_with(
+        &bank,
+        &detector,
+        |path| {
+            let source = path.to_str().ok_or(Reason::ReferenceInvalid)?.to_owned();
+            let loaded = Detector::load(&LoadOptions {
+                sources: vec![source],
+                cache: PathBuf::new(),
+                ttl: 0.0,
+            })
+            .map_err(|_| Reason::ReferenceInvalid)?;
+            sdk_succeeded = true;
+            Ok(loaded)
+        },
+        |guard| {
+            // 模拟同一私有子目录出现意外内容：已知文件必须尝试清理，不能删未知标记。
+            fs::write(guard.dir.join("unknown-marker"), b"test-owned marker")
+                .map_err(|_| Reason::ReferenceInvalid)?;
+            guard.cleanup_checked()
+        },
+    );
+    assert!(sdk_succeeded, "复现旧Drop忽略失败时SDK本可返回检测器的场景");
+    assert!(
+        matches!(result, Err(Reason::ReferenceInvalid)),
+        "清理未确认必须丢弃Detector"
+    );
+    let snapshot = fs::read_dir(&fixture.workspace_path)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!snapshot.join("unified_bank.json").exists());
+    assert!(!snapshot.join("shared_detector.bin").exists());
+    assert_eq!(
+        fs::read(snapshot.join("unknown-marker")).unwrap(),
+        b"test-owned marker"
+    );
+    // 测试只清理自己创建的标记及本次独占目录。
+    fs::remove_file(snapshot.join("unknown-marker")).unwrap();
+    fs::remove_dir(snapshot).unwrap();
+}

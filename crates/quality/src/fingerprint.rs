@@ -183,45 +183,59 @@ impl ReferenceWorkspace {
         }
     }
     fn load_snapshot(&self, bank: &[u8], detector: &[u8]) -> Result<Detector, Reason> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         {
-            use std::os::fd::AsRawFd;
-            let root = PathBuf::from(format!("/proc/self/fd/{}", self.root.as_raw_fd()));
-            let guard = create_snapshot_dir(&root)?;
-            write_snapshot(&guard.path(), bank, detector)?;
-            let source = guard
-                .path()
-                .to_str()
-                .ok_or(Reason::ReferenceInvalid)?
-                .to_owned();
-            return Detector::load(&LoadOptions {
-                sources: vec![source],
-                cache: PathBuf::new(),
-                ttl: 0.0,
-            })
-            .map_err(|_| Reason::ReferenceInvalid);
+            self.load_snapshot_with(
+                bank,
+                detector,
+                |path| {
+                    let source = path.to_str().ok_or(Reason::ReferenceInvalid)?.to_owned();
+                    Detector::load(&LoadOptions {
+                        sources: vec![source],
+                        cache: PathBuf::new(),
+                        ttl: 0.0,
+                    })
+                    .map_err(|_| Reason::ReferenceInvalid)
+                },
+                SnapshotGuard::cleanup_checked,
+            )
         }
-        #[cfg(all(test, not(target_os = "linux")))]
-        {
-            let guard = create_test_snapshot_dir(&self.test_path)?;
-            write_snapshot(&guard.path(), bank, detector)?;
-            let source = guard
-                .path()
-                .to_str()
-                .ok_or(Reason::ReferenceInvalid)?
-                .to_owned();
-            Detector::load(&LoadOptions {
-                sources: vec![source],
-                cache: PathBuf::new(),
-                ttl: 0.0,
-            })
-            .map_err(|_| Reason::ReferenceInvalid)
-        }
-        #[cfg(all(not(test), not(target_os = "linux")))]
+        #[cfg(all(not(target_os = "linux"), not(test)))]
         {
             let _ = (bank, detector);
             Err(Reason::CheckNotConfigured)
         }
+    }
+    #[cfg(any(target_os = "linux", test))]
+    fn load_snapshot_with<L, C>(
+        &self,
+        bank: &[u8],
+        detector: &[u8],
+        load: L,
+        cleanup: C,
+    ) -> Result<Detector, Reason>
+    where
+        L: FnOnce(&Path) -> Result<Detector, Reason>,
+        C: FnOnce(&mut SnapshotGuard) -> Result<(), Reason>,
+    {
+        let mut guard = self.create_snapshot()?;
+        let loaded =
+            write_snapshot(&guard.path(), bank, detector).and_then(|()| load(&guard.path()));
+        // 清理状态是本地资格加载合同的一部分：无论写入还是SDK失败都先尝试所有已知资源。
+        if cleanup(&mut guard).is_err() {
+            return Err(Reason::ReferenceInvalid);
+        }
+        loaded
+    }
+    #[cfg(target_os = "linux")]
+    fn create_snapshot(&self) -> Result<SnapshotGuard, Reason> {
+        use std::os::fd::AsRawFd;
+        let root = PathBuf::from(format!("/proc/self/fd/{}", self.root.as_raw_fd()));
+        create_snapshot_dir(&root)
+    }
+    #[cfg(all(test, not(target_os = "linux")))]
+    fn create_snapshot(&self) -> Result<SnapshotGuard, Reason> {
+        create_test_snapshot_dir(&self.test_path)
     }
 }
 #[cfg(any(target_os = "linux", test))]
@@ -247,12 +261,35 @@ impl SnapshotGuard {
     }
 }
 #[cfg(any(target_os = "linux", test))]
+impl SnapshotGuard {
+    /// 关闭快照句柄后，逐项尝试仅本次固定名称的两个文件与独占子目录。
+    /// 不递归、不改权限、不触碰未知内容；任一清理失败都返回统一原因码。
+    fn cleanup_checked(&mut self) -> Result<(), Reason> {
+        drop(self.fd.take());
+        let mut failed = false;
+        for name in ["unified_bank.json", "shared_detector.bin"] {
+            match fs::remove_file(self.dir.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => failed = true,
+            }
+        }
+        match fs::remove_dir(&self.dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => failed = true,
+        }
+        if failed {
+            Err(Reason::ReferenceInvalid)
+        } else {
+            Ok(())
+        }
+    }
+}
+#[cfg(any(target_os = "linux", test))]
 impl Drop for SnapshotGuard {
     fn drop(&mut self) {
-        drop(self.fd.take());
-        let _ = fs::remove_file(self.dir.join("unified_bank.json"));
-        let _ = fs::remove_file(self.dir.join("shared_detector.bin"));
-        let _ = fs::remove_dir(&self.dir);
+        let _ = self.cleanup_checked();
     }
 }
 #[cfg(target_os = "linux")]

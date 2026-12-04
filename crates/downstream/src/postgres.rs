@@ -38,7 +38,7 @@ impl BindingStore for PostgresBindingStore {
                 binding_key,key_snapshot,approval_ref,request_id,approval_version,rule_version,plan_version,\
                 quote_id,write_snapshot,safe_request,state,claim_mode,claim_token,current_operation_id,claim_until\
              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'submitting','submit',\
-                gen_random_uuid()::text,gen_random_uuid()::text,now()+($11 * interval '1 second'))\
+                gen_random_uuid()::text,gen_random_uuid()::text,clock_timestamp()+($11 * interval '1 second'))\
              ON CONFLICT (binding_key) DO NOTHING RETURNING id,claim_token,current_operation_id,remote_channel_id",
         )
         .bind(&binding_key).bind(key.clone()).bind(&request.approval_ref).bind(&request.request_id)
@@ -57,6 +57,13 @@ impl BindingStore for PostgresBindingStore {
             let remote_id: Option<String> = row
                 .try_get("remote_channel_id")
                 .map_err(|_| BindingError::Unavailable)?;
+            // INSERT 的唯一性检查也可能等待；成功并持有新行后再开始完整租约。
+            let initialized = sqlx::query("UPDATE downstream_binding_intents SET claim_until=clock_timestamp()+($2 * interval '1 second') WHERE id=$1")
+                .bind(&id).bind(CLAIM_LEASE_SECONDS).execute(&mut *tx).await
+                .map_err(|_| BindingError::StorageStage("initial_claim_clock"))?.rows_affected();
+            if initialized != 1 {
+                return Err(BindingError::StaleClaim);
+            }
             self.audit(&mut tx, &id, &operation_id, "intent_recorded", json!({"key":key,"approval_version":request.approval_version,"rule_version":request.rule_version,"plan_version":request.plan_version})).await?;
             self.audit(
                 &mut tx,
@@ -78,7 +85,7 @@ impl BindingStore for PostgresBindingStore {
 
         let row = sqlx::query(
             "SELECT id,key_snapshot,approval_ref,approval_version,rule_version,plan_version,write_snapshot,state,\
-                    result,remote_channel_id,claim_mode,claim_token,current_operation_id,COALESCE(claim_until > now(), false) AS active \
+                    result,remote_channel_id,claim_mode,claim_token,current_operation_id,claim_until \
              FROM downstream_binding_intents WHERE binding_key=$1 FOR UPDATE",
         )
         .bind(&binding_key).fetch_optional(&mut *tx).await.map_err(|_| BindingError::StorageStage("intent_select"))?.ok_or(BindingError::StorageStage("intent_missing_after_conflict"))?;
@@ -113,10 +120,13 @@ impl BindingStore for PostgresBindingStore {
         let state: String = row
             .try_get("state")
             .map_err(|_| BindingError::Unavailable)?;
-        // 已释放租约的终态和未知状态允许 NULL；没有租约就不是活跃领取。
-        let active: bool = row
-            .try_get("active")
-            .map_err(|_| BindingError::StorageStage("claim_active_decode"))?;
+        // 上一语句返回才证明取得行锁；必须另发语句采样数据库时钟。
+        let locked_at = self.locked_clock(&mut tx).await?;
+        let claim_until: Option<chrono::DateTime<chrono::Utc>> = row
+            .try_get("claim_until")
+            .map_err(|_| BindingError::StorageStage("claim_until_decode"))?;
+        // 空租约和恰好到期均不是活跃领取。
+        let active = claim_until.is_some_and(|until| until > locked_at);
         if state == "conflict" {
             let result: Option<Value> = row
                 .try_get("result")
@@ -154,10 +164,10 @@ impl BindingStore for PostgresBindingStore {
         let claim = sqlx::query(
             "UPDATE downstream_binding_intents SET state=CASE WHEN $2='submit' THEN 'submitting' ELSE 'outcome_unknown' END,\
                 claim_mode=$2,claim_token=gen_random_uuid()::text,current_operation_id=gen_random_uuid()::text,\
-                claim_until=now()+($3 * interval '1 second'),result=CASE WHEN $2='submit' THEN NULL ELSE result END,updated_at=now() \
+                claim_until=$4+($3 * interval '1 second'),result=CASE WHEN $2='submit' THEN NULL ELSE result END,updated_at=$4 \
              WHERE id=$1 RETURNING claim_token,current_operation_id,state,remote_channel_id",
         )
-        .bind(&id).bind(mode).bind(CLAIM_LEASE_SECONDS).fetch_one(&mut *tx).await.map_err(|_| BindingError::StorageStage("recovery_claim"))?;
+        .bind(&id).bind(mode).bind(CLAIM_LEASE_SECONDS).bind(locked_at).fetch_one(&mut *tx).await.map_err(|_| BindingError::StorageStage("recovery_claim"))?;
         let token: String = claim
             .try_get("claim_token")
             .map_err(|_| BindingError::Unavailable)?;
@@ -228,20 +238,31 @@ impl BindingStore for PostgresBindingStore {
             .begin()
             .await
             .map_err(|_| BindingError::Unavailable)?;
+        // 单独加锁，避免在锁等待前求值租约有效性。
+        let locked: Option<String> =
+            sqlx::query_scalar("SELECT id FROM downstream_binding_intents WHERE id=$1 FOR UPDATE")
+                .bind(&claim.binding_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| BindingError::StorageStage("transition_lock"))?;
+        if locked.is_none() {
+            return Err(BindingError::StaleClaim);
+        }
+        let locked_at = self.locked_clock(&mut tx).await?;
         let rows=sqlx::query(
-            "UPDATE downstream_binding_intents SET state=$4,remote_channel_id=COALESCE($5,remote_channel_id),result=$6,updated_at=now(),\
-                claim_until=CASE WHEN $7 THEN now()+($8 * interval '1 second') ELSE NULL END,\
+            "UPDATE downstream_binding_intents SET state=$4,remote_channel_id=COALESCE($5,remote_channel_id),result=$6,updated_at=$9,\
+                claim_until=CASE WHEN $7 THEN $9+($8 * interval '1 second') ELSE NULL END,\
                 claim_token=CASE WHEN $7 THEN claim_token ELSE NULL END,\
                 claim_mode=CASE WHEN $7 THEN claim_mode ELSE NULL END,\
                 current_operation_id=CASE WHEN $7 THEN current_operation_id ELSE NULL END \
-             WHERE id=$1 AND current_operation_id=$2 AND claim_token=$3 AND claim_until>now()\
+             WHERE id=$1 AND current_operation_id=$2 AND claim_token=$3 AND claim_until>$9\
                AND state IN ('submitting','outcome_unknown')\
                AND (($4 IN ('retryable_not_submitted','conflict') AND state='submitting')\
                     OR ($4 IN ('outcome_unknown','confirmed','unchanged','conflict') AND state='outcome_unknown')\
                     OR ($4 IN ('confirmed','unchanged') AND state='submitting')\
                     OR ($4='outcome_unknown' AND state='submitting'))",
         )
-        .bind(&claim.binding_id).bind(&claim.operation_id).bind(&claim.fencing_token).bind(&state_name).bind(persisted_remote).bind(result).bind(change.keep_claim).bind(CLAIM_LEASE_SECONDS)
+        .bind(&claim.binding_id).bind(&claim.operation_id).bind(&claim.fencing_token).bind(&state_name).bind(persisted_remote).bind(result).bind(change.keep_claim).bind(CLAIM_LEASE_SECONDS).bind(locked_at)
         .execute(&mut *tx).await.map_err(|_|BindingError::StorageStage("state_transition"))?.rows_affected();
         if rows != 1 {
             return Err(BindingError::StaleClaim);
@@ -262,6 +283,17 @@ impl BindingStore for PostgresBindingStore {
 }
 
 impl PostgresBindingStore {
+    // 仅在本事务持有所需行锁后调用；事务开始时间不适合判断租约。
+    async fn locked_clock(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<chrono::DateTime<chrono::Utc>, BindingError> {
+        sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| BindingError::StorageStage("locked_clock"))
+    }
+
     async fn audit(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

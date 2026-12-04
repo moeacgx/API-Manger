@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Quote } from '@/api/catalog'
+import { rankLines } from './catalog-format'
 import {
   STABLE_RANKING_NOTICE,
   analysisDecisionStatus,
@@ -99,9 +100,16 @@ describe('低倍率比较', () => {
     expect(groups[0]!.lines.map((entry) => entry.id)).toEqual(['0.09', '0.1', '9', '10'])
   })
 
-  it('零、负数、指数和超出后端 Decimal 范围的值不参与，边界内的极值仍可比', () => {
+  it('后端真实边界：系数上界内可比，超界、补零、空白、指数与超位都不参与', () => {
+    const max = '79228162514264337593543950335'
     const groups = lowRateComparisons([
-      line('max', 'gpt-5', quote('9'.repeat(29))),
+      line('max', 'gpt-5', quote(max)),
+      line('max-scaled', 'gpt-5', quote('7922816251426433759354395033.5')),
+      line('over', 'gpt-5', quote('79228162514264337593543950336')),
+      line('over-scaled', 'gpt-5', quote('7922816251426433759354395033.6')),
+      line('nines', 'gpt-5', quote('9'.repeat(29))),
+      line('padded', 'gpt-5', quote(`${'0'.repeat(100)}0.20`)),
+      line('spaced', 'gpt-5', quote(' 0.20')),
       line('zero', 'gpt-5', quote('0')),
       line('zero-dec', 'gpt-5', quote('0.000')),
       line('neg', 'gpt-5', quote('-0.1')),
@@ -111,7 +119,26 @@ describe('低倍率比较', () => {
       line('tiny', 'gpt-5', quote(`0.${'0'.repeat(27)}1`)),
     ])
     expect(groups).toHaveLength(1)
-    expect(groups[0]!.lines.map((entry) => entry.id)).toEqual(['tiny', 'max'])
+    expect(groups[0]!.lines.map((entry) => entry.id)).toEqual(['tiny', 'max-scaled', 'max'])
+  })
+
+  it('两个排名都按原始文本判断：带前后空白的有效倍率在两边一致地不参与', () => {
+    for (const probe of [' 0.20', '0.20 ']) {
+      expect(
+        lowRateComparisons([
+          line('probe', 'gpt-5', quote(probe)),
+          line('ref', 'gpt-5', quote('0.5')),
+        ]),
+        probe,
+      ).toEqual([])
+      expect(
+        rankLines([
+          { id: 'probe', quote: quote(probe) },
+          { id: 'ref', quote: quote('0.5') },
+        ]).map((entry) => entry.id),
+        probe,
+      ).toEqual(['ref', 'probe'])
+    }
   })
 
   it('过滤掉的线路让一个口径只剩一条时，不出比较结果', () => {

@@ -28,15 +28,16 @@ export interface LowRateGroup<T extends RateLine> {
  * 低倍率只在同模型、同币种与计费口径、报价可比且有效的线路之间比较。
  * 缺币种或口径、待核对、过期、无可比口径的线路不参与，更不会被当成 0；
  * 一个口径下少于两条线路时没有可比较的对象，不出结果。
- * 倍率按十进制字符串精确比较，不转浮点；数值相同的线路保持原相对顺序，
- * 零、负数和超出后端 Decimal 范围的值同样不参与。
+ * 倍率按原始字符串直接交给与目录排序相同的解析器，不预先 trim、不转浮点，
+ * 所以前后空白、指数、零、负数与超出后端 Decimal 范围的值在两种排名里一致地不参与；
+ * 可归一化的等价写法（如 0.20 与 0.2）数值相同，保持原相对顺序。
  */
 export function lowRateComparisons<T extends RateLine>(lines: readonly T[]): LowRateGroup<T>[] {
   const buckets = new Map<string, { modelKey: string; basis: string; items: { line: T; value: PositiveDecimal }[] }>()
   for (const line of lines) {
     const quote = line.quote
     if (quote.state !== 'comparable') continue
-    const text = quote.effective_multiplier?.trim() ?? ''
+    const text = quote.effective_multiplier ?? ''
     const currency = quote.currency?.trim() ?? ''
     const unit = quote.billing_unit?.trim() ?? ''
     if (!currency || !unit) continue

@@ -153,31 +153,47 @@ describe('排序与计数', () => {
     ])
   })
 
-  it('后端 Decimal 的边界：整数 29 位、小数 28 位可比，零、负数、指数和超界值不参与排序', () => {
-    const maxInt = '9'.repeat(29)
+  it('后端真实边界：系数上界内可比，超界、补零、空白、指数与超位都不参与排序', () => {
+    const max = '79228162514264337593543950335'
+    const maxScaled = '7922816251426433759354395033.5'
     const tiny = `0.${'0'.repeat(27)}1`
     const items = [
-      { id: 'neg', quote: quote({ effective_multiplier: '-0.5' }) },
-      { id: 'zero', quote: quote({ effective_multiplier: '0' }) },
-      { id: 'zero-dec', quote: quote({ effective_multiplier: '0.00' }) },
+      { id: 'over', quote: quote({ effective_multiplier: '79228162514264337593543950336' }) },
+      { id: 'max', quote: quote({ effective_multiplier: max }) },
+      {
+        id: 'over-scaled',
+        quote: quote({ effective_multiplier: '7922816251426433759354395033.6' }),
+      },
+      { id: 'max-scaled', quote: quote({ effective_multiplier: maxScaled }) },
+      { id: 'nines', quote: quote({ effective_multiplier: '9'.repeat(29) }) },
+      { id: 'padded', quote: quote({ effective_multiplier: `${'0'.repeat(100)}0.20` }) },
+      { id: 'spaced', quote: quote({ effective_multiplier: ' 0.20' }) },
       { id: 'exp', quote: quote({ effective_multiplier: '1e-3' }) },
       { id: 'wide', quote: quote({ effective_multiplier: `1${'0'.repeat(29)}` }) },
       { id: 'deep', quote: quote({ effective_multiplier: `0.${'0'.repeat(28)}1` }) },
-      { id: 'max', quote: quote({ effective_multiplier: maxInt }) },
-      { id: 'half', quote: quote({ effective_multiplier: '0.5' }) },
+      { id: 'zero', quote: quote({ effective_multiplier: '0' }) },
+      { id: 'zero-dec', quote: quote({ effective_multiplier: '0.00' }) },
+      { id: 'neg', quote: quote({ effective_multiplier: '-0.5' }) },
       { id: 'tiny', quote: quote({ effective_multiplier: tiny }) },
+      { id: 'half', quote: quote({ effective_multiplier: '0.5' }) },
       { id: 'stale', quote: quote({ state: 'stale', effective_multiplier: '0.001' }) },
     ]
     expect(rankLines(items).map((item) => item.id)).toEqual([
       'tiny',
       'half',
+      'max-scaled',
       'max',
-      'neg',
-      'zero',
-      'zero-dec',
+      'over',
+      'over-scaled',
+      'nines',
+      'padded',
+      'spaced',
       'exp',
       'wide',
       'deep',
+      'zero',
+      'zero-dec',
+      'neg',
       'stale',
     ])
   })

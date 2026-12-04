@@ -342,6 +342,19 @@ impl QualityJobs {
         }
         Ok(snapshot)
     }
+    /// 近提交复查正式会话期限；读取权限不刷新活动，初始锁仍保留撤权串行化。
+    async fn revalidate_artifact_read_session(&self, conn: &mut PgConnection) -> Result<(), Error> {
+        let actor = self
+            .identity
+            .as_ref()
+            .ok_or(Error::Unauthenticated)?
+            .lock(conn)
+            .await?;
+        if !actor.role.allows(Permission::Read) {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
     /// 每次读取重验会话、当前实例与精确登记版本，引用不能代替授权。
     pub async fn artifacts(&self, job: &str) -> Result<Value, Error> {
         let mut tx = transaction(&self.pool).await?;
@@ -371,6 +384,7 @@ impl QualityJobs {
             }
             items.push(item);
         }
+        self.revalidate_artifact_read_session(&mut tx).await?;
         tx.commit().await?;
         Ok(json!({"items":items}))
     }
@@ -393,6 +407,7 @@ impl QualityJobs {
             content: Zeroizing::new(row.try_get("content")?),
             png: row.try_get::<&str, _>("media_type")? == "image/png",
         };
+        self.revalidate_artifact_read_session(&mut tx).await?;
         tx.commit().await?;
         Ok(result)
     }

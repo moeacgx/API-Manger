@@ -3,7 +3,7 @@ use api_manger_quality::{
     ArtifactAdapters, HtmlAdapter, ImageAdapter, Outcome, RestrictedArtifactStore, RoundLimits,
 };
 use api_manger_quality_jobs::{artifacts::ArtifactPolicy, worker::Claim};
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 
 const HTML: &str = "<!doctype html><script>fetch('https://never.invalid/secret')</script><p>opaque-private-artwork</p>";
 #[derive(Clone)]
@@ -41,6 +41,233 @@ async fn art_server() -> (ArtPort, Arc<AtomicUsize>, tokio::task::JoinHandle<()>
     })).with_state(count.clone());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (ArtPort { base }, count, task)
+}
+
+async fn single_connection_reader(f: &Fixture) -> (QualityJobs, PgPool, i32) {
+    let search = format!("SET search_path TO {}", f.schema);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let search = search.clone();
+            Box::pin(async move {
+                sqlx::query(&search).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*f.root.connect_options()).clone())
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let identity = RequestIdentity::from_cookie(&"a".repeat(64)).unwrap();
+    (QualityJobs::authorized(pool.clone(), identity), pool, pid)
+}
+
+async fn wait_until_blocked(
+    monitor: &mut PgConnection,
+    reader_pid: i32,
+    blocker_pid: i32,
+    session_deadline: chrono::DateTime<Utc>,
+) {
+    tokio::time::timeout(Duration::from_millis(450), async {
+        loop {
+            let (blockers, session_live): (Vec<i32>, bool) =
+                sqlx::query_as("SELECT pg_blocking_pids($1),clock_timestamp()<$2")
+                    .bind(reader_pid)
+                    .bind(session_deadline)
+                    .fetch_one(&mut *monitor)
+                    .await
+                    .unwrap();
+            if blockers.contains(&blocker_pid) {
+                assert!(session_live, "到达指定计划锁时会话必须仍有效");
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("必须观察到指定计划锁持有者实际阻塞读取后端，其他阻塞不能充当证据");
+}
+
+async fn session_near_expiry(
+    monitor: &mut PgConnection,
+    actor: i64,
+    digest: &str,
+    expires_during_wait: bool,
+) -> (chrono::DateTime<Utc>, chrono::DateTime<Utc>) {
+    sqlx::query_as(
+        "UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '30 minutes'+make_interval(secs=>$1::double precision) WHERE token_digest=$2 AND actor_id=$3 RETURNING last_seen_at,last_seen_at+interval '30 minutes'",
+    )
+    .bind(if expires_during_wait { 0.9_f64 } else { 120.0_f64 })
+    .bind(digest)
+    .bind(actor)
+    .fetch_one(monitor)
+    .await
+    .unwrap()
+}
+
+async fn cross_session_deadline(monitor: &mut PgConnection, deadline: chrono::DateTime<Utc>) {
+    // 睡眠长度来自数据库剩余时间；每次睡眠后重新读数据库时钟，不能凭主机时间推测到期。
+    for _ in 0..4 {
+        let remaining: f64 = sqlx::query_scalar(
+            "SELECT greatest(extract(epoch FROM ($1::timestamptz-clock_timestamp())),0)::double precision",
+        )
+        .bind(deadline)
+        .fetch_one(&mut *monitor)
+        .await
+        .unwrap();
+        if remaining == 0.0 {
+            return;
+        }
+        assert!(remaining <= 0.9, "只能等待预设的有界临期窗口");
+        sqlx::query("SELECT pg_sleep($1)")
+            .bind((remaining + 0.002).min(0.9))
+            .execute(&mut *monitor)
+            .await
+            .unwrap();
+    }
+    panic!("数据库时钟未在限定次数内跨过会话期限");
+}
+
+/// 以数据库锁等待跨过正式会话绝对期限；等待状态由 pg_blocking_pids 证实。
+async fn artifact_read_expiry_case(download: bool, expires_during_wait: bool) {
+    let f = Fixture::new().await;
+    // 与 delegation 夹具相同：线路 advisory lock 跨 schema，稳定线路必须携带 schema 身份。
+    let line = format!(
+        "artifact_read_{}",
+        f.schema.strip_prefix("quality_").unwrap()
+    );
+    assert!(text(&line));
+    f.line(&line).await;
+    f.enqueue("art", art_plan(&line, &[CheckKind::HtmlDrawing]))
+        .await;
+    let jobs = f.worker.clone().with_artifact_storage(policy(3600));
+    let claim = jobs.claim().await.unwrap().unwrap();
+    assert_eq!(claim.snapshot.binding.line_id, line);
+    seed_slot(&f, &claim).await;
+    let (port, _, server) = art_server().await;
+    let evidence = direct_round(&claim, &port, &jobs.artifact_store(&claim)).await;
+    let artifact = evidence.checks[0].samples[0].artifact.as_ref().unwrap();
+    let reference = artifact.restricted_reference.clone();
+    assert!(
+        f.admin
+            .download_artifact(&claim.id, &reference)
+            .await
+            .is_ok()
+    );
+
+    // 先持计划锁并预热独立监测连接，临期窗口内不等待连接池建连。
+    let (reader, reader_pool, reader_pid) = single_connection_reader(&f).await;
+    let mut blocker = f.pool.begin().await.unwrap();
+    sqlx::query("SELECT key FROM quality_plans WHERE key=$1 FOR UPDATE")
+        .bind(&claim.key)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let mut monitor = f.pool.acquire().await.unwrap();
+    let monitor_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *monitor)
+        .await
+        .unwrap();
+    assert_ne!(reader_pid, blocker_pid);
+    assert_ne!(reader_pid, monitor_pid);
+    assert_ne!(blocker_pid, monitor_pid);
+    let digest = format!("{:x}", Sha256::digest("a".repeat(64).as_bytes()));
+    let (initial_last_seen, session_deadline) =
+        session_near_expiry(&mut monitor, f.actor, &digest, expires_during_wait).await;
+    let job = claim.id.clone();
+    let reference_for_read = reference.clone();
+    let read =
+        tokio::spawn(async move {
+            if download {
+                reader.download_artifact(&job, &reference_for_read).await.map(|item| {
+                serde_json::json!({"content_length":item.content.len(), "png":item.png})
+            })
+            } else {
+                reader.artifacts(&job).await
+            }
+        });
+    let released = tokio::time::timeout(Duration::from_millis(1500), async {
+        wait_until_blocked(&mut monitor, reader_pid, blocker_pid, session_deadline).await;
+        if expires_during_wait {
+            cross_session_deadline(&mut monitor, session_deadline).await;
+        }
+        let expired: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
+            .bind(session_deadline)
+            .fetch_one(&mut *monitor)
+            .await
+            .unwrap();
+        assert_eq!(expired, expires_during_wait, "释放锁前以数据库时间核准边界");
+        blocker.commit().await.unwrap();
+    })
+    .await;
+    if released.is_err() {
+        read.abort();
+        let _ = read.await;
+        panic!("观察等待与跨期释放合计超过1.5秒；不得延长生产2秒锁超时");
+    }
+    let result = tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .expect("读请求应在既有锁时限内结束")
+        .unwrap();
+    let last_seen_after: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT last_seen_at FROM access_sessions WHERE token_digest=$1 AND actor_id=$2",
+    )
+    .bind(&digest)
+    .bind(f.actor)
+    .fetch_one(&mut *monitor)
+    .await
+    .unwrap();
+    assert_eq!(
+        last_seen_after, initial_last_seen,
+        "读取不得刷新会话活动时间"
+    );
+    if expires_during_wait {
+        assert_eq!(result.unwrap_err(), Error::Unauthenticated);
+    } else if download {
+        assert_eq!(
+            result.unwrap(),
+            json!({"content_length": HTML.len(), "png":false})
+        );
+    } else {
+        let listed = result.unwrap();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["items"][0]["reference"], reference);
+        assert_eq!(listed["items"][0]["sha256"], artifact.sha256);
+        assert_eq!(listed["items"][0]["job_id"], claim.id);
+        assert_eq!(listed["items"][0]["media_type"], "text/html");
+    }
+    drop(monitor);
+    reader_pool.close().await;
+    server.abort();
+    let _ = server.await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn session_natural_expiry_during_artifact_list_wait_is_rechecked_before_commit() {
+    artifact_read_expiry_case(false, true).await;
+}
+
+#[tokio::test]
+async fn live_session_control_allows_artifact_list_after_the_same_lock_wait() {
+    artifact_read_expiry_case(false, false).await;
+}
+
+#[tokio::test]
+async fn session_natural_expiry_during_artifact_download_wait_returns_no_bytes() {
+    artifact_read_expiry_case(true, true).await;
+}
+
+#[tokio::test]
+async fn live_session_control_allows_artifact_download_after_the_same_lock_wait() {
+    artifact_read_expiry_case(true, false).await;
 }
 fn art_plan(line: &str, kinds: &[CheckKind]) -> PlanSpec {
     let mut spec = one(&[line]);

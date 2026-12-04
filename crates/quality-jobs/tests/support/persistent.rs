@@ -359,6 +359,226 @@ async fn formal_finish_rechecks_current_authority_and_keeps_committed_intent_unk
     }
 }
 
+#[tokio::test]
+async fn formal_finish_rolls_back_when_original_lease_expires_during_insert() {
+    formal_finish_at_insert_barrier(true).await;
+}
+
+#[tokio::test]
+async fn formal_finish_commits_when_original_lease_survives_insert_barrier() {
+    formal_finish_at_insert_barrier(false).await;
+}
+
+async fn formal_finish_at_insert_barrier(expire_lease: bool) {
+    let (f, vault, claim, reference) =
+        setup_with_source(false, None, Source::AuthorizedTrial).await;
+    let requester = independent_pool(&f).await;
+    let endpoint = RegisteredEndpoint::trusted(
+        reference.scope,
+        claim.snapshot.binding.clone(),
+        claim.snapshot.registration_version,
+        Source::AuthorizedTrial,
+        "https://finish-lease.invalid/v1".into(),
+    )
+    .unwrap();
+    // 真实持久许可及意图，合成结果只用于完成门禁；不解密、不解析、不发送。
+    let (jobs, authority) = TrustedInstallation::new(requester.clone())
+        .issue(
+            &claim,
+            reference,
+            endpoint,
+            Utc::now() + chrono::Duration::minutes(5),
+            claim.periodic,
+        )
+        .await
+        .unwrap();
+    jobs.background_trial(&claim, &vault)
+        .reserve_sample(&claim.snapshot.binding, "Availability-1")
+        .await
+        .unwrap();
+    assert_reserved(&f, 1).await;
+    let budgets_before = finish_reserved_totals(&f).await;
+    let request_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&requester)
+        .await
+        .unwrap();
+    let blocker_pool = independent_pool(&f).await;
+    let mut blocker = blocker_pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    // 只阻塞本 schema 的证据 INSERT；不阻塞写前的权限、计划或任务检查。
+    sqlx::query("LOCK TABLE quality_rounds IN SHARE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let original_lease: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE quality_jobs SET lease_until=clock_timestamp()+interval '1500 milliseconds'
+         WHERE id=$1 RETURNING lease_until",
+    )
+    .bind(&claim.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let task_before: (String, String, i32, i64) =
+        sqlx::query_as("SELECT status,reason,round,fence FROM quality_jobs WHERE id=$1")
+            .bind(&claim.id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let finished_claim = claim.clone();
+    let finish = tokio::spawn(async move {
+        jobs.finish(
+            &finished_claim,
+            Ok(claimed_success_evidence(&finished_claim)),
+        )
+        .await
+    });
+    assert!(blockers(&f.pool, request_pid).await.contains(&blocker_pid));
+    let entered_insert: bool = sqlx::query_scalar(
+        "SELECT query LIKE 'INSERT INTO quality_rounds%' AND wait_event_type='Lock'
+         FROM pg_stat_activity WHERE pid=$1",
+    )
+    .bind(request_pid)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(entered_insert, "必须已通过写前检查并进入证据写入");
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT clock_timestamp()<$1")
+            .bind(original_lease)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        "确证 INSERT 阻塞时原租约仍有效"
+    );
+    if expire_lease {
+        // 有界查询数据库实际时间；不以睡眠或锁超时推断过期。
+        tokio::time::timeout(Duration::from_millis(1750), async {
+            loop {
+                let expired: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
+                    .bind(original_lease)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+                if expired {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("原租约必须在生产锁超时前跨期");
+    }
+    let other_authority_live: bool = sqlx::query_scalar(
+        "SELECT a.revoked_at IS NULL AND a.expires_at>clock_timestamp()
+         AND clock_timestamp()<$2 AND q.rank_ready AND q.valid_until>clock_timestamp()
+         FROM quality_model_test_authorities a CROSS JOIN catalog_quotes q
+         WHERE a.id=$1 AND q.id=$3",
+    )
+    .bind(authority.value())
+    .bind(claim.snapshot.expires_at)
+    .bind(&claim.snapshot.quote_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(other_authority_live, "仅原领取租约变化，其他期限仍有效");
+    assert!(!finish.is_finished(), "不能把 SQL 锁超时当作门禁拒绝");
+    blocker.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), finish)
+        .await
+        .expect("释放已知阻塞者后完成")
+        .unwrap()
+        .expect("必须正常完成最终判定，而不是 SQL 超时或其他错误");
+    let task_after: (String, String, i32, i64, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+        "SELECT status,reason,round,fence,lease_until FROM quality_jobs WHERE id=$1",
+    )
+    .bind(&claim.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let rounds: i64 = sqlx::query_scalar("SELECT count(*) FROM quality_rounds WHERE job_id=$1")
+        .bind(&claim.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    if expire_lease {
+        assert_eq!(rounds, 0);
+        assert_eq!(
+            task_after,
+            (
+                task_before.0,
+                task_before.1,
+                task_before.2,
+                task_before.3,
+                Some(original_lease),
+            ),
+            "回滚不得推进状态、fence、round 或清除原租约"
+        );
+        assert!(f.worker.claim().await.unwrap().is_none());
+        let recovered: (String, String, i32, i64, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+            "SELECT status,reason,round,fence,lease_until FROM quality_jobs WHERE id=$1",
+        )
+        .bind(&claim.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            recovered,
+            (
+                "unknown".into(),
+                "restart_unknown".into(),
+                claim.round as i32,
+                claim.fence + 1,
+                None,
+            )
+        );
+    } else {
+        assert_eq!(rounds, 1);
+        assert_eq!(
+            task_after,
+            (
+                "completed".into(),
+                "rounds_completed".into(),
+                claim.round as i32 + 1,
+                claim.fence,
+                None,
+            )
+        );
+    }
+    assert_eq!(finish_reserved_totals(&f).await, budgets_before);
+    assert_reserved(&f, 1).await;
+    let candidate = f.admin.candidate_for_approval(&claim.id).await.unwrap();
+    assert!(candidate["candidate"].is_null());
+    requester.close().await;
+    blocker_pool.close().await;
+    f.cleanup().await;
+}
+
+async fn finish_reserved_totals(f: &Fixture) -> Vec<(i64, i64, i64)> {
+    let mut totals = Vec::new();
+    for table in ["quality_jobs", "quality_plans", "quality_line_budgets"] {
+        totals.push(
+            sqlx::query_as(&format!(
+                "SELECT requests_reserved,tokens_reserved,cost_reserved FROM {table}"
+            ))
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        );
+    }
+    totals.push(
+        sqlx::query_as(
+            "SELECT count(*),sum(reserved_tokens)::bigint,sum(reserved_cost)::bigint FROM quality_requests",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap(),
+    );
+    totals
+}
+
 async fn independent_pool(f: &Fixture) -> PgPool {
     let search = format!("SET search_path TO {}", f.schema);
     PgPoolOptions::new()

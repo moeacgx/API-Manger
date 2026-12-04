@@ -86,7 +86,7 @@ Agent 单独使用 `RegisteredAgent` 可信服务端端口，必须验证进程�
 
 固定输入：运营候选 `4f990abc1e257ed6f0858da320112cf3fd202bd2`，知识审查源 `40cb92525cdece97805a718b88753ed7ba4773bc`。迁移 `202612070020_ops_knowledge.sql` 逐 blob 导入，候选已有迁移、路由和 M1 条件不替换。此片不是 Issue #20 全部完成，也不声称已经上线。
 
-完整 API router 始终注册下列路由，默认返回 `503 / knowledge_not_configured`。进程组合根只有显式构造 `knowledge_http::TrustedKnowledge::new(pool, evidence, enrollment).install(existing_router)` 才安装知识服务。没有环境变量、客户端 enable、HTTP grant/config 或 Agent 登录入口；普通身份 Cookie 不能转换为 Agent。生产组合根当前未安装任何来源适配器。
+完整 API router 始终注册下列路由；未安装知识服务时返回 `503 / knowledge_not_configured`。当前标准包可以经包外 `operations_knowledge_mode: "read_only"` 显式装配授权目录试测知识，只开放已授权的列表和历史 GET，不能用该设置启用修订或回退 POST。下表写入合同只适用于显式装配写端口的受信组合。没有客户端开关、HTTP grant/config 或 Agent 登录入口；普通身份 Cookie 不能转换为 Agent。参见[知识只读安装边界](installation.md#知识只读安装边界)。
 
 | 接口 | 请求及边界 | 响应 |
 | --- | --- | --- |
@@ -119,7 +119,7 @@ Agent 单独使用 `RegisteredAgent` 可信服务端端口，必须验证进程�
 
 ### 后续隔离验证
 
-`knowledge_boundary` 不用数据库，验证默认路由关闭、Cookie/Origin、固定 DTO、限量及拒绝证明字段。`knowledge_postgres` 只在 Linux CI 运行，以实际 candidate access/catalog/knowledge 表和明确合成端口验证授权确认、持久重读、回退、无登记、同名异实例、撤权、错范围、过期/缺失/模拟证据、固定审计和无非知识写入。仅预编译不能视为 PostgreSQL 验证通过。现有 `ops-assistant` 的 PostgreSQL 合同由候选 CI `remaining` 组自动涵盖；新增 HTTP 两项测试加入 `operations-http` 组，未继承源分支的 M1 排除开关，未派发 CI。
+`knowledge_boundary` 不用数据库，验证默认路由关闭、Cookie/Origin、固定 DTO、限量及拒绝证明字段。`knowledge_postgres` 只在 Linux CI 运行，以实际 candidate access/catalog/knowledge 表和明确合成端口验证授权确认、持久重读、回退、无登记、同名异实例、撤权、错范围、过期/缺失/模拟证据、固定审计和无非知识写入。仅预编译不能视为 PostgreSQL 验证通过。在当前组合候选，`ops-assistant` CI 组选择知识持久层合同，`knowledge-api` 选择 `knowledge_boundary`、`knowledge_postgres` 和 `knowledge_quality_postgres`。被选择及仅编译不证明对应数据库用例已执行。
 
 ## 正式目录试测登记与权威只读来源（本地候选）
 
@@ -174,10 +174,9 @@ Evidence/Actor/授权/业务版本证明。历史 evidence.source 可新增 `Cat
 ## 运营咨询后端（默认未安装）
 
 可信组合根可安装 `TrustedConsultation::registered_quality(pool).install(router)`，
-或以 `with_provider` 替换受信进程内响应者。应用默认组合根没有开启咨询，现有知识历史、
-人工修订和回退路由保持独立。没有配置环境变量、授权安装接口、新迁移或 Agent Cookie 入口。
+或以 `with_provider` 替换受信进程内响应者。标准包默认关闭咨询；包外 `operations_consultation_enabled: true` 只启用已登记目录试测的固定本地响应者，不接受外部 Provider 配置，不发放许可，不开启知识命令。知识历史、人工修订和回退仍独立，没有客户端授权入口或 Agent Cookie 入口。
 
-前端预期落点为后续运营助手页 `/ops/assistant`；本片不添加 Vue 页面或菜单。
+管理端现有「运营助手」选择已获准的登记目标；它与目录标签助手保持独立。
 使用同源 Cookie 调用以下固定 JSON 合同，POST 必须带严格 Origin 和 application/json：
 
 - `GET /api/v1/ops/targets?limit=10`：limit 为1–10，后续页传服务返回的 `after=<next>`。

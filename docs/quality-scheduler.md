@@ -6,9 +6,9 @@
 
 已连接：正式 Cookie 同源 API → PostgreSQL 不可变计划 → 独立质量队列 → 逐请求持久预算 → 真实 HTTP 可用性、糖果和缓存测项 → 分页逐轮证据。CI 用合成账号、实例和受信回环上游走完整链路，始终保存 `protocol_fixture`，不能生成实测候选。
 
-正式 Worker 默认装配 `Unconfigured`。生产验证器和受信目标登记流程尚未开通，后台目的限定委托提供显式 trusted-model-test 产品特性，但没有正式安装组合，因此真实上游能力不对外开放。未登记返回 `target_not_registered`，未配置验证器返回 `not_configured`，不把这些端口算作生产验收。`CommandTargetPort` 仅是服务端即时命令的凭据桥：在端口内部调用 #29 `Credentials::read_for_command`，同时匹配实例、上游内部 ID、凭据 ID/版本和 `ModelTest` 用途；不把 Cookie 写进任务以冒充后台委托。
+正式 Worker 默认装配 `Unconfigured`。Linux 安装可按下文「正式 Worker 的可选受保护安装」显式引入包外登记与密钥文件，并继续复核既有 ModelTest 凭据、当前持久许可、目标、端点和预算。缺省不打开这些文件；配置本身不发放许可、不创建或轮换凭据，也不表示真实服务方或正式 TLS 已验收。未登记返回 `target_not_registered`，未配置验证器返回 `not_configured`，不把这些端口算作生产验收。`CommandTargetPort` 仅是服务端即时命令的凭据桥：在端口内部调用 #29 `Credentials::read_for_command`，同时匹配实例、上游内部 ID、凭据 ID/版本和 `ModelTest` 用途；不把 Cookie 写进任务以冒充后台委托。
 
-`lm-detector` 固定提交及离线许可契约见 [质量执行器](model-quality.md)。模型验真、Veridrop、HTML 绘画和生图仍为 `not_configured`；能力不存在时为 `not_applicable`。多候选排名不视作身份。作品端口仅定义受限引用，不提供后台同源 HTML 执行接口。
+`lm-detector` 固定提交及离线许可契约见 [质量执行器](model-quality.md)。未登记相应参考库、适配器或作品端口时，模型验真、HTML 绘画和生图保持 `not_configured`；能力不存在时为 `not_applicable`。Veridrop 尚无获准协议端点，仍为 `not_configured`。多候选排名不视作身份。作品端口仅定义受限引用，不提供后台同源 HTML 执行接口。
 
 ## 计划与范围
 

@@ -165,9 +165,29 @@ impl ClosureWriter {
                 return Err(Error::Conflict);
             }
         }
+        // INSERT/重放查询可能等待；两条成功路径汇合后复核已持锁的同一会话，不刷新活动。
+        let actor = identity.lock(&mut tx).await.map_err(|_| Error::Denied)?;
+        let now = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&mut *tx)
+            .await?;
+        validate_commit_boundary(&material, proof, actor_id, actor.id, actor.role, now)?;
+        // 此处是最后数据库判定点；不保证后续COMMIT/OS调度/返包期间时间不会再流逝。
         tx.commit().await?;
         Ok(())
     }
+}
+fn validate_commit_boundary(
+    material: &Material,
+    proof: &SealProof,
+    expected_actor: i64,
+    current_actor: i64,
+    role: Role,
+    now: i64,
+) -> Result<(), Error> {
+    if current_actor != expected_actor || role != Role::Administrator {
+        return Err(Error::Denied);
+    }
+    validate_proof(material, proof, now)
 }
 // 私有执行顺序：验真结束后才读取持久化时钟；测试可用局部 future 推进时间，不安装全局时钟。
 async fn verify_at_persistence_boundary(
@@ -570,6 +590,30 @@ mod tests {
             assert!(validate_proof(&m, &bad, 200).is_err(), "{mutate}");
         }
         assert!(validate_proof(&m, &p, 50).is_err());
+    }
+    #[test]
+    fn final_commit_boundary_rejects_exact_expiry_actor_change_and_non_admin() {
+        let (material, proof) = fixture();
+        // 前置判定通过不代替INSERT/重放返回后的数据库时间判定。
+        assert_eq!(validate_proof(&material, &proof, 200), Ok(()));
+        for now in [proof.expires_at - 1, proof.expires_at, proof.expires_at + 1] {
+            assert_eq!(
+                validate_commit_boundary(&material, &proof, 7, 7, Role::Administrator, now),
+                if now < proof.expires_at {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid)
+                }
+            );
+        }
+        assert_eq!(
+            validate_commit_boundary(&material, &proof, 7, 8, Role::Administrator, 200),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            validate_commit_boundary(&material, &proof, 7, 7, Role::Reader, 200),
+            Err(Error::Denied)
+        );
     }
     #[tokio::test]
     async fn verifier_completion_must_precede_fresh_persistence_clock() {

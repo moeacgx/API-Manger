@@ -4,6 +4,27 @@
 
 ## 信任与证据
 
+### 只读咨询的基础披露提交前复核
+
+`consultation` 与 `consultation_with_operations` 共用一个事务读取路径。基础快照、可选附属历史、
+证据评估、会话/原 selector 登记与完整 Target/精确 Read 的最终复核，以及已有附属历史期限检查
+完成后，提交前必须调用 `VerifiedEvidence::recheck_consultation`。该端口默认拒绝，只能证明这次事务
+已经读取并评估的基础来源仍可披露；不能重新读快照、替换证据、刷新活动或延长许可。
+
+CatalogQuality 在同一事务按既有锁序重核原 selector 对应的完整登记与 activation，确认登记 Target
+及实例映射仍相符，并在一个数据库 `clock_timestamp()` 判定点检查原人类 actor 的基础 `disclose`
+许可、activation 有效期及固定 quality target version 的有效期和当前版本。判断不依赖可选附属操作
+历史许可，也不借 `use`、`rollback`、管理员角色或请求时间。缺少操作历史授权时仍可返回原来的
+`not_authorized` 附属状态；若基础披露最终失效，整次咨询拒绝。若附属历史已获授权，其原
+`valid_until_us` 截止检查继续生效。最终判定位于数据库事务提交前，不代表数据库时钟在 COMMIT 或
+HTTP 响应传输期间冻结；两次 HTTP 读取仍各自在自己的事务独立授权。
+
+真实 schema 合成候选 `consultation_rechecks_base_disclosure_activation_and_quality_expiry_at_commit_gate`
+分别对 `consultation` 与带缺失附属许可的 `consultation_with_operations` 覆盖披露、activation、质量版本
+到期以及仍有效控制，并检查固定快照/作业绑定、无活动与审计写入。候选通过 StoreClock 在全部基础及
+附属读取之后观察数据库期限；本机仅编译/列名，不运行 PostgreSQL 测试体。纯 helper 测试和实际验证
+命令见本任务 `.tmp/report.md`。
+
 ### 人类知识命令的最终授权判定
 
 已装配的人类追加和回退在原事务中保持两次证据版本及完整快照相等比较，

@@ -510,6 +510,31 @@ async fn snapshot(
     })
 }
 impl VerifiedEvidence for CatalogQuality {
+    async fn recheck_consultation(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        access: &EvidenceAccess,
+    ) -> Result<bool, Error> {
+        if access.purpose() != EvidencePurpose::Consultation {
+            return Ok(false);
+        }
+        let Principal::Human(actor) = access.principal() else {
+            return Ok(false);
+        };
+        let actor: i64 = actor.as_str().parse().map_err(|_| Error::Forbidden)?;
+        // 复用基础读取已锁定的登记、映射、激活及质量版本，核对原完整目标。
+        let r = registration(conn, target_selector(target)?).await?;
+        if r.target()? != *target {
+            return Err(Error::Forbidden);
+        }
+        // 同一数据库时钟点核验基础 disclose、登记 activation 与固定质量版本期限。
+        // 不要求可选操作历史许可，也不读取最新快照替换已经评估的证据。
+        let allowed: bool = sqlx::query_scalar("WITH moment AS MATERIALIZED (SELECT clock_timestamp() AS now) SELECT EXISTS(SELECT 1 FROM ops_knowledge_catalog_targets t JOIN ops_knowledge_catalog_activation a USING(selector) JOIN ops_knowledge_quality_grants g USING(selector) JOIN quality_targets qt ON qt.line_id=t.line_id JOIN quality_target_versions v ON v.line_id=t.line_id AND v.version=t.target_version AND v.instance_id=t.instance_id CROSS JOIN moment WHERE t.selector::text=$1 AND t.instance_id=$2 AND t.plan_key=$3 AND t.plan_version=$4 AND t.job_id=$5 AND a.enabled AND a.expires_at>moment.now AND g.actor_id=$6 AND g.purpose='disclose' AND g.enabled AND g.expires_at>moment.now AND qt.current_version=v.version AND v.expires_at>moment.now)")
+            .bind(&r.selector).bind(r.instance_id).bind(&r.plan_key).bind(r.plan_version)
+            .bind(&r.job_id).bind(actor).fetch_one(conn).await.map_err(db)?;
+        Ok(allowed)
+    }
     async fn recheck_human_use(
         &self,
         conn: &mut PgConnection,

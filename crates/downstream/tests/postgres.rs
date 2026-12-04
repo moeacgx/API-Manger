@@ -1,4 +1,6 @@
 #![cfg(feature = "postgres-integration")]
+#[path = "support/synthetic_authorization.rs"]
+mod synthetic_authorization;
 use api_manger_downstream::application::{
     BindingAdapter, BindingStore, ChannelSnapshot, Page, SubmitError,
 };
@@ -15,6 +17,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
 };
+use synthetic_authorization::SyntheticAuthorization;
 use tokio::sync::Notify;
 
 fn request(suffix: &str) -> BindingRequest {
@@ -139,7 +142,9 @@ async fn isolated_postgres_fences_concurrent_and_expired_producers() {
     let pool = DatabaseConfig::from_env()
         .expect("CI 必须提供隔离 PostgreSQL")
         .pool();
-    let store = Arc::new(PostgresBindingStore::new(pool.clone()));
+    let store = Arc::new(SyntheticAuthorization::new(PostgresBindingStore::new(
+        pool.clone(),
+    )));
     let suffix = Utc::now().timestamp_nanos_opt().unwrap().to_string();
     let req = request(&suffix);
     let adapter = Arc::new(BlockedCreate::new());
@@ -254,7 +259,7 @@ async fn isolated_postgres_distinguishes_preflight_and_post_submit_page_failures
     let pool = DatabaseConfig::from_env()
         .expect("CI 必须提供隔离 PostgreSQL")
         .pool();
-    let store = PostgresBindingStore::new(pool.clone());
+    let store = SyntheticAuthorization::new(PostgresBindingStore::new(pool.clone()));
     let suffix = Utc::now().timestamp_nanos_opt().unwrap().to_string();
     let pre = request(&format!("pre-{suffix}"));
     let pre_result = bind(
@@ -646,4 +651,40 @@ async fn isolated_postgres_reserve_after_lock_preserves_live_claim() {
 #[tokio::test]
 async fn isolated_postgres_live_extension_starts_after_lock() {
     locked_lease_case(LeaseWaitCase::RenewLive, true).await;
+}
+
+#[tokio::test]
+async fn isolated_postgres_bare_store_denies_submit_and_persists_conflict() {
+    let pool = DatabaseConfig::from_env()
+        .expect("仅供隔离 PostgreSQL 合成测试")
+        .pool();
+    let store = PostgresBindingStore::new(pool.clone());
+    let req = request(&format!(
+        "bare-auth-{}",
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let adapter = DeterministicAdapter::new(Scenario::SuccessWithId);
+    let result = bind(&store, &adapter, &req).await.unwrap();
+    let persisted: serde_json::Value =
+        sqlx::query_scalar("SELECT result FROM downstream_binding_intents WHERE id=$1")
+            .bind(&result.binding_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let conflict_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM downstream_binding_audit WHERE binding_id=$1 AND state='conflict' AND safe_details->>'reason'='current_permission_or_intent_changed'",
+    ).bind(&result.binding_id).fetch_one(&pool).await.unwrap();
+    cleanup(&pool, &result.binding_id).await;
+    pool.close().await;
+    assert_eq!(adapter.calls().revalidate, 1);
+    assert_eq!(adapter.calls().pages, 1);
+    assert_eq!(adapter.calls().creates, 0);
+    assert_eq!(result.state, BindingState::Conflict);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("current_permission_or_intent_changed")
+    );
+    assert_eq!(persisted["state"], "conflict");
+    assert_eq!(persisted["reason"], "current_permission_or_intent_changed");
+    assert_eq!(conflict_audits, 1);
 }

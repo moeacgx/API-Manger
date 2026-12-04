@@ -76,6 +76,16 @@ pub trait VerifiedEvidence: Send + Sync {
     ) -> impl Future<Output = Result<VerifiedSnapshot, Error>> + Send {
         async { Err(Error::Unavailable) }
     }
+    /// 基础咨询快照、可选附属读取、评估及最终身份/登记/Read 后的提交前来源证明。
+    /// 只验证本次已读基础材料仍可披露，不得改读或替换快照；默认拒绝。
+    fn recheck_consultation(
+        &self,
+        _conn: &mut PgConnection,
+        _target: &Target,
+        _access: &EvidenceAccess,
+    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        async { Ok(false) }
+    }
 
     fn lock_snapshot(
         &self,
@@ -427,7 +437,16 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
         };
         let now = self.clock.now(&mut tx).await?;
         evidence::assess(&verified.snapshot, now, Policy::default())?;
-        authorize(identity, &mut tx, &target, "read").await?;
+        if identity.lock(&mut tx).await.map_err(auth_error)?.role == Role::Agent {
+            return Err(Error::Forbidden);
+        }
+        if enrollment.lock_target(&mut tx, identity, selector).await? != target {
+            return Err(Error::Forbidden);
+        }
+        let current_principal = authorize(identity, &mut tx, &target, "read").await?;
+        if access.principal != Principal::Human(current_principal) {
+            return Err(Error::Forbidden);
+        }
         if let Some(until) = history.valid_until_us {
             let current: i64 = sqlx::query_scalar(
                 "SELECT floor(extract(epoch FROM clock_timestamp())*1000000)::bigint",
@@ -439,6 +458,11 @@ impl<E: VerifiedEvidence, C: StoreClock> KnowledgeStore<E, C> {
                 return Err(Error::Forbidden);
             }
         }
+        require_consultation_disclosure(
+            self.evidence
+                .recheck_consultation(&mut tx, &target, &access),
+        )
+        .await?;
         tx.commit().await.map_err(db)?;
         Ok((verified, history, now))
     }
@@ -1088,6 +1112,15 @@ fn auth_error(error: api_manger_access::Error) -> Error {
         _ => Error::Forbidden,
     }
 }
+async fn require_consultation_disclosure(
+    proof: impl Future<Output = Result<bool, Error>>,
+) -> Result<(), Error> {
+    if proof.await? {
+        Ok(())
+    } else {
+        Err(Error::Forbidden)
+    }
+}
 fn db(_: sqlx::Error) -> Error {
     Error::Unavailable
 }
@@ -1240,6 +1273,26 @@ impl CommandAuthorizer for TransactionGrant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn consultation_final_proof_defaults_to_denial_and_preserves_storage_errors() {
+        assert_eq!(
+            require_consultation_disclosure(async { Ok(true) }).await,
+            Ok(())
+        );
+        assert_eq!(
+            require_consultation_disclosure(async { Ok(false) }).await,
+            Err(Error::Forbidden)
+        );
+        assert_eq!(
+            require_consultation_disclosure(async { Err(Error::Unavailable) }).await,
+            Err(Error::Unavailable)
+        );
+        assert_eq!(
+            require_consultation_disclosure(async { Err(Error::Unauthenticated) }).await,
+            Err(Error::Unauthenticated)
+        );
+    }
 
     #[tokio::test]
     async fn human_use_final_denial_and_unavailability_never_allow_commit() {

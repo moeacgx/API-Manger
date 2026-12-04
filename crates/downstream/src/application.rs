@@ -44,12 +44,13 @@ pub enum SubmitError {
 
 pub trait BindingStore: Sync {
     /// 集成层在短事务内核对当前许可及提交意图；事务结束后才调用适配器。
+    /// 缺省拒绝提交；持久意图、请求布尔字段和适配器的模拟声明都不是审批许可。
     fn authorize_submit(
         &self,
         _claim: &OperationClaim,
         _request: &BindingRequest,
     ) -> impl Future<Output = Result<(), BindingError>> + Send {
-        async { Ok(()) }
+        async { Err(BindingError::Conflict) }
     }
     fn reserve(
         &self,

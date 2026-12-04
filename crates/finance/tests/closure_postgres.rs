@@ -13,6 +13,8 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+#[path = "closure_postgres/expiry.rs"]
+mod expiry;
 struct FixtureVerifier {
     expected: SealProof,
 }
@@ -513,6 +515,14 @@ async fn exercise(pool: PgPool) {
         3
     );
     assert!(!current(&pool, "one").await);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM finance_window_seals")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+    expiry::insert_wait_and_expired_replay(&pool, &identity).await;
     sqlx::query("DELETE FROM access_grants WHERE actor_id=$1")
         .bind(actor)
         .execute(&pool)
@@ -524,6 +534,6 @@ async fn exercise(pool: PgPool) {
             .fetch_one(&pool)
             .await
             .unwrap(),
-        2
+        3
     );
 }

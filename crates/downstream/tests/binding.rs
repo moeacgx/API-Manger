@@ -1,3 +1,5 @@
+#[path = "support/synthetic_authorization.rs"]
+mod synthetic_authorization;
 use api_manger_downstream::application::{
     BindingAdapter, BindingStore, ChannelSnapshot, Page, SubmitError,
 };
@@ -11,6 +13,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
 };
+use synthetic_authorization::SyntheticAuthorization;
 use tokio::sync::Notify;
 
 struct StoreRow {
@@ -224,7 +227,7 @@ impl BindingAdapter for BlockingAdapter {
 
 #[tokio::test]
 async fn second_producer_during_blocked_create_gets_in_progress_without_read_or_write() {
-    let store = Arc::new(MemoryStore::new());
+    let store = Arc::new(SyntheticAuthorization::new(MemoryStore::new()));
     let adapter = Arc::new(BlockingAdapter::new());
     let req = request();
     let started = adapter.started.notified();
@@ -260,7 +263,7 @@ async fn second_producer_during_blocked_create_gets_in_progress_without_read_or_
 
 #[tokio::test]
 async fn success_without_id_uses_paged_search_and_precise_readback_once() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::PagedReadback);
     let result = bind(&store, &adapter, &request()).await.unwrap();
     assert_eq!(result.state, BindingState::Confirmed);
@@ -272,7 +275,7 @@ async fn success_without_id_uses_paged_search_and_precise_readback_once() {
 
 #[tokio::test]
 async fn unknown_submit_never_blindly_retries() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::TimeoutAfterSubmit);
     let first = bind(&store, &adapter, &request()).await.unwrap();
     assert_eq!(first.state, BindingState::Confirmed);
@@ -284,7 +287,7 @@ async fn unknown_submit_never_blindly_retries() {
 
 #[tokio::test]
 async fn later_verification_detects_remote_change_and_does_not_rewrite() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::SuccessWithId);
     let req = request();
     let first = bind(&store, &adapter, &req).await.unwrap();
@@ -300,7 +303,7 @@ async fn later_verification_detects_remote_change_and_does_not_rewrite() {
 
 #[tokio::test]
 async fn verification_compares_numeric_multiplier_by_normalized_value() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::SuccessWithId);
     let req = request();
     let first = bind(&store, &adapter, &req).await.unwrap();
@@ -312,7 +315,7 @@ async fn verification_compares_numeric_multiplier_by_normalized_value() {
 
 #[tokio::test]
 async fn confirmed_only_after_exact_owned_configuration_is_read() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::RemoteChanged);
     let result = bind(&store, &adapter, &request()).await.unwrap();
     assert_eq!(result.state, BindingState::Conflict);
@@ -322,7 +325,7 @@ async fn confirmed_only_after_exact_owned_configuration_is_read() {
 
 #[tokio::test]
 async fn invalid_approval_or_existing_manual_owner_stops_before_external_calls() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::SuccessWithId);
     let mut req = request();
     req.existing_owner = ExistingOwner::Manual;
@@ -336,7 +339,7 @@ async fn invalid_approval_or_existing_manual_owner_stops_before_external_calls()
 
 #[tokio::test]
 async fn confirmed_state_has_one_write_and_distinguishes_permission_denial() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::PermissionDenied);
     let result = bind(&store, &adapter, &request()).await.unwrap();
     assert_eq!(result.state, BindingState::Conflict);
@@ -346,7 +349,7 @@ async fn confirmed_state_has_one_write_and_distinguishes_permission_denial() {
 
 #[tokio::test]
 async fn one_empty_readback_after_possible_submit_stays_unknown_and_never_retries() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::TimeoutAfterSubmitInvisible);
     let result = bind(&store, &adapter, &request()).await.unwrap();
     assert_eq!(result.state, BindingState::OutcomeUnknown);
@@ -357,7 +360,7 @@ async fn one_empty_readback_after_possible_submit_stays_unknown_and_never_retrie
 
 #[tokio::test]
 async fn definite_pre_submit_timeout_does_not_read_or_guess_remote_state() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::TimeoutBeforeSubmit);
     let result = bind(&store, &adapter, &request()).await.unwrap();
     assert_eq!(result.state, BindingState::RetryableNotSubmitted);
@@ -367,7 +370,7 @@ async fn definite_pre_submit_timeout_does_not_read_or_guess_remote_state() {
 
 #[tokio::test]
 async fn multiple_remote_candidates_are_an_explicit_conflict() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::MultipleCandidates);
     let result = bind(&store, &adapter, &request()).await.unwrap();
     assert_eq!(result.state, BindingState::Conflict);
@@ -387,7 +390,7 @@ fn approval_without_confirmed_tags_is_rejected() {
 
 #[tokio::test]
 async fn preflight_page_failure_is_retryable_not_submitted_with_safe_evidence() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::PreflightPageTimeout);
     let result = bind(&store, &adapter, &request()).await.unwrap();
     assert_eq!(result.state, BindingState::RetryableNotSubmitted);
@@ -400,7 +403,7 @@ async fn preflight_page_failure_is_retryable_not_submitted_with_safe_evidence() 
 
 #[tokio::test]
 async fn post_submit_page_failure_persists_unknown_and_never_resends() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::PostSubmitPageTimeout);
     let result = bind(&store, &adapter, &request()).await.unwrap();
     assert_eq!(result.state, BindingState::OutcomeUnknown);
@@ -424,7 +427,7 @@ async fn point_read_must_match_id_and_trusted_owner() {
         Scenario::RemoteDisabled,
     ] {
         let result = bind(
-            &MemoryStore::new(),
+            &SyntheticAuthorization::new(MemoryStore::new()),
             &DeterministicAdapter::new(scenario),
             &request(),
         )
@@ -436,7 +439,7 @@ async fn point_read_must_match_id_and_trusted_owner() {
 
 #[tokio::test]
 async fn same_model_on_another_upstream_line_does_not_block_binding() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::SuccessWithId);
     let req = request();
     adapter.seed_other_line("other-line-channel", &req);
@@ -447,7 +450,7 @@ async fn same_model_on_another_upstream_line_does_not_block_binding() {
 
 #[tokio::test]
 async fn same_name_manual_channel_is_preserved_and_conflicted() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::ManualSameName);
     let req = request();
     adapter.seed_manual_channel("manual-channel", &req);
@@ -458,7 +461,7 @@ async fn same_name_manual_channel_is_preserved_and_conflicted() {
 
 #[tokio::test]
 async fn manually_disabled_same_name_channel_is_never_enabled_or_rewritten() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let adapter = DeterministicAdapter::new(Scenario::ManualSameName);
     let req = request();
     adapter.seed_manual_channel_state("manual-disabled", &req, false);
@@ -483,7 +486,7 @@ fn multiplier_snapshot_is_canonical_and_write_parameters_are_immutable() {
 
 #[tokio::test]
 async fn changed_approval_parameters_cannot_reuse_a_retryable_intent() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let original = request();
     let Reservation::Claimed(claim) = store.reserve(&original).await.unwrap() else {
         panic!("expected claim")
@@ -512,7 +515,7 @@ async fn changed_approval_parameters_cannot_reuse_a_retryable_intent() {
 
 #[tokio::test]
 async fn expired_claim_gets_new_fence_and_old_holder_cannot_write() {
-    let store = MemoryStore::new();
+    let store = SyntheticAuthorization::new(MemoryStore::new());
     let req = request();
     let Reservation::Claimed(old) = store.reserve(&req).await.unwrap() else {
         panic!("expected first claim")
@@ -556,4 +559,98 @@ async fn expired_claim_gets_new_fence_and_old_holder_cannot_write() {
         .unwrap();
     let row = store.row.lock().unwrap();
     assert_eq!(row.as_ref().unwrap().state, BindingState::OutcomeUnknown);
+}
+
+#[tokio::test]
+async fn default_submit_authorization_denies_after_successful_preflight() {
+    let store = MemoryStore::new();
+    let adapter = DeterministicAdapter::new(Scenario::SuccessWithId);
+    let result = bind(&store, &adapter, &request()).await.unwrap();
+    assert_eq!(adapter.calls().revalidate, 1);
+    assert_eq!(adapter.calls().pages, 1);
+    assert_eq!(adapter.calls().creates, 0);
+    assert_eq!(adapter.calls().point_reads, 0);
+    assert_eq!(result.state, BindingState::Conflict);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("current_permission_or_intent_changed")
+    );
+    let row = store.row.lock().unwrap();
+    assert_eq!(row.as_ref().unwrap().state, BindingState::Conflict);
+    assert!(row.as_ref().unwrap().claim.is_none());
+    assert_eq!(
+        row.as_ref().unwrap().result.as_ref().unwrap().reason,
+        result.reason
+    );
+}
+
+#[tokio::test]
+async fn explicit_submit_denial_preserves_fixed_conflict_without_create() {
+    let store = SyntheticAuthorization::new(MemoryStore::new());
+    store.allowed.store(false, Ordering::SeqCst);
+    let adapter = DeterministicAdapter::new(Scenario::SuccessWithId);
+    let result = bind(&store, &adapter, &request()).await.unwrap();
+    assert_eq!(adapter.calls().revalidate, 1);
+    assert_eq!(adapter.calls().pages, 1);
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(adapter.calls().creates, 0);
+    assert_eq!(result.state, BindingState::Conflict);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("current_permission_or_intent_changed")
+    );
+}
+
+#[tokio::test]
+async fn explicit_fixture_permission_does_not_gate_confirmed_readback() {
+    let store = SyntheticAuthorization::new(MemoryStore::new());
+    let adapter = DeterministicAdapter::new(Scenario::SuccessWithId);
+    assert_eq!(
+        bind(&store, &adapter, &request()).await.unwrap().state,
+        BindingState::Confirmed
+    );
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+    // 裸存储缺省拒绝创建，但已确认状态仍可精确回查。
+    assert_eq!(
+        bind(&store.inner, &adapter, &request())
+            .await
+            .unwrap()
+            .state,
+        BindingState::Unchanged
+    );
+    store.allowed.store(false, Ordering::SeqCst);
+    assert_eq!(
+        bind(&store, &adapter, &request()).await.unwrap().state,
+        BindingState::Unchanged
+    );
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(adapter.calls().creates, 1);
+    assert_eq!(adapter.calls().point_reads, 3);
+}
+
+#[tokio::test]
+async fn unknown_readback_never_requests_submit_permission_or_recreates() {
+    let store = SyntheticAuthorization::new(MemoryStore::new());
+    let adapter = DeterministicAdapter::new(Scenario::TimeoutAfterSubmitInvisible);
+    assert_eq!(
+        bind(&store, &adapter, &request()).await.unwrap().state,
+        BindingState::OutcomeUnknown
+    );
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+    let before = adapter.calls();
+    assert_eq!(
+        bind(&store.inner, &adapter, &request())
+            .await
+            .unwrap()
+            .state,
+        BindingState::OutcomeUnknown
+    );
+    store.allowed.store(false, Ordering::SeqCst);
+    assert_eq!(
+        bind(&store, &adapter, &request()).await.unwrap().state,
+        BindingState::OutcomeUnknown
+    );
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(adapter.calls().creates, 1);
+    assert!(adapter.calls().pages > before.pages);
 }

@@ -73,6 +73,12 @@ PTY 诊断将首次创建与重复初始化分别标为 `first` / `repeat`，阶
 
 该阶段先用候选归档的版本入口核对应用 SHA 与配方 SHA 均等于本次候选，再核对数据库无用户表，然后显式迁移两次、package check、真实 PTY 初始化以及重复初始化拒绝。两个候选包进程启动后依次验证：匿名目录请求 401、同源 Cookie 登录与会话读取、写入仅用于候选空库的 `.invalid` 合成站点、以返回 ID 和固定字段读取核对唯一站点，然后通过当前候选正式手工入口创建并独立读回未上架分组和模型线路，最后注销 204、再次匿名读取 401。只有 API 和 Worker 都正常退出后才记录成功。
 
+仅 `package_fresh` 的原受保护包外 JSON 增加字面布尔 `finance_read_enabled: true` 与 `traffic_history_enabled: true`；旧包、升级、恢复和负例库的配置保持原字节与语义。仍由候选 `install.py api` 校验清单、配置、schema 并以原独立持久目录启动，不直接运行二进制、不向宿主环境添加变量、不插入目标或许可。Worker 与其他命令是否接收变量继续由安装器原角色白名单控制。
+
+在同一个 fresh API 上，原匿名目录 401 之后增加精确 GET `/api/v1/finance/targets` 和 `/api/v1/traffic/targets`，两者必须为实际 401；正式同源 Cookie 管理员登录之后、目录写入之前，再 GET 两条相同路由，必须分别为实际 200 和完整 JSON `{"items":[],"next_cursor":null}`、`{"items":[],"next":null}`。不允许缺字段、额外字段、非空目标或非空游标，不以健康检查、字符串包含或创建假登记代替。失败按内部固定步骤返回 `FRESH_FINANCE_UNAUTHENTICATED_FAILED`、`FRESH_TRAFFIC_UNAUTHENTICATED_FAILED`、`FRESH_FINANCE_TARGETS_FAILED` 或 `FRESH_TRAFFIC_TARGETS_FAILED`，不转发响应和异常原文；立即停止后续业务请求，保持原服务上下文退出和 always 清理。
+
+成功证据仅在所有原目录/注销/双进程退出断言通过后增加两个固定小对象 `finance_targets` 与 `traffic_targets`，各为 `{"unauthenticated":401,"authenticated":200,"empty":true}`，不保存配置、URL、ID、Cookie、口令或响应。仍为原有一次 fresh 步骤与原 55 秒外限，不新增作业、阶段或执行次数。离线回归只证明该计划与拒绝断言；实际包外配置→安装器→路由→Cookie→空清单的证据必须由最终同 SHA 获批私有演练提供。本片没有真实验收通过，也不证明任一外部来源许可、账本、计费、流量、会话锁等待或浏览器行为，不关闭 #21。
+
 当前候选的 `POST /api/v1/catalog/sites/{id}/groups/manual` 和 `POST /api/v1/catalog/groups/{id}/lines/manual` 是正式 Cookie 管理员同源入口。`fresh` 仅在自身 `package_fresh` 库和回环服务内使用它们：先 GET 对应站点 `/metadata`，核对 kind、精确身份、名称及 `1..9007199254740991` 的安全整数版本（拒绝布尔、浮点和字符串），把这个版本作为 `expected_parent_version` 创建分组；再 GET 新分组 `/metadata`，核对身份、名称及实际版本后才创建线路。请求只包含原三个字段；两次 201 回执都严格核对原八字段 `kind/id/parent_id/parent_version/stable_key/display_name/version/listed`，新对象须为 `version=1`、`listed=false` 且身份不同于祖先，不额外授予上架或绑定能力。
 
 随后独立 GET 站点详情，核对唯一站点→唯一分组→唯一线路的精确 ID、父子关系、名称、线路 model_key 和分组/线路未上架状态；站点/分组版本及分组默认空说明、无分类/确认标签一并核对。当前详情的分组与线路查询包含未上架记录，因此无需 metadata 兜底，更不能以创建回执冒充读回。Line 详情 DTO 没有 version，创建版本由八字段回执验证；分组稳定键由回执核对，不虚构详情中的 upstream_key。缺项、额外对象、移组/跨站或上架漂移都立即失败，不执行后续业务请求，仍由既有服务上下文及 always 清理路径收尾。

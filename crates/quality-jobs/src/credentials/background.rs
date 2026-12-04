@@ -231,6 +231,9 @@ impl Delegation {
     pub(crate) fn expires_at(&self) -> DateTime<Utc> {
         self.expires
     }
+    pub(crate) fn requires_formal_finish_authority(&self) -> bool {
+        self.durable_id.is_some() && self.endpoint.source == Source::AuthorizedTrial
+    }
 
     fn matches(&self, claim: &Claim) -> bool {
         self.configured()

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use std::sync::{Arc, Mutex};
 
+mod candidate_evidence;
+
 #[derive(Clone)]
 pub struct QualityJobs {
     pub(crate) pool: PgPool,
@@ -398,30 +400,32 @@ impl QualityJobs {
                 // 当前尚无受信独立作品复核端口，不能借助其它通过项签发资格。
                 reason = "manual_review_required";
             } else if row.try_get::<&str, _>("status")? == "completed" && spec.rounds >= 2 {
-                let rounds=sqlx::query("SELECT id,round,evidence,source FROM quality_rounds WHERE job_id=$1 ORDER BY round LIMIT 20").bind(id).fetch_all(&mut *tx).await?;
-                let mut start = None;
-                let mut end = None;
-                let mut valid = rounds.len() == spec.rounds as usize;
-                for (index, round) in rounds.iter().enumerate() {
-                    let data: Value = round.try_get("evidence")?;
-                    valid &= round.try_get::<i32, _>("round")? == index as i32 + 1
-                        && round.try_get::<&str, _>("source")? == "authorized_trial"
-                        && data["outcome"] == "passed";
-                    valid &= data["checks"].as_array().is_some_and(|checks| {
-                        !checks.is_empty()
-                            && checks
-                                .iter()
-                                .filter(|c| c["required"] == true)
-                                .all(|c| c["outcome"] == "passed")
-                    });
-                    start = start.or(data["started_at_ms"].as_u64());
-                    end = data["ended_at_ms"].as_u64();
-                    evidence_ids.push(round.try_get::<i64, _>("id")?);
-                }
-                valid &= start.zip(end).is_some_and(|(s, e)| {
-                    e.saturating_sub(s) >= u64::from(spec.minimum_observation_seconds) * 1000
-                });
-                if valid {
+                // 额外取一条哨兵，防止最多二十轮的计划隐藏多余轮次；查询仍有界。
+                let rounds=sqlx::query("SELECT id,round,evidence,source,outcome,snapshot FROM quality_rounds WHERE job_id=$1 ORDER BY round LIMIT 21").bind(id).fetch_all(&mut *tx).await?;
+                let evidence = rounds
+                    .iter()
+                    .map(|round| {
+                        Ok(candidate_evidence::CandidateRound {
+                            number: round.try_get("round")?,
+                            source: round.try_get("source")?,
+                            outcome: round.try_get("outcome")?,
+                            snapshot: round.try_get("snapshot")?,
+                            evidence: round.try_get("evidence")?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                if candidate_evidence::eligible(
+                    &spec,
+                    &key,
+                    version,
+                    row.try_get("line_id")?,
+                    &row.try_get::<Value, _>("snapshot")?,
+                    &evidence,
+                ) {
+                    evidence_ids = rounds
+                        .iter()
+                        .map(|r| r.try_get::<i64, _>("id"))
+                        .collect::<Result<Vec<_>, _>>()?;
                     reason = "pending_confirmation";
                 }
             }

@@ -180,3 +180,25 @@ CI Cookie/PostgreSQL 回归覆盖两实例同名标签、隐藏/禁用/未登记
 后续仍缺受信目标安装登记与真正 UI 选择器接线；没有自动轮询、来源请求或
 生产采集。NewAPI-Mao #446 的可验证托管身份、单模型控制及回执仍独立待办；
 所有历史聚合继续 AggregateOnly、complete=false，不形成排行、保护或利润结论。
+
+
+## 等待后会话自然到期
+
+历史 GET 在投影序列化后、目标列表 GET 在完成锚点及页查询后，均在原事务提交前
+重新通过同一个 Cookie 构造的 `RequestIdentity::lock` 核验会话。既有用户/会话行锁
+一直持有；复核使用数据库 `clock_timestamp()`，不会把事务开始时刻当作当前时间。
+等待账本 fence 或登记行期间跨过30分钟空闲或12小时绝对期限时，丢弃准备好的页，
+返回现有固定401错误及 `Cache-Control: no-store`、`Vary: Cookie, Origin, Sec-Fetch-Site`，
+不返回 items、next、登记或样本。没有 Cookie 续发、last_seen_at 更新、审计写入或其他
+新 SQL 写入；权限、禁用配置、游标、scope 与数据新鲜度合同保持原样。
+
+`traffic_history` PostgreSQL 目标增加两个独立真实 Cookie 合同：
+`cookie_history_rejects_idle_expiry_after_observation_fence_wait` 与
+`cookie_targets_rejects_absolute_expiry_after_registration_wait`。同 Cookie 先成功读非空页，
+再将唯一合成会话期限设为数据库时钟后600ms，分别持有准确 fence/登记锚点行锁。
+通过阻塞连接 PID、`pg_blocking_pids` 与查询表名在200ms内证实真实等待且尚未到期，
+轮询数据库返回的到期点后释放锁，总占用必须小于800ms，保留距现有1秒锁上限的余量；
+只有401能通过，503不能冒充过期拒绝。成功及失败请求前后逐表指纹不变。
+这些合同沿用 feature-gated `postgres-integration` 与真实迁移的 `sqlx::test` 隔离数据库；
+本次仅离线预编译及列名，未执行 PostgreSQL 正文，时序合同仍待获准的隔离环境实跑。
+本修复只加固已有只读边界，不代表正式采集或下游 NewAPI-Mao #446 已交付。

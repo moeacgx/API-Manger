@@ -310,6 +310,8 @@ async fn list_targets(
             items,
             next_cursor: next.as_ref().map(encode_target_cursor),
         };
+        // 来源fence/登记等待结束后再按原Cookie和数据库实际时钟核验，不更新活动。
+        identity.lock(&mut tx).await.map_err(map_access)?;
         tx.commit().await?;
         Ok(page)
     })
@@ -479,6 +481,15 @@ impl TrustedHomePorts for FinancePorts {
 
     fn now(&self) -> i64 {
         chrono::Utc::now().timestamp()
+    }
+
+    async fn confirm_current(
+        &self,
+        tx: &mut PgConnection,
+        subject: &Self::Subject,
+    ) -> Result<(), FinanceError> {
+        subject.lock(tx).await.map_err(map_access)?;
+        Ok(())
     }
 
     async fn resolve(

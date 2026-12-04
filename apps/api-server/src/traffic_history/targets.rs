@@ -86,6 +86,8 @@ pub(super) async fn list(
         let items=rows.into_iter().map(|row|->Result<Target,sqlx::Error>{Ok(Target {target:row.try_get("target_key")?,instance:Instance {id:row.try_get::<i64,_>("instance_id")?.to_string(),label:row.try_get("label")?},group:row.try_get("group_code")?,requested_model:row.try_get("requested_model")?})}).collect::<Result<Vec<_>,_>>().map_err(|_|error_response(Error::Unavailable))?;
         // 只使用已经返回的末项，不将 lookahead（即使获准）或隐藏候选键写入游标。
         let next=if more {items.last().map(|item|Cursor {after:item.target.clone()})}else{None};
+        // 锚点或页查询可能等待登记锁；提交前复核同一会话的自然期限，不续期。
+        identity.lock(&mut tx).await.map_err(access_error)?;
         tx.commit().await.map_err(|_|error_response(Error::Unavailable))?;
         Ok(Json(Page {items,next}).into_response())
     }.await;

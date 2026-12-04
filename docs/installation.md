@@ -48,6 +48,23 @@ python3 -B install.py worker --config /etc/api-manger/installation.json
 
 开启仅在同一正式数据库池和既有同源 Cookie 路由上安装固定 `Registered + LocalResponder` 只读咨询层，并继续受全局冷启动门禁约束。它不表示已登记、已获准或已验收；真实实例 Read、知识 Read、精确目录试测登记/激活、质量披露和操作历史的独立授权仍分别从数据库核验，未登记、许可失败或撤销沿用现有合同，管理员会话不会生成目标。有权的正式目标须由另经批准的登记流程提供；此项不创建许可，不接受 URL、任意 Provider 或外部工具，也不启用知识写入、Agent 身份、动作预览/执行或其他来源。配置仅供安装方受控编辑，不向普通用户提供开关；本次接线不执行真实安装或启用现有环境。
 
+## 财务与流量历史只读安装开关
+
+仅候选 `format: 2` 包可在上述受保护包外 JSON 中分别添加可选布尔字段 `finance_read_enabled` 和 `traffic_history_enabled`。原示例文件不修改、不要求旧配置补字段；两者缺省或字面 `false` 均关闭，互不隐式开启。需要启用时由安装方受控编辑，例如以下仅为追加字段片段，仍须保留所有原必填配置：
+
+```json
+{
+  "finance_read_enabled": true,
+  "traffic_history_enabled": false
+}
+```
+
+只有字面 JSON `true` 才由 `install.py api` 分别向 API 子进程注入固定字符串 `API_MANGER_FINANCE_READ_ENABLED=true` 或 `API_MANGER_TRAFFIC_HISTORY_ENABLED=true`。两者均支持独立关闭或开启的四种组合；数字、字符串、`null`、数组、对象以原固定 `CONFIG_TYPES` 拒绝，未知配置键仍为 `CONFIG_KEYS`。不继承宿主同名环境变量；Worker、迁移、初始化、检查、psql 版本探测及查询均不接收这两个变量。原知识/咨询、PAT 和 Worker ModelTest 文件配置仍按各自角色白名单独立生效。
+
+固定旧应用 `d5d988acdbe61204d88a4709f2a8a85f7a5de63c` 使用当前配方生成 `format: 1` 包。旧包在任一新字段显式为 `true` 时，以登记到安装器错误码白名单的 `CONFIG_READ_FEATURES_FORMAT` 拒绝：先完整校验包清单与散列，再读取并校验受保护配置，在任何数据库/schema 检查或二进制执行之前拒绝，不静默忽略开启意图。原配置缺省或显式 `false` 保持兼容；旧演练无需改动。`verify/version` 仍只验证和报告清单，不读取配置或执行数据库/服务，不能把它们成功当作启用配置验证完成。
+
+这些开关仅打开现有正式读取面，不创建目标、许可或登记。API 继续核验正式同源 Cookie、实例 Read 和当前精确授权登记；未登记、过期或撤权沿用既有拒绝合同。开启财务不生成账单或 verifier，开启流量历史不启动采集，也不授予上游/下游权限或写入能力。不得直接运行二进制绕过安装包预检。本片只完成离线包配置/角色隔离回归，不读取或写入真实来源，不代表安装、正式财务/历史业务读取或 #21/#18/#19 已验收；最终仍需另行批准同一固定候选的私有真实验收。
+
 ## PostgreSQL 连接子集与固定诊断
 
 安装器明确只支持 `postgres://` 或 `postgresql://` 的以下子集，原有 Rust 二进制接收同一未经改写的 URI。这是 Rust 支持范围的收紧，不是扩大初始化边界：

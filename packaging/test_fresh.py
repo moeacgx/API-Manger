@@ -17,7 +17,8 @@ SITE_ID = '11111111-1111-4111-8111-111111111111'
 GROUP_ID = '22222222-2222-4222-8222-222222222222'
 LINE_ID = '33333333-3333-4333-8333-333333333333'
 FRESH_ORDER = ['version', 'blank', 'migrate', 'migrate', 'check', 'init', 'repeat_init',
-               'start', 'unauthenticated', 'login', 'write', 'readback', 'site_metadata',
+               'start', 'unauthenticated', 'finance_unauthenticated', 'traffic_unauthenticated',
+               'login', 'finance_targets', 'traffic_targets', 'write', 'readback', 'site_metadata',
                'group_write', 'group_metadata', 'line_write', 'detail_readback',
                'logout', 'logout_denial', 'stop']
 
@@ -68,6 +69,16 @@ class FreshTest(unittest.TestCase):
                 status, value = changed[1](status, copy.deepcopy(value))
             return status, value
         def request(method, path, body=None, expected=200):
+            if path in ('/api/v1/finance/targets', '/api/v1/traffic/targets'):
+                self.assertEqual((method, body), ('GET', None))
+                service = 'finance' if path == '/api/v1/finance/targets' else 'traffic'
+                if 'login' not in events:
+                    self.assertEqual(expected, 401)
+                    return response(service + '_unauthenticated', {}, 401)
+                self.assertNotIn('logout', events)
+                self.assertEqual(expected, 200)
+                cursor = 'next_cursor' if service == 'finance' else 'next'
+                return response(service + '_targets', {'items': [], cursor: None})
             if expected == 401:
                 event('logout_denial' if 'logout' in events else 'unauthenticated')
                 return 401, {}
@@ -147,6 +158,9 @@ class FreshTest(unittest.TestCase):
                 payload = emit.call_args.args[1]
                 self.assertEqual(payload['candidate_sha'], candidate)
                 self.assertTrue(payload['api_worker_clean_stop'])
+                for service in ('finance', 'traffic'):
+                    self.assertEqual(payload[service + '_targets'],
+                                     {'unauthenticated': 401, 'authenticated': 200, 'empty': True})
                 self.assertNotIn('memory-only', json.dumps(payload))
                 self.assertNotIn('invalid', json.dumps(payload))
                 for identity in (SITE_ID, GROUP_ID, LINE_ID):
@@ -162,6 +176,34 @@ class FreshTest(unittest.TestCase):
         events, error = self.exercise()
         self.assertIsNone(error)
         self.assertEqual(events, FRESH_ORDER)
+
+    def test_selector_anonymous_and_authenticated_statuses_are_exact(self):
+        for service in ('finance', 'traffic'):
+            for status in (200, 403, 404, 500, 503):
+                with self.subTest(service=service, anonymous_status=status):
+                    self.assert_rejected(service + '_unauthenticated', lambda _, body: (status, body))
+            for status in (201, 204, 401, 403, 404, 500, 503):
+                with self.subTest(service=service, authenticated_status=status):
+                    self.assert_rejected(service + '_targets', lambda _, body: (status, body))
+
+    def test_selectors_require_exact_empty_json_and_no_registered_target(self):
+        for service, cursor in (('finance', 'next_cursor'), ('traffic', 'next')):
+            for body in ({}, {'items': []}, {cursor: None}, {'items': [], cursor: None, 'extra': False},
+                         {'items': [{'id': 'private-target'}], cursor: None}, {'items': [], cursor: 'private-cursor'},
+                         {'items': [], cursor: False}, {'items': None, cursor: None},
+                         {'items': {}, cursor: None}, {'items': [], 'wrong_cursor': None}, [], None,
+                         '{"items":[],"' + cursor + '":null}'):
+                with self.subTest(service=service, body_type=type(body).__name__):
+                    self.assert_rejected(service + '_targets', lambda status, _: (status, body))
+
+    def test_selector_failures_are_redacted_stop_and_never_emit_success(self):
+        for point in ('finance_unauthenticated', 'traffic_unauthenticated', 'finance_targets', 'traffic_targets'):
+            for error in (RuntimeError('private response\nCookie=secret'), OSError('private connection'),
+                          rehearsal.InitializationFailure('first', 'credentials_sent', 1)):
+                with self.subTest(point=point, kind=type(error).__name__):
+                    events, code = self.exercise(fail=point, injected=error)
+                    self.assertEqual(code, 'FRESH_' + point.upper() + '_FAILED')
+                    self.assertEqual(events, FRESH_ORDER[:FRESH_ORDER.index(point) + 1] + ['stop'])
 
     def test_wrong_archive_and_nonblank_database_stop_before_mutation(self):
         events, error = self.exercise(wrong_identity=True)
@@ -201,7 +243,11 @@ class FreshTest(unittest.TestCase):
     def test_failures_are_fixed_and_never_publish_success(self):
         for point, code in [('version', 'IDENTITY'), ('blank', 'BLANK'), ('migrate', 'MIGRATE'),
                             ('check', 'CHECK'), ('init', 'INIT'), ('repeat_init', 'REPEAT_INIT'),
-                            ('start', 'START'), ('unauthenticated', 'UNAUTHENTICATED'), ('login', 'LOGIN'),
+                            ('start', 'START'), ('unauthenticated', 'UNAUTHENTICATED'),
+                            ('finance_unauthenticated', 'FINANCE_UNAUTHENTICATED'),
+                            ('traffic_unauthenticated', 'TRAFFIC_UNAUTHENTICATED'),
+                            ('login', 'LOGIN'), ('finance_targets', 'FINANCE_TARGETS'),
+                            ('traffic_targets', 'TRAFFIC_TARGETS'),
                             ('write', 'WRITE'), ('readback', 'READBACK'), ('site_metadata', 'SITE_METADATA'),
                             ('group_write', 'GROUP_WRITE'), ('group_metadata', 'GROUP_METADATA'),
                             ('line_write', 'LINE_WRITE'), ('detail_readback', 'DETAIL_READBACK'), ('logout', 'LOGOUT'),
@@ -294,6 +340,47 @@ class FreshTest(unittest.TestCase):
                     events, code = self.exercise(fail=point, injected=error)
                     self.assertEqual(code, 'FRESH_' + point.upper() + '_FAILED')
                     self.assertEqual(events, FRESH_ORDER[:FRESH_ORDER.index(point) + 1] + ['stop'])
+
+
+class FreshConfigurationTest(unittest.TestCase):
+    def test_only_fresh_adds_literal_booleans_other_configs_preserve_parent_bytes(self):
+        # 一次只读父对象探针确认的冻结合成合同；常规测试不需要 Git 或外部历史。
+        private = Path('synthetic-private')
+        cases = (('package_old', 18081), ('package_upgrade', 18082), ('package_restore', 18083),
+                 ('package_empty', 18084), ('package_fresh', 18085))
+        self.assertEqual(rehearsal.DATABASES, tuple(database for database, _ in cases))
+        state = {'db_secret': 'memory-only'}
+        for database, port in cases:
+            folder = private / database
+            file = private / (database + '.json')
+            # 仅路径按平台作 JSON 转义，字段顺序、空格和其余字节均独立冻结。
+            original_bytes = (
+                '{"DATABASE_URL": "postgres://package_owner:memory-only@127.0.0.1:5432/' + database + '", '
+                '"dedicated_database": "' + database + '", "HTTP_ADDR": "127.0.0.1:' + str(port) + '", '
+                '"AUTH_ORIGIN": "http://127.0.0.1:' + str(port) + '", "state_directory": ' + json.dumps(str(folder)) + ', '
+                '"isolated_loopback": true}').encode('utf-8')
+            with self.subTest(database=database), patch.object(rehearsal, 'PRIVATE', private), \
+                 patch.object(Path, 'mkdir', autospec=True) as mkdir, \
+                 patch.object(Path, 'write_text', autospec=True) as write, \
+                 patch.object(Path, 'chmod', autospec=True) as chmod:
+                result_path = rehearsal.config(state,database,port)
+                self.assertEqual(result_path, str(file))
+                write.assert_called_once()
+                self.assertEqual(write.call_args.args[0], file)
+                actual_bytes = write.call_args.args[1].encode('utf-8')
+                value = json.loads(actual_bytes)
+                if database == 'package_fresh':
+                    self.assertEqual(actual_bytes, original_bytes[:-1] +
+                                     b', "finance_read_enabled": true, "traffic_history_enabled": true}')
+                    for key in ('finance_read_enabled','traffic_history_enabled'):
+                        self.assertIs(value.pop(key), True)
+                    self.assertEqual(value, json.loads(original_bytes))
+                else:
+                    self.assertEqual(actual_bytes, original_bytes)
+                    self.assertFalse({'finance_read_enabled','traffic_history_enabled'} & value.keys())
+                mkdir.assert_called_once_with(folder, mode=0o700, exist_ok=True)
+                chmod.assert_called_once_with(file, 0o600)
+                self.assertEqual(state, {'db_secret':'memory-only'})
 
 
 class FreshIsolationTest(unittest.TestCase):

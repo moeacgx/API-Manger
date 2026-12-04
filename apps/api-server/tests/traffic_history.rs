@@ -241,6 +241,8 @@ async fn fingerprint(pool: &PgPool) -> Value {
         "traffic_observation_fences",
         "traffic_observation_samples",
         "access_business_audit",
+        "access_audit",
+        "access_login_budget",
     ] {
         let value:Value=sqlx::query_scalar(&format!("SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text),'[]'::jsonb) FROM {table} t")).fetch_one(pool).await.unwrap();
         values.push(value);
@@ -973,4 +975,165 @@ async fn cookie_target_selector_waits_for_revocation_and_never_uses_cursor_as_gr
         StatusCode::UNAUTHORIZED
     );
     assert!(fingerprint(&pool).await == before);
+}
+
+// 两个入口分别覆盖空闲与绝对期限；锁等待、到期判断均取数据库事实，不盲等。
+async fn expires_during_locked_read(pool: PgPool, history: bool) {
+    use std::time::{Duration, Instant};
+    let (actor, _) = seed(&pool).await;
+    let enabled = app(pool.clone(), true);
+    let cookie = login(&enabled).await;
+    let end = chrono::Utc::now().timestamp() as u64 / 300 * 300;
+    collect(&pool, "history-a", end, 0).await;
+    let uri = if history {
+        "/api/v1/traffic/targets/history-a/history?limit=1".to_owned()
+    } else {
+        format!("/api/v1/traffic/targets{}", selector_cursor("empty"))
+    };
+    // 独立测试数据库内仅一个真实登录会话，同一 Cookie 先成功回读非空页。
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM access_sessions WHERE actor_id=$1")
+            .bind(actor)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    let request = || {
+        Request::builder()
+            .uri(&uri)
+            .header("cookie", &cookie)
+            .header("origin", "https://localhost")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let before_control = fingerprint(&pool).await;
+    let control = enabled.clone().oneshot(request()).await.unwrap();
+    assert_eq!(control.status(), StatusCode::OK);
+    assert_eq!(control.headers()["cache-control"], "no-store");
+    assert_eq!(control.headers()["vary"], "Cookie, Origin, Sec-Fetch-Site");
+    assert!(control.headers().get("set-cookie").is_none());
+    let control: Value =
+        serde_json::from_slice(&to_bytes(control.into_body(), 524288).await.unwrap()).unwrap();
+    assert!(!control["items"].as_array().unwrap().is_empty());
+    assert_eq!(fingerprint(&pool).await, before_control);
+
+    // 精确行锁：历史卡在初次身份/登记核验之后的 fence，选择器卡在登记锚点。
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let (lock_sql, query_fragment) = if history {
+        (
+            "SELECT target_id FROM traffic_observation_fences WHERE instance_id='history-ledger-a' AND target_id='history-a' FOR UPDATE",
+            "traffic_observation_fences",
+        )
+    } else {
+        (
+            "SELECT target_key FROM traffic_history_targets WHERE target_key='empty' FOR UPDATE",
+            "traffic_history_targets",
+        )
+    };
+    let locked: String = sqlx::query_scalar(lock_sql)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    assert_eq!(locked, if history { "history-a" } else { "empty" });
+    // 监控连接提前取得，排除连接池排队占用子秒预算。
+    let mut monitor = pool.acquire().await.unwrap();
+    let started = Instant::now();
+    let expiry_sql = if history {
+        "UPDATE access_sessions SET last_seen_at=clock_timestamp()-interval '30 minutes'+interval '600 milliseconds' WHERE actor_id=$1 RETURNING last_seen_at+interval '30 minutes'"
+    } else {
+        "UPDATE access_sessions SET created_at=clock_timestamp()-interval '12 hours'+interval '600 milliseconds' WHERE actor_id=$1 RETURNING created_at+interval '12 hours'"
+    };
+    let expires_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(expiry_sql)
+        .bind(actor)
+        .fetch_one(&mut *monitor)
+        .await
+        .unwrap();
+    let before = fingerprint(&pool).await;
+    let mut pending = tokio::spawn(enabled.clone().oneshot(request()));
+    let observed = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            // 只认本数据库、指定阻塞 PID 以及准确目标查询的真实锁等待。
+            let waiter: Option<i32> = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock' AND position($2 in query)>0")
+                .bind(blocker_pid).bind(query_fragment).fetch_optional(&mut *monitor).await.unwrap();
+            if let Some(waiter) = waiter {
+                let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                    .fetch_one(&mut *monitor).await.unwrap();
+                break (waiter, now);
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await;
+    // 即使时序未达标也先释放锁、收回请求，避免留下后台任务。
+    let expired = if observed.is_ok() {
+        tokio::time::timeout(Duration::from_millis(650), async {
+            loop {
+                let reached: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
+                    .bind(expires_at)
+                    .fetch_one(&mut *monitor)
+                    .await
+                    .unwrap();
+                if reached {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    } else {
+        false
+    };
+    let held_for = started.elapsed();
+    blocker.rollback().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), &mut pending).await;
+    if result.is_err() {
+        pending.abort();
+        let _ = pending.await;
+        panic!("释放精确阻塞行后请求未在预算内返回");
+    }
+    let response = result.unwrap().unwrap().unwrap();
+    let (_, wait_started_at) = observed.expect("必须在200ms内证实准确行锁等待");
+    assert!(
+        wait_started_at < expires_at,
+        "会话必须在已证实等待之后自然到期"
+    );
+    assert!(expired, "必须由数据库实际时钟证实到期");
+    assert!(
+        held_for < Duration::from_millis(800),
+        "600ms到期场景须保留距1秒锁上限至少200ms的余量"
+    );
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "必须是过期401，不能以锁超时503充数"
+    );
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["vary"], "Cookie, Origin, Sec-Fetch-Site");
+    assert!(response.headers().get("set-cookie").is_none());
+    let value: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 524288).await.unwrap()).unwrap();
+    assert_eq!(value, json!({"status":"unauthenticated"}));
+    for field in ["items", "next", "registration", "sample"] {
+        assert!(value.get(field).is_none());
+    }
+    assert_eq!(
+        fingerprint(&pool).await,
+        before,
+        "会话活动、登记、样本与审计逐行不变"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cookie_history_rejects_idle_expiry_after_observation_fence_wait(pool: PgPool) {
+    expires_during_locked_read(pool, true).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cookie_targets_rejects_absolute_expiry_after_registration_wait(pool: PgPool) {
+    expires_during_locked_read(pool, false).await;
 }

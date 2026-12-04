@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 # 诊断协议只允许完整固定码；原始驱动错误不得进入此集合。
 ERROR_CODES = frozenset("""PKG_ROOT PKG_LINK PKG_DIR PKG_SPECIAL PKG_ALLOWLIST PKG_FORMAT
 PKG_CONTRACT PKG_SHA PKG_RECIPE PKG_FILES PKG_REQUIRED PKG_HASH PKG_SUMS PKG_DUPLICATE
-CONFIG_PATH CONFIG_PERMISSIONS CONFIG_OUTSIDE_PACKAGE CONFIG_KEYS CONFIG_TYPES
+CONFIG_PATH CONFIG_PERMISSIONS CONFIG_OUTSIDE_PACKAGE CONFIG_KEYS CONFIG_TYPES CONFIG_READ_FEATURES_FORMAT
 CONFIG_DATABASE CONFIG_DEDICATED_DATABASE CONFIG_BIND CONFIG_ORIGIN CONFIG_LOOPBACK
 CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED CONFIG_UPSTREAM_PAT CONFIG_MODEL_TEST CONFIG_OPS_KNOWLEDGE_MODE PLATFORM PLATFORM_RELEASE
 RUN_AS_DEDICATED_USER INIT_LOCAL_TERMINAL DATABASE_CLIENT_VERSION DATABASE_CHECK
@@ -124,15 +124,23 @@ def verify(root):
     return manifest
 
 
+# 仅将受保护配置中的字面 true 传给 API；其他角色与宿主环境均无授权作用。
+READ_FEATURES = {
+    "finance_read_enabled": "API_MANGER_FINANCE_READ_ENABLED",
+    "traffic_history_enabled": "API_MANGER_TRAFFIC_HISTORY_ENABLED",
+}
+
+
 def _configuration_fields(config):
     keys = {"DATABASE_URL", "dedicated_database", "HTTP_ADDR", "AUTH_ORIGIN",
             "state_directory", "isolated_loopback"}
     require(isinstance(config, dict) and keys <= set(config)
             and set(config) <= keys | {"operations_consultation_enabled", "upstream_pat_keys_file", "operations_knowledge_mode",
-                                      "model_test_registrations_file", "model_test_keys_file"}, "CONFIG_KEYS")
+                                      "model_test_registrations_file", "model_test_keys_file"} | READ_FEATURES.keys(), "CONFIG_KEYS")
     require(all(isinstance(config[k], str) for k in keys - {"isolated_loopback"})
             and type(config["isolated_loopback"]) is bool
-            and type(config.get("operations_consultation_enabled", False)) is bool, "CONFIG_TYPES")
+            and type(config.get("operations_consultation_enabled", False)) is bool
+            and all(type(config.get(key, False)) is bool for key in READ_FEATURES), "CONFIG_TYPES")
     _knowledge_mode(config)
     if "upstream_pat_keys_file" in config:
         _upstream_pat_path(config["upstream_pat_keys_file"])
@@ -276,6 +284,10 @@ def environment(config, root, command=None):
         env["API_MANGER_OPS_CONSULTATION_ENABLED"] = "true"
     if command == "api" and "upstream_pat_keys_file" in config:
         env["API_MANGER_UPSTREAM_PAT_KEYS_FILE"] = str(_upstream_pat_path(config["upstream_pat_keys_file"]))
+    if command == "api":
+        for key, variable in READ_FEATURES.items():
+            if config.get(key, False) is True:
+                env[variable] = "true"
     model_test_paths = _model_test_paths(config)
     if command == "worker" and model_test_paths:
         env["API_MANGER_MODEL_TEST_REGISTRATIONS_FILE"] = str(model_test_paths[0])
@@ -346,6 +358,9 @@ def main():
     require(os.geteuid() != 0, "RUN_AS_DEDICATED_USER")
     require(args.config is not None, "CONFIG_REQUIRED")
     config = configuration(args.config, root)
+    # 清单已完整校验；固定旧包不接受显式启用，拒绝必须早于任何数据库或进程调用。
+    require(not any(config.get(key, False) is True for key in READ_FEATURES)
+            or manifest["format"] == 2, "CONFIG_READ_FEATURES_FORMAT")
     if args.command == "init-admin":
         require(sys.stdin.isatty() and sys.stderr.isatty(), "INIT_LOCAL_TERMINAL")
     schema(config, root, complete=args.command != "migrate")

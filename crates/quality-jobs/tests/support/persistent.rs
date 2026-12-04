@@ -172,6 +172,193 @@ async fn trusted_scheduler_exact_intent_keeps_authority_evidence_and_unknown_nev
     }
 }
 
+fn claimed_success_evidence(
+    claim: &api_manger_quality_jobs::worker::Claim,
+) -> api_manger_quality::RoundEvidence {
+    use api_manger_quality::{
+        CheckEvidence, EvidenceSource, Outcome, RoundEvidence, SampleEvidence, SampleStatistics,
+    };
+    RoundEvidence {
+        binding: claim.snapshot.binding.clone(),
+        source: EvidenceSource::AuthorizedTrial,
+        executor_version: "test-finish-boundary-only".into(),
+        plan_key: claim.key.clone(),
+        plan_version: claim.version.to_string(),
+        round: claim.round,
+        started_at_ms: 10,
+        ended_at_ms: 20,
+        duration_ms: 10,
+        maximum_duration_ms: 5000,
+        outcome: Outcome::Passed,
+        requests_used: 1,
+        qualifies_for_intake: false,
+        checks: vec![CheckEvidence {
+            kind: CheckKind::Availability,
+            check_version: "1".into(),
+            sample_bank_version: "fixed-v1".into(),
+            required: true,
+            outcome: Outcome::Passed,
+            reason: Reason::Measured,
+            samples: vec![SampleEvidence {
+                sample_id: "Availability-1".into(),
+                concurrency_wait_ms: 0,
+                started_at_ms: 10,
+                ended_at_ms: 20,
+                latency_ms: Some(10),
+                request_attempted: true,
+                request_started_at_ms: Some(10),
+                request_ended_at_ms: Some(20),
+                outcome: Outcome::Passed,
+                reason: Reason::Measured,
+                http_status: Some(200),
+                response_sha256: Some("00".repeat(32)),
+                cached_tokens: None,
+                prompt_tokens: Some(10),
+                score: Some(100),
+                artifact: None,
+            }],
+            statistics: SampleStatistics::default(),
+        }],
+    }
+}
+
+#[tokio::test]
+async fn formal_finish_rechecks_current_authority_and_keeps_committed_intent_unknown() {
+    for invalidation in [
+        "none",
+        "missing_permit",
+        "revoked",
+        "expired",
+        "plan_changed",
+        "actor_grant_removed",
+        "grant_removed",
+        "credential_changed",
+    ] {
+        let (f, vault, claim, reference) =
+            setup_with_source(false, None, Source::AuthorizedTrial).await;
+        // 仅直接提交合成结果测试 finish 门禁；此回归不冒充或调用供应商。
+        let (jobs, authority) = if invalidation == "missing_permit" {
+            (f.worker.clone(), None)
+        } else {
+            let (jobs, authority) = issue(&f, &claim, reference).await;
+            jobs.background_trial(&claim, &vault)
+                .reserve_sample(&claim.snapshot.binding, "Availability-1")
+                .await
+                .unwrap();
+            (jobs, Some(authority))
+        };
+        if invalidation == "revoked" {
+            TrustedInstallation::new(independent_pool(&f).await)
+                .revoke(authority.unwrap())
+                .await
+                .unwrap();
+        } else if invalidation == "expired" {
+            sqlx::query("UPDATE quality_model_test_authorities SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+                .bind(authority.unwrap().value())
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        } else if invalidation == "plan_changed" {
+            sqlx::query(
+                "INSERT INTO quality_plan_versions(plan_key,version,spec) SELECT plan_key,version+1,spec FROM quality_plan_versions WHERE plan_key=$1 AND version=$2",
+            )
+            .bind(&claim.key)
+            .bind(claim.version)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE quality_plans SET current_version=$2 WHERE key=$1")
+                .bind(&claim.key)
+                .bind(claim.version + 1)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        } else if invalidation == "actor_grant_removed" {
+            sqlx::query(
+                "DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='configure'",
+            )
+            .bind(claim.actor)
+            .bind(reference.scope.instance_id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        } else if invalidation == "grant_removed" {
+            sqlx::query("DELETE FROM access_credential_grants WHERE actor_id=$1 AND instance_id=$2 AND target_id=$3 AND purpose='model_test'")
+                .bind(claim.actor)
+                .bind(reference.scope.instance_id)
+                .bind(reference.scope.upstream_target_id)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        } else if invalidation == "credential_changed" {
+            sqlx::query("UPDATE access_credentials SET version=version+1 WHERE id=$1")
+                .bind(reference.id)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        }
+        jobs.finish(&claim, Ok(claimed_success_evidence(&claim)))
+            .await
+            .unwrap();
+
+        let rounds: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM quality_rounds WHERE job_id=$1 AND round=$2 AND fence=$3",
+        )
+        .bind(&claim.id)
+        .bind(claim.round as i32)
+        .bind(claim.fence)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        let (status, reason, round): (String, String, i32) =
+            sqlx::query_as("SELECT status,reason,round FROM quality_jobs WHERE id=$1")
+                .bind(&claim.id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        let reserved: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM quality_requests WHERE job_id=$1 AND round=$2 AND fence=$3",
+        )
+        .bind(&claim.id)
+        .bind(claim.round as i32)
+        .bind(claim.fence)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        let sent = invalidation != "missing_permit";
+        let expected_reserved = if sent { 1 } else { 0 };
+        assert_reserved(&f, expected_reserved).await;
+        if invalidation == "none" {
+            assert_eq!(rounds, 1);
+            assert_eq!(status, "completed");
+            assert_eq!(reason, "rounds_completed");
+            assert_eq!(round, claim.round as i32 + 1);
+        } else {
+            assert_eq!(rounds, 0, "{invalidation}");
+            assert_eq!(
+                status,
+                if sent { "unknown" } else { "blocked" },
+                "{invalidation}"
+            );
+            assert_eq!(
+                reason,
+                if sent {
+                    "request_outcome_unknown"
+                } else {
+                    "authorization_denied"
+                },
+                "{invalidation}"
+            );
+            assert_eq!(round, claim.round as i32, "{invalidation}");
+            assert_eq!(reserved, expected_reserved, "{invalidation}");
+            let candidate = f.admin.candidate_for_approval(&claim.id).await.unwrap();
+            assert!(candidate["candidate"].is_null(), "{invalidation}");
+            assert!(f.worker.claim().await.unwrap().is_none(), "{invalidation}");
+        }
+        f.cleanup().await;
+    }
+}
+
 async fn independent_pool(f: &Fixture) -> PgPool {
     let search = format!("SET search_path TO {}", f.schema);
     PgPoolOptions::new()

@@ -317,12 +317,135 @@ impl QualityJobs {
         result: Result<RoundEvidence, Reason>,
     ) -> Result<(), Error> {
         let mut tx = transaction(&self.pool).await?;
-        lock_plan(&mut tx, &claim.key).await?;
-        let row=sqlx::query("SELECT fence,status,lease_until>clock_timestamp() lease_valid FROM quality_jobs WHERE id=$1 FOR UPDATE").bind(&claim.id).fetch_one(&mut *tx).await?;
-        if row.try_get::<i64, _>("fence")? != claim.fence
-            || row.try_get::<&str, _>("status")? != "running"
-            || row.try_get::<Option<bool>, _>("lease_valid")? != Some(true)
+        let formal_claim = claim.snapshot.source == Source::AuthorizedTrial;
+        #[cfg(feature = "trusted-model-test")]
+        let formal_delegation = self
+            .delegation
+            .as_ref()
+            .filter(|delegation| delegation.requires_formal_finish_authority());
+        if formal_claim && !claim_is_current(&mut tx, claim, false).await? {
+            tx.commit().await?;
+            return Ok(());
+        }
+        let mut final_authority_current = !formal_claim;
+        #[cfg(feature = "trusted-model-test")]
+        if formal_claim {
+            final_authority_current = match formal_delegation {
+                Some(delegation) => delegation.current(&mut tx, claim).await?,
+                None => false,
+            };
+        }
+        let (plan_version, plan_spec) = if formal_claim {
+            match try_lock_plan(&mut tx, &claim.key).await? {
+                Some(plan) => plan,
+                None => {
+                    tx.rollback().await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            lock_plan(&mut tx, &claim.key).await?
+        };
+        let row_query = if formal_claim {
+            "SELECT j.fence,j.status,j.round,j.plan_key,j.plan_version,j.line_id,j.target_version,j.snapshot,j.lease_until>clock_timestamp() lease_valid,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.id=$1 FOR UPDATE OF j NOWAIT FOR SHARE OF o NOWAIT"
+        } else {
+            "SELECT j.fence,j.status,j.round,j.plan_key,j.plan_version,j.line_id,j.target_version,j.snapshot,j.lease_until>clock_timestamp() lease_valid,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.id=$1 FOR UPDATE OF j FOR SHARE OF o"
+        };
+        let row = match sqlx::query(row_query)
+            .bind(&claim.id)
+            .fetch_optional(&mut *tx)
+            .await
         {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                tx.rollback().await?;
+                return Ok(());
+            }
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+                tx.rollback().await?;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let task_matches = row.try_get::<i64, _>("fence")? == claim.fence
+            && row.try_get::<&str, _>("status")? == "running"
+            && row.try_get::<Option<bool>, _>("lease_valid")? == Some(true)
+            && row.try_get::<i32, _>("round")? == claim.round as i32
+            && row.try_get::<&str, _>("plan_key")? == claim.key
+            && row.try_get::<i64, _>("plan_version")? == claim.version
+            && row.try_get::<&str, _>("line_id")? == claim.snapshot.binding.line_id
+            && row.try_get::<Option<i64>, _>("target_version")?
+                == Some(claim.snapshot.registration_version)
+            && row.try_get::<Value, _>("snapshot")? == encode(&claim.snapshot)?
+            && row.try_get::<i64, _>("actor_id")? == claim.actor
+            && row.try_get::<bool, _>("periodic")? == claim.periodic;
+        if !task_matches {
+            tx.commit().await?;
+            return Ok(());
+        }
+        if !formal_claim
+            && (plan_version != claim.version || encode(&plan_spec)? != encode(&claim.spec)?)
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
+        if formal_claim {
+            final_authority_current &= plan_version == claim.version
+                && plan_spec.enabled
+                && encode(&plan_spec)? == encode(&claim.spec)?;
+            if final_authority_current {
+                final_authority_current = snapshot_in_scope(
+                    &mut tx,
+                    &claim.key,
+                    claim.version,
+                    &claim.snapshot.binding.line_id,
+                    &claim.snapshot,
+                )
+                .await?
+                    && current_target(&mut tx, &claim.snapshot, claim.periodic)
+                        .await?
+                        .is_none()
+                    && current_quote_is_live(&mut tx, &claim.snapshot).await?;
+            }
+        }
+        #[cfg(feature = "trusted-model-test")]
+        if formal_claim && let Some(delegation) = formal_delegation {
+            // 共享权限锁已按顺序取得并保持；目录锁等待后再次用DB时钟检查硬期限。
+            let still_live: bool = sqlx::query_scalar(
+                "SELECT clock_timestamp()<$1 AND clock_timestamp()<$2 AND EXISTS(
+                    SELECT 1 FROM quality_jobs WHERE id=$3 AND status='running'
+                    AND fence=$4 AND round=$5 AND lease_until>clock_timestamp()
+                )",
+            )
+            .bind(delegation.expires_at())
+            .bind(claim.snapshot.expires_at)
+            .bind(&claim.id)
+            .bind(claim.fence)
+            .bind(claim.round as i32)
+            .fetch_one(&mut *tx)
+            .await?;
+            final_authority_current &= still_live;
+        }
+        if formal_claim && !final_authority_current {
+            let sent: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM quality_requests WHERE job_id=$1 AND round=$2 AND fence=$3)",
+            )
+            .bind(&claim.id)
+            .bind(claim.round as i32)
+            .bind(claim.fence)
+            .fetch_one(&mut *tx)
+            .await?;
+            stop(
+                &mut tx,
+                &claim.id,
+                if sent { "unknown" } else { "blocked" },
+                if sent {
+                    "request_outcome_unknown"
+                } else {
+                    "authorization_denied"
+                },
+            )
+            .await?;
             tx.commit().await?;
             return Ok(());
         }
@@ -366,6 +489,21 @@ impl QualityJobs {
                 };
                 sqlx::query("UPDATE quality_jobs SET status=$2,reason=$3,round=round+1,lease_until=NULL,next_at=clock_timestamp()+make_interval(secs=>$4::bigint::double precision) WHERE id=$1")
                     .bind(&claim.id).bind(status).bind(reason).bind(i64::from(claim.spec.interval_seconds)).execute(&mut *tx).await?;
+                #[cfg(feature = "trusted-model-test")]
+                if formal_claim && let Some(delegation) = formal_delegation {
+                    // 写入证据后再读墙钟；超时则整体回滚，另以精确claim将已发送轮次标为unknown。
+                    let still_live: bool =
+                        sqlx::query_scalar("SELECT clock_timestamp()<$1 AND clock_timestamp()<$2")
+                            .bind(delegation.expires_at())
+                            .bind(claim.snapshot.expires_at)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    if !still_live || !current_quote_is_live(&mut tx, &claim.snapshot).await? {
+                        tx.rollback().await?;
+                        self.mark_formal_round_unknown(claim).await?;
+                        return Ok(());
+                    }
+                }
             }
             Err(reason) => {
                 let sent: bool = sqlx::query_scalar(
@@ -389,6 +527,38 @@ impl QualityJobs {
                 )
                 .await?;
             }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "trusted-model-test")]
+    async fn mark_formal_round_unknown(&self, claim: &Claim) -> Result<(), Error> {
+        let mut tx = transaction(&self.pool).await?;
+        if try_lock_plan(&mut tx, &claim.key).await?.is_none() {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        if claim_is_current(&mut tx, claim, true).await? {
+            let sent: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM quality_requests WHERE job_id=$1 AND round=$2 AND fence=$3)",
+            )
+            .bind(&claim.id)
+            .bind(claim.round as i32)
+            .bind(claim.fence)
+            .fetch_one(&mut *tx)
+            .await?;
+            stop(
+                &mut tx,
+                &claim.id,
+                if sent { "unknown" } else { "blocked" },
+                if sent {
+                    "request_outcome_unknown"
+                } else {
+                    "authorization_denied"
+                },
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -603,6 +773,87 @@ async fn stop(conn: &mut PgConnection, id: &str, status: &str, reason: &str) -> 
     .execute(conn)
     .await?;
     Ok(())
+}
+
+async fn claim_is_current(
+    conn: &mut PgConnection,
+    claim: &Claim,
+    lock: bool,
+) -> Result<bool, Error> {
+    let query = if lock {
+        "SELECT j.fence,j.status,j.round,j.plan_key,j.plan_version,j.line_id,j.target_version,j.snapshot,j.lease_until>clock_timestamp() lease_valid,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.id=$1 FOR UPDATE OF j NOWAIT FOR SHARE OF o NOWAIT"
+    } else {
+        "SELECT j.fence,j.status,j.round,j.plan_key,j.plan_version,j.line_id,j.target_version,j.snapshot,j.lease_until>clock_timestamp() lease_valid,o.actor_id,o.periodic FROM quality_jobs j JOIN quality_operations o ON o.id=j.operation_id WHERE j.id=$1"
+    };
+    let row = match sqlx::query(query)
+        .bind(&claim.id)
+        .fetch_optional(&mut *conn)
+        .await
+    {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    Ok(row.try_get::<i64, _>("fence")? == claim.fence
+        && row.try_get::<&str, _>("status")? == "running"
+        && row.try_get::<i32, _>("round")? == claim.round as i32
+        && row.try_get::<&str, _>("plan_key")? == claim.key
+        && row.try_get::<i64, _>("plan_version")? == claim.version
+        && row.try_get::<&str, _>("line_id")? == claim.snapshot.binding.line_id
+        && row.try_get::<Option<i64>, _>("target_version")?
+            == Some(claim.snapshot.registration_version)
+        && row.try_get::<Value, _>("snapshot")? == encode(&claim.snapshot)?
+        && row.try_get::<i64, _>("actor_id")? == claim.actor
+        && row.try_get::<bool, _>("periodic")? == claim.periodic
+        && row.try_get::<Option<bool>, _>("lease_valid")? == Some(true))
+}
+
+async fn try_lock_plan(
+    conn: &mut PgConnection,
+    key: &str,
+) -> Result<Option<(i64, PlanSpec)>, Error> {
+    let row = match sqlx::query("SELECT p.current_version,v.spec FROM quality_plans p JOIN quality_plan_versions v ON v.plan_key=p.key AND v.version=p.current_version WHERE p.key=$1 FOR UPDATE OF p NOWAIT")
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await
+    {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Some(row) = row else {
+        return Err(Error::NotFound);
+    };
+    Ok(Some((
+        row.try_get("current_version")?,
+        decode(row.try_get("spec")?)?,
+    )))
+}
+
+async fn current_quote_is_live(
+    conn: &mut PgConnection,
+    snapshot: &TargetSnapshot,
+) -> Result<bool, Error> {
+    let row = sqlx::query(
+        "SELECT q.rank_ready AND q.valid_until>clock_timestamp() AS live
+         FROM catalog_lines l JOIN catalog_quotes q ON q.id=l.current_quote_id
+         WHERE l.id=$1 AND l.current_quote_id=$2 FOR SHARE OF q",
+    )
+    .bind(&snapshot.binding.line_id)
+    .bind(&snapshot.quote_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match row {
+        Some(row) => Ok(row.try_get("live")?),
+        None => Ok(false),
+    }
 }
 
 pub async fn run(jobs: QualityJobs, shutdown: impl Future<Output = ()>) {

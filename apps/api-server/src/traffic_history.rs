@@ -110,6 +110,8 @@ async fn history(
         if bytes.len() > 524288 {
             return Err(error_response(Error::Unavailable));
         }
+        // 行锁不能冻结时间：等待账本后，按数据库实际时钟复核原会话，不续期。
+        identity.lock(&mut tx).await.map_err(access_error)?;
         tx.commit()
             .await
             .map_err(|_| error_response(Error::Unavailable))?;

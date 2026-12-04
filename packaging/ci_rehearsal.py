@@ -202,6 +202,9 @@ def config(state, database, port):
         "dedicated_database": database, "HTTP_ADDR": f"127.0.0.1:{port}",
         "AUTH_ORIGIN": f"http://127.0.0.1:{port}", "state_directory": str(folder),
         "isolated_loopback": True,
+        # 仅候选独立空库启用正式只读面；其他库维持原配置字节与旧包合同。
+        **({"finance_read_enabled": True, "traffic_history_enabled": True}
+           if database == "package_fresh" else {}),
     }))
     file.chmod(0o600)
     return str(file)
@@ -783,8 +786,23 @@ def fresh(state):
         with Server(root, cfg, FRESH_PORT) as server:
             phase = "UNAUTHENTICATED"
             server.request("GET", "/api/v1/catalog/sites", expected=401)
+            phase = "FINANCE_UNAUTHENTICATED"
+            status, _ = server.request("GET", "/api/v1/finance/targets", expected=401)
+            demand(status == 401, "FRESH_FINANCE_UNAUTHENTICATED")
+            phase = "TRAFFIC_UNAUTHENTICATED"
+            status, _ = server.request("GET", "/api/v1/traffic/targets", expected=401)
+            demand(status == 401, "FRESH_TRAFFIC_UNAUTHENTICATED")
             phase = "LOGIN"
             server.login(state["fresh_admin_secret"], login="package_fresh_admin")
+            # 同一包内 API、同一正式 Cookie；空清单不能替代来源许可或真实业务登记。
+            phase = "FINANCE_TARGETS"
+            status, targets = server.request("GET", "/api/v1/finance/targets")
+            demand(status == 200 and type(targets) is dict
+                   and targets == {"items": [], "next_cursor": None}, "FRESH_FINANCE_TARGETS")
+            phase = "TRAFFIC_TARGETS"
+            status, targets = server.request("GET", "/api/v1/traffic/targets")
+            demand(status == 200 and type(targets) is dict
+                   and targets == {"items": [], "next": None}, "FRESH_TRAFFIC_TARGETS")
             phase = "WRITE"
             entry = {"name": "候选空库合成目录", "entry_url": "https://package-fresh.invalid"}
             status, created = server.request("POST", "/api/v1/catalog/sites", entry, expected=201)
@@ -841,7 +859,9 @@ def fresh(state):
                        "catalog_write": 201, "catalog_readback": 200, "group_write": 201, "line_write": 201,
                        "catalog_detail_readback": 200, "site_readback": True, "group_readback": True,
                        "line_readback": True, "manual_children_unlisted": True, "logout": 204,
-                       "logout_denial": 401, "api_worker_clean_stop": True})
+                       "logout_denial": 401, "api_worker_clean_stop": True,
+                       "finance_targets": {"unauthenticated": 401, "authenticated": 200, "empty": True},
+                       "traffic_targets": {"unauthenticated": 401, "authenticated": 200, "empty": True}})
     except Exception as error:
         # 只允许初始化阶段产生且模式匹配的专用诊断穿透，拒绝仿造文本和其他阶段异常。
         code = initialization_error_code(error)

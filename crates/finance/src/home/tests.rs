@@ -423,6 +423,9 @@ impl TrustedHomePorts for Never {
     fn now(&self) -> i64 {
         panic!("默认关闭不能调用端口")
     }
+    async fn confirm_current(&self, _: &mut PgConnection, _: &()) -> Result<(), Error> {
+        panic!("关闭或非法输入不能到达最终身份核验")
+    }
     async fn resolve(&self, _: &mut PgConnection, _: &(), _: &str) -> Result<Registration, Error> {
         panic!("默认关闭不能解析许可")
     }
@@ -504,11 +507,26 @@ fn oversized_nested_data_and_future_timestamps_fail_closed() {
 #[tokio::test]
 async fn homepage_transaction_reads_current_license_and_rejects_revocation() {
     use sqlx::postgres::PgPoolOptions;
-    struct Ports;
+    struct Ports {
+        final_allowed: bool,
+    }
     impl TrustedHomePorts for Ports {
         type Subject = i64;
         fn now(&self) -> i64 {
             220
+        }
+        async fn confirm_current(&self, tx: &mut PgConnection, subject: &i64) -> Result<(), Error> {
+            if !self.final_allowed {
+                return Err(Error::Unauthenticated);
+            }
+            // 仅此旧隔离测试的当前许可，显式装配，不能成为生产会话的替代品。
+            let allowed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM fixture_license WHERE subject=$1 AND allowed)",
+            )
+            .bind(subject)
+            .fetch_one(tx)
+            .await?;
+            if allowed { Ok(()) } else { Err(Error::Denied) }
         }
         async fn resolve(
             &self,
@@ -573,7 +591,10 @@ async fn homepage_transaction_reads_current_license_and_rejects_revocation() {
     let outcome = tokio::spawn(async move {
         sqlx::raw_sql("CREATE TABLE fixture_license (subject BIGINT, target TEXT, allowed BOOLEAN); INSERT INTO fixture_license VALUES (1,'target',TRUE)")
             .execute(&test_pool).await.unwrap();
-        let reader = HomeReader::new(test_pool.clone(), Some(Ports));
+        let reader = HomeReader::new(test_pool.clone(), Some(Ports { final_allowed: true }));
+        let final_denied = HomeReader::new(test_pool.clone(), Some(Ports { final_allowed: false }));
+        assert_eq!(final_denied.detail(&1, "target").await.unwrap_err(), Error::Unauthenticated);
+        assert_eq!(final_denied.home(&1, &["target".into()]).await.unwrap_err(), Error::Unauthenticated);
         let view = reader.detail(&1, "target").await.unwrap();
         assert_eq!(view.state, State::Complete);
         assert_eq!(view.report.unwrap().actual_cost.total, Some(Decimal::from(4)));

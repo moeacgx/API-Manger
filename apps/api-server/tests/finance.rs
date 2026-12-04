@@ -17,6 +17,9 @@ use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
+#[path = "finance/final_session.rs"]
+mod final_session;
+
 struct VerifiedFixture;
 impl TrustedBillSource for VerifiedFixture {
     fn verify(&self, _: &Batch) -> Result<(), api_manger_finance::ledger::Error> {

@@ -1,8 +1,10 @@
 """本机仅执行无数据库的归档、配置和 schema 决策回归。"""
 
 import copy
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout, redirect_stderr
 import json
+import hashlib
+import io
 import os
 from pathlib import Path
 import tempfile
@@ -284,6 +286,237 @@ class ConsultationInstallationTest(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         for call in run.call_args_list:
             self.assertNotIn(self.flag, call.kwargs["env"])
+
+
+class ReadFeaturesInstallationTest(unittest.TestCase):
+    flags = {'finance_read_enabled': 'API_MANGER_FINANCE_READ_ENABLED',
+             'traffic_history_enabled': 'API_MANGER_TRAFFIC_HISTORY_ENABLED'}
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parent
+        self.config = json.loads((self.root / 'config.example.json').read_text(encoding='utf-8'))
+
+    def variants(self):
+        yield dict(self.config)
+        for finance in (False, True):
+            for traffic in (False, True):
+                yield {**self.config, 'finance_read_enabled': finance, 'traffic_history_enabled': traffic}
+        for key in self.flags:
+            yield {**self.config, key: False}
+            yield {**self.config, key: True}
+
+    def test_optional_independent_booleans_and_all_four_combinations(self):
+        for config in self.variants():
+            with self.subTest(enabled=[key for key in self.flags if config.get(key)]):
+                self.assertEqual(install._configuration_fields(config), config)
+                env = install.environment(config, self.root, 'api')
+                for key, flag in self.flags.items():
+                    self.assertEqual(env.get(flag), 'true' if config.get(key) is True else None)
+        for key in self.flags:
+            for value in (0, 1, -1, 0.0, 1.0, 'true', 'false', '', None, [], {}):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(install.Refused, '^CONFIG_TYPES$'):
+                    install._configuration_fields({**self.config, key: value})
+
+    def test_unknown_fields_and_required_fields_stay_rejected(self):
+        for key in (*self.flags.values(), 'finance_write_enabled', 'traffic_collector_enabled'):
+            with self.subTest(key=key), self.assertRaisesRegex(install.Refused, '^CONFIG_KEYS$'):
+                install._configuration_fields({**self.config, key: True})
+        for key in ('DATABASE_URL','dedicated_database','HTTP_ADDR','AUTH_ORIGIN','state_directory','isolated_loopback'):
+            config = {**self.config, 'finance_read_enabled': True, 'traffic_history_enabled': True}
+            del config[key]
+            with self.subTest(key=key), self.assertRaisesRegex(install.Refused, '^CONFIG_KEYS$'):
+                install._configuration_fields(config)
+
+    def test_host_pollution_and_every_other_role_stay_isolated(self):
+        for host in ('true', 'false', 'invalid'):
+            with patch.dict(os.environ, {flag: host for flag in self.flags.values()}):
+                for config in self.variants():
+                    for role in (None,'api','worker','check','migrate','init-admin','psql','verify','version'):
+                        env = install.environment(config, self.root, role)
+                        for key, flag in self.flags.items():
+                            self.assertEqual(env.get(flag), 'true' if role == 'api' and config.get(key) is True else None)
+                    for flag in self.flags.values():
+                        self.assertNotIn(flag, install.client_environment())
+                        self.assertEqual(os.environ[flag], host)
+
+    def main_call(self, command, config, package_format, *, package=None, bad_integrity=False):
+        events = []
+        root = package.root if package is not None else self.root
+        verified = install.verify
+        def verify(path):
+            events.append('verify')
+            if bad_integrity:
+                raise install.Refused('PKG_HASH')
+            return verified(path) if package is not None else {'format': package_format}
+        def configuration(path, checked_root):
+            self.assertEqual(checked_root, root)
+            events.append('configuration')
+            return install._configuration_fields(config)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(install, '__file__', str(root / 'install.py')))
+            stack.enter_context(patch.object(install, 'verify', side_effect=verify))
+            stack.enter_context(patch.object(install, 'configuration', side_effect=configuration))
+            schema = stack.enter_context(patch.object(install, 'schema', side_effect=lambda *a, **k: events.append('schema')))
+            sql = stack.enter_context(patch.object(install, 'sql'))
+            stack.enter_context(patch.object(install.sys, 'argv', ['install.py',command,'--config','unused.json']))
+            stack.enter_context(patch.object(install.sys, 'platform', 'linux'))
+            stack.enter_context(patch.object(install.os, 'uname', return_value=SimpleNamespace(machine='x86_64'), create=True))
+            stack.enter_context(patch.object(install.os, 'geteuid', return_value=1000, create=True))
+            read_text = Path.read_text
+            def read(path, *args, **kwargs):
+                if str(path) == str(Path('/etc/os-release')):
+                    return 'ID=ubuntu\nVERSION_ID="24.04"\n'
+                return read_text(path, *args, **kwargs)
+            stack.enter_context(patch.object(install.Path, 'read_text', new=read))
+            stack.enter_context(patch.object(install.sys.stdin, 'isatty', return_value=True))
+            stack.enter_context(patch.object(install.sys.stderr, 'isatty', return_value=True))
+            chdir = stack.enter_context(patch.object(install.os, 'chdir'))
+            execute = stack.enter_context(patch.object(install.os, 'execve', side_effect=lambda *a: events.append('exec')))
+            run = stack.enter_context(patch.object(install.subprocess, 'run', return_value=SimpleNamespace(returncode=0)))
+            output = io.StringIO()
+            stack.enter_context(redirect_stdout(output))
+            stack.enter_context(redirect_stderr(output))
+            stack.enter_context(patch.object(output, 'isatty', return_value=True))
+            error = None
+            try:
+                install.main()
+            except install.Refused as caught:
+                error = str(caught)
+            if error:
+                schema.assert_not_called()
+                sql.assert_not_called()
+                execute.assert_not_called()
+                run.assert_not_called()
+                chdir.assert_not_called()
+                self.assertEqual(output.getvalue(), '')
+            else:
+                schema.assert_any_call(config, root, complete=command != 'migrate')
+                sql.assert_not_called()
+                if command == 'check':
+                    execute.assert_not_called()
+                    run.assert_not_called()
+                    chdir.assert_not_called()
+                elif command == 'migrate':
+                    execute.assert_not_called()
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0][-1], '--migrate')
+                    self.assertFalse(set(self.flags.values()) & run.call_args.kwargs['env'].keys())
+                    schema.assert_called_with(config, root, complete=True)
+                    chdir.assert_not_called()
+                else:
+                    run.assert_not_called()
+                    execute.assert_called_once()
+                    binary, args, env = execute.call_args.args
+                    self.assertEqual(binary.name, 'worker' if command == 'worker' else 'api-server')
+                    self.assertEqual(args[1:], ['--init-admin'] if command == 'init-admin' else [])
+                    chdir.assert_called_once_with(config['state_directory'])
+                    for key, flag in self.flags.items():
+                        self.assertEqual(env.get(flag), 'true' if command == 'api' and config.get(key) is True else None)
+            return events, error
+
+    def test_main_candidate_all_combinations_only_api_injects(self):
+        with patch.dict(os.environ, {flag: 'true' for flag in self.flags.values()}):
+            for config in self.variants():
+                for command in ('api','worker','check','migrate','init-admin'):
+                    with self.subTest(command=command, config_fields=sorted(config)):
+                        events, error = self.main_call(command, config, 2)
+                        self.assertIsNone(error)
+                        self.assertEqual(events[:3], ['verify','configuration','schema'])
+
+    def test_legacy_true_refuses_after_manifest_with_zero_database_and_execution(self):
+        code = 'CONFIG_READ_FEATURES_FORMAT'
+        for config in self.variants():
+            enabled = any(config.get(key) is True for key in self.flags)
+            for command in ('api','worker','check','migrate','init-admin'):
+                with self.subTest(command=command, enabled=enabled):
+                    events, error = self.main_call(command, config, 1)
+                    if enabled:
+                        self.assertEqual(error, code)
+                        self.assertEqual(events, ['verify','configuration'])
+                    else:
+                        self.assertIsNone(error)
+        self.assertIn(code, install.ERROR_CODES)
+
+    def test_real_legacy_manifest_is_verified_before_format_refusal(self):
+        # 普通临时文件封装的散列清单；不构建或运行二进制，不使用数据库。
+        package = PackageTest()
+        package.setUp()
+        self.addCleanup(package.doCleanups)
+        config = {**self.config, 'finance_read_enabled': True}
+        events, error = self.main_call('api', config, 1, package=package)
+        self.assertEqual((events, error), (['verify','configuration'], 'CONFIG_READ_FEATURES_FORMAT'))
+        (package.root / 'web/index.html').write_text('changed')
+        events, error = self.main_call('api', config, 1, package=package)
+        self.assertEqual((events, error), (['verify'], 'PKG_HASH'))
+
+    def test_invalid_config_types_and_bad_integrity_stop_before_database(self):
+        for key in self.flags:
+            events, error = self.main_call('api', {**self.config,key:1}, 2)
+            self.assertEqual((events,error), (['verify','configuration'],'CONFIG_TYPES'))
+        events, error = self.main_call('api', {**self.config,'finance_read_enabled':True}, 2, bad_integrity=True)
+        self.assertEqual((events,error), (['verify'],'PKG_HASH'))
+
+    def test_verify_and_version_keep_manifest_only_path_even_if_config_option_present(self):
+        manifest = {'format':1,'version':'0.1.0','application_sha':install.LEGACY_SHA,
+                    'recipe_sha':'b'*40,'target':'x86_64-unknown-linux-gnu'}
+        for command in ('verify','version'):
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(install, 'verify', return_value=manifest))
+                stack.enter_context(patch.object(install.sys, 'argv', ['install.py',command,'--config','unused.json']))
+                config = stack.enter_context(patch.object(install, 'configuration'))
+                schema = stack.enter_context(patch.object(install, 'schema'))
+                execute = stack.enter_context(patch.object(install.os, 'execve'))
+                run = stack.enter_context(patch.object(install.subprocess, 'run'))
+                output = io.StringIO()
+                stack.enter_context(redirect_stdout(output))
+                install.main()
+                self.assertEqual(json.loads(output.getvalue()), {key:manifest[key] for key in
+                                 ('version','application_sha','recipe_sha','target')})
+                for unused in (config,schema,execute,run):
+                    unused.assert_not_called()
+
+    def test_psql_client_and_query_never_receive_either_flag(self):
+        replies = [SimpleNamespace(returncode=0, stdout='psql (PostgreSQL) 18.1\n'),
+                   SimpleNamespace(returncode=0, stdout='1\n')]
+        config = {**self.config, 'finance_read_enabled':True, 'traffic_history_enabled':True}
+        with patch.dict(os.environ, {flag:'true' for flag in self.flags.values()}), \
+             patch.object(install, 'connection_fields', return_value={}), \
+             patch.object(install.subprocess, 'run', side_effect=replies) as run:
+            self.assertEqual(install.sql(config, 'SELECT 1'), '1')
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertFalse(set(self.flags.values()) & call.kwargs['env'].keys())
+
+    def test_existing_options_keep_role_boundaries_with_read_features(self):
+        for finance in (False,True):
+            for traffic in (False,True):
+                for knowledge in ('off','read_only'):
+                    for consultation in (False,True):
+                        for pat in (False,True):
+                            for model_test in (False,True):
+                                config = {**self.config,'finance_read_enabled':finance,'traffic_history_enabled':traffic,
+                                          'operations_knowledge_mode':knowledge,'operations_consultation_enabled':consultation}
+                                if pat:
+                                    config['upstream_pat_keys_file'] = str(self.root.parent / 'test-pat-path')
+                                if model_test:
+                                    config['model_test_registrations_file'] = str(self.root.parent / 'test-registration-path')
+                                    config['model_test_keys_file'] = str(self.root.parent / 'test-model-key-path')
+                                self.assertEqual(install._configuration_fields(config),config)
+                                for role in ('api','worker','migrate','init-admin','check'):
+                                    env = install.environment(config,self.root,role)
+                                    for key, flag in self.flags.items():
+                                        self.assertEqual(env.get(flag),'true' if role=='api' and config[key] else None)
+                                    self.assertEqual(env.get('API_MANGER_OPS_KNOWLEDGE_MODE'), 'read_only' if role=='api' and knowledge=='read_only' else None)
+                                    self.assertEqual(env.get('API_MANGER_OPS_CONSULTATION_ENABLED'),'true' if role=='api' and consultation else None)
+                                    self.assertEqual('API_MANGER_UPSTREAM_PAT_KEYS_FILE' in env, role=='api' and pat)
+                                    self.assertEqual('API_MANGER_MODEL_TEST_REGISTRATIONS_FILE' in env, role=='worker' and model_test)
+                                    self.assertEqual('API_MANGER_MODEL_TEST_KEYS_FILE' in env, role=='worker' and model_test)
+
+    def test_example_bytes_unchanged_and_no_new_default_keys(self):
+        content = (self.root / 'config.example.json').read_bytes()
+        # 固定父树中的原始示例字节；本片不编辑示例或添加默认开启值。
+        self.assertEqual(hashlib.sha256(content.replace(b'\r\n',b'\n')).hexdigest(), 'b4feb6db472062b6c9fe03484f0cda9e7f2675e49d433c3d214022d0d734b2ab')
+        self.assertFalse(set(self.flags) & json.loads(content).keys())
 
 
 class UpstreamPatInstallationTest(unittest.TestCase):

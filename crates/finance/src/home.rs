@@ -104,6 +104,13 @@ pub struct TrafficObservation {
 pub trait TrustedHomePorts: Send + Sync {
     type Subject: Sync;
     fn now(&self) -> i64;
+    /// 投影完成后、提交前核验同一当前身份；必须显式实现，无默认放行。
+    /// 正式端口须复用原Cookie的数据库时钟校验，不续期、不重新解析目标或扩大锁范围。
+    fn confirm_current(
+        &self,
+        tx: &mut PgConnection,
+        subject: &Self::Subject,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
     fn resolve(
         &self,
         tx: &mut PgConnection,
@@ -186,6 +193,8 @@ impl<P: TrustedHomePorts> HomeReader<P> {
                 }
                 items.push(item);
             }
+            // 包括全部快照、可选观察及核算的耗时；结果尚未交给调用者。
+            ports.confirm_current(&mut tx, subject).await?;
             tx.commit().await?;
             Ok(Home { as_of, items })
         })

@@ -817,3 +817,36 @@ PG目标中，正文仅预编译/list；没有运行托管CI或本地数据库�
 观察比较2项、固定协议自造解码1项、traffic-store纯门禁2项、精确迁移合同9项，共32项通过。
 finance测试二进制仅列举PG用例，未执行新增Cookie/SQL/迁移断言；未启动或触发任何服务。
 父提交33份SQL blob逐项一致、无225、追加226共34份；不变更依赖锁或任何工作流。
+
+
+### 财务读取披露前的当前会话复核
+
+三个正式同源Cookie GET（`/api/v1/finance/targets`、`/api/v1/finance/targets/{target}`、
+`/api/v1/finance/home`）在原事务提交前复核原Cookie。selector在登记/来源fence及分页
+组装后调用`RequestIdentity.lock`；详情/批量首页通过必实现的
+`TrustedHomePorts::confirm_current`在全部resolve、快照、封窗/可选观察读取、核算及证据
+去重后调用同一身份校验。正式FinancePorts（含既有隔离能力构造）复用原RequestIdentity
+和数据库`clock_timestamp()`，不重新选择目标、重做授权范围或续期last_seen；用户/会话
+锁在同一事务中已持有，原实例Read、来源授权、排序、synthetic/observed与金额资格不变。
+自然到期不能靠行锁阻止，因此初始校验成功不代表可披露最终数据。最终Unauthenticated
+仍映射401和`no-store`，只返回既有通用finance_unavailable错误，不披露selector、账单、
+聚合或Evidence。既有缺许可403、禁用503、非法输入422及空selector成功语义保持。
+
+新端口无默认实现：漏接时编译失败，不能默认放行。仓内仅有生产FinancePorts、无连接
+早退测试Never及旧隔离许可Ports三个实现；Never的最终方法同样panic以证明早退不调用，
+旧测试Ports明确复核其合成许可，并增加最终拒绝时detail/home均不能返回投影的断言。
+不增加配置、TTL、HTTP写入、会话活动或审计写入，也不接任何真实账单/咨询来源。
+
+最终判定覆盖核算及投影构建耗时；Axum JSON序列化发生在返回领域值和提交之后，COMMIT、
+JSON序列化、OS调度和网络返包与最后数据库判定之间仍可能跨期。本合同只保证在披露前
+事务内的最后判定点会话当前有效，不声称覆盖任意后续时间间隙或提供撤回已发送响应。
+
+`finance`隔离PG目标新增
+`cookie_finance_selector_detail_and_home_reject_session_expired_during_fence_read`：真实Cookie
+先成功读取，再老化同一会话，在精确来源fence的行锁等待期间以pg_blocking_pids及实际SQL
+确认已通过初始身份且阻塞，按数据库会话期限释放。每路由都有期限内相同锁等待成功对照；
+批量首页使用不同来源，阻塞最后一个目标；selector游标只选择最后一个目标且无后续可见
+lookahead，避免后续resolve旧校验误充最终门禁。跨期必须
+准确401和既有错误JSON，不能把403/503或超时当成功；成功/拒绝都核对会话、审计、账本
+和seal无写指纹，金额/Evidence不变；另含未登记拒绝、无Cookie及无可读目标空结果。
+该PG测试本机仅预编译和列名，正文执行0次，尚无数据库红绿证据；不据此签收#19。

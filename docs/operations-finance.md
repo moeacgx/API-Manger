@@ -501,12 +501,58 @@ PostgreSQL CI 中运行并审查。纯参数单元测试可本机执行。没有
 
 `Catalog::publication_source` 和 `attest_publication` 是内部服务端端口，不是 HTTP 路由。
 无 RequestIdentity 默认拒绝；每次在同一事务重新核验管理员、当前会话，按站点→分组
-锁序冻结准确身份。source 需要独立 `PublicationAuthority.authorize_source`；证明需要
+锁序冻结准确身份。source 需要独立 `PublicationAuthority.authorize_source_version(scope,next)`；证明需要
 `verify(scope,fact,claim)`，内建 DenyPublicationAuthority 全拒绝。实现者须由受信服务端
 装配，核验确切来源、分组、事件转换和发生时间，不能回显客户端布尔值或取名称猜身份。
-本版本没有生产 verifier、发布者历史或来源登记流程，正式首页仍通常 unavailable。
+本版本提供宿主固定公钥的离线验真器，但没有已接入的真实发布者、发布者历史或来源登记流程，正式首页仍通常 unavailable。
 后续如果添加 HTTP 装配必须使用现有同源 Cookie 和写操作授权；不得暴露这些 Rust 参数
 为未经验证的请求 DTO。同步验真端口不得在持锁期间做网络调用。
+
+**离线原生发布者签名 v1（未安装真实来源）**
+
+`publication::signed::PinnedPublisher::install` 只由受信宿主安装已批准的32字节
+Ed25519公开密钥，固定准确 site_id/group_id/namespace 和独立 `OriginPermission`。
+不提供文件、URL、签名包中的公钥发现、面板开关、HTTP 路由或自动信任登记；默认
+`DenyPublicationAuthority` 不变。安装不是权限授予，实际写入仍经过上述当前管理员、
+会话、分组和来源代数事务。`EventsOnly` 允许普通可信发布；只有独立安装的
+`CompleteHistory` 加已追踪起点、第一代 false→true 及签名的完整起源声明才可能首发。
+旧历史、legacy_state、重上架不能用完整起源布尔值升级为首发，普通可信转换仍可证明。
+签名证明字节完整性及已固定签名者，**不证明签名者说的事实真实**；原生签名者的真实
+权限、完整起源历史、生产签名和接线仍须独立取得，管理员、seed、导入、站名与本机
+时间均不能替代。生产默认未配置，不声称近期发布首页已实跑。
+
+规范字节不是 JSON：固定域前缀以 NUL 结尾；文本为 u32 大端字节长度接 UTF-8 原字节
+（不 trim、不 Unicode 规范化，每字段至多256字节）；代数和 Unix 微秒时间为 i64
+大端；布尔为0/1一字节；可选前驱为存在标记接文本。总长度上限4096字节，签名
+恰64字节，时间不接受亚微秒截断。编码顺序如下，签名方可用公开消息构造方法生成
+待签字节，再由原生可信发布者离线签署：
+
+- 密钥摘要：`api-manger/catalog/publisher-key/v1\0`、site、group、namespace、
+  是否允许完整历史、公开密钥原始32字节；SHA-256小写十六进制作为准确 authority_digest。
+  独立起源许可或固定对象变化也改变摘要，不是裸公钥的通用指纹。
+- 来源授权：`api-manger/catalog/source-authorize/v1\0`、site、group、namespace、
+  authority_digest、**预期下一来源代数**、true。`source_message(next)` 与
+  `source_authority(next,signature)` 只供 `publication_source`；撤权不需要发布者签名，
+  重授权必须新代数签名。旧实现的默认版本回调委托原 authorize_source，保持现有
+  合成端口兼容；签名实现的无版本回调拒绝。
+- 发布声明：`api-manger/catalog/publication-attest/v1\0`、同一四项 scope、当前来源代数、
+  fact.site、fact.group、event_id、group_version、发布 generation、before、after、
+  predecessor_kind、可选 predecessor、数据库 recorded_at 微秒、claim.event_id、
+  operation_digest、evidence_digest、occurred_at 微秒、complete_from_origin。
+  `publication_message(fact,claim)` 与 `publication_authority(signature)` 仅验发布用途；
+  事实必须来自准确数据库不可变事件，持锁验真时重新构造，不接受包内事实替代数据库。
+
+验证使用已锁定 ring 0.17.14 Ed25519，额外拒绝非规范压缩点和小阶公钥/R；ring 校验
+曲线方程与规范 S。来源与发布域以及内存用途双重隔离，不能交叉使用签名；错误身份、
+代数、时间、前驱、摘要、状态或签名均拒绝。签名只保留本次内存副本，不序列化、不落库；
+库内仍只有原有脱敏摘要和审计链，无正文、原始签名或私钥。验真无网络访问。现有来源
+authority_digest 固定条件不支持原地换钥或升级起源许可；本片不增加轮换或恢复旁路。
+
+无数据库测试使用独立合成 Ed25519 私钥真正签名，覆盖全部声明字段篡改、错误密钥、
+跨 scope/用途/代数、完整起源越权、legacy、非转换、非规范点/S及编码精度/边界。
+既有 `publication_durable_first_legacy_relist_conflicts_permissions_and_rollback`
+追加同一验真器经真实服务端端口的登记、声明、重复、篡改零写入、撤权/重授权旧签名
+拒绝。该 PostgreSQL 目标在此交付仅离线编译并列名，未连接数据库，不能计为数据库通过。
 
 来源以准确 group/site 固定，版本条件更新并保留 actor/version/authority_digest 历史；
 撤权和验真共享分组事务栅栏。重授权递增版本，不复活旧版本证明。证明只引用 sha256

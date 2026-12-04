@@ -1,4 +1,5 @@
-//! 目录状态与发布证明分离。端口只供服务端装配，没有 HTTP 写路由或生产验真实现。
+//! 目录状态与发布证明分离。端口只供服务端装配，没有 HTTP 写路由或预装生产来源。
+pub mod signed;
 use crate::{Catalog, Error};
 use api_manger_access::authorization::RequestIdentity;
 use chrono::{DateTime, Duration, Utc};
@@ -40,6 +41,10 @@ pub struct PublicationFact {
 pub trait PublicationAuthority: Send + Sync {
     fn authorize_source(&self, _scope: &SourceScope) -> bool {
         false
+    }
+    /// 将要提交的来源代数；旧受信端口维持原合同，签名实现必须覆盖本回调。
+    fn authorize_source_version(&self, scope: &SourceScope, _next_version: i64) -> bool {
+        self.authorize_source(scope)
     }
     fn verify(
         &self,
@@ -118,10 +123,10 @@ impl Catalog {
             .await?;
         let actor = identity.installation(&mut tx, true).await?;
         lock_group(&mut tx, scope).await?;
-        if authorized && !authority.authorize_source(scope) {
+        let next = expected.checked_add(1).ok_or(Error::Invalid)?;
+        if authorized && !authority.authorize_source_version(scope, next) {
             return Err(Error::Forbidden);
         }
-        let next = expected.checked_add(1).ok_or(Error::Invalid)?;
         if expected == 0 {
             sqlx::query("INSERT INTO catalog_publication_sources(group_id,site_id,source_namespace,version,authorized,authority_digest) VALUES($1,$2,$3,1,$4,$5)")
                 .bind(&scope.group_id).bind(&scope.site_id).bind(&scope.namespace).bind(authorized).bind(&scope.authority_digest).execute(&mut *tx).await?;

@@ -395,4 +395,139 @@ async fn exercise(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(row.get::<i64, _>("count"), 3);
+    sqlx::query("UPDATE access_users SET role='administrator' WHERE id=$1")
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    signed_native_port(&pool, &catalog, &authorized, &site.id).await;
+}
+
+// 固定合成密钥只用于隔离测试；通过实际事务端口验证，不伪造验真回调。
+async fn signed_native_port(pool: &PgPool, catalog: &Catalog, authorized: &Catalog, site: &str) {
+    use api_manger_catalog::publication::signed::{OriginPermission, PinnedPublisher};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[37; 32]).unwrap();
+    let group = catalog
+        .insert_group(site, "signed", "签名合成组", "", false)
+        .await
+        .unwrap();
+    let line = catalog
+        .insert_line(&group, "fixture", "fixture", false)
+        .await
+        .unwrap();
+    let pin = PinnedPublisher::install(
+        site,
+        &group,
+        "signed_fixture",
+        signer.public_key().as_ref().try_into().unwrap(),
+        OriginPermission::CompleteHistory,
+    )
+    .unwrap();
+    let signature = signer.sign(&pin.source_message(1).unwrap());
+    let source = pin.source_authority(1, signature.as_ref()).unwrap();
+    assert_eq!(
+        authorized
+            .publication_source(pin.scope(), 0, true, &source)
+            .await
+            .unwrap(),
+        1
+    );
+    catalog.set_line_state(&line, 1, true, true).await.unwrap();
+    let event = latest(pool, &group).await;
+    let e = sqlx::query("SELECT e.*,p.kind previous_kind FROM catalog_publication_events e JOIN catalog_publication_events p ON p.id=e.predecessor WHERE e.id=$1")
+        .bind(&event).fetch_one(pool).await.unwrap();
+    let fact = PublicationFact {
+        site_id: site.into(),
+        group_id: group.clone(),
+        event_id: event.clone(),
+        group_version: e.get("group_version"),
+        generation: e.get("generation"),
+        before_listed: e.get("before_listed"),
+        after_listed: e.get("after_listed"),
+        predecessor_kind: e.get("previous_kind"),
+        predecessor: e.get("predecessor"),
+        recorded_at: e.get("recorded_at"),
+    };
+    let claim = PublicationClaim {
+        event_id: event,
+        source_version: 1,
+        operation_digest: "8".repeat(64),
+        evidence_digest: "9".repeat(64),
+        occurred_at: fact.recorded_at,
+        complete_from_origin: true,
+    };
+    let signature = signer.sign(&pin.publication_message(&fact, &claim).unwrap());
+    let proof = pin.publication_authority(signature.as_ref()).unwrap();
+    let count_before: i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_publication_proofs")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut tampered = claim.clone();
+    tampered.evidence_digest = "7".repeat(64);
+    assert_eq!(
+        authorized
+            .attest_publication(pin.scope(), &tampered, &proof)
+            .await,
+        Err(Error::Forbidden)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM catalog_publication_proofs")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        count_before
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            authorized
+                .attest_publication(pin.scope(), &claim, &proof)
+                .await
+                .unwrap(),
+            "first_publication"
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM catalog_publication_proofs")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        count_before + 1
+    );
+    assert_eq!(
+        authorized
+            .publication_source(pin.scope(), 1, false, &DenyPublicationAuthority)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        authorized
+            .publication_source(pin.scope(), 2, true, &source)
+            .await,
+        Err(Error::Forbidden)
+    );
+    let signature = signer.sign(&pin.source_message(3).unwrap());
+    let renewed = pin.source_authority(3, signature.as_ref()).unwrap();
+    assert_eq!(
+        authorized
+            .publication_source(pin.scope(), 2, true, &renewed)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        authorized
+            .attest_publication(pin.scope(), &claim, &proof)
+            .await,
+        Err(Error::Forbidden)
+    );
+    let mut renewed_claim = claim.clone();
+    renewed_claim.source_version = 3;
+    assert_eq!(
+        authorized
+            .attest_publication(pin.scope(), &renewed_claim, &proof)
+            .await,
+        Err(Error::Forbidden)
+    );
 }

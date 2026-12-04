@@ -62,6 +62,7 @@ version = "0.1.0"
 dependencies = [
  "api-manger-access",
  "chrono",
+ "ring",
  "rust_decimal",
  "serde",
  "serde_json",

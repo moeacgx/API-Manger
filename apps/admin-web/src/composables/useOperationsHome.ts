@@ -38,6 +38,11 @@ export interface UseOperationsHomeOptions {
   /** 仅测试注入；生产使用同源客户端。 */
   api?: OperationsApi
   autoLoad?: boolean
+  /**
+   * 范围列表就绪后，自动读取首个已授权范围作为默认范围。
+   * 只读取一个默认范围，不遍历多个范围；首页首屏（待办、最近上新、成本）因此无需先手动选择。
+   */
+  autoSelectDefault?: boolean
 }
 
 const noChoices = (): ChoicesState => ({
@@ -122,6 +127,10 @@ export function useOperationsHome(options: UseOperationsHomeOptions = {}) {
         if (!items.some((item) => sameScope(item, choice))) items.push(choice)
       }
       choices.value = { phase: 'ready', items, page, hasMore: result.hasMore, loadingMore: false, error: null }
+      // 自动读取首个已授权范围：只读一个默认范围，保证首屏待办/上新/成本有数据，不遍历多个范围。
+      if (options.autoSelectDefault === true && reset && items.length > 0) {
+        void loadHome(items[0]!)
+      }
     } catch (error) {
       if (stopped || seq !== choicesSeq) return
       const kind = kindOf(error)

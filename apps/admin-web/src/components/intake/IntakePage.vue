@@ -24,13 +24,22 @@ import IntakeExecutionPanel from './IntakeExecutionPanel.vue'
 import IntakeQueueFilters from './IntakeQueueFilters.vue'
 import IntakeQueueTable from './IntakeQueueTable.vue'
 import IntakeRulesPanel from './IntakeRulesPanel.vue'
+import JobApprovalPanel from './JobApprovalPanel.vue'
+import JobRounds from './JobRounds.vue'
 import RuleEditorDialog from './RuleEditorDialog.vue'
 import RulePreviewDialog from './RulePreviewDialog.vue'
+import { jobGroupName, jobModelName, jobSiteName } from '@/lib/intake-format'
 
 // 身份来自同源会话 cookie：本页只在已通过会话校验的工作台里挂载，不自带任何凭据输入。
 // api 仅供组件测试注入；生产里始终使用同源客户端。
 // role 只是审批入口的界面提示，实际授权与资格由服务端校验。
-const props = defineProps<{ api?: IntakeApi; role?: string | null }>()
+// focusJobId + focusNonce：运营首页待办精确直达时传入，用来切到试测队列并展开该任务。
+const props = defineProps<{
+  api?: IntakeApi
+  role?: string | null
+  focusJobId?: string | null
+  focusNonce?: number
+}>()
 
 // 规则需要稳定标签与用途分类，复用目录的只读查询。
 const catalog = useCatalog({ autoLoad: false })
@@ -237,6 +246,76 @@ function onToggleRow(id: string) {
 function onRetryDetail(id: string) {
   void loadJob(id)
 }
+
+// ---- 运营首页待办精确直达 ----
+// 目标任务在当前队列分页里就原地展开；不在当前分页时，用同一授权 GET 显示它的精确详情，
+// 不切换筛选、不猜另一条任务，也不自动审批。
+
+const focusOutsideId = ref<string | null>(null)
+let pendingFocusId: string | null = null
+
+const focusDetail = computed(() =>
+  focusOutsideId.value ? (jobDetail.value[focusOutsideId.value] ?? null) : null,
+)
+const focusMismatch = computed(
+  () => focusDetail.value !== null && focusDetail.value.id !== focusOutsideId.value,
+)
+const focusJob = computed(() => (focusMismatch.value ? null : focusDetail.value))
+const focusApproval = computed(() =>
+  focusOutsideId.value ? (approvalByJob.value[focusOutsideId.value] ?? null) : null,
+)
+const focusCanDecide = computed(
+  () => focusOutsideId.value !== null && approvalCandidateId.value === focusOutsideId.value,
+)
+
+function evaluateFocus() {
+  const id = pendingFocusId
+  if (!id) return
+  // 队列还没就绪：先按精确 ID 读取详情，等就绪后再判断是否在列表里。
+  if (jobs.value.phase === 'error') {
+    focusOutsideId.value = id
+    void loadJob(id)
+    return
+  }
+  if (jobs.value.phase !== 'ready') {
+    void loadJob(id)
+    return
+  }
+  const inList = jobs.value.items.some((job) => job.id === id)
+  if (inList) {
+    focusOutsideId.value = null
+    expandedId.value = id
+    if (!jobDetail.value[id]) void loadJob(id)
+    return
+  }
+  // 不在当前分页：保留精确详情面板，不跳转到其他任务。
+  expandedId.value = null
+  focusOutsideId.value = id
+  void loadJob(id)
+}
+
+watch(
+  [() => props.focusJobId, () => props.focusNonce],
+  ([jobId]) => {
+    if (!jobId) {
+      pendingFocusId = null
+      focusOutsideId.value = null
+      return
+    }
+    pendingFocusId = jobId
+    setTab('queue')
+    evaluateFocus()
+  },
+  { immediate: true },
+)
+
+// 队列首次就绪时再判定一次：详情读取可能早于队列加载完成。
+watch(
+  () => jobs.value.phase === 'ready',
+  (ready) => {
+    if (ready) evaluateFocus()
+  },
+)
 </script>
 
 <template>
@@ -314,6 +393,49 @@ function onRetryDetail(id: string) {
           @close="closeExecution"
           @page="execution && setExecutionPage(execution.execution.id, $event)"
         />
+        <div v-if="focusOutsideId" class="rounded-lg border bg-card p-3" data-testid="intake-focus-detail">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <p class="text-sm font-medium">按任务 ID 定位</p>
+            <span class="text-xs text-muted-foreground">任务 {{ focusOutsideId }}</span>
+          </div>
+          <p class="mt-1 text-xs leading-relaxed text-muted-foreground">
+            该任务不在当前试测队列分页中，下面按精确任务 ID 显示详情；不会跳转到其他任务。
+          </p>
+          <p
+            v-if="detailLoadingId === focusOutsideId"
+            role="status"
+            class="mt-2 flex items-center gap-2 text-sm text-muted-foreground"
+          >
+            <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            正在读取任务详情…
+          </p>
+          <div
+            v-else-if="focusMismatch"
+            class="mt-2 text-sm text-muted-foreground"
+            data-state="focus-mismatch"
+          >
+            任务详情与所选任务不一致，已按无法核对处理。
+          </div>
+          <template v-else-if="focusJob">
+            <p class="mt-2 text-sm font-medium">
+              {{ jobModelName(focusJob) }} · {{ jobSiteName(focusJob) }} · {{ jobGroupName(focusJob) }}
+            </p>
+            <JobRounds :job="focusJob" :loading="false" :error="null" @retry="loadJob(focusOutsideId!)" />
+            <JobApprovalPanel
+              v-if="focusJob.source === 'rule'"
+              :job="focusJob"
+              :state="focusApproval"
+              :can-decide="focusCanDecide"
+              :role-hint="props.role ?? null"
+              @load="loadApproval(focusOutsideId!)"
+              @decide="(decision, version) => decideApproval(focusOutsideId!, decision, version)"
+            />
+          </template>
+          <div v-else-if="detailError" class="mt-2 flex items-center gap-2 text-sm text-muted-foreground">
+            暂时读不到该任务详情。
+            <Button variant="outline" size="sm" @click="loadJob(focusOutsideId!)">重试</Button>
+          </div>
+        </div>
         <IntakeQueueFilters
           :rules="rules.items"
           :sites="queueSites"

@@ -79,6 +79,28 @@ describe('进入与选择', () => {
     expect(c.choices.value.items).toEqual([A, B])
     expect(c.choices.value.hasMore).toBe(false)
   })
+
+  it('autoSelectDefault：范围就绪后自动读取首个范围，且只读一个', async () => {
+    const api = makeApi()
+    const c = useOperationsHome({ api, autoSelectDefault: true })
+    live.push(c)
+    await flushPromises()
+    expect(api.fetchHome).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.fetchHome).mock.calls[0]![0]).toEqual(A)
+    expect(c.home.value.phase).toBe('ready')
+    expect(c.home.value.scope).toEqual(A)
+  })
+
+  it('autoSelectDefault：没有可用范围时不读取首页，留给界面判断“暂不可核对”', async () => {
+    const fetchChoices = vi.fn(async () => ({ choices: [], page: 1, hasMore: false }))
+    const api = makeApi({ fetchChoices })
+    const c = useOperationsHome({ api, autoSelectDefault: true })
+    live.push(c)
+    await flushPromises()
+    expect(api.fetchHome).not.toHaveBeenCalled()
+    expect(c.choices.value.phase).toBe('ready')
+    expect(c.choices.value.items).toEqual([])
+  })
 })
 
 describe('一致性', () => {

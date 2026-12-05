@@ -1,11 +1,13 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { IntakeApi, IntakeJob } from '@/api/intake'
 import { OperationsApiError, type OperationsApi, type OperationsHome, type ScopeChoice } from '@/api/operations'
-import { homePayload, job, pending, saved } from '@/api/operations-fixtures'
+import { homePayload, intakeJobDetail, job, pending, saved } from '@/api/operations-fixtures'
 import OperationsHomePage from './OperationsHomePage.vue'
 
-// 组件回归：进入只读范围、显式选择后才读首页；有界扫描不冒充总数；
-// 截断/无权限/未知上新如实显示；内部导航只发事件；角色变化清空旧数据。
+// 组件回归：进入自动读取首个授权范围；首屏依次为待办、最近上新、常用分组成本；
+// 待办名称来自逐项核对的同源任务详情；点待办按精确 job_id 直达；无范围时暂不可核对；
+// 有界扫描不冒充总数；截断/无权限/未知上新如实显示；角色变化使旧待办详情失效。
 
 const A: ScopeChoice = { category_key: 'codex', model_key: 'model-a' }
 const B: ScopeChoice = { category_key: 'claude', model_key: 'model-b' }
@@ -18,10 +20,18 @@ function makeApi(over: Partial<OperationsApi> = {}): OperationsApi {
   }
 }
 
+function makeIntakeApi(over: Partial<Pick<IntakeApi, 'fetchJob'>> = {}): Pick<IntakeApi, 'fetchJob'> {
+  return { fetchJob: vi.fn(async () => intakeJobDetail() as unknown as IntakeJob), ...over }
+}
+
 let wrappers: VueWrapper[] = []
 
-async function open(api: OperationsApi, role = 'administrator') {
-  const wrapper = mount(OperationsHomePage, { props: { role, api }, attachTo: document.body })
+async function open(
+  api: OperationsApi,
+  intakeApi: Pick<IntakeApi, 'fetchJob'> = makeIntakeApi(),
+  role = 'administrator',
+) {
+  const wrapper = mount(OperationsHomePage, { props: { role, api, intakeApi }, attachTo: document.body })
   wrappers.push(wrapper)
   await flushPromises()
   return wrapper
@@ -36,6 +46,10 @@ function text(wrapper: VueWrapper): string {
   return wrapper.text().replace(/\s+/g, ' ')
 }
 
+function precedes(a: Element, b: Element): boolean {
+  return Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+}
+
 afterEach(() => {
   for (const wrapper of wrappers) wrapper.unmount()
   wrappers = []
@@ -43,36 +57,98 @@ afterEach(() => {
 })
 
 describe('运营首页页面', () => {
-  it('进入只读取范围列表，选择前不读取首页数据', async () => {
+  it('进入自动读取首个授权范围，首屏依次为待办、最近上新、常用分组成本', async () => {
     const api = makeApi()
     const wrapper = await open(api)
     expect(api.fetchChoices).toHaveBeenCalledTimes(1)
-    expect(api.fetchHome).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="ops-select-prompt"]').exists()).toBe(true)
-    expect(wrapper.findAll('ul[aria-label="可选范围"] button')).toHaveLength(2)
-  })
-
-  it('显式选择后用精确的用途与模型读取，并按口径展示', async () => {
-    const api = makeApi()
-    const wrapper = await open(api)
-    await pick(wrapper, 'model-a')
     expect(api.fetchHome).toHaveBeenCalledTimes(1)
     expect(vi.mocked(api.fetchHome).mock.calls[0]![0]).toEqual(A)
-    const body = text(wrapper)
-    expect(body).toMatch(/检查了 4 条候选/)
-    expect(body).toMatch(/1 条可以打开复核/)
-    expect(body).toMatch(/3 条被省略/)
-    expect(wrapper.find('[data-state="minimum"]').text()).toContain('0.2×')
-    const identity = wrapper.find('[data-testid="ops-price-identity"]').text()
-    expect(identity).toContain('CNY')
-    expect(identity).toContain('token_reference')
-    expect(body).toContain('这是目录报价，不是财务实付')
-    expect(wrapper.find('button[data-model="model-a"]').attributes('aria-pressed')).toBe('true')
+    const todo = wrapper.find('[data-testid="ops-pending"]').element
+    const recent = wrapper.find('[data-testid="ops-recent"]').element
+    const cost = wrapper.find('[data-testid="ops-cost-section"]').element
+    expect(precedes(todo, recent)).toBe(true)
+    expect(precedes(recent, cost)).toBe(true)
+  })
+
+  it('待办显示模型、站点、分组与“模拟通过、待人工确认”状态', async () => {
+    const intakeApi = makeIntakeApi()
+    const wrapper = await open(makeApi(), intakeApi)
+    expect(intakeApi.fetchJob).toHaveBeenCalledWith('ready-job', expect.anything())
+    const item = wrapper.find('button[data-job-id="ready-job"]')
+    expect(item.exists()).toBe(true)
+    const body = item.text()
+    expect(body).toContain('Fixture Model')
+    expect(body).toContain('Fixture Site')
+    expect(body).toContain('Fixture Group')
+    expect(item.find('[data-testid="ops-todo-status"]').text()).toContain('待管理员确认')
+  })
+
+  it('点待办按精确 job_id 发出直达事件，不触发通用导航', async () => {
+    const wrapper = await open(makeApi())
+    await wrapper.find('button[data-job-id="ready-job"]').trigger('click')
+    expect(wrapper.emitted('openJob')).toEqual([['ready-job']])
+    expect(wrapper.emitted('navigate')).toBeUndefined()
+  })
+
+  it('没有可用范围时待办显示暂不可核对，而不是没有待办', async () => {
+    const api = makeApi({ fetchChoices: vi.fn(async () => ({ choices: [], page: 1, hasMore: false })) })
+    const wrapper = await open(api)
+    expect(api.fetchHome).not.toHaveBeenCalled()
+    const box = wrapper.find('[data-testid="ops-todo-unverifiable"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain('暂不可核对')
+    expect(box.text()).toContain('没有待办')
+  })
+
+  it('范围读取失败时待办也暂不可核对', async () => {
+    const api = makeApi({
+      fetchChoices: vi.fn(async () => {
+        throw new OperationsApiError('unavailable', 503)
+      }),
+    })
+    const wrapper = await open(api)
+    const box = wrapper.find('[data-testid="ops-todo-unverifiable"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain('读取失败')
+  })
+
+  it('角色变化后旧待办详情失效，不残留旧名称', async () => {
+    const pendingSecond: { resolve: ((value: IntakeJob) => void) | null } = { resolve: null }
+    const fetchJob = vi
+      .fn()
+      .mockResolvedValueOnce(intakeJobDetail() as unknown as IntakeJob)
+      .mockImplementationOnce(() => new Promise<IntakeJob>((resolve) => (pendingSecond.resolve = resolve)))
+    const wrapper = await open(makeApi(), { fetchJob } as Pick<IntakeApi, 'fetchJob'>)
+    expect(wrapper.find('button[data-job-id="ready-job"]').text()).toContain('Fixture Model')
+
+    await wrapper.setProps({ role: 'reader' })
+    await flushPromises()
+    expect(wrapper.find('button[data-job-id="ready-job"]').text()).not.toContain('Fixture Model')
+
+    // 收尾：放掉挂起的请求，避免遗留未决 Promise。
+    pendingSecond.resolve?.(intakeJobDetail() as unknown as IntakeJob)
+    await flushPromises()
+  })
+
+  it('显式选择有界扫描结果按口径展示，截断时不声称总数', async () => {
+    const capped = pending({ truncated: true, scanned: 50, omitted: 0, items: [job()] })
+    const fetchHome = vi.fn(async () => homePayload({ pending_approvals: capped }) as unknown as OperationsHome)
+    const wrapper = await open(makeApi({ fetchHome }))
+    expect(wrapper.find('[data-state="truncated"]').text()).toContain('仍可能有没有检查到的待审批任务')
+    expect(text(wrapper)).toContain('不是待办总数')
+    expect(text(wrapper)).toMatch(/检查了 50 条候选/)
+  })
+
+  it('审批无权限不是“没有待办”', async () => {
+    const denied = pending({ state: 'forbidden', items: [], scanned: 0, omitted: 0, reason: null })
+    const fetchHome = vi.fn(async () => homePayload({ pending_approvals: denied }) as unknown as OperationsHome)
+    const wrapper = await open(makeApi({ fetchHome }))
+    expect(wrapper.find('[data-state="forbidden"]').text()).toContain('没有审批绑定权限')
+    expect(wrapper.find('[data-state="no-items"]').exists()).toBe(false)
   })
 
   it('最近上新如实显示不可用，不伪造列表或数量', async () => {
     const wrapper = await open(makeApi())
-    await pick(wrapper, 'model-a')
     const recent = wrapper.find('[data-testid="ops-recent"]')
     expect(recent.find('[data-state="unavailable"]').exists()).toBe(true)
     expect(recent.text()).toContain('暂不可用')
@@ -80,35 +156,15 @@ describe('运营首页页面', () => {
     expect(recent.findAll('li')).toHaveLength(0)
   })
 
-  it('待复核截断时说明还有未检查的任务，不声称总数', async () => {
-    const capped = pending({ truncated: true, scanned: 50, omitted: 0, items: [job()] })
-    const fetchHome = vi.fn(async () => homePayload({ pending_approvals: capped }) as unknown as OperationsHome)
-    const wrapper = await open(makeApi({ fetchHome }))
-    await pick(wrapper, 'model-a')
-    expect(wrapper.find('[data-state="truncated"]').text()).toContain('仍可能有没有检查到的待审批任务')
-    expect(text(wrapper)).toContain('不是待办总数')
-  })
-
-  it('审批无权限不是“没有待办”', async () => {
-    const denied = pending({ state: 'forbidden', items: [], scanned: 0, omitted: 0, reason: null })
-    const fetchHome = vi.fn(async () => homePayload({ pending_approvals: denied }) as unknown as OperationsHome)
-    const wrapper = await open(makeApi({ fetchHome }))
-    await pick(wrapper, 'model-a')
-    expect(wrapper.find('[data-state="forbidden"]').text()).toContain('没有审批绑定权限')
-    expect(wrapper.find('[data-state="no-items"]').exists()).toBe(false)
-  })
-
   it('价格范围被截断时不给最低倍率，没有可比报价时不写成 0', async () => {
     const cappedSaved = saved({ scanned: 200, comparable: 150, excluded: 50, truncated: true, scope_complete: false, minimum_comparable: null })
     const fetchHome = vi.fn(async () => homePayload({ saved_site_groups: cappedSaved }) as unknown as OperationsHome)
     const wrapper = await open(makeApi({ fetchHome }))
-    await pick(wrapper, 'model-a')
     expect(wrapper.find('[data-state="minimum"]').exists()).toBe(false)
     expect(wrapper.find('[data-state="truncated"]').exists()).toBe(true)
     expect(text(wrapper)).toContain('不给出最低倍率')
     const none = saved({ scanned: 3, comparable: 0, excluded: 3, minimum_comparable: null })
     fetchHome.mockResolvedValueOnce(homePayload({ saved_site_groups: none }) as unknown as OperationsHome)
-    await wrapper.find('button[data-testid="ops-open-finance"]').exists()
     await wrapper.findAll('button').find((b) => b.text().includes('重新读取') && !b.text().includes('范围'))!.trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-state="none"]').text()).toContain('不等于价格为 0')
@@ -116,7 +172,6 @@ describe('运营首页页面', () => {
 
   it('内部链接只发出导航事件：入库与财务核对', async () => {
     const wrapper = await open(makeApi())
-    await pick(wrapper, 'model-a')
     await wrapper.find('[data-testid="ops-open-intake"]').trigger('click')
     await wrapper.find('[data-testid="ops-open-finance"]').trigger('click')
     expect(wrapper.emitted('navigate')).toEqual([['intake'], ['finance']])
@@ -128,25 +183,11 @@ describe('运营首页页面', () => {
       .mockRejectedValueOnce(new OperationsApiError('forbidden', 403))
       .mockRejectedValueOnce(new OperationsApiError('unavailable', 503))
     const wrapper = await open(makeApi({ fetchHome }))
-    await pick(wrapper, 'model-a')
     expect(wrapper.find('[data-testid="ops-denied"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="ops-pending"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ops-pending"]').exists()).toBe(true)
     await pick(wrapper, 'model-b')
     expect(wrapper.find('[data-testid="ops-error"]').text()).toContain('服务暂时不可用')
     expect(wrapper.findAll('ul[aria-label="可选范围"] button')).toHaveLength(2)
-  })
-
-  it('角色变化作废旧数据并重新读取范围', async () => {
-    const api = makeApi()
-    const wrapper = await open(api, 'administrator')
-    await pick(wrapper, 'model-a')
-    expect(wrapper.find('[data-testid="ops-pending"]').exists()).toBe(true)
-    await wrapper.setProps({ role: 'reader' })
-    await flushPromises()
-    expect(api.fetchChoices).toHaveBeenCalledTimes(2)
-    expect(wrapper.find('[data-testid="ops-pending"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="ops-select-prompt"]').exists()).toBe(true)
-    expect(api.fetchHome).toHaveBeenCalledTimes(1)
   })
 
   it('键盘与窄屏：范围项是原生按钮、触达高度足够，布局不固定宽度', async () => {
@@ -156,6 +197,6 @@ describe('运营首页页面', () => {
     expect(button.attributes('type')).toBe('button')
     expect(button.classes()).toContain('min-h-11')
     expect(button.classes()).toContain('w-full')
-    expect(wrapper.find('[data-testid="operations-home"] .grid').classes().join(' ')).toContain('md:grid-cols-')
+    expect(wrapper.find('[data-testid="operations-home"]').classes().join(' ')).not.toContain('w-[19rem]')
   })
 })

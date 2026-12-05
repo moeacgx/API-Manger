@@ -801,3 +801,81 @@ describe('IntakeExecutionPanel：停止、恢复与关闭分离', () => {
     wrapper.unmount()
   })
 })
+
+describe('IntakePage：运营首页待办精确直达', () => {
+  it('目标任务在当前队列：切到试测队列并原地展开，不开外置详情', async () => {
+    const fetchJob = vi.fn().mockResolvedValue(job())
+    const api = makeApi({ fetchJobs: vi.fn().mockResolvedValue(page([job()])), fetchJob })
+    const wrapper = mount(IntakePage, {
+      props: { api: asApi(api), focusJobId: 'j1', focusNonce: 1 },
+    })
+    await flushPromises()
+
+    const active = wrapper.find('[data-slot="tabs-trigger"][data-state="active"]')
+    expect(active.text()).toContain('试测队列')
+    expect(wrapper.find('[data-testid="queue-table"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="intake-focus-detail"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="收起 GPT-5 的逐轮结果"]').exists()).toBe(true)
+    expect(fetchJob.mock.calls.some((call) => call[0] === 'j1')).toBe(true)
+  })
+
+  it('目标任务不在当前分页：按精确 ID 显示外置详情，不切换筛选、不展开其他行', async () => {
+    const fetchJob = vi
+      .fn()
+      .mockResolvedValue(job({ id: 'j2', candidate: { ...job().candidate, model_name: 'Outside Model' } }))
+    const fetchJobs = vi.fn().mockResolvedValue(page([job()]))
+    const api = makeApi({ fetchJobs, fetchJob })
+    const wrapper = mount(IntakePage, {
+      props: { api: asApi(api), focusJobId: 'j2', focusNonce: 1 },
+    })
+    await flushPromises()
+
+    const panel = wrapper.find('[data-testid="intake-focus-detail"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('按任务 ID 定位')
+    expect(panel.text()).toContain('任务 j2')
+    expect(panel.text()).toContain('Outside Model')
+    // 不在当前队列时不展开任何其他行，也不改筛选重新查询。
+    expect(wrapper.find('[aria-label^="收起"]').exists()).toBe(false)
+    expect(fetchJobs).toHaveBeenCalledTimes(1)
+    const query = fetchJobs.mock.calls[0]![0] as Record<string, unknown>
+    // 使用页面原有的默认筛选（只读队列，不改规则/站点/状态），且不因定位再发一次查询。
+    expect(query.rule_id).toBeUndefined()
+    expect(query.site_id).toBeUndefined()
+    expect(query.status).toBe('all')
+    expect(fetchJob.mock.calls.some((call) => call[0] === 'j2')).toBe(true)
+  })
+
+  it('重复进入换成另一条任务：新 nonce 让外置详情失效，并按新 ID 重新定位', async () => {
+    const fetchJob = vi.fn().mockImplementation(async (id: string) => job({ id }))
+    const api = makeApi({ fetchJobs: vi.fn().mockResolvedValue(page([job()])), fetchJob })
+    const wrapper = mount(IntakePage, {
+      props: { api: asApi(api), focusJobId: 'j2', focusNonce: 1 },
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="intake-focus-detail"]').exists()).toBe(true)
+
+    await wrapper.setProps({ focusJobId: 'j1', focusNonce: 2 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="intake-focus-detail"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="收起 GPT-5 的逐轮结果"]').exists()).toBe(true)
+
+    await wrapper.setProps({ focusJobId: null })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="intake-focus-detail"]').exists()).toBe(false)
+  })
+
+  it('详情返回的 ID 与所点任务不一致时按无法核对处理，不显示名称', async () => {
+    const fetchJob = vi.fn().mockResolvedValue(job({ id: 'someone-else' }))
+    const api = makeApi({ fetchJobs: vi.fn().mockResolvedValue(page([job()])), fetchJob })
+    const wrapper = mount(IntakePage, {
+      props: { api: asApi(api), focusJobId: 'j2', focusNonce: 1 },
+    })
+    await flushPromises()
+
+    const panel = wrapper.find('[data-testid="intake-focus-detail"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('任务详情与所选任务不一致')
+    expect(panel.text()).not.toContain('GPT-5')
+  })
+})

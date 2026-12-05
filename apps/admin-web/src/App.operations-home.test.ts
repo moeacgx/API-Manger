@@ -16,7 +16,6 @@ interface Logged {
 
 const ADMIN = { id: 1, login: 'admin', role: 'administrator' }
 const SECRET = 'correct horse battery staple'
-const PENDING_TITLE = '待复核的入库任务'
 
 let log: Logged[] = []
 let session: typeof ADMIN | null = null
@@ -140,7 +139,7 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     expect(count('/api/v1/operations')).toBe(0)
   })
 
-  it('登录后默认落点仍是运行状态；进入只读精确范围，选择后才读首页', async () => {
+  it('登录后默认落点仍是运行状态；进入运营首页自动读取首个已授权范围', async () => {
     await mountApp()
     await submitLogin()
     expect(currentNav()).toBe('运行状态')
@@ -153,18 +152,18 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     expect(reads.map((entry) => entry.path)).toEqual(['/api/v1/catalog/lines?sort=name&page=1&limit=100'])
     expect(reads[0]!.credentials).toBe('same-origin')
     expect(reads[0]!.headers.get('authorization')).toBeNull()
-    expect(count('/api/v1/operations')).toBe(0)
     expect(bodyText()).toContain('fixture-model')
     expect(bodyText()).not.toContain('orphan-model')
 
-    await pickScope()
+    // 进入即读取唯一的默认已授权范围，不遍历其它用途/模型组合。
     const homeReads = log.filter((entry) => entry.path.startsWith('/api/v1/operations'))
     expect(homeReads.map((entry) => entry.path)).toEqual([
       '/api/v1/operations/home?category_key=codex&model_key=fixture-model',
     ])
     expect(homeReads[0]!.credentials).toBe('same-origin')
     expect(homeReads[0]!.headers.get('authorization')).toBeNull()
-    expect(bodyText()).toContain(PENDING_TITLE)
+    expect(document.querySelector('[data-testid=ops-pending]')).not.toBeNull()
+    expect(bodyText()).toContain('待办')
     expect(bodyText()).toContain('最近上新')
     expect(bodyText()).toContain('暂不可用')
     // 这一页从不读取财务或流量范围。
@@ -176,7 +175,6 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     await mountApp()
     await submitLogin()
     await openOperations()
-    await pickScope()
     document.querySelector<HTMLButtonElement>('[data-testid=ops-open-finance]')!.click()
     await settle()
     expect(currentNav()).toBe('财务核对')
@@ -189,39 +187,38 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     await mountApp()
     await submitLogin()
     await openOperations()
-    await pickScope()
-    expect(bodyText()).toContain(PENDING_TITLE)
+    expect(document.querySelector('[data-testid=ops-pending]')).not.toBeNull()
+    expect(bodyText()).toContain('ready-job')
 
     session = null
     buttonByText('重新读取').click()
     await settle()
     expect(document.querySelector('h1')?.textContent).toBe('登录 API-Manger')
     expect(document.querySelector('nav[aria-label=主导航]')).toBeNull()
-    expect(bodyText()).not.toContain(PENDING_TITLE)
+    expect(bodyText()).not.toContain('ready-job')
     expect(bodyText()).not.toContain('fixture-model')
 
     await submitLogin()
     expect(currentNav()).toBe('运营首页')
-    expect(bodyText()).not.toContain(PENDING_TITLE)
-    expect(count('/api/v1/operations')).toBe(2)
+    // 重新登录后重新读取目录与默认范围：旧会话的待办不沿用。
     expect(count('/api/v1/catalog/lines')).toBe(2)
+    expect(count('/api/v1/operations')).toBe(3)
   })
 
   it('主动退出清空运营数据并回到默认页，重新登录不读取旧范围', async () => {
     await mountApp()
     await submitLogin()
     await openOperations()
-    await pickScope()
 
     buttonByText('退出登录').click()
     await settle()
     expect(document.querySelector('h1')?.textContent).toBe('登录 API-Manger')
-    expect(bodyText()).not.toContain(PENDING_TITLE)
+    expect(bodyText()).not.toContain('ready-job')
     expect(bodyText()).not.toContain('fixture-model')
 
     await submitLogin()
     expect(currentNav()).toBe('运行状态')
-    expect(bodyText()).not.toContain(PENDING_TITLE)
+    expect(bodyText()).not.toContain('ready-job')
     expect(count('/api/v1/operations')).toBe(1)
   })
 
@@ -230,10 +227,11 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     await mountApp()
     await submitLogin()
     await openOperations()
-    await pickScope()
     expect(currentNav()).toBe('运营首页')
     expect(document.querySelector('[data-testid=ops-denied]')).not.toBeNull()
-    expect(document.querySelector('[data-testid=ops-pending]')).toBeNull()
+    // 待办在无授权/读取失败时显示“暂不可核对”，不等于没有待办。
+    expect(document.querySelector('[data-testid=ops-pending]')).not.toBeNull()
+    expect(bodyText()).toContain('暂不可核对待办')
     expect(document.querySelector('#login-account')).toBeNull()
     expect(count('/api/v1/auth/logout')).toBe(0)
     expect(bodyText()).toContain('fixture-model')

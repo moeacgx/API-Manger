@@ -21,7 +21,8 @@ const minimum = computed(() => props.saved.minimum_comparable)
   <section class="min-w-0 space-y-3 rounded-lg border bg-card p-4" aria-labelledby="ops-price-heading" data-testid="ops-price">
     <h3 id="ops-price-heading" class="flex items-center gap-2 text-sm font-semibold">
       <Banknote class="size-4" aria-hidden="true" />
-      收藏站点内的最低可比目录倍率
+      常用分组成本
+      <span class="text-xs font-normal text-muted-foreground">收藏站点内的最低可比目录倍率</span>
     </h3>
 
     <p class="text-xs leading-relaxed break-all text-muted-foreground" data-testid="ops-price-identity">

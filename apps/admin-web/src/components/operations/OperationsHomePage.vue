@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, watch } from 'vue'
-import { LayoutDashboard, LoaderCircle, RefreshCw, ShieldAlert, TriangleAlert } from '@lucide/vue'
+import { LoaderCircle, RefreshCw, TriangleAlert } from '@lucide/vue'
 import type { FinanceApi } from '@/api/finance'
+import type { IntakeApi } from '@/api/intake'
 import type { OperationsApi } from '@/api/operations'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { useOperationsHome } from '@/composables/useOperationsHome'
+import { useOperationsTodos } from '@/composables/useOperationsTodos'
 import type { AppPage } from '@/lib/app-pages'
 import OperationsFinancePanel from './OperationsFinancePanel.vue'
 import OperationsPendingPanel from './OperationsPendingPanel.vue'
@@ -14,12 +16,12 @@ import OperationsRecentPanel from './OperationsRecentPanel.vue'
 import OperationsScopePicker from './OperationsScopePicker.vue'
 import { describeOperationsError, formatInstant } from './format'
 
-// 运营首页（只读）：待复核、收藏站点内的最低可比目录倍率、最近上新（目前不可用）。
-// - 进入只读取范围列表；首页数据只在显式选择后读取，不轮询、不预取、不写入。
-// - 财务完整性仍以“财务核对”页为准；这里只提供内部导航，不显示猜测值或零。
-// - 角色变化会作废在途读取并重新读取范围，旧角色的数据不会留在界面上。
+// 运营首页（只读）：首屏依次为「待办」「最近上新」「常用分组成本」，范围选择下沉到成本区。
+// - 进入后自动读取首个已授权范围作为默认范围，不遍历多个范围、不写入；范围可在成本区切换。
+// - 待办来自 GET /operations/home 的权威待复核结果；名称来自同源 GET /intake/jobs/{id}，
+//   并与待办逐项核对后才显示。点待办按精确 job_id 直达试渠队列并展开，不自动审批。
+// - 财务完整性仍以“财务核对”页为准；这里不显示猜测值或零，无证据时如实显示。
 
-// Vue 会把未传入的布尔 prop 当成 false，所以必须显式默认 autoLoad=true，进入页面才会读取范围列表。
 const props = withDefaults(
   defineProps<{
     role: string
@@ -27,14 +29,51 @@ const props = withDefaults(
     api?: OperationsApi
     /** 仅测试注入；生产使用同源财务客户端。 */
     financeApi?: FinanceApi
+    /** 仅测试注入；生产使用同源入库客户端（读取待办任务详情）。 */
+    intakeApi?: Pick<IntakeApi, 'fetchJob'>
     autoLoad?: boolean
   }>(),
   { autoLoad: true },
 )
-const emit = defineEmits<{ navigate: [page: AppPage] }>()
+const emit = defineEmits<{ navigate: [page: AppPage]; openJob: [id: string] }>()
 
-const ops = useOperationsHome({ api: props.api, autoLoad: props.autoLoad })
+const ops = useOperationsHome({ api: props.api, autoLoad: props.autoLoad, autoSelectDefault: true })
 const { choices, home } = ops
+const todos = useOperationsTodos({ api: props.intakeApi })
+const todoDetails = todos.details
+
+// 首屏待办状态：无授权范围或读取失败时为“暂不可核对”，与“真正无待办”区分。
+const todoState = computed<'loading' | 'unavailable' | 'ready'>(() => {
+  const c = choices.value
+  const h = home.value
+  if (c.phase === 'loading') return 'loading'
+  if (c.phase === 'error') return 'unavailable'
+  if (c.phase === 'ready' && c.items.length === 0) return 'unavailable'
+  if (h.phase === 'loading') return 'loading'
+  if (h.phase === 'forbidden' || h.phase === 'unauthorized' || h.phase === 'error') return 'unavailable'
+  if (h.phase === 'ready' && h.data) return 'ready'
+  return 'unavailable'
+})
+
+const todoReason = computed<'no-scope' | 'load-error' | null>(() => {
+  if (todoState.value !== 'unavailable') return null
+  const c = choices.value
+  if (c.phase === 'ready' && c.items.length === 0) return 'no-scope'
+  if (c.phase === 'error') return 'load-error'
+  return 'load-error'
+})
+
+// 只在首页数据就绪时读取待办详情；数据变化（切换范围/重新读取）时整体失效并重读。
+watch(
+  () => home.value.data,
+  (data) => {
+    if (data && data.pending_approvals.state === 'ready_to_review') {
+      todos.load(data.pending_approvals.items)
+    } else {
+      todos.clear()
+    }
+  },
+)
 
 let deactivatedOnce = false
 onDeactivated(() => {
@@ -56,6 +95,7 @@ watch(
   () => props.role,
   () => {
     ops.reset()
+    todos.clear()
     void ops.refreshChoices()
   },
 )
@@ -63,22 +103,42 @@ watch(
 const error = computed(() => describeOperationsError(home.value.error))
 const loading = computed(() => home.value.phase === 'loading')
 const showDenied = computed(() => home.value.phase === 'forbidden' || home.value.phase === 'unauthorized')
+const hasScope = computed(() => home.value.scope !== null)
 </script>
 
 <template>
   <div class="space-y-6" data-testid="operations-home">
-    <div class="flex items-start gap-3 rounded-lg border bg-muted/40 p-4">
-      <LayoutDashboard class="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <div class="min-w-0 text-sm">
-        <p class="font-medium">运营首页（只读）</p>
-        <p class="mt-1 leading-relaxed text-muted-foreground">
-          选择一个用途与模型，查看待复核任务、收藏站点内的最低可比目录倍率和最近上新状态。
-          待复核是有界扫描，不是待办总数；成本与盈利是否完整以“财务核对”页为准，这里不显示猜测值。
-        </p>
-      </div>
-    </div>
+    <p class="text-sm text-muted-foreground">先处理待办，再看新上游与分组成本。所有数值都来自服务端已授权的只读结果，没有证据时如实显示。</p>
 
-    <div class="grid gap-8 md:grid-cols-[19rem_minmax(0,1fr)] md:items-start">
+    <!-- 首屏第一块：待办（来源于权威待复核结果，名称来自逐项核对的同源任务详情）。 -->
+    <OperationsPendingPanel
+      :state="todoState"
+      :reason="todoReason"
+      :pending="home.data?.pending_approvals ?? null"
+      :details="todoDetails"
+      @open-intake="emit('navigate', 'intake')"
+      @open-job="emit('openJob', $event)"
+    />
+
+    <!-- 首屏第二块：最近上新（区分可用/不可用/无效/未知形态，不伪造）。 -->
+    <OperationsRecentPanel v-if="home.data" :recent="home.data.recent_listing" />
+    <p v-else class="rounded-md border border-dashed p-4 text-sm text-muted-foreground" data-testid="ops-recent-idle">
+      最近上新随运营数据一起读取；当前还没有可显示的已验真记录。
+    </p>
+
+    <!-- 首屏第三块：常用分组成本（范围选择下沉到这一区）。 -->
+    <section class="min-w-0 space-y-4" aria-labelledby="ops-cost-heading" data-testid="ops-cost-section">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="ops-cost-heading" class="text-sm font-semibold">常用分组成本</h2>
+        <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span v-if="home.data">服务端读取时间 {{ formatInstant(home.data.as_of) }}</span>
+          <Button v-if="hasScope" variant="outline" size="sm" :disabled="loading" @click="ops.reload()">
+            <RefreshCw :class="loading ? 'animate-spin motion-reduce:animate-none' : ''" aria-hidden="true" />
+            重新读取
+          </Button>
+        </div>
+      </div>
+
       <OperationsScopePicker
         :state="choices"
         :selected="home.scope"
@@ -87,58 +147,36 @@ const showDenied = computed(() => home.value.phase === 'forbidden' || home.value
         @refresh="ops.refreshChoices()"
       />
 
-      <section class="min-w-0 space-y-4" aria-labelledby="ops-detail-heading">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 id="ops-detail-heading" class="text-sm font-semibold">所选范围的运营数据</h2>
-          <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span v-if="home.data">服务端读取时间 {{ formatInstant(home.data.as_of) }}</span>
-            <Button v-if="home.scope" variant="outline" size="sm" :disabled="loading" @click="ops.reload()">
-              <RefreshCw :class="loading ? 'animate-spin motion-reduce:animate-none' : ''" aria-hidden="true" />
-              重新读取
-            </Button>
+      <p v-if="todoState === 'loading'" role="status" class="flex items-center gap-2 rounded-md border border-dashed p-4 text-sm text-muted-foreground" data-testid="ops-loading">
+        <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+        正在读取所选范围…
+      </p>
+
+      <Alert v-else-if="showDenied" variant="destructive" data-testid="ops-denied">
+        <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
+        <div class="grid min-w-0 gap-1">
+          <AlertTitle>{{ error.title }}</AlertTitle>
+          <AlertDescription>{{ error.detail }}</AlertDescription>
+        </div>
+      </Alert>
+
+      <Alert v-else-if="home.phase === 'error'" variant="warning" data-testid="ops-error">
+        <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
+        <div class="grid min-w-0 gap-1">
+          <AlertTitle>{{ error.title }}</AlertTitle>
+          <AlertDescription>{{ error.detail }}</AlertDescription>
+          <div v-if="error.retryable" class="mt-2">
+            <Button variant="outline" size="sm" @click="ops.reload()">重试</Button>
           </div>
         </div>
+      </Alert>
 
-        <p v-if="home.phase === 'idle' && home.scope === null" class="rounded-md border border-dashed p-4 text-sm text-muted-foreground" data-testid="ops-select-prompt">
-          请先在左侧选择一个用途与模型。只有被选中的范围才会发起读取；不会预取，也不会自动刷新。
-        </p>
-        <p v-else-if="home.phase === 'idle'" class="rounded-md border border-dashed p-4 text-sm text-muted-foreground" data-state="interrupted">
-          上一次读取已中断，没有显示数据。请点击“重新读取”。
-        </p>
-
-        <div v-else-if="loading" role="status" class="flex items-center gap-2 rounded-md border border-dashed p-4 text-sm text-muted-foreground" data-testid="ops-loading">
-          <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-          正在读取所选范围…
-        </div>
-
-        <Alert v-else-if="showDenied" variant="destructive" data-testid="ops-denied">
-          <ShieldAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
-          <div class="grid min-w-0 gap-1">
-            <AlertTitle>{{ error.title }}</AlertTitle>
-            <AlertDescription>{{ error.detail }}</AlertDescription>
-          </div>
-        </Alert>
-
-        <Alert v-else-if="home.phase === 'error'" variant="warning" data-testid="ops-error">
-          <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
-          <div class="grid min-w-0 gap-1">
-            <AlertTitle>{{ error.title }}</AlertTitle>
-            <AlertDescription>{{ error.detail }}</AlertDescription>
-            <div v-if="error.retryable" class="mt-2">
-              <Button variant="outline" size="sm" @click="ops.reload()">重试</Button>
-            </div>
-          </div>
-        </Alert>
-
-        <template v-else-if="home.phase === 'ready' && home.data">
-          <div class="grid min-w-0 gap-4 lg:grid-cols-2">
-            <OperationsPendingPanel :pending="home.data.pending_approvals" @open-intake="emit('navigate', 'intake')" />
-            <OperationsPricePanel :saved="home.data.saved_site_groups" @open-finance="emit('navigate', 'finance')" />
-          </div>
-          <OperationsRecentPanel :recent="home.data.recent_listing" />
-        </template>
-      </section>
-    </div>
+      <OperationsPricePanel
+        v-else-if="home.phase === 'ready' && home.data"
+        :saved="home.data.saved_site_groups"
+        @open-finance="emit('navigate', 'finance')"
+      />
+    </section>
 
     <!-- 财务区块独立于目录范围：默认收起、主动打开才读取；角色变化时重新挂载为收起状态。 -->
     <OperationsFinancePanel :key="role" :api="financeApi" />

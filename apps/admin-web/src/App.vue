@@ -23,6 +23,23 @@ const publicHealth = ref(false)
 const { state, check } = useReadiness()
 const { state: session, loginStatus, refresh, signIn, signOut } = useSession()
 
+// 运营首页待办精确直达：点击某条待办时带上 job_id 与自增 nonce，
+// 让 IntakePage 切到试测队列并展开该任务；同一条重复点击也会重新触发。
+const intakeFocus = ref<{ jobId: string; nonce: number } | null>(null)
+let intakeNonce = 0
+function openIntakeJob(jobId: string) {
+  intakeNonce += 1
+  intakeFocus.value = { jobId, nonce: intakeNonce }
+  page.value = 'intake'
+}
+// 会话代际变化（重新登录/退出/401）时作废旧的直达目标，不把旧任务带进新会话。
+watch(
+  () => (session.value.phase === 'authenticated' ? session.value.epoch : null),
+  () => {
+    intakeFocus.value = null
+  },
+)
+
 // 会话失效（401）后保留“上次所在页”，重新登录后只回到已登记的内部页面；
 // 主动退出则回到默认页。页面目标只来自这里的内存状态，不读取 URL。
 watch(
@@ -66,12 +83,18 @@ function openHealth() {
       <ReadinessPanel v-if="page === 'readiness'" :view="state" @retry="check" />
       <ChannelCatalog v-else-if="page === 'catalog'" :role="session.user.role" />
       <SetupPage v-else-if="page === 'setup'" />
-      <IntakePage v-else-if="page === 'intake'" :role="session.user.role" />
+      <IntakePage
+        v-else-if="page === 'intake'"
+        :role="session.user.role"
+        :focus-job-id="intakeFocus?.jobId ?? null"
+        :focus-nonce="intakeFocus?.nonce ?? 0"
+      />
       <QualityPage v-else-if="page === 'quality'" />
       <OperationsHomePage
         v-else-if="page === 'operations'"
         :role="session.user.role"
         @navigate="page = resolveLandingPage($event, session.user.role)"
+        @open-job="openIntakeJob"
       />
       <OperationsAssistantPage v-else-if="page === 'ops-assistant'" />
       <FinanceOverviewPage v-else-if="page === 'finance'" />

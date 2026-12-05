@@ -97,7 +97,8 @@ describe('运营首页财务区块：主动打开与精确选择', () => {
     await pickTarget(wrapper, 1)
     expect(fin.fetchDetail).toHaveBeenCalledTimes(1)
     expect(fin.fetchDetail.mock.calls[0]![0]).toBe('t-b')
-    expect(ops.fetchHome).not.toHaveBeenCalled()
+    // 进入首页时只读取默认范围一次；选中财务目标不会触发运营首页读取。
+    expect(ops.fetchHome).toHaveBeenCalledTimes(1)
   })
 
   it('已对账有值：完整总额、毛利、倍率照服务端显示，标明合成；来源引用可展开核对', async () => {

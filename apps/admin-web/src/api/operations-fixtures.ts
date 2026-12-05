@@ -194,6 +194,38 @@ export function line(category: string | null, model: string, overrides: Json = {
   }
 }
 
+/** 同源 GET /intake/jobs/{id} 的合成详情：默认与 pending() 里的 job() 身份一致。 */
+export function intakeJobDetail(overrides: Json = {}): Json {
+  return {
+    id: 'ready-job',
+    source: 'rule',
+    rule_id: 'home-rule',
+    rule_version: 1,
+    rule_snapshot: null,
+    candidate: {
+      line_id: 'line-1',
+      site_id: 'site-1',
+      group_id: 'group-1',
+      model_key: 'fixture-model',
+      model_name: 'Fixture Model',
+      site_name: 'Fixture Site',
+      group_name: 'Fixture Group',
+    },
+    max_multiplier: '0.30',
+    effective_multiplier: '0.20',
+    plan: { key: 'm1_simulation', version: 1, executor: 'deterministic_simulation', rounds: 3, checks: ['availability'] },
+    created_at: '2026-12-03T11:00:00Z',
+    status: 'passed_pending_confirmation',
+    completed_rounds: 3,
+    reasons: [],
+    conflicts: [],
+    simulated: true,
+    label: '模拟执行结果',
+    evidence: [],
+    ...overrides,
+  }
+}
+
 export function linesPage(items: Json[], page = 1, total = items.length, limit = 100): Json {
   return { items, total, page, limit }
 }

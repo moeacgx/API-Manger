@@ -238,28 +238,16 @@ impl Intake {
             } else {
                 (None, None)
             };
-            let actor_version: i64 =
-                sqlx::query_scalar("SELECT session_version FROM access_users WHERE id=$1")
-                    .bind(actor.id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            sqlx::query("INSERT INTO intake_approval_versions(job_id,version,decision,actor_id,actor_version,instance_id,target_version,request_snapshot) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-                .bind(id).bind(next).bind(input.decision.as_str()).bind(actor.id).bind(actor_version).bind(instance).bind(target).bind(request).execute(&mut *tx).await?;
-            sqlx::query("UPDATE intake_approval_heads SET current_version=$2 WHERE job_id=$1")
-                .bind(id)
-                .bind(next)
-                .execute(&mut *tx)
-                .await?;
-            if input.decision == Decision::Approve {
-                sqlx::query(
-                    "INSERT INTO intake_binding_tasks(job_id,approval_version) VALUES($1,$2)",
-                )
-                .bind(id)
-                .bind(next)
-                .execute(&mut *tx)
-                .await?;
-            }
-            audit(&mut tx, id, next, instance, input.decision.as_str(), json!({"actor_id":actor.id,"rule_version":job.rule_version,"plan_version":job.plan.version,"model":job.candidate.model_key,"simulated":true})).await?;
+            persist_decision(
+                &mut tx,
+                &job,
+                next,
+                instance,
+                &actor,
+                input.decision,
+                request.zip(target),
+            )
+            .await?;
         }
         let view = view_on(&mut tx, id, instance).await?;
         tx.commit().await?;
@@ -278,6 +266,42 @@ impl Intake {
         tx.commit().await?;
         Ok(result)
     }
+}
+
+/// 调用者须已锁审批头并验证版本和权威事实；只在传入的原事务中写入。
+pub(crate) async fn persist_decision(
+    conn: &mut PgConnection,
+    job: &Job,
+    version: i64,
+    instance: i64,
+    actor: &api_manger_access::Actor,
+    decision: Decision,
+    binding: Option<(Value, i64)>,
+) -> Result<(), Error> {
+    let actor_version: i64 =
+        sqlx::query_scalar("SELECT session_version FROM access_users WHERE id=$1")
+            .bind(actor.id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let (request, target) = match binding {
+        Some((request, target)) => (Some(request), Some(target)),
+        None => (None, None),
+    };
+    sqlx::query("INSERT INTO intake_approval_versions(job_id,version,decision,actor_id,actor_version,instance_id,target_version,request_snapshot) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(&job.id).bind(version).bind(decision.as_str()).bind(actor.id).bind(actor_version).bind(instance).bind(target).bind(request).execute(&mut *conn).await?;
+    sqlx::query("UPDATE intake_approval_heads SET current_version=$2 WHERE job_id=$1")
+        .bind(&job.id)
+        .bind(version)
+        .execute(&mut *conn)
+        .await?;
+    if decision == Decision::Approve {
+        sqlx::query("INSERT INTO intake_binding_tasks(job_id,approval_version) VALUES($1,$2)")
+            .bind(&job.id)
+            .bind(version)
+            .execute(&mut *conn)
+            .await?;
+    }
+    audit(conn, &job.id, version, instance, decision.as_str(), json!({"actor_id":actor.id,"rule_version":job.rule_version,"plan_version":job.plan.version,"model":job.candidate.model_key,"simulated":true})).await
 }
 
 pub(crate) async fn audit(

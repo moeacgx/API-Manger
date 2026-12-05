@@ -15,8 +15,8 @@ pub use postgres::*;
 pub const MAX_APPROVED_ITEMS: usize = 100;
 pub const MAX_STEP: usize = 20;
 pub const MAX_BATCH_BYTES: usize = 256 * 1024;
-/// 本候选保留 37 份既有迁移，追加 229 知识条目范围索引，共 38 份。
-pub const SCHEMA_VERSION: i64 = 202612070229;
+/// 本候选保留 38 份既有迁移，追加 230 运营审批运行记录，共 39 份。
+pub const SCHEMA_VERSION: i64 = 202612070230;
 pub const LEDGER_MIGRATION_VERSION: i64 = 202612070121;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

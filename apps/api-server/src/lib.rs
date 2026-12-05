@@ -27,6 +27,7 @@ mod metadata_http;
 #[cfg(feature = "migration-control-test")]
 mod migration_http;
 mod operations_home;
+mod ops_agent_http;
 mod quality_http;
 mod setup_http;
 pub mod static_assets;
@@ -464,6 +465,7 @@ fn router_configured(
             traffic_history::TrafficHistoryConfig::from_env(),
         ))
         .merge(knowledge_http::router(config.clone()))
+        .merge(ops_agent_http::router(pool.clone(), config.clone()))
         .merge(consultation_http::router(config.clone()))
         .merge(auth::router(pool.clone(), config.clone()))
         .merge(setup_http::router(pool, config, credential_writes))

@@ -146,6 +146,8 @@ fn unavailable(path: &str, method: &Method) -> Response {
         json!({"error":{"code":"traffic_history_unavailable"}})
     } else if path.starts_with("/api/v1/ops/knowledge/") {
         json!({"error":{"code":"knowledge_unavailable","message":"知识操作未完成，请核对会话、权限、登记或版本"}})
+    } else if path.starts_with("/api/v1/ops/agent/") {
+        json!({"error":{"code":"agent_unavailable","message":"运营助手暂不可用"}})
     } else if path == "/api/v1/ops/targets" || path == "/api/v1/ops/consultation" {
         json!({"error":{"code":"consultation_unavailable","message":"咨询未完成，请刷新会话、可见目标及来源权限"}})
     } else {

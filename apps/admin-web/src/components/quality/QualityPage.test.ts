@@ -215,14 +215,18 @@ async function mountPage(api: ReturnType<typeof makeApi>) {
   return wrapper
 }
 
-/** 方案编辑、预算与手动执行是显式次级页签；默认首屏只看证据与结果。 */
+/** 方案编辑、预算与手动执行是结果页角落里的次要入口；默认首屏只看证据与结果。 */
 async function openPlans(wrapper: Awaited<ReturnType<typeof mountPage>>) {
-  const tab = wrapper
-    .findAll('[role="tab"]')
-    .find((item) => item.text().includes('方案与执行'))
-  expect(tab).toBeTruthy()
-  // reka-ui 的页签在 mousedown 上切换。
-  await tab!.trigger('mousedown')
+  const entry = wrapper.find('[data-testid="plans-entry"]')
+  expect(entry.exists()).toBe(true)
+  await entry.trigger('click')
+  await settle()
+}
+
+async function backToResults(wrapper: Awaited<ReturnType<typeof mountPage>>) {
+  const back = wrapper.find('[data-testid="results-entry"]')
+  expect(back.exists()).toBe(true)
+  await back.trigger('click')
   await settle()
 }
 
@@ -269,10 +273,12 @@ describe('模型测试页：同组线路各自独立', () => {
     })
     const wrapper = await mountPage(api)
 
-    expect(wrapper.text()).toContain('文本可用性与缓存')
-    expect(wrapper.text()).toContain('已启用')
+    // 当前方案名与启停状态只在方案视图里；默认结果页不占整行方案卡。
+    expect(wrapper.text()).not.toContain('文本可用性与缓存')
 
     await openPlans(wrapper)
+    expect(wrapper.text()).toContain('文本可用性与缓存')
+    expect(wrapper.text()).toContain('已启用')
 
     const execute = wrapper
       .findAll('button')
@@ -836,12 +842,18 @@ describe('模型测试页：默认结果优先', () => {
     })
     const wrapper = await mountPage(api)
 
-    // 默认停在结果页签，方案页签未被选中也没有渲染执行入口。
-    const tabs = wrapper.findAll('[role="tab"]')
-    const evidenceTab = tabs.find((tab) => tab.text().includes('证据与结果'))!
-    const planTab = tabs.find((tab) => tab.text().includes('方案与执行'))!
-    expect(evidenceTab.attributes('aria-selected')).toBe('true')
-    expect(planTab.attributes('aria-selected')).toBe('false')
+    // 默认停在结果视图：没有整行的「证据与结果 / 方案与执行」大页签，也没有整行「当前方案」卡；
+    // 方案管理只是一个小入口，视图里没有渲染执行入口。
+    const tabTexts = wrapper.findAll('[role="tab"]').map((tab) => tab.text())
+    expect(tabTexts.some((text) => text.includes('证据与结果'))).toBe(false)
+    expect(tabTexts.some((text) => text.includes('方案与执行'))).toBe(false)
+    expect(wrapper.text()).not.toContain('当前方案')
+    expect(wrapper.text()).not.toContain('管理方案')
+    const entry = wrapper.find('[data-testid="plans-entry"]')
+    expect(entry.exists()).toBe(true)
+    expect(entry.element.tagName).toBe('BUTTON')
+    expect(entry.text()).toContain('方案与执行')
+    expect(wrapper.find('[data-testid="results-entry"]').exists()).toBe(false)
     for (const label of ['手动执行', '编辑', '停用']) {
       expect(
         wrapper.findAll('button').some((button) => button.text().trim() === label),
@@ -907,17 +919,36 @@ describe('模型测试页：默认结果优先', () => {
     expect(wrapper.text()).toContain('手动执行')
     expect(wrapper.text()).toContain('编辑')
     expect(wrapper.text()).toContain('停用')
-    // 证据面板只属于结果页签，切换后不并排出现。
+    // 证据面板只属于结果视图，切换后不并排出现；方案视图仍有返回结果的入口。
     expect(wrapper.find('[data-testid="evidence-table"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="plans-entry"]').exists()).toBe(false)
 
-    // 回到结果页签仍能看到同一方案的证据范围。
-    const evidenceTab = wrapper
-      .findAll('[role="tab"]')
-      .find((tab) => tab.text().includes('证据与结果'))!
-    await evidenceTab.trigger('mousedown')
-    await settle()
-    expect(wrapper.text()).toContain('当前方案')
+    // 回到结果视图仍是同一方案的证据，且不再长出整行方案卡。
+    await backToResults(wrapper)
+    expect(wrapper.text()).not.toContain('当前方案')
     expect(wrapper.find('[data-testid="evidence-table"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="plans-entry"]').exists()).toBe(true)
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('中等宽度布局不依赖超视口表宽：表格只在容器够宽时出现，其余用卡片列表', async () => {
+    const api = makeApi({
+      fetchEvidence: vi.fn().mockResolvedValue({ items: [evidenceItem()], next_after: null, limit: 50 }),
+    })
+    const wrapper = await mountPage(api)
+
+    const table = wrapper.get('[data-testid="evidence-table"]')
+    const list = wrapper.get('[data-testid="evidence-list"]')
+    // 任何断点都不能给表格固定的超宽最小宽度（原先 52rem 的最小宽度在约 807px 时撑出整页横向滚动）。
+    expect(table.classes().some((name) => /(^|:)min-w-/.test(name))).toBe(false)
+    expect(table.classes()).toContain('w-full')
+    // 宽表按容器宽度（而非视口）切换：容器不够宽时隐藏表格、显示卡片列表。
+    expect(table.classes()).toContain('hidden')
+    expect(table.classes().some((name) => /^@\w+:table$/.test(name))).toBe(true)
+    expect(list.classes().some((name) => /^@\w+:hidden$/.test(name))).toBe(true)
+    expect(wrapper.get('[data-testid="evidence-runs"]').classes()).toContain('@container')
 
     wrapper.unmount()
     document.body.innerHTML = ''

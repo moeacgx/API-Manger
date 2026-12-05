@@ -385,12 +385,8 @@ function errorCopy() {
 
 <template>
   <section aria-labelledby="evidence-heading" class="space-y-3">
-    <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-      <h2 id="evidence-heading" class="text-base font-semibold">证据与运行记录</h2>
-      <p class="text-[11px] text-muted-foreground">
-        已加载 {{ state.items.length }} 条 · {{ appliedSummary }}
-      </p>
-    </div>
+    <!-- 页名由外壳承担；区块标题只给读屏用，视觉顺序是：测试类型 → 筛选 → 图与通过率 → 运行列表。 -->
+    <h2 id="evidence-heading" class="sr-only">证据与运行记录</h2>
 
     <!-- 测试类型页签：每个类型独立，没有「全部」合并；只列已加载且适用的证据，不建空页签。 -->
     <div
@@ -612,7 +608,11 @@ function errorCopy() {
       </p>
 
       <!-- 运行记录：每次运行一行；详情按需打开。 -->
-      <section aria-labelledby="runs-heading" class="overflow-hidden rounded-lg border border-primary/25 bg-card">
+      <section
+        aria-labelledby="runs-heading"
+        data-testid="evidence-runs"
+        class="@container overflow-hidden rounded-lg border border-primary/25 bg-card"
+      >
         <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
           <div class="flex items-center gap-1.5">
             <h3 id="runs-heading" class="text-sm font-semibold">每次运行</h3>
@@ -620,7 +620,9 @@ function errorCopy() {
               每行一轮；{{ activeKind ? `只显示含「${kindLabel}」的轮次，结果与样本取该测项自己的` : '这里的结果与样本按整轮展示' }}，打开详情查看测项版本与脱敏原因。
             </HelpTip>
           </div>
-          <span class="text-[11px] text-muted-foreground tabular-nums">{{ rows.length }} 条 · 点击「详情」查看证据</span>
+          <span class="text-[11px] text-muted-foreground tabular-nums">
+            {{ rows.length }} 条 · 已加载 {{ state.items.length }} · {{ appliedSummary }}
+          </span>
         </div>
 
         <p
@@ -637,30 +639,30 @@ function errorCopy() {
         </p>
 
         <div v-else class="overflow-x-auto">
-          <table data-testid="evidence-table" class="hidden w-full min-w-[52rem] border-collapse text-sm md:table">
+          <table data-testid="evidence-table" class="hidden w-full border-collapse text-sm @4xl:table">
             <caption class="sr-only">
               逐轮证据：每行一轮；打开详情查看测项版本、样本覆盖、脱敏原因与时间。
             </caption>
             <thead>
               <tr class="border-b bg-muted/60 text-left text-[11px] text-muted-foreground">
-                <th scope="col" class="px-3 py-1.5 font-medium">记录时间</th>
-                <th scope="col" class="px-3 py-1.5 font-medium">轮次</th>
-                <th scope="col" class="px-3 py-1.5 font-medium">来源</th>
-                <th scope="col" class="px-3 py-1.5 font-medium">线路</th>
-                <th scope="col" class="px-3 py-1.5 font-medium">{{ activeKind ? `${kindLabel} 结果` : '结果' }}</th>
-                <th scope="col" class="px-3 py-1.5 font-medium">样本/测项</th>
-                <th v-if="activeKind" scope="col" class="px-3 py-1.5 font-medium">指标</th>
-                <th scope="col" class="px-3 py-1.5 font-medium">请求</th>
-                <th scope="col" class="px-3 py-1.5 font-medium">操作</th>
+                <th scope="col" class="px-2 py-1.5 font-medium">记录时间</th>
+                <th scope="col" class="px-2 py-1.5 font-medium">轮次</th>
+                <th scope="col" class="px-2 py-1.5 font-medium">来源</th>
+                <th scope="col" class="px-2 py-1.5 font-medium">线路</th>
+                <th scope="col" class="px-2 py-1.5 font-medium">{{ activeKind ? `${kindLabel} 结果` : '结果' }}</th>
+                <th scope="col" class="px-2 py-1.5 font-medium">样本/测项</th>
+                <th v-if="activeKind" scope="col" class="px-2 py-1.5 font-medium">指标</th>
+                <th scope="col" class="px-2 py-1.5 font-medium">请求</th>
+                <th scope="col" class="px-2 py-1.5 font-medium">操作</th>
               </tr>
             </thead>
             <tbody class="divide-y">
               <tr v-for="item in rows" :key="item.id" class="hover:bg-primary/5">
-                <td class="px-3 py-1.5 text-xs whitespace-nowrap tabular-nums">
+                <td class="px-2 py-1.5 text-xs whitespace-nowrap tabular-nums">
                   {{ formatTimestamp(item.recorded_at) }}
                 </td>
-                <td class="px-3 py-1.5 text-xs tabular-nums">第 {{ item.round }} 轮</td>
-                <td class="px-3 py-1.5">
+                <td class="px-2 py-1.5 text-xs tabular-nums">第 {{ item.round }} 轮</td>
+                <td class="px-2 py-1.5">
                   <Badge
                     v-if="item.source !== null"
                     :variant="sourceCopy(item.source).tone"
@@ -674,28 +676,28 @@ function errorCopy() {
                     无可展示证据
                   </Badge>
                 </td>
-                <td class="px-3 py-1.5 text-xs">
+                <td class="px-2 py-1.5 text-xs">
                   <p>{{ lineLabel(item) }}</p>
                   <p class="font-mono break-all text-muted-foreground">{{ item.line_id }}</p>
                 </td>
-                <td class="px-3 py-1.5">
+                <td class="px-2 py-1.5">
                   <Badge :variant="outcomeCopy(rowOutcome(item)).tone" class="px-2 py-0 text-xs">
                     <component :is="outcomeCopy(rowOutcome(item)).icon" aria-hidden="true" />
                     {{ outcomeCopy(rowOutcome(item)).text }}
                   </Badge>
                 </td>
-                <td class="px-3 py-1.5 text-xs tabular-nums">{{ rowChecksPassed(item) }}</td>
-                <td v-if="activeKind" class="px-3 py-1.5 text-xs font-medium tabular-nums">{{ rowMetric(item) }}</td>
-                <td class="px-3 py-1.5 text-xs tabular-nums">{{ rowRequests(item) }}</td>
-                <td class="px-3 py-1.5">
+                <td class="px-2 py-1.5 text-xs tabular-nums">{{ rowChecksPassed(item) }}</td>
+                <td v-if="activeKind" class="px-2 py-1.5 text-xs font-medium tabular-nums">{{ rowMetric(item) }}</td>
+                <td class="px-2 py-1.5 text-xs tabular-nums">{{ rowRequests(item) }}</td>
+                <td class="px-2 py-1.5">
                   <Button variant="ghost" size="sm" @click="selected = item">详情</Button>
                 </td>
               </tr>
             </tbody>
           </table>
 
-          <!-- 窄屏：一行证据一张可读卡片。 -->
-          <ul class="divide-y md:hidden" data-testid="evidence-list">
+          <!-- 容器不够宽时：一行证据一张可读卡片；宽表只按容器宽度出现，不依赖视口。 -->
+          <ul class="divide-y @4xl:hidden" data-testid="evidence-list">
             <li v-for="item in rows" :key="item.id" class="p-3">
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">

@@ -528,4 +528,28 @@ describe('TrafficHistoryPage', () => {
     expect(detail.findAll('[data-observation]')).toHaveLength(1)
     wrapper.unmount()
   })
+
+  it('帮助入口只切换本地说明：点开与收起都不发起额外请求', async () => {
+    const { calls } = stubFetch(() => json({ items: [target('a')], next: null }))
+    const wrapper = mount(TrafficHistoryPage)
+    await settle()
+    expect(calls).toHaveLength(1)
+
+    const help = wrapper.get('button[aria-label="证据口径与边界：说明"]')
+    expect(help.attributes('aria-expanded')).toBe('false')
+
+    await help.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(help.attributes('aria-expanded')).toBe('true')
+    expect(document.body.querySelector('[role="dialog"]')!.textContent).toContain('AggregateOnly')
+
+    await help.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(help.attributes('aria-expanded')).toBe('false')
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+
+    // 读接口次数不变：帮助只动本地开关状态。
+    expect(calls).toHaveLength(1)
+    wrapper.unmount()
+  })
 })

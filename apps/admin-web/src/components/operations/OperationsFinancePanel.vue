@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { Banknote, ChevronRight, X } from '@lucide/vue'
 import type { FinanceApi } from '@/api/finance'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import OperationsFinanceBody from './OperationsFinanceBody.vue'
 
 // 运营首页的财务核对区块（只读）：默认收起，不读取任何财务数据。
@@ -22,10 +23,11 @@ const opened = ref(false)
         <h2 id="ops-finance-heading" class="flex items-center gap-2 text-sm font-semibold">
           <Banknote class="size-4" aria-hidden="true" />
           已授权目标的成本与盈利核对
+          <HelpTip label="财务区块口径">
+            证据不完整、未封窗、过期或未结算时只显示已知小计，不会变成完整成本、毛利、亏损或实付倍率。
+            这里的目标与上方的目录范围互不推导，目录报价也不会被当作实际倍率。
+          </HelpTip>
         </h2>
-        <p class="text-xs leading-relaxed text-muted-foreground">
-          证据不完整、未封窗、过期或未结算时只显示已知小计，不会变成完整成本、毛利、亏损或实付倍率。
-        </p>
       </div>
       <Button
         v-if="!opened"
@@ -54,8 +56,7 @@ const opened = ref(false)
     </div>
 
     <p v-if="!opened" class="rounded-md border border-dashed p-3 text-sm text-muted-foreground" data-testid="ops-finance-idle">
-      默认不读取财务数据。点击右上按钮后才读取已授权的登记目标列表，选择目标后才读取该目标的详情。
-      这里的目标与上方的目录范围互不推导，目录报价也不会被当作实际倍率。
+      默认不读取财务数据；点击右上按钮才读取登记目标，选择目标后才读取详情。
     </p>
     <div v-else id="ops-finance-region">
       <OperationsFinanceBody :api="api" />

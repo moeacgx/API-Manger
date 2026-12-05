@@ -4,6 +4,7 @@ import { Building2, KeyRound, LoaderCircle, RefreshCw, TriangleAlert, Users } fr
 import type { AccessApi } from '@/api/access'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useAccessSetup } from '@/composables/useAccessSetup'
 import { describeAccessError } from '@/lib/access-text'
@@ -38,11 +39,11 @@ function onTab(value: string | number) {
 <template>
   <section aria-labelledby="setup-title" class="space-y-5">
     <div class="flex flex-wrap items-start justify-between gap-4">
-      <div class="min-w-0">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
         <h2 id="setup-title" class="text-lg font-semibold">安装设置</h2>
-        <p class="mt-1 max-w-2xl text-sm text-muted-foreground">
+        <HelpTip label="安装顺序与审计口径">
           依次登记实例、创建独立人员、授予实例权限，再登记目标并授予用途操作权。登记实例与取得业务权限是两个分别审计的动作。
-        </p>
+        </HelpTip>
       </div>
       <Button variant="outline" :disabled="busy || phase === 'loading'" @click="load()">
         <LoaderCircle v-if="phase === 'loading'" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />

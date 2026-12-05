@@ -5,6 +5,7 @@ import type { SavedSiteGroups } from '@/api/operations'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import { formatInstant, formatMultiplier } from './format'
 
 // 收藏站点下分组的当前可比最低目录倍率。
@@ -23,6 +24,15 @@ const minimum = computed(() => props.saved.minimum_comparable)
       <h3 id="ops-price-heading" class="flex items-center gap-2 text-sm font-semibold">
         <Banknote class="size-4" aria-hidden="true" />
         常用分组成本
+        <HelpTip label="报价口径与覆盖">
+          <p class="tabular-nums" data-testid="ops-price-coverage">
+            已检查 {{ saved.scanned }} 条线路：{{ saved.comparable }} 条可比，{{ saved.excluded }} 条已排除。
+          </p>
+          <p class="mt-1.5">
+            已排除的线路资料未知、过期、未上架、未授权或不可比，它们可能存在更低的价格，这里不声称没有。
+            这是目录报价，不是财务实付、覆盖、成本或毛利；完整的成本与盈利核对在“财务核对”页，那里不会补零或猜测。
+          </p>
+        </HelpTip>
       </h3>
       <p class="text-[11px] text-muted-foreground" data-testid="ops-price-identity">
         用途 {{ saved.category_key }} · 模型 {{ saved.model_key }} · {{ saved.currency }} · {{ saved.billing_unit }} ·
@@ -38,7 +48,7 @@ const minimum = computed(() => props.saved.minimum_comparable)
           <Badge variant="neutral">目录报价</Badge>
         </p>
       </div>
-      <p class="min-w-0 flex-1 text-[11px] leading-5 break-all text-muted-foreground">
+      <p class="min-w-0 flex-1 basis-full text-[11px] leading-5 break-all text-muted-foreground sm:basis-auto">
         {{ minimum.site_id }} · {{ minimum.group_id }}
         <span class="block text-muted-foreground/80">
           线路 {{ minimum.line_id }} · 报价 {{ minimum.quote_id }} · 核对 {{ formatInstant(minimum.checked_at) }}
@@ -74,16 +84,5 @@ const minimum = computed(() => props.saved.minimum_comparable)
         前往“财务核对”
       </Button>
     </div>
-
-    <details class="group rounded-md border border-dashed px-3 py-2">
-      <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
-        报价口径与覆盖：已检查 {{ saved.scanned }} 条，{{ saved.comparable }} 条可比，{{ saved.excluded }} 条已排除
-        <span data-testid="ops-price-coverage" class="sr-only">已检查 {{ saved.scanned }} 条线路：{{ saved.comparable }} 条可比，{{ saved.excluded }} 条已排除。</span>
-      </summary>
-      <p class="mt-1 text-[11px] leading-5 text-muted-foreground">
-        已排除的线路资料未知、过期、未上架、未授权或不可比，它们可能存在更低的价格，这里不声称没有。
-        这是目录报价，不是财务实付、覆盖、成本或毛利；完整的成本与盈利核对在“财务核对”页，那里不会补零或猜测。
-      </p>
-    </details>
   </section>
 </template>

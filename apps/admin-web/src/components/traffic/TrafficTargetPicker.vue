@@ -4,6 +4,7 @@ import { ChevronDown, ChevronRight, Database, LoaderCircle, RefreshCw, Server, T
 import type { TrafficTarget, TrafficTargetCursor } from '@/api/traffic'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import type { TrafficLoadPhase } from '@/composables/useTrafficHistory'
 import {
   describeTrafficError,
@@ -75,9 +76,12 @@ function shortKey(target: string): string {
       </Button>
     </div>
 
-    <p class="text-sm text-muted-foreground">
-      这里只列出服务端已登记并授权读取的目标。选择一个目标才会读取它的历史；不会自动轮询或预取。
-    </p>
+    <div class="flex items-center gap-1 text-sm text-muted-foreground">
+      <span>选择目标后才读取它的历史</span>
+      <HelpTip label="授权目标口径">
+        这里只列出服务端已登记并授权读取的目标。选择一个目标才会读取它的历史；不会自动轮询或预取。
+      </HelpTip>
+    </div>
 
     <p v-if="phase === 'loading' && items.length === 0" class="text-sm text-muted-foreground" role="status">
       正在读取授权目标…

@@ -13,6 +13,7 @@ import {
 import type { LineItem, TagItem } from '@/api/catalog'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import type { ListState } from '@/composables/useCatalog'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import {
@@ -297,9 +298,12 @@ const focusedName = computed(() => props.state.items[0]?.model_name ?? props.mod
           </tbody>
         </table>
       </div>
-      <p class="text-[11px] leading-5 text-muted-foreground/80">
-        这里按当前筛选结果的模型汇总；点模型后按站点与分组展开线路。倍率为折算后的服务端原值，缺项不补 0。
-      </p>
+      <div class="flex items-center gap-1 text-[11px] leading-5 text-muted-foreground/80">
+        <span>模型汇总</span>
+        <HelpTip label="模型汇总口径">
+          这里按当前筛选结果的模型汇总；点模型后按站点与分组展开线路。倍率为折算后的服务端原值，缺项不补 0。
+        </HelpTip>
+      </div>
     </template>
 
     <!-- 单模型视图：返回全部模型 → 站点 → 分组 → 线路。 -->

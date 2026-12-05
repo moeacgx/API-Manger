@@ -15,6 +15,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { HelpTip } from '@/components/ui/help'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useCatalog } from '@/composables/useCatalog'
@@ -340,17 +341,15 @@ watch(
 <template>
   <section aria-label="渠道入库" class="space-y-5">
     <div class="flex flex-wrap items-start justify-between gap-4">
-      <div class="min-w-0">
-        <p class="max-w-3xl text-sm text-muted-foreground">
-          规则按用途分类，再按目标实例浏览。预览只读；入队和执行前会复核资格与目标冲突。
-        </p>
-        <details class="mt-1 max-w-3xl">
-          <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">执行边界</summary>
-          <p class="mt-1 text-[11px] leading-5 text-muted-foreground">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <p class="text-[11px] text-muted-foreground">当前只有模拟执行器，不会自动绑定或同步</p>
+        <HelpTip label="入库口径与执行边界">
+          <p>规则按用途分类，再按目标实例浏览。预览只读；入队和执行前会复核资格与目标冲突。</p>
+          <p class="mt-1.5">
             当前只有模拟执行器；达标项显示为「模拟测试达标 · 待管理员确认」，不会自动绑定或同步。
             复核范围包括收录、授权、上架、倍率、标签与目标冲突。
           </p>
-        </details>
+        </HelpTip>
       </div>
       <div class="flex flex-wrap gap-2">
         <Button variant="outline" :disabled="mutating" @click="reload()">

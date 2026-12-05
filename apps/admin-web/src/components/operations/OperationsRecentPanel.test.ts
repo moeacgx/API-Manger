@@ -69,9 +69,9 @@ describe('最近上新面板', () => {
     // 分类文案：首次发布 vs 重新上架
     expect(wrapper.text()).toContain('首次发布')
     expect(wrapper.text()).toContain('重新上架')
-    // 证据引用与覆盖
+    // 证据引用与覆盖计数（口径说明默认收进帮助入口）
     expect(wrapper.text()).toContain('证据')
-    expect(wrapper.find('[data-testid=ops-recent-coverage]').text()).toContain('1 个在窗口内没有证明')
+    expect(wrapper.find('[data-testid=ops-recent-coverage]').text()).toContain('无窗口证明 1')
   })
 
   it('available：截断与空窗口如实展示', () => {
@@ -83,10 +83,16 @@ describe('最近上新面板', () => {
     expect(empty.text()).toContain('不代表历史上从未发布')
   })
 
-  it('模型键只是筛选条件，不是发布证据', () => {
+  it('模型键只是筛选条件，不是发布证据', async () => {
     const wrapper = open(available())
-    expect(wrapper.text()).toContain('不是"这次发布了这个模型"的证据')
-    expect(wrapper.text()).toContain('不代表可调用')
+    // 默认不展开口径；解释放在帮助入口里。
+    expect(wrapper.text()).not.toContain('不是“这次发布了这个模型”的证据')
+    const help = wrapper.get('button[aria-label="最近上新口径：说明"]')
+    await help.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const panel = document.body.querySelector('[role="dialog"]')!
+    expect(panel.textContent).toContain('不是“这次发布了这个模型”的证据')
+    expect(panel.textContent).toContain('不代表可调用')
   })
 
   it('按发布分类筛选：只留所选分类，切回“全部”恢复', async () => {

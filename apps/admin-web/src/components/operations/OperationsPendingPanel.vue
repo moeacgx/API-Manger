@@ -5,6 +5,7 @@ import type { PendingApprovals, PendingJob } from '@/api/operations'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import type { TodoDetailState } from '@/composables/useOperationsTodos'
 import { jobGroupName, jobModelName, jobSiteName, jobStatusCopy } from '@/lib/intake-format'
 import { pendingReasonCopy } from './format'
@@ -14,7 +15,7 @@ import { pendingReasonCopy } from './format'
 // - ready_to_review：有界扫描，已检查/省略/截断各自说明，返回条数不等于待办总数。
 // - 首屏只对有界条目读详情（名称来自同源 GET /intake/jobs/{id} 并与待办逐项核对）；
 //   点任一条按精确 job_id 直达试测队列并展开，不自动审批。
-// - 首屏保持 Demo 式的“标题 + 行”；长口径与重复的只读限制收进“口径与边界”，不删除内容。
+// - 首屏保持 Demo 式的“标题 + 行”；长口径与重复的只读限制收进“i”帮助入口，不删除内容。
 
 type TodoState = 'loading' | 'unavailable' | 'ready'
 type TodoReason = 'no-scope' | 'load-error' | null
@@ -48,15 +49,25 @@ function canOpen(job: PendingJob): string {
 
 <template>
   <section class="min-w-0 space-y-2.5" aria-labelledby="ops-todo-heading" data-testid="ops-pending">
-    <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
       <h3 id="ops-todo-heading" class="flex items-center gap-2 text-sm font-semibold">
         <ClipboardCheck class="size-4" aria-hidden="true" />
         待办
         <span v-if="openable !== null" class="text-xs font-normal text-muted-foreground tabular-nums">
           可复核 {{ openable }} 条
         </span>
+        <HelpTip label="待办口径">
+          <p>
+            可复核条数来自有界扫描（最多检查 50 条候选），<strong class="font-medium text-foreground">不是待办总数</strong>。
+            截断时仍可能有没有检查到的待审批任务。
+          </p>
+          <p class="mt-1.5">
+            待办只包含模拟通过、等待人工确认的入库任务。“可复核”只代表可以打开复核，不代表同意接入或线上健康；
+            批准以“渠道入库”页的正式审批为准。
+          </p>
+          <p v-if="reason" class="mt-1.5" data-state="omitted">{{ reason }}</p>
+        </HelpTip>
       </h3>
-      <p v-if="openable !== null" class="text-[11px] text-muted-foreground">有界扫描，不是待办总数</p>
     </div>
 
     <!-- 暂不可核对：无授权范围或读取失败。与“真正无待办”明确区分。 -->
@@ -103,7 +114,7 @@ function canOpen(job: PendingJob): string {
         </Alert>
 
         <p v-if="pending.items.length === 0" class="rounded-md border border-dashed p-3 text-sm text-muted-foreground" data-state="no-items">
-          本次核对没有可打开复核的任务。已检查的范围有限，这不等于所有渠道都没有待办。
+          本次核对没有可打开复核的任务，不等于所有渠道都没有待办。
         </p>
         <ul v-else class="divide-y overflow-hidden rounded-lg border" aria-label="待人工确认的入库任务">
           <li v-for="job in pending.items" :key="job.job_id">
@@ -138,18 +149,6 @@ function canOpen(job: PendingJob): string {
             </button>
           </li>
         </ul>
-
-        <!-- 口径与边界默认收起：保留完整解释，但不占首屏。 -->
-        <details class="rounded-md border border-dashed px-3 py-1.5" data-testid="ops-todo-notes">
-          <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">口径与边界</summary>
-          <div class="mt-1 space-y-1 text-[11px] leading-5 text-muted-foreground">
-            <p>
-              待办只包含模拟通过、等待人工确认的入库任务。“可复核”只代表可以打开复核，不代表同意接入或线上健康；
-              批准以“渠道入库”页的正式审批为准。
-            </p>
-            <p v-if="reason" data-state="omitted">{{ reason }}</p>
-          </div>
-        </details>
       </template>
     </template>
 

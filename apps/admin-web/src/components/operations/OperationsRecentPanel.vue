@@ -4,6 +4,7 @@ import { CircleSlash, Sparkles } from '@lucide/vue'
 import type { PublicationItem, RecentListing } from '@/api/operations'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
+import { HelpTip } from '@/components/ui/help'
 
 // 最近上新：只显示服务端验真账本里已验真的分组发布记录。
 // - available：按分类筛选展示（首次发布、已验真发布、重新上架），当前可用分开标记；
@@ -80,11 +81,21 @@ const options = computed(() => [
     aria-labelledby="ops-recent-heading"
     data-testid="ops-recent"
   >
-    <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1.5">
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
       <h3 id="ops-recent-heading" class="flex items-center gap-2 text-sm font-semibold">
         <Sparkles class="size-4" aria-hidden="true" />
         最近上新
-        <span class="text-[11px] font-normal text-muted-foreground">近 30 日已验真的分组发布</span>
+        <span class="text-[11px] font-normal text-muted-foreground">近 30 日已验真</span>
+        <HelpTip label="最近上新口径">
+          <p>
+            “首次发布”须由验真端口确认发布者起源全程无缺口；“重新上架”须有先前下架记录；其他已验真转换为“已验真发布”。
+            模型键是目录筛选条件，不是“这次发布了这个模型”的证据。
+          </p>
+          <p class="mt-1.5">
+            这是有界选择，不是全局上新列表，也不代表历史上从未发布。下架后的记录仍可见，但不代表可调用。
+            历史覆盖 {{ historicCoverage }}。
+          </p>
+        </HelpTip>
       </h3>
       <div
         v-if="available"
@@ -112,9 +123,8 @@ const options = computed(() => [
 
     <!-- available: verified publication ledger -->
     <template v-if="available">
-      <p class="text-[11px] text-muted-foreground" data-testid="ops-recent-coverage">
-        扫描 {{ scanned }} 个分组 · {{ authorizedSources }} 个有已授权来源 ·
-        {{ withoutProof }} 个在窗口内没有证明
+      <p class="text-[11px] text-muted-foreground tabular-nums" data-testid="ops-recent-coverage">
+        扫描 {{ scanned }} · 授权来源 {{ authorizedSources }} · 无窗口证明 {{ withoutProof }}
       </p>
 
       <Alert v-if="truncated" variant="warning" data-state="truncated">
@@ -127,7 +137,7 @@ const options = computed(() => [
         class="rounded-md border border-dashed p-3 text-sm text-muted-foreground"
         data-state="no-items"
       >
-        窗口内没有已验真的发布记录。这不代表历史上从未发布；窗口外或未授权来源的记录不会出现在这里。
+        窗口内没有已验真的发布记录，不代表历史上从未发布。
       </div>
 
       <div v-else class="overflow-hidden rounded-lg border bg-card">
@@ -170,20 +180,9 @@ const options = computed(() => [
           </li>
         </ul>
         <p v-else class="px-4 py-5 text-sm text-muted-foreground" data-state="filtered-empty">
-          该分类下暂无发布记录。切换到「全部」查看其余分类。
+          该分类下暂无记录。
         </p>
       </div>
-
-      <details class="rounded-md border border-dashed px-3 py-2">
-        <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
-          分类口径与本页边界
-        </summary>
-        <p class="mt-1 text-[11px] leading-5 text-muted-foreground">
-          "首次发布"须由验真端口确认发布者起源全程无缺口；"重新上架"须有先前下架记录；其他已验真转换为"已验真发布"。
-          模型键是目录筛选条件，不是"这次发布了这个模型"的证据。下架后的记录仍可见，但不代表可调用。
-          历史覆盖 {{ historicCoverage }}；这是有界选择，不是全局上新列表，也不代表历史上从未发布。
-        </p>
-      </details>
     </template>
 
     <!-- unavailable: no authorized source yet -->

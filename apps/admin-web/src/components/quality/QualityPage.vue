@@ -7,6 +7,7 @@ import { QualityApiError } from '@/api/quality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { hasLiveJobs, useQuality } from '@/composables/useQuality'
 import { describeQualityError, isQualityRetryable } from '@/lib/quality-error'
@@ -208,21 +209,17 @@ onDeactivated(() => {
 
 <template>
   <section aria-label="模型测试" class="space-y-5">
-    <header class="flex flex-wrap items-start justify-between gap-4">
-      <div class="min-w-0">
-        <p class="max-w-3xl text-sm text-muted-foreground">
+    <header class="flex flex-wrap items-center gap-2">
+      <p class="text-[11px] text-muted-foreground">通过只成为「待确认候选」，不自动入库或同步</p>
+      <HelpTip label="统计口径与执行边界">
+        <p>
           按测试类型分开统计：只对已加载且适用的证据建页签；完成样本计入通过率，未测、证据不足与不适用单列，不跨类型合并。
         </p>
-        <details class="mt-1 max-w-3xl">
-          <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
-            执行边界
-          </summary>
-          <p class="mt-1 text-[11px] leading-5 text-muted-foreground">
-            方案在独立质量队列运行真实测项；通过只成为「待确认候选」，不自动入库或同步。
-            手动执行、计划预算与执行回执门禁在「方案与执行」页签里，授权与冲突仍由服务端判定。
-          </p>
-        </details>
-      </div>
+        <p class="mt-1.5">
+          方案在独立质量队列运行真实测项；通过只成为「待确认候选」，不自动入库或同步。
+          手动执行、计划预算与执行回执门禁在「方案与执行」页签里，授权与冲突仍由服务端判定。
+        </p>
+      </HelpTip>
     </header>
 
     <Alert v-if="notice" :variant="noticeVariant">
@@ -316,9 +313,12 @@ onDeactivated(() => {
       </TabsContent>
 
       <TabsContent value="plans" class="mt-0 space-y-4">
-        <p class="max-w-3xl text-sm text-muted-foreground">
-          方案编辑、版本、计划预算与手动执行保留在这里；执行前仍会复核授权、预算与目标，回执未确认时按原操作键重放。
-        </p>
+        <div class="flex flex-wrap items-center gap-2">
+          <p class="text-[11px] text-muted-foreground">执行前仍会复核授权、预算与目标</p>
+          <HelpTip label="方案与执行口径">
+            方案编辑、版本、计划预算与手动执行保留在这里；执行前仍会复核授权、预算与目标，回执未确认时按原操作键重放。
+          </HelpTip>
+        </div>
 
         <div class="grid gap-8 md:grid-cols-[17rem_minmax(0,1fr)] md:items-start">
           <PlanList

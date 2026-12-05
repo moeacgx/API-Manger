@@ -94,21 +94,27 @@ function asApi(api: ReturnType<typeof makeApi>): IntakeApi {
 }
 
 describe('IntakePage：规则分组与显示范围', () => {
-  it('执行边界默认收起：标题下只留一句，细则放在可展开的 details 里', async () => {
-    const wrapper = mount(IntakePage, { props: { api: asApi(makeApi()) } })
+  it('执行边界默认藏在帮助入口：标题下只留一句，细则点开才显示', async () => {
+    const wrapper = mount(IntakePage, { props: { api: asApi(makeApi()) }, attachTo: document.body })
     await flushPromises()
 
-    const intro = wrapper.findAll('details').find((item) => item.text().includes('执行边界'))!
-    expect(intro.exists()).toBe(true)
-    expect(intro.attributes('open')).toBeUndefined()
-    expect(intro.find('summary').text()).toContain('执行边界')
-    expect(intro.text()).toContain('模拟测试达标 · 待管理员确认')
-    expect(wrapper.text()).toContain('入队和执行前会复核资格与目标冲突')
+    // 默认不显示解释段落，只留一条边界短句。
+    expect(wrapper.text()).toContain('当前只有模拟执行器，不会自动绑定或同步')
+    expect(wrapper.text()).not.toContain('模拟测试达标 · 待管理员确认')
+
+    const help = wrapper.get('button[aria-label="入库口径与执行边界：说明"]')
+    expect(help.attributes('aria-expanded')).toBe('false')
+    await help.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const panel = document.body.querySelector('[role="dialog"]')!
+    expect(panel.textContent).toContain('模拟测试达标 · 待管理员确认')
+    expect(panel.textContent).toContain('入队和执行前会复核资格与目标冲突')
     wrapper.unmount()
+    document.body.innerHTML = ''
   })
 
   it('页名只由外壳标题承担：页内不再重复“渠道入库”大标题', async () => {
-    const wrapper = mount(IntakePage, { props: { api: asApi(makeApi()) } })
+    const wrapper = mount(IntakePage, { props: { api: asApi(makeApi()) }, attachTo: document.body })
     await flushPromises()
 
     const headings = wrapper.findAll('h1, h2').map((node) => node.text().trim())
@@ -116,8 +122,12 @@ describe('IntakePage：规则分组与显示范围', () => {
     // 视图切换仍是页签，不靠重复页名来定位。
     const tabs = wrapper.findAll('[role="tab"]').map((node) => node.text().trim())
     expect(tabs.some((label) => label.includes('规则与预览'))).toBe(true)
-    expect(wrapper.text()).toContain('规则按用途分类，再按目标实例浏览')
+    // 说明仍在，只是收进帮助入口。
+    await wrapper.get('button[aria-label="入库口径与执行边界：说明"]').trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(document.body.textContent).toContain('规则按用途分类，再按目标实例浏览')
     wrapper.unmount()
+    document.body.innerHTML = ''
   })
 
   it('规则按用途分类、再按目标实例分组，并标注任一/全部匹配', async () => {

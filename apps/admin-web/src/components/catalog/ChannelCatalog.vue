@@ -5,6 +5,7 @@ import type { CatalogMetadata, CreateSiteInput, CreateTagInput, LineItem, ModelL
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import ManualIntakeDialog from '@/components/intake/ManualIntakeDialog.vue'
@@ -273,11 +274,9 @@ function onSourceImported() {
 <template>
   <section aria-labelledby="catalog-title" class="space-y-5">
     <div class="flex flex-wrap items-start justify-between gap-4">
-      <div class="min-w-0">
+      <div class="flex min-w-0 items-center gap-2">
         <h2 id="catalog-title" class="text-lg font-semibold">{{ heading }}</h2>
-        <p class="mt-1 max-w-2xl text-sm text-muted-foreground">
-          {{ description }}
-        </p>
+        <HelpTip label="目录口径">{{ description }}</HelpTip>
       </div>
       <div class="flex flex-wrap gap-2">
         <Button v-if="canManageTaxonomy" variant="outline" @click="taxonomyOpen = true">

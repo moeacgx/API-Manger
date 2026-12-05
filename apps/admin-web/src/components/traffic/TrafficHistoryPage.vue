@@ -12,6 +12,7 @@ import { computed } from 'vue'
 import { ArrowLeft, History, LoaderCircle, RefreshCw, ShieldAlert, TriangleAlert } from '@lucide/vue'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import { useTrafficHistory } from '@/composables/useTrafficHistory'
 import TrafficObservationRow from './TrafficObservationRow.vue'
 import TrafficStateBadge from './TrafficStateBadge.vue'
@@ -77,21 +78,14 @@ function reloadAfterScopeChange() {
 
 <template>
   <div class="space-y-6">
-    <div class="flex items-start gap-3 rounded-lg border bg-card px-4 py-3">
-      <History class="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <div class="min-w-0 flex-1 text-sm">
-        <p class="font-medium">流量历史</p>
-        <p class="mt-0.5 text-[11px] text-muted-foreground">
-          只读取已登记并授权给你的目标；没有采集或写入控件。
-        </p>
-        <details class="mt-1">
-          <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">证据口径与边界</summary>
-          <p class="mt-1 text-[11px] leading-5 text-muted-foreground">
-            证据固定为 <strong class="font-medium text-foreground">complete=false · suitability=AggregateOnly</strong>，
-            只能说明观察过；不会给出健康、排行、财务或保护结论。
-          </p>
-        </details>
-      </div>
+    <div class="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-4 py-2 text-[11px] text-muted-foreground">
+      <History class="size-4 shrink-0" aria-hidden="true" />
+      <span>只读取已登记并授权给你的目标；没有采集或写入控件。</span>
+      <HelpTip label="证据口径与边界">
+        证据固定为
+        <strong class="font-medium text-foreground">complete=false · suitability=AggregateOnly</strong>，
+        只能说明观察过；不会给出健康、排行、财务或保护结论。续页只在点击时读取，不自动翻页或轮询。
+      </HelpTip>
     </div>
 
     <Alert v-if="pausedNotice" data-state="paused">
@@ -171,7 +165,7 @@ function reloadAfterScopeChange() {
         </div>
 
         <p v-if="!history.target" class="text-sm text-muted-foreground" data-state="no-selection">
-          先在左侧选择一个已授权目标；选择之前不会读取任何历史。
+          先在左侧选择一个已授权目标。
         </p>
 
         <p

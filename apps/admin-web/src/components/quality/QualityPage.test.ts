@@ -856,7 +856,12 @@ describe('模型测试页：默认结果优先', () => {
     expect(headings).not.toContain('模型测试')
     // 证据区仍有自己的区块标题，与页名区分。
     expect(headings).toContain('证据与运行记录')
-    expect(wrapper.text()).toContain('按测试类型分开统计')
+    // 边界短句仍可见；统计口径与执行细则收进帮助入口。
+    expect(wrapper.text()).toContain('通过只成为「待确认候选」')
+    expect(wrapper.text()).not.toContain('按测试类型分开统计')
+    await wrapper.get('button[aria-label="统计口径与执行边界：说明"]').trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(document.body.textContent).toContain('按测试类型分开统计')
 
     wrapper.unmount()
     document.body.innerHTML = ''

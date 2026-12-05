@@ -132,16 +132,21 @@ describe('运营首页页面', () => {
     expect(box.findAll('button').some((button) => button.text().includes('重新读取范围'))).toBe(true)
   })
 
-  it('待办口径与边界默认收起，可复核条数、扫描说明与行内状态仍在首屏', async () => {
+  it('待办口径默认隐藏在帮助入口，点开才显示；可复核条数、扫描说明与行内状态仍在首屏', async () => {
     const wrapper = await open(makeApi())
-    const notes = wrapper.find('[data-testid="ops-todo-notes"]')
-    expect(notes.exists()).toBe(true)
-    expect((notes.element as HTMLDetailsElement).open).toBe(false)
-    expect(notes.text()).toContain('不代表同意接入')
-    expect(notes.text()).toContain('省略数量不代表待办减少')
+    // 默认不显示解释段落，只留一行可复核条数与本次扫描计数。
+    expect(wrapper.text()).not.toContain('不代表同意接入')
     expect(wrapper.find('[data-testid="ops-pending-summary"]').text()).toContain('3 条省略')
-    expect(text(wrapper)).toContain('有界扫描，不是待办总数')
     expect(wrapper.find('button[data-job-id="ready-job"]').text()).toContain('为什么')
+
+    const help = wrapper.get('button[aria-label="待办口径：说明"]')
+    expect(help.attributes('aria-expanded')).toBe('false')
+    await help.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const panel = document.body.querySelector('[role="dialog"]')!
+    expect(panel.textContent).toContain('不代表同意接入')
+    expect(panel.textContent).toContain('不是待办总数')
+    expect(panel.textContent).toContain('省略数量不代表待办减少')
   })
 
   it('待办显示模型、站点、分组与“模拟通过、待人工确认”状态', async () => {

@@ -5,6 +5,7 @@ import { isVisibleEvidence, type CheckKind, type EvidenceItem, type Source } fro
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { evidenceWindowError, type EvidenceState } from '@/composables/useQuality'
@@ -349,9 +350,12 @@ function errorCopy() {
       </div>
       <div class="flex flex-wrap items-center justify-between gap-2 sm:col-span-2 lg:col-span-4">
         <p v-if="windowError" class="text-xs text-danger">{{ windowError }}</p>
-        <p v-else class="text-xs text-muted-foreground">
-          时间窗左闭右开；最长 366 天。留空表示不限。
-        </p>
+        <div v-else class="flex items-center gap-1 text-xs text-muted-foreground">
+          <span>时间窗</span>
+          <HelpTip label="时间窗与分页">
+            时间窗左闭右开；最长 366 天，留空表示不限。证据按记录顺序由早到晚分页，加载更多得到的是更晚的记录。
+          </HelpTip>
+        </div>
         <div class="flex flex-wrap gap-2">
           <Button size="sm" :disabled="Boolean(windowError) || state.phase === 'loading'" @click="apply">
             应用筛选
@@ -417,9 +421,9 @@ function errorCopy() {
       >
         <div class="flex flex-wrap items-baseline justify-between gap-2 border-b px-3 py-2">
           <h3 class="text-sm font-semibold">当前通过率与样本</h3>
-          <p class="text-[11px] text-muted-foreground">
+          <HelpTip label="通过率口径">
             分母为完成样本（通过 + 未通过）；未测（服务端未配置）、证据不足与不适用单列，不跨类型合并。
-          </p>
+          </HelpTip>
         </div>
 
         <template v-if="kindFilter === 'all'">
@@ -497,9 +501,9 @@ function errorCopy() {
           <p v-if="selectedSummary.budgetExhausted > 0" class="text-xs text-warning">
             预算耗尽 {{ selectedSummary.budgetExhausted }}
           </p>
-          <p class="w-full text-[11px] text-muted-foreground">
+          <HelpTip label="趋势口径" class="self-center">
             趋势按整轮统计；选择具体测试类型时不显示轮次图，避免把其它测项的结果算进来。
-          </p>
+          </HelpTip>
         </div>
       </div>
 
@@ -538,9 +542,9 @@ function errorCopy() {
       <template v-if="kindFilter === 'all' || visibleRows.length > 0">
         <div class="flex flex-wrap items-baseline justify-between gap-2">
           <h3 class="text-sm font-semibold">运行记录</h3>
-          <p class="text-xs text-muted-foreground">
+          <HelpTip label="运行记录口径">
             每行一轮；{{ kindFilter === 'all' ? '结果与样本按整轮展示' : `只显示含「${kindLabel}」的轮次` }}，打开详情查看测项版本与脱敏原因。
-          </p>
+          </HelpTip>
         </div>
 
         <div class="overflow-x-auto rounded-lg border bg-card">
@@ -649,10 +653,10 @@ function errorCopy() {
         >
           {{ state.loadingMore ? '加载中…' : '加载更晚的证据' }}
         </Button>
-        <p class="text-xs text-muted-foreground">
+        <p v-if="state.hasMore" class="text-xs text-muted-foreground">还有未加载的证据</p>
+        <HelpTip label="证据分页顺序">
           证据按记录顺序由早到晚分页；这里加载的是更晚的记录。
-          <template v-if="state.hasMore">还有未加载的证据。</template>
-        </p>
+        </HelpTip>
       </div>
     </template>
 

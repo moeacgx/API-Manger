@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { EyeOff, FileText, LoaderCircle, TriangleAlert } from '@lucide/vue'
-import { isVisibleEvidence, type CheckKind, type EvidenceItem, type Source } from '@/api/quality'
+import {
+  isVisibleEvidence,
+  type CheckKind,
+  type EvidenceItem,
+  type Source,
+  type VisibleEvidenceItem,
+} from '@/api/quality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -25,8 +31,9 @@ import EvidenceTrend from './EvidenceTrend.vue'
 // 证据：真正分页的只读端点。
 // 时间窗左闭右开；分页按记录顺序由早到晚，加载更多得到的是更晚的记录。
 // 当前查询只是页面数据，趋势不声称覆盖完整历史。
-// 通过率只在同一测项内计算：完成样本（通过/未通过）作分母，
-// 未测、证据不足、不适用与预算耗尽单列，绝不跨测试类型合并。
+// 每个测试类型一个独立页签：图表、通过率与运行记录只取该测项自己的结果；
+// 通过率分母是完成样本（通过 + 未通过），未测、证据不足、不适用与预算耗尽单列，
+// 绝不跨测试类型合并，也没有「全部」合并视图。
 
 const props = defineProps<{
   state: EvidenceState
@@ -48,12 +55,18 @@ const SOURCE_OPTIONS: { value: Source | null; label: string }[] = [
   { value: 'simulation', label: '模拟' },
 ]
 
+/** 页签：某个测试类型，或「其他记录」（没有可展示测项的行，不属于任何类型）。 */
+type Tab = CheckKind | 'other'
+
+const DAY_COUNT = 7
+
 const fromLocal = ref('')
 const untilLocal = ref('')
 const sourceDraft = ref<Source | null>(null)
 const selected = ref<EvidenceItem | null>(null)
-/** 测试类型筛选：只作用于已加载证据，按照该测项自己的结果统计，不与其它测项合并。 */
-const kindFilter = ref<CheckKind | 'all'>('all')
+const chosenTab = ref<Tab | null>(null)
+/** 图表下钻的本地日期（YYYY-MM-DD）；只收窄当前页签。 */
+const dayFilter = ref<string | null>(null)
 
 const KIND_ORDER: readonly CheckKind[] = CHECK_KINDS.map((item) => item.kind)
 
@@ -64,7 +77,8 @@ watch(
     untilLocal.value = ''
     sourceDraft.value = null
     selected.value = null
-    kindFilter.value = 'all'
+    chosenTab.value = null
+    dayFilter.value = null
   },
 )
 
@@ -111,12 +125,15 @@ const hiddenCount = computed(
   () => props.state.items.filter((item) => !isVisibleEvidence(item)).length,
 )
 
+function checksOf(item: EvidenceItem) {
+  return isVisibleEvidence(item) ? (item.evidence.checks ?? []) : []
+}
+
 /** 已加载证据里实际出现过的测项；未出现的类型不显示，避免空页签。 */
 const presentKinds = computed(() => {
   const seen = new Set<CheckKind>()
   for (const item of props.state.items) {
-    if (!isVisibleEvidence(item)) continue
-    for (const check of item.evidence.checks ?? []) seen.add(check.kind)
+    for (const check of checksOf(item)) seen.add(check.kind)
   }
   return [...seen].sort((a, b) => {
     const ai = KIND_ORDER.indexOf(a)
@@ -125,37 +142,114 @@ const presentKinds = computed(() => {
   })
 })
 
-// 应用筛选后某个测项可能整体消失：不要让页签停在一个已不存在的类型上。
-watch(presentKinds, (list) => {
-  if (kindFilter.value !== 'all' && !list.includes(kindFilter.value)) kindFilter.value = 'all'
+/** 没有可展示测项的行（无可展示证据，或服务端没给测项）：单独一页，不并入任何类型。 */
+const otherItems = computed(() => props.state.items.filter((item) => checksOf(item).length === 0))
+
+/** 应用筛选后某个测项可能整体消失：页签回落到仍然存在的第一个类型。 */
+const activeTab = computed<Tab | null>(() => {
+  const chosen = chosenTab.value
+  if (chosen === 'other' && otherItems.value.length > 0) return 'other'
+  if (chosen && chosen !== 'other' && presentKinds.value.includes(chosen)) return chosen
+  return presentKinds.value[0] ?? (otherItems.value.length > 0 ? 'other' : null)
 })
+const activeKind = computed<CheckKind | null>(() =>
+  activeTab.value && activeTab.value !== 'other' ? activeTab.value : null,
+)
+
+watch(activeTab, () => {
+  dayFilter.value = null
+})
+
+function selectTab(tab: Tab) {
+  chosenTab.value = tab
+  dayFilter.value = null
+}
+
+function checkOfKind(item: EvidenceItem, kind: CheckKind) {
+  return checksOf(item).find((check) => check.kind === kind) ?? null
+}
+
+function itemsOfKind(kind: CheckKind): VisibleEvidenceItem[] {
+  return props.state.items.filter(
+    (item): item is VisibleEvidenceItem =>
+      isVisibleEvidence(item) && checkOfKind(item, kind) !== null,
+  )
+}
 
 function kindCount(kind: CheckKind): number {
-  return props.state.items.filter(
-    (item) => isVisibleEvidence(item) && (item.evidence.checks ?? []).some((check) => check.kind === kind),
-  ).length
+  return itemsOfKind(kind).length
 }
 
-/** 选中某个测项时，一行证据只有在含该测项时才计入；全部时保持原列表。 */
-const visibleRows = computed(() => {
-  if (kindFilter.value === 'all') return props.state.items
-  return props.state.items.filter(
-    (item) =>
-      isVisibleEvidence(item) && (item.evidence.checks ?? []).some((check) => check.kind === kindFilter.value),
-  )
+/** 本地日期键：与图表分桶一致。 */
+function dayKey(ms: number): string {
+  const date = new Date(ms)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+const kindItems = computed(() => (activeKind.value ? itemsOfKind(activeKind.value) : []))
+
+interface DayPoint {
+  key: string
+  label: string
+  runs: number
+  samples: number
+  passed: number
+  done: number
+  rate: number | null
+}
+
+/** 近 7 天（含今天）每日统计：只取所选测项，没有完成样本的天不造比率。 */
+const dayPoints = computed<DayPoint[]>(() => {
+  const kind = activeKind.value
+  if (!kind) return []
+  const today = new Date()
+  const days = new Map<string, DayPoint>()
+  for (let back = DAY_COUNT - 1; back >= 0; back -= 1) {
+    const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - back)
+    const key = dayKey(date.getTime())
+    days.set(key, { key, label: key.slice(5), runs: 0, samples: 0, passed: 0, done: 0, rate: null })
+  }
+  for (const item of kindItems.value) {
+    const ms = Date.parse(item.recorded_at)
+    if (Number.isNaN(ms)) continue
+    const point = days.get(dayKey(ms))
+    const check = checkOfKind(item, kind)
+    if (!point || !check) continue
+    point.runs += 1
+    point.samples += check.statistics.attempted
+    if (check.outcome === 'passed') {
+      point.passed += 1
+      point.done += 1
+    } else if (check.outcome === 'failed') {
+      point.done += 1
+    }
+  }
+  return [...days.values()].map((point) => ({
+    ...point,
+    rate: point.done > 0 ? point.passed / point.done : null,
+  }))
 })
 
-function checkOf(item: EvidenceItem) {
-  if (kindFilter.value === 'all' || !isVisibleEvidence(item)) return null
-  return (item.evidence.checks ?? []).find((check) => check.kind === kindFilter.value) ?? null
-}
+const outsideWindow = computed(
+  () => kindItems.value.length - dayPoints.value.reduce((sum, point) => sum + point.runs, 0),
+)
+
+/** 当前页签 + 图表下钻后的运行记录。 */
+const rows = computed<EvidenceItem[]>(() => {
+  if (activeTab.value === 'other') return otherItems.value
+  if (!activeKind.value) return []
+  const day = dayFilter.value
+  if (!day) return kindItems.value
+  return kindItems.value.filter((item) => {
+    const ms = Date.parse(item.recorded_at)
+    return !Number.isNaN(ms) && dayKey(ms) === day
+  })
+})
 
 interface KindSummary {
-  kind: CheckKind
   /** 完成样本里通过的条数。 */
   passed: number
-  /** 完成样本里未通过的条数。 */
-  failed: number
   /** 该测项自己的尝试样本数；不与其它测项相加。 */
   samples: number
   done: number
@@ -165,10 +259,13 @@ interface KindSummary {
   insufficient: number
   notApplicable: number
   budgetExhausted: number
+  /** 非正式实测（夹具/模拟）的记录数；只提醒口径，不改变比率。 */
+  fixture: number
+  simulation: number
 }
 
 /** 该测项的统计只取它自己的结果；证据不足、不适用、未测单列，不进通过率分母。 */
-function summaryOf(kind: CheckKind): KindSummary {
+function summaryOf(kind: CheckKind, list: readonly VisibleEvidenceItem[]): KindSummary {
   let passed = 0
   let failed = 0
   let samples = 0
@@ -176,11 +273,14 @@ function summaryOf(kind: CheckKind): KindSummary {
   let insufficient = 0
   let notApplicable = 0
   let budgetExhausted = 0
-  for (const item of props.state.items) {
-    if (!isVisibleEvidence(item)) continue
-    const check = (item.evidence.checks ?? []).find((entry) => entry.kind === kind)
+  let fixture = 0
+  let simulation = 0
+  for (const item of list) {
+    const check = checkOfKind(item, kind)
     if (!check) continue
     samples += check.statistics.attempted
+    if (item.source === 'protocol_fixture') fixture += 1
+    else if (item.source === 'simulation') simulation += 1
     switch (check.outcome) {
       case 'passed':
         passed += 1
@@ -204,9 +304,7 @@ function summaryOf(kind: CheckKind): KindSummary {
   }
   const done = passed + failed
   return {
-    kind,
     passed,
-    failed,
     samples,
     done,
     rate: formatPercent(passed, done),
@@ -214,27 +312,27 @@ function summaryOf(kind: CheckKind): KindSummary {
     insufficient,
     notApplicable,
     budgetExhausted,
+    fixture,
+    simulation,
   }
 }
 
-/** 全部视图按测试类型逐行列出，不给出任何合并通过率。 */
-const allSummaries = computed(() => presentKinds.value.map((kind) => summaryOf(kind)))
-const selectedSummary = computed(() =>
-  kindFilter.value === 'all' ? null : summaryOf(kindFilter.value),
+const summary = computed(() =>
+  activeKind.value ? summaryOf(activeKind.value, rows.value.filter(isVisibleEvidence)) : null,
 )
 
 /** 选中测项时，行内展示的是该测项自己的结果，而不是整轮结论。 */
 function rowOutcome(item: EvidenceItem) {
-  const check = checkOf(item)
+  const kind = activeKind.value
+  const check = kind ? checkOfKind(item, kind) : null
   return check ? check.outcome : isVisibleEvidence(item) ? item.outcome : 'insufficient_evidence'
 }
 
-const kindLabel = computed(() =>
-  kindFilter.value === 'all' ? '全部' : checkKindLabel(kindFilter.value),
-)
+const kindLabel = computed(() => (activeKind.value ? checkKindLabel(activeKind.value) : '其他记录'))
 
 function rowChecksPassed(item: EvidenceItem): string {
-  const check = checkOf(item)
+  const kind = activeKind.value
+  const check = kind ? checkOfKind(item, kind) : null
   if (check) return `${check.statistics.successful} / ${check.statistics.attempted}`
   if (!isVisibleEvidence(item)) return '—'
   const checks = item.evidence.checks ?? []
@@ -242,9 +340,18 @@ function rowChecksPassed(item: EvidenceItem): string {
   return `${passed} / ${checks.length}`
 }
 
+/** 该测项这一轮自己的成功率；没有尝试样本时留空。 */
+function rowMetric(item: EvidenceItem): string {
+  const kind = activeKind.value
+  const check = kind ? checkOfKind(item, kind) : null
+  if (!check) return '—'
+  return formatPercent(check.statistics.successful, check.statistics.attempted) ?? '—'
+}
+
 function rowRequests(item: EvidenceItem): string {
-  if (kindFilter.value !== 'all') {
-    const check = checkOf(item)
+  const kind = activeKind.value
+  if (kind) {
+    const check = checkOfKind(item, kind)
     return check ? formatInt(check.statistics.attempted) : '—'
   }
   return isVisibleEvidence(item) ? formatInt(item.evidence.requests_used) : '—'
@@ -277,65 +384,71 @@ function errorCopy() {
 </script>
 
 <template>
-  <section aria-labelledby="evidence-heading" class="space-y-4">
-    <div class="flex flex-wrap items-baseline justify-between gap-2">
-      <h2 id="evidence-heading" class="text-lg font-semibold">证据与运行记录</h2>
-      <p class="text-xs text-muted-foreground">
+  <section aria-labelledby="evidence-heading" class="space-y-3">
+    <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+      <h2 id="evidence-heading" class="text-base font-semibold">证据与运行记录</h2>
+      <p class="text-[11px] text-muted-foreground">
         已加载 {{ state.items.length }} 条 · {{ appliedSummary }}
       </p>
     </div>
 
-    <!-- 测试类型页签：只列已加载且适用的证据，不建空页签。 -->
+    <!-- 测试类型页签：每个类型独立，没有「全部」合并；只列已加载且适用的证据，不建空页签。 -->
     <div
-      v-if="presentKinds.length > 0"
-      class="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b pb-1"
+      v-if="activeTab !== null"
+      class="flex flex-wrap items-center gap-x-1 gap-y-1 border-b"
       role="tablist"
       aria-label="测试类型"
     >
-      <button
-        type="button"
-        role="tab"
-        :aria-selected="kindFilter === 'all'"
-        class="rounded-t-md px-2 py-1.5 text-[13px] font-medium transition-colors"
-        :class="kindFilter === 'all' ? 'border-b-2 border-primary text-foreground' : 'text-muted-foreground hover:text-foreground'"
-        @click="kindFilter = 'all'"
-      >
-        全部
-        <span class="ml-1 text-[10px] text-muted-foreground tabular-nums">{{ state.items.length }}</span>
-      </button>
       <button
         v-for="kind in presentKinds"
         :key="kind"
         type="button"
         role="tab"
-        :aria-selected="kindFilter === kind"
-        class="rounded-t-md px-2 py-1.5 text-[13px] font-medium transition-colors"
-        :class="kindFilter === kind ? 'border-b-2 border-primary text-foreground' : 'text-muted-foreground hover:text-foreground'"
-        @click="kindFilter = kind"
+        :aria-selected="activeTab === kind"
+        class="-mb-px rounded-t-md border-b-2 px-3 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring"
+        :class="activeTab === kind ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
+        @click="selectTab(kind)"
       >
         {{ checkKindLabel(kind) }}
         <span class="ml-1 text-[10px] text-muted-foreground tabular-nums">{{ kindCount(kind) }}</span>
       </button>
+      <button
+        v-if="otherItems.length > 0"
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === 'other'"
+        class="-mb-px rounded-t-md border-b-2 px-3 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring"
+        :class="activeTab === 'other' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
+        @click="selectTab('other')"
+      >
+        其他记录
+        <span class="ml-1 text-[10px] text-muted-foreground tabular-nums">{{ otherItems.length }}</span>
+      </button>
     </div>
 
-    <!-- 筛选：时间窗与来源只缩小当前查询，不改变统计口径。 -->
-    <div class="grid gap-3 rounded-lg border bg-card p-3 sm:grid-cols-2 lg:grid-cols-4">
-      <div class="grid gap-1">
-        <Label for="quality-evidence-from">开始时间（可选）</Label>
-        <Input id="quality-evidence-from" v-model="fromLocal" type="datetime-local" />
+    <!-- 紧凑筛选条：时间窗与来源只缩小当前查询，不改变统计口径。 -->
+    <div class="flex flex-wrap items-end gap-x-3 gap-y-2 rounded-lg border border-primary/25 bg-card px-3 py-2">
+      <div class="grid gap-0.5">
+        <Label for="quality-evidence-from" class="text-[10px] font-normal text-muted-foreground">开始时间</Label>
+        <Input id="quality-evidence-from" v-model="fromLocal" type="datetime-local" class="h-8 min-h-8 w-[11.5rem] px-2 py-0 text-[13px]" />
       </div>
-      <div class="grid gap-1">
-        <Label for="quality-evidence-until">结束时间（可选）</Label>
-        <Input id="quality-evidence-until" v-model="untilLocal" type="datetime-local" />
+      <div class="grid gap-0.5">
+        <Label for="quality-evidence-until" class="text-[10px] font-normal text-muted-foreground">结束时间</Label>
+        <Input id="quality-evidence-until" v-model="untilLocal" type="datetime-local" class="h-8 min-h-8 w-[11.5rem] px-2 py-0 text-[13px]" />
       </div>
-      <div class="sm:col-span-2">
-        <p class="text-sm font-medium">来源</p>
-        <div role="group" aria-label="按来源筛选" class="mt-1 flex flex-wrap gap-1">
+      <div class="grid gap-0.5">
+        <span class="flex items-center gap-1 text-[10px] text-muted-foreground">
+          来源
+          <HelpTip label="时间窗与分页">
+            时间窗左闭右开；最长 366 天，留空表示不限。证据按记录顺序由早到晚分页，加载更多得到的是更晚的记录。
+          </HelpTip>
+        </span>
+        <div role="group" aria-label="按来源筛选" class="flex flex-wrap gap-1">
           <button
             v-for="option in SOURCE_OPTIONS"
             :key="option.label"
             type="button"
-            class="min-h-9 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            class="h-8 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             :class="
               sourceDraft === option.value
                 ? 'border-primary bg-primary text-primary-foreground'
@@ -348,28 +461,20 @@ function errorCopy() {
           </button>
         </div>
       </div>
-      <div class="flex flex-wrap items-center justify-between gap-2 sm:col-span-2 lg:col-span-4">
+      <div class="ml-auto flex flex-wrap items-center gap-1.5">
         <p v-if="windowError" class="text-xs text-danger">{{ windowError }}</p>
-        <div v-else class="flex items-center gap-1 text-xs text-muted-foreground">
-          <span>时间窗</span>
-          <HelpTip label="时间窗与分页">
-            时间窗左闭右开；最长 366 天，留空表示不限。证据按记录顺序由早到晚分页，加载更多得到的是更晚的记录。
-          </HelpTip>
-        </div>
-        <div class="flex flex-wrap gap-2">
-          <Button size="sm" :disabled="Boolean(windowError) || state.phase === 'loading'" @click="apply">
-            应用筛选
-          </Button>
-          <Button size="sm" variant="ghost" @click="clearFilters">清除筛选</Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            :disabled="state.phase === 'loading'"
-            @click="emit('refresh')"
-          >
-            刷新
-          </Button>
-        </div>
+        <Button size="sm" :disabled="Boolean(windowError) || state.phase === 'loading'" @click="apply">
+          应用筛选
+        </Button>
+        <Button size="sm" variant="ghost" @click="clearFilters">清除筛选</Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          :disabled="state.phase === 'loading'"
+          @click="emit('refresh')"
+        >
+          刷新
+        </Button>
       </div>
     </div>
 
@@ -413,100 +518,6 @@ function errorCopy() {
     </div>
 
     <template v-else>
-      <!-- 当前通过率与样本：全部视图逐类型分列，选中类型时只看该测项。 -->
-      <div
-        v-if="allSummaries.length > 0"
-        data-testid="kind-summary"
-        class="rounded-lg border bg-card"
-      >
-        <div class="flex flex-wrap items-baseline justify-between gap-2 border-b px-3 py-2">
-          <h3 class="text-sm font-semibold">当前通过率与样本</h3>
-          <HelpTip label="通过率口径">
-            分母为完成样本（通过 + 未通过）；未测（服务端未配置）、证据不足与不适用单列，不跨类型合并。
-          </HelpTip>
-        </div>
-
-        <template v-if="kindFilter === 'all'">
-          <div class="overflow-x-auto">
-            <table class="w-full min-w-[46rem] border-collapse text-sm">
-              <caption class="sr-only">
-                各测试类型分别统计：通过率只取该测项的完成样本，样本数是该测项自己的尝试数。
-              </caption>
-              <thead>
-                <tr class="border-b bg-muted/60 text-left text-xs text-muted-foreground">
-                  <th scope="col" class="px-3 py-2 font-medium">测试类型</th>
-                  <th scope="col" class="px-3 py-2 font-medium">通过率</th>
-                  <th scope="col" class="px-3 py-2 font-medium">通过 / 完成</th>
-                  <th scope="col" class="px-3 py-2 font-medium">样本</th>
-                  <th scope="col" class="px-3 py-2 font-medium">未测</th>
-                  <th scope="col" class="px-3 py-2 font-medium">证据不足</th>
-                  <th scope="col" class="px-3 py-2 font-medium">不适用</th>
-                  <th scope="col" class="px-3 py-2 font-medium">预算耗尽</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr
-                  v-for="row in allSummaries"
-                  :key="row.kind"
-                  :data-kind="row.kind"
-                  class="border-b last:border-b-0"
-                >
-                  <td class="px-3 py-2">
-                    <button
-                      type="button"
-                      class="text-left font-medium hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                      @click="kindFilter = row.kind"
-                    >
-                      {{ checkKindLabel(row.kind) }}
-                    </button>
-                  </td>
-                  <td class="px-3 py-2 text-lg font-semibold tabular-nums">
-                    {{ row.rate ?? '—' }}
-                  </td>
-                  <td class="px-3 py-2 text-xs tabular-nums">
-                    {{ row.passed }} / {{ row.done }}
-                  </td>
-                  <td class="px-3 py-2 text-xs tabular-nums">{{ formatInt(row.samples) }}</td>
-                  <td class="px-3 py-2 text-xs tabular-nums">{{ row.unmeasured }}</td>
-                  <td class="px-3 py-2 text-xs tabular-nums">{{ row.insufficient }}</td>
-                  <td class="px-3 py-2 text-xs tabular-nums">{{ row.notApplicable }}</td>
-                  <td class="px-3 py-2 text-xs tabular-nums">{{ row.budgetExhausted }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </template>
-
-        <div
-          v-else-if="selectedSummary"
-          class="flex flex-wrap items-baseline gap-x-5 gap-y-2 px-3 py-3"
-        >
-          <div class="min-w-0">
-            <p class="text-xs text-muted-foreground">{{ kindLabel }} · 已加载记录</p>
-            <p class="flex flex-wrap items-baseline gap-2">
-              <span class="text-3xl font-semibold tabular-nums">
-                {{ selectedSummary.rate ?? '—' }}
-              </span>
-              <span class="text-xs text-muted-foreground">
-                通过 {{ selectedSummary.passed }} / 完成 {{ selectedSummary.done }}
-              </span>
-            </p>
-          </div>
-          <p class="text-xs text-muted-foreground">
-            样本 {{ formatInt(selectedSummary.samples) }} 次
-          </p>
-          <p class="text-xs text-muted-foreground">未测 {{ selectedSummary.unmeasured }}</p>
-          <p class="text-xs text-muted-foreground">证据不足 {{ selectedSummary.insufficient }}</p>
-          <p class="text-xs text-muted-foreground">不适用 {{ selectedSummary.notApplicable }}</p>
-          <p v-if="selectedSummary.budgetExhausted > 0" class="text-xs text-warning">
-            预算耗尽 {{ selectedSummary.budgetExhausted }}
-          </p>
-          <HelpTip label="趋势口径" class="self-center">
-            趋势按整轮统计；选择具体测试类型时不显示轮次图，避免把其它测项的结果算进来。
-          </HelpTip>
-        </div>
-      </div>
-
       <Alert v-if="state.error" variant="destructive">
         <TriangleAlert class="mt-0.5 size-5 shrink-0 text-danger" aria-hidden="true" />
         <div class="grid gap-1">
@@ -522,55 +533,134 @@ function errorCopy() {
 
       <p
         v-if="hiddenCount > 0"
-        class="rounded-md border border-dashed bg-muted/30 p-2 text-xs text-muted-foreground"
+        class="rounded-md border border-dashed bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground"
         data-testid="hidden-evidence-note"
       >
         本页有 {{ hiddenCount }} 条记录无可展示证据（服务端未返回来源、快照与证据，例如当前账号对该历史版本不再有范围）。
-        它们保留在列表和分页里，但不计入下方趋势与统计。
+        它们在「其他记录」页签里，不计入任何测试类型的图表与统计。
       </p>
+
+      <!-- 所选类型：近 7 天可点击柱图 + 当前筛选通过率。 -->
+      <div
+        v-if="activeKind && summary"
+        class="grid gap-3 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]"
+      >
+        <EvidenceTrend
+          :kind="activeKind"
+          :points="dayPoints"
+          :items="kindItems"
+          :selected-day="dayFilter"
+          :has-more="state.hasMore"
+          :outside-window="outsideWindow"
+          @select-day="dayFilter = $event"
+        />
+
+        <section
+          aria-labelledby="kind-summary-heading"
+          data-testid="kind-summary"
+          class="min-w-0 rounded-lg border border-primary/25 bg-card p-3"
+        >
+          <div class="flex items-center gap-1.5">
+            <h3 id="kind-summary-heading" class="text-sm font-semibold">当前筛选的通过率</h3>
+            <HelpTip label="通过率口径">
+              分母为完成样本（通过 + 未通过）；未测（服务端未配置）、证据不足与不适用单列，不进分母，也不跨测试类型合并。
+            </HelpTip>
+          </div>
+          <p class="mt-1 text-[11px] text-muted-foreground">{{ kindLabel }} · 已加载记录</p>
+          <p class="mt-0.5 flex flex-wrap items-baseline gap-x-2">
+            <span class="text-3xl font-semibold tabular-nums">{{ summary.rate ?? '—' }}</span>
+            <span class="text-[11px] text-muted-foreground">
+              通过 {{ summary.passed }} / 完成 {{ summary.done }}
+            </span>
+          </p>
+          <p class="mt-0.5 text-[11px] text-muted-foreground">
+            样本 {{ formatInt(summary.samples) }} 次
+          </p>
+          <dl class="mt-2 grid grid-cols-3 gap-2 text-center">
+            <div class="rounded-md border border-dashed px-1 py-1.5">
+              <dt class="text-[10px] text-muted-foreground">未测</dt>
+              <dd class="text-sm tabular-nums">{{ summary.unmeasured }}</dd>
+            </div>
+            <div class="rounded-md border border-dashed border-warning/40 bg-warning-soft/40 px-1 py-1.5">
+              <dt class="text-[10px] text-warning">证据不足</dt>
+              <dd class="text-sm tabular-nums">{{ summary.insufficient }}</dd>
+            </div>
+            <div class="rounded-md border border-dashed px-1 py-1.5">
+              <dt class="text-[10px] text-muted-foreground">不适用</dt>
+              <dd class="text-sm tabular-nums">{{ summary.notApplicable }}</dd>
+            </div>
+          </dl>
+          <p v-if="summary.budgetExhausted > 0" class="mt-1.5 text-[11px] text-warning">
+            预算耗尽 {{ summary.budgetExhausted }}
+          </p>
+          <p v-if="summary.fixture + summary.simulation > 0" class="mt-1.5 text-[11px] text-warning">
+            含非正式实测：协议夹具 {{ summary.fixture }} · 模拟 {{ summary.simulation }}；可用「来源」筛选只看正式实测。
+          </p>
+          <div v-if="dayFilter" class="mt-2 flex items-center gap-2 text-[11px]">
+            <span>已按 {{ dayFilter.slice(5) }} 下钻</span>
+            <Button variant="ghost" size="sm" @click="dayFilter = null">取消</Button>
+          </div>
+        </section>
+      </div>
 
       <p
-        v-if="kindFilter !== 'all' && visibleRows.length === 0"
-        class="rounded-lg border border-dashed bg-card px-3 py-5 text-center text-sm text-muted-foreground"
-        data-state="kind-empty"
+        v-else-if="activeTab === 'other'"
+        class="rounded-lg border border-dashed bg-card px-3 py-2 text-[11px] text-muted-foreground"
+        data-state="other-note"
       >
-        已加载证据里没有「{{ kindLabel }}」记录。切到「全部」或加载更多后重试；这不等于该测项通过或零样本。
+        这些记录没有可展示的测项结果，不属于任何测试类型，也不进入图表和通过率。
       </p>
 
-      <EvidenceTrend v-if="kindFilter === 'all'" :items="state.items" :has-more="state.hasMore" />
-
-      <template v-if="kindFilter === 'all' || visibleRows.length > 0">
-        <div class="flex flex-wrap items-baseline justify-between gap-2">
-          <h3 class="text-sm font-semibold">运行记录</h3>
-          <HelpTip label="运行记录口径">
-            每行一轮；{{ kindFilter === 'all' ? '结果与样本按整轮展示' : `只显示含「${kindLabel}」的轮次` }}，打开详情查看测项版本与脱敏原因。
-          </HelpTip>
+      <!-- 运行记录：每次运行一行；详情按需打开。 -->
+      <section aria-labelledby="runs-heading" class="overflow-hidden rounded-lg border border-primary/25 bg-card">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+          <div class="flex items-center gap-1.5">
+            <h3 id="runs-heading" class="text-sm font-semibold">每次运行</h3>
+            <HelpTip label="运行记录口径">
+              每行一轮；{{ activeKind ? `只显示含「${kindLabel}」的轮次，结果与样本取该测项自己的` : '这里的结果与样本按整轮展示' }}，打开详情查看测项版本与脱敏原因。
+            </HelpTip>
+          </div>
+          <span class="text-[11px] text-muted-foreground tabular-nums">{{ rows.length }} 条 · 点击「详情」查看证据</span>
         </div>
 
-        <div class="overflow-x-auto rounded-lg border bg-card">
+        <p
+          v-if="rows.length === 0"
+          class="px-3 py-6 text-center text-sm text-muted-foreground"
+          data-state="kind-empty"
+        >
+          <template v-if="dayFilter">
+            {{ dayFilter.slice(5) }} 这天没有「{{ kindLabel }}」记录；取消下钻或加载更多后重试，这不等于该测项通过或零样本。
+          </template>
+          <template v-else>
+            已加载证据里没有「{{ kindLabel }}」记录；加载更多后重试，这不等于该测项通过或零样本。
+          </template>
+        </p>
+
+        <div v-else class="overflow-x-auto">
           <table data-testid="evidence-table" class="hidden w-full min-w-[52rem] border-collapse text-sm md:table">
             <caption class="sr-only">
               逐轮证据：每行一轮；打开详情查看测项版本、样本覆盖、脱敏原因与时间。
             </caption>
             <thead>
-              <tr class="border-b bg-muted/60 text-left text-xs text-muted-foreground">
-                <th scope="col" class="px-3 py-2 font-medium">记录时间</th>
-                <th scope="col" class="px-3 py-2 font-medium">轮次</th>
-                <th scope="col" class="px-3 py-2 font-medium">来源</th>
-                <th scope="col" class="px-3 py-2 font-medium">线路</th>
-                <th scope="col" class="px-3 py-2 font-medium">{{ kindFilter === 'all' ? '结果' : `${kindLabel} 结果` }}</th>
-                <th scope="col" class="px-3 py-2 font-medium">样本/测项</th>
-                <th scope="col" class="px-3 py-2 font-medium">请求</th>
-                <th scope="col" class="px-3 py-2 font-medium">操作</th>
+              <tr class="border-b bg-muted/60 text-left text-[11px] text-muted-foreground">
+                <th scope="col" class="px-3 py-1.5 font-medium">记录时间</th>
+                <th scope="col" class="px-3 py-1.5 font-medium">轮次</th>
+                <th scope="col" class="px-3 py-1.5 font-medium">来源</th>
+                <th scope="col" class="px-3 py-1.5 font-medium">线路</th>
+                <th scope="col" class="px-3 py-1.5 font-medium">{{ activeKind ? `${kindLabel} 结果` : '结果' }}</th>
+                <th scope="col" class="px-3 py-1.5 font-medium">样本/测项</th>
+                <th v-if="activeKind" scope="col" class="px-3 py-1.5 font-medium">指标</th>
+                <th scope="col" class="px-3 py-1.5 font-medium">请求</th>
+                <th scope="col" class="px-3 py-1.5 font-medium">操作</th>
               </tr>
             </thead>
-            <tbody>
-              <tr v-for="item in visibleRows" :key="item.id" class="border-b last:border-b-0">
-                <td class="px-3 py-2 text-xs whitespace-nowrap tabular-nums">
+            <tbody class="divide-y">
+              <tr v-for="item in rows" :key="item.id" class="hover:bg-primary/5">
+                <td class="px-3 py-1.5 text-xs whitespace-nowrap tabular-nums">
                   {{ formatTimestamp(item.recorded_at) }}
                 </td>
-                <td class="px-3 py-2 text-xs tabular-nums">第 {{ item.round }} 轮</td>
-                <td class="px-3 py-2">
+                <td class="px-3 py-1.5 text-xs tabular-nums">第 {{ item.round }} 轮</td>
+                <td class="px-3 py-1.5">
                   <Badge
                     v-if="item.source !== null"
                     :variant="sourceCopy(item.source).tone"
@@ -584,19 +674,20 @@ function errorCopy() {
                     无可展示证据
                   </Badge>
                 </td>
-                <td class="px-3 py-2 text-xs">
+                <td class="px-3 py-1.5 text-xs">
                   <p>{{ lineLabel(item) }}</p>
                   <p class="font-mono break-all text-muted-foreground">{{ item.line_id }}</p>
                 </td>
-                <td class="px-3 py-2">
+                <td class="px-3 py-1.5">
                   <Badge :variant="outcomeCopy(rowOutcome(item)).tone" class="px-2 py-0 text-xs">
                     <component :is="outcomeCopy(rowOutcome(item)).icon" aria-hidden="true" />
                     {{ outcomeCopy(rowOutcome(item)).text }}
                   </Badge>
                 </td>
-                <td class="px-3 py-2 text-xs tabular-nums">{{ rowChecksPassed(item) }}</td>
-                <td class="px-3 py-2 text-xs tabular-nums">{{ rowRequests(item) }}</td>
-                <td class="px-3 py-2">
+                <td class="px-3 py-1.5 text-xs tabular-nums">{{ rowChecksPassed(item) }}</td>
+                <td v-if="activeKind" class="px-3 py-1.5 text-xs font-medium tabular-nums">{{ rowMetric(item) }}</td>
+                <td class="px-3 py-1.5 text-xs tabular-nums">{{ rowRequests(item) }}</td>
+                <td class="px-3 py-1.5">
                   <Button variant="ghost" size="sm" @click="selected = item">详情</Button>
                 </td>
               </tr>
@@ -605,7 +696,7 @@ function errorCopy() {
 
           <!-- 窄屏：一行证据一张可读卡片。 -->
           <ul class="divide-y md:hidden" data-testid="evidence-list">
-            <li v-for="item in visibleRows" :key="item.id" class="p-3">
+            <li v-for="item in rows" :key="item.id" class="p-3">
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
                   <p class="text-sm font-medium">第 {{ item.round }} 轮 · {{ lineLabel(item) }}</p>
@@ -641,7 +732,7 @@ function errorCopy() {
             </li>
           </ul>
         </div>
-      </template>
+      </section>
 
       <div class="flex flex-wrap items-center gap-3">
         <Button
@@ -655,7 +746,7 @@ function errorCopy() {
         </Button>
         <p v-if="state.hasMore" class="text-xs text-muted-foreground">还有未加载的证据</p>
         <HelpTip label="证据分页顺序">
-          证据按记录顺序由早到晚分页；这里加载的是更晚的记录。
+          证据按记录顺序由早到晚分页；这里加载的是更晚的记录。图表与统计只覆盖已加载部分。
         </HelpTip>
       </div>
     </template>

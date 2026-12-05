@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   EvidenceItem,
   VisibleEvidenceItem,
@@ -15,6 +15,15 @@ import QualityPage from '@/components/quality/QualityPage.vue'
 
 // DOM 回归：同组一过一不过、缺证据不显示资格、版本冲突保留草稿、
 // 重放不造第二次执行、只读/无权限与窄屏可读结构。
+
+// 「近 7 天」按本地今天计算：只冻结 Date，保留真实定时器，证据日期不随运行日漂移。
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date(2026, 11, 3, 12, 0, 0))
+})
+afterEach(() => {
+  vi.useRealTimers()
+})
 
 function spec(): PlanSpec {
   return {
@@ -519,7 +528,10 @@ describe('模型测试页：证据', () => {
     expect(table.exists()).toBe(true)
     expect(table.text()).toContain('协议夹具 · 非实测')
     expect(wrapper.find('[data-testid="evidence-list"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('仅当前已加载的分页证据')
+    // 所选类型的近 7 天柱图随页出现；口径收进帮助入口，不在首屏占行。
+    const chart = wrapper.find('[data-testid="kind-chart"]')
+    expect(chart.text()).toContain('可用性 · 近 7 天每日')
+    expect(chart.text()).not.toContain('仅当前已加载的分页证据')
 
     wrapper.unmount()
     document.body.innerHTML = ''
@@ -564,11 +576,13 @@ describe('模型测试页：证据', () => {
     })
     const wrapper = await mountPage(api)
 
-    // 两个页签都来自已加载证据；“全部”时两行都在。
+    // 两个页签都来自已加载证据；没有「全部」合并页签，默认停在第一个类型。
     const tabs = wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' ').trim())
     expect(tabs.some((text) => text.startsWith('可用性'))).toBe(true)
     expect(tabs.some((text) => text.startsWith('缓存稳定性'))).toBe(true)
-    expect(wrapper.find('[data-testid="evidence-table"] tbody').findAll('tr')).toHaveLength(2)
+    expect(tabs.some((text) => text.startsWith('全部'))).toBe(false)
+    expect(wrapper.find('[data-testid="evidence-table"] tbody').findAll('tr')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="evidence-table"]').text()).toContain('可用性 结果')
 
     const cacheTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('缓存稳定性'))!
     await cacheTab.trigger('click')
@@ -728,25 +742,34 @@ describe('模型测试页：公开白名单回执', () => {
     })
     const wrapper = await mountPage(api)
 
+    // 可见行在「可用性」页签；隐藏行不属于任何测试类型，只在「其他记录」页签。
     const table = wrapper.find('[data-testid="evidence-table"]')
     expect(table.exists()).toBe(true)
-    const rows = table.findAll('tbody tr')
-    expect(rows).toHaveLength(2)
-    expect(rows[1]!.text()).toContain('无可展示证据')
-    expect(rows[1]!.text()).not.toContain('0 / 0')
-    expect(rows[1]!.text()).not.toContain('正式授权实测')
-    expect(rows[1]!.text()).toContain('l-hidden')
+    const visibleRows = table.findAll('tbody tr')
+    expect(visibleRows).toHaveLength(1)
+    expect(visibleRows[0]!.text()).not.toContain('无可展示证据')
 
-    // 趋势只统计可见行：1 轮、1 次请求；隐藏行单独说明。
-    const text = wrapper.text()
-    expect(text).toContain('共 1 条证据参与统计')
+    // 图表只统计可见行：12-01 这天 1 轮、1 次样本；隐藏行单独说明。
+    const dayButton = wrapper.find('[data-testid="kind-chart"] [data-day="2026-12-01"]')
+    expect(dayButton.text()).toContain('1 轮 · 1 次')
     expect(wrapper.find('[data-testid="hidden-evidence-note"]').text()).toContain('1 条记录无可展示证据')
-    const footer = wrapper.find('tfoot')
-    expect(footer.text()).toContain('正式授权实测')
-    expect(footer.findAll('tr')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 1 / 完成 1')
+    // 折叠明细仍按来源分开，保留正式实测标签。
+    expect(wrapper.find('[data-testid="kind-detail"]').text()).toContain('正式授权实测')
+
+    const otherTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().startsWith('其他记录'))!
+    await otherTab.trigger('click')
+    expect(wrapper.find('[data-testid="kind-chart"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="kind-summary"]').exists()).toBe(false)
+    const hiddenRows = wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr')
+    expect(hiddenRows).toHaveLength(1)
+    expect(hiddenRows[0]!.text()).toContain('无可展示证据')
+    expect(hiddenRows[0]!.text()).not.toContain('0 / 0')
+    expect(hiddenRows[0]!.text()).not.toContain('正式授权实测')
+    expect(hiddenRows[0]!.text()).toContain('l-hidden')
 
     // 隐藏行详情：明确无可展示证据，不从行 ID 反推来源。
-    await rows[1]!.findAll('button').find((button) => button.text().trim() === '详情')!.trigger('click')
+    await hiddenRows[0]!.findAll('button').find((button) => button.text().trim() === '详情')!.trigger('click')
     await settle()
     let drawer = dialogText()
     expect(drawer).toContain('没有可展示的证据')
@@ -755,7 +778,9 @@ describe('模型测试页：公开白名单回执', () => {
     await settle()
 
     // 可见行详情照常。
-    await rows[0]!.findAll('button').find((button) => button.text().trim() === '详情')!.trigger('click')
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text().startsWith('可用性'))!.trigger('click')
+    const row = wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr')[0]!
+    await row.findAll('button').find((button) => button.text().trim() === '详情')!.trigger('click')
     await settle()
     drawer = dialogText()
     expect(drawer).toContain('正式授权实测')
@@ -771,8 +796,8 @@ describe('模型测试页：公开白名单回执', () => {
       .trigger('click')
     await settle()
     expect(api.fetchEvidence.mock.calls[1]![1]).toMatchObject({ after: 2 })
-    expect(wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr')).toHaveLength(3)
-    expect(wrapper.text()).toContain('共 2 条证据参与统计')
+    expect(wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr')).toHaveLength(2)
+    expect(wrapper.find('[data-testid="kind-chart"] [data-day="2026-12-01"]').text()).toContain('2 轮 · 2 次')
 
     wrapper.unmount()
     document.body.innerHTML = ''
@@ -831,16 +856,19 @@ describe('模型测试页：默认结果优先', () => {
     expect(wrapper.text()).toContain('可用性')
     expect(wrapper.text()).toContain('缓存稳定性')
 
-    // 两种测试类型逐行统计：可用性 1/1、缓存 0/1，不出现合并后的 50%。
-    const summary = wrapper.find('[data-testid="kind-summary"]')
-    const rows = summary.findAll('tbody tr')
-    expect(rows).toHaveLength(2)
-    const availabilityRow = rows.find((row) => row.text().includes('可用性'))!
-    const cacheRow = rows.find((row) => row.text().includes('缓存稳定性'))!
-    expect(availabilityRow.findAll('td')[1]!.text()).toBe('100%')
-    expect(cacheRow.findAll('td')[1]!.text()).toBe('0%')
-    expect(cacheRow.findAll('td')[3]!.text()).toBe('4')
-    expect(summary.text()).not.toContain('50%')
+    // 两种测试类型各自独立：可用性 1/1、缓存 0/1，任何页签都不出现合并后的 50%。
+    const summaryText = () => wrapper.find('[data-testid="kind-summary"]').text()
+    expect(summaryText()).toContain('100%')
+    expect(summaryText()).toContain('通过 1 / 完成 1')
+    expect(summaryText()).not.toContain('50%')
+    await wrapper
+      .findAll('[role="tab"]')
+      .find((tab) => tab.text().startsWith('缓存稳定性'))!
+      .trigger('click')
+    expect(summaryText()).toContain('0%')
+    expect(summaryText()).toContain('通过 0 / 完成 1')
+    expect(summaryText()).toContain('样本 4 次')
+    expect(summaryText()).not.toContain('50%')
 
     wrapper.unmount()
     document.body.innerHTML = ''
@@ -947,14 +975,106 @@ describe('模型测试页：默认结果优先', () => {
     })
     const wrapper = await mountPage(api)
 
-    const row = wrapper.find('[data-testid="kind-summary"] tbody tr')
-    const cells = row.findAll('td')
     // 通过率只算完成样本：1 通过 / 1 完成；其它三类单独计数。
-    expect(cells[1]!.text()).toBe('100%')
-    expect(cells[2]!.text()).toContain('1 / 1')
-    expect(cells[4]!.text()).toBe('1')
-    expect(cells[5]!.text()).toBe('1')
-    expect(cells[6]!.text()).toBe('1')
+    const summary = wrapper.find('[data-testid="kind-summary"]')
+    expect(summary.text()).toContain('100%')
+    expect(summary.text()).toContain('通过 1 / 完成 1')
+    const counts = Object.fromEntries(
+      summary.findAll('dl > div').map((cell) => [cell.find('dt').text(), cell.find('dd').text()]),
+    )
+    expect(counts).toEqual({ 未测: '1', 证据不足: '1', 不适用: '1' })
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('模型测试页：每日柱图与下钻', () => {
+  function failedAvailability(id: number, recordedAt: string): VisibleEvidenceItem {
+    const item = evidenceItem({ id, round: id, outcome: 'failed', recorded_at: recordedAt })
+    item.evidence = {
+      ...item.evidence,
+      outcome: 'failed',
+      checks: [
+        {
+          ...item.evidence.checks[0]!,
+          outcome: 'failed',
+          reason: 'http_error',
+          statistics: { ...item.evidence.checks[0]!.statistics, attempted: 2, successful: 0 },
+        },
+      ],
+    }
+    return item
+  }
+
+  it('近 7 天按本地日期分桶，点击一天下钻运行记录与通过率，再点取消；没有记录的天留空', async () => {
+    const day1 = evidenceItem({ id: 1, recorded_at: '2026-12-01T10:00:00Z' })
+    const day2 = failedAvailability(2, '2026-12-02T10:00:00Z')
+    // 早于 7 天窗口：不画进图，但仍在列表里。
+    const older = evidenceItem({ id: 3, round: 3, recorded_at: '2026-11-01T10:00:00Z' })
+    const api = makeApi({
+      fetchEvidence: vi.fn().mockResolvedValue({ items: [older, day1, day2], next_after: null, limit: 50 }),
+    })
+    const wrapper = await mountPage(api)
+
+    const bars = wrapper.findAll('[data-testid="kind-chart"] [data-day]')
+    expect(bars).toHaveLength(7)
+    expect(bars[0]!.attributes('data-day')).toBe('2026-11-27')
+    expect(bars[6]!.attributes('data-day')).toBe('2026-12-03')
+    const byDay = (key: string) => wrapper.find(`[data-testid="kind-chart"] [data-day="${key}"]`)
+    expect(byDay('2026-12-01').text()).toContain('100%')
+    expect(byDay('2026-12-02').text()).toContain('0%')
+    // 当天没有记录：显示 —，不补 0%。
+    expect(byDay('2026-12-03').text()).toContain('—')
+    expect(byDay('2026-12-03').text()).not.toContain('0%')
+    expect(wrapper.find('[data-testid="kind-chart"]').text()).toContain('另有 1 条更早')
+
+    const rowCount = () => wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr').length
+    expect(rowCount()).toBe(3)
+    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 2 / 完成 3')
+
+    await byDay('2026-12-02').trigger('click')
+    expect(byDay('2026-12-02').attributes('aria-pressed')).toBe('true')
+    expect(rowCount()).toBe(1)
+    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 0 / 完成 1')
+    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('已按 12-02 下钻')
+
+    await byDay('2026-12-02').trigger('click')
+    expect(rowCount()).toBe(3)
+
+    // 没有记录的一天：空态说明，不当作零样本。
+    await byDay('2026-12-03').trigger('click')
+    expect(wrapper.find('[data-state="kind-empty"]').text()).toContain('不等于该测项通过或零样本')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('切换测试类型会取消下钻，且不同类型的图各自独立', async () => {
+    const availability = evidenceItem({ id: 1, recorded_at: '2026-12-01T10:00:00Z' })
+    const cache = evidenceItem({ id: 2, round: 2, outcome: 'failed', recorded_at: '2026-12-01T11:00:00Z' })
+    cache.evidence = {
+      ...cache.evidence,
+      outcome: 'failed',
+      checks: [{ ...cache.evidence.checks[0]!, kind: 'cache_stability', outcome: 'failed', reason: 'cache_miss' }],
+    }
+    const api = makeApi({
+      fetchEvidence: vi.fn().mockResolvedValue({ items: [availability, cache], next_after: null, limit: 50 }),
+    })
+    const wrapper = await mountPage(api)
+
+    await wrapper.find('[data-testid="kind-chart"] [data-day="2026-12-01"]').trigger('click')
+    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('已按 12-01 下钻')
+
+    await wrapper
+      .findAll('[role="tab"]')
+      .find((tab) => tab.text().startsWith('缓存稳定性'))!
+      .trigger('click')
+    const chart = wrapper.find('[data-testid="kind-chart"]')
+    expect(chart.text()).toContain('缓存稳定性 · 近 7 天每日')
+    expect(chart.find('[data-day="2026-12-01"]').text()).toContain('0%')
+    expect(chart.find('[data-day="2026-12-01"]').attributes('aria-pressed')).toBe('false')
+    expect(wrapper.find('[data-testid="kind-summary"]').text()).not.toContain('下钻')
 
     wrapper.unmount()
     document.body.innerHTML = ''

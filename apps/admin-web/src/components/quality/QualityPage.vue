@@ -208,7 +208,7 @@ onDeactivated(() => {
 </script>
 
 <template>
-  <section aria-label="模型测试" class="space-y-5">
+  <section aria-label="模型测试" class="space-y-3">
     <header class="flex flex-wrap items-center gap-2">
       <p class="text-[11px] text-muted-foreground">通过只成为「待确认候选」，不自动入库或同步</p>
       <HelpTip label="统计口径与执行边界">
@@ -233,7 +233,7 @@ onDeactivated(() => {
       </div>
     </Alert>
 
-    <Tabs v-model="view" class="space-y-4">
+    <Tabs v-model="view" class="space-y-3">
       <TabsList aria-label="模型测试视图">
         <TabsTrigger value="evidence">
           <FlaskConical aria-hidden="true" />
@@ -245,11 +245,11 @@ onDeactivated(() => {
         </TabsTrigger>
       </TabsList>
 
-      <TabsContent value="evidence" class="mt-0 space-y-4">
+      <TabsContent value="evidence" class="mt-0 space-y-3">
         <!-- 当前方案只作证据范围说明；编辑、预算与执行留在次级页签。 -->
         <div
           v-if="plan"
-          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-card px-3 py-2"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-card px-3 py-1.5"
         >
           <div class="flex min-w-0 flex-wrap items-center gap-2">
             <span class="text-xs text-muted-foreground">当前方案</span>

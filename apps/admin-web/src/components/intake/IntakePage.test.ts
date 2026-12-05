@@ -403,7 +403,7 @@ describe('IntakeQueueTable：逐模型展示与状态', () => {
       },
     })
 
-    expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+    expect(wrapper.findAll('[data-testid="queue-row"]')).toHaveLength(2)
     const text = wrapper.text()
     expect(text).toContain('GPT-5')
     expect(text).toContain('GPT-5 mini')
@@ -518,9 +518,9 @@ describe('JobRounds：轮次、证据与不适用原因', () => {
 })
 
 describe('小屏布局（390px）', () => {
-  it('密集表格放在横向滚动容器里，390px 下不撑破视口', () => {
-    // jsdom 不做真实排版：这里断言的是布局契约——表格有最小宽度并由 overflow-x 容器包裹，
-    // 屏幕宽度只由包裹层决定，因此 390px 时是容器内横向滚动而不是页面横向溢出。
+  it('队列用窄行列表承载，不再依赖带最小宽度的宽表，390px 下不撑破视口', () => {
+    // jsdom 不做真实排版：这里断言的是布局契约——队列是不带 min-w 的窄行列表，
+    // 内容在行内换行，因此 390px 时不会出现页面级横向溢出。
     const wrapper = mount(IntakeQueueTable, {
       props: {
         state: {
@@ -539,11 +539,11 @@ describe('小屏布局（390px）', () => {
       },
     })
 
-    const queueTable = wrapper.get('[data-testid="queue-table"]')
-    const scroller = queueTable.element.parentElement
-    expect(scroller).not.toBeNull()
-    expect(scroller!.classList.contains('overflow-x-auto')).toBe(true)
-    expect(queueTable.classes()).toContain('min-w-[52rem]')
+    const queueList = wrapper.get('[data-testid="queue-table"]')
+    expect(queueList.element.tagName).toBe('UL')
+    expect(queueList.classes().some((cls) => cls.startsWith('min-w-'))).toBe(false)
+    expect(wrapper.find('table').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="queue-row"]')).toHaveLength(2)
     wrapper.unmount()
   })
 })

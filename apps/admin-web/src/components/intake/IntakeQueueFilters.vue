@@ -42,7 +42,7 @@ function onSource(event: Event) {
 
 <template>
   <div class="flex flex-wrap items-end gap-2 rounded-lg border bg-card px-3 py-2.5">
-    <div class="grid gap-0.5">
+    <div class="flex items-center gap-1.5">
       <label for="queue-rule" class="text-[10px] text-muted-foreground">规则</label>
       <select
         id="queue-rule"
@@ -58,7 +58,7 @@ function onSource(event: Event) {
       </select>
     </div>
 
-    <div class="grid gap-0.5">
+    <div class="flex items-center gap-1.5">
       <label for="queue-site" class="text-[10px] text-muted-foreground">站点</label>
       <select
         id="queue-site"
@@ -72,7 +72,7 @@ function onSource(event: Event) {
       </select>
     </div>
 
-    <div class="grid gap-0.5">
+    <div class="flex items-center gap-1.5">
       <label for="queue-status" class="text-[10px] text-muted-foreground">状态</label>
       <select
         id="queue-status"
@@ -87,7 +87,7 @@ function onSource(event: Event) {
       </select>
     </div>
 
-    <div class="grid gap-0.5">
+    <div class="flex items-center gap-1.5">
       <label for="queue-source" class="text-[10px] text-muted-foreground">来源</label>
       <select
         id="queue-source"

@@ -12,7 +12,6 @@ import {
   formatMaxMultiplier,
   matchModeCopy,
   ruleStatusCopy,
-  targetGroupName,
 } from '@/lib/intake-format'
 import type { RulePurposeGroup } from '@/lib/intake-format'
 
@@ -226,65 +225,45 @@ const chipClass =
               </span>
             </button>
 
-            <div
+            <ul
               v-show="!isCollapsed(collapseKey(purpose.purposeKey, instance.instanceId, target.groupId))"
-              class="overflow-x-auto"
+              data-testid="rule-rows"
+              :aria-label="`规则列表 ${target.groupName}：倍率上限为精确十进制；停用规则不会入队`"
+              class="divide-y divide-border"
             >
-              <table class="w-full min-w-[58rem] border-collapse text-sm">
-                <caption class="sr-only">
-                  规则列表：倍率上限为精确十进制；停用规则不会入队。
-                </caption>
-                <thead>
-                  <tr class="border-b text-left text-[11px] text-muted-foreground">
-                    <th scope="col" class="px-2.5 py-1.5 font-medium">规则</th>
-                    <th scope="col" class="px-2.5 py-1.5 font-medium">目标分组</th>
-                    <th scope="col" class="px-2.5 py-1.5 font-medium">标签</th>
-                    <th scope="col" class="px-2.5 py-1.5 font-medium">倍率上限</th>
-                    <th scope="col" class="px-2.5 py-1.5 font-medium">测试方案</th>
-                    <th scope="col" class="px-2.5 py-1.5 font-medium">状态</th>
-                    <th scope="col" class="sticky right-0 bg-card px-2.5 py-1.5 text-right font-medium">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="rule in target.rules" :key="rule.id" class="border-b align-top last:border-b-0">
-                    <td class="px-2.5 py-1.5">
-                      <p class="text-xs font-medium text-foreground">{{ rule.name }}</p>
-                      <p class="text-[11px] text-muted-foreground">
-                        v{{ rule.version }}
-                        <span v-if="rule.allow_suggested_tags"> · 允许建议标签试测</span>
-                      </p>
-                    </td>
-                    <td class="px-2.5 py-1.5 text-[11px]">
-                      <span v-if="rule.target.group_id">{{ targetGroupName(rule.target) }}</span>
-                      <span v-else class="text-muted-foreground">实例内全部目标分组</span>
-                    </td>
-                    <td class="px-2.5 py-1.5">
-                      <div class="flex max-w-64 flex-wrap gap-1">
-                        <code
-                          v-for="key in rule.tag_keys"
-                          :key="key"
-                          class="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px]"
-                        >
-                          {{ key }}
-                        </code>
-                      </div>
-                      <p class="mt-0.5 text-[11px] text-muted-foreground">{{ matchModeCopy(rule.match_mode) }}</p>
-                    </td>
-                    <td class="px-2.5 py-1.5 text-[11px] tabular-nums">
-                      {{ formatMaxMultiplier(rule.max_multiplier) }}
-                    </td>
-                    <td class="px-2.5 py-1.5 text-[11px]">
-                      {{ rule.plan.key }}
-                      <span class="block text-muted-foreground">
-                        v{{ rule.plan.version }} · {{ rule.plan.rounds }} 轮 ·
-                        {{ rule.plan.checks.map(checkCopy).join('、') }}
-                      </span>
-                    </td>
-                    <td class="px-2.5 py-1.5">
-                      <Badge :variant="ruleStatusCopy(rule).tone">{{ ruleStatusCopy(rule).text }}</Badge>
-                    </td>
-                    <td class="sticky right-0 bg-card px-2.5 py-1.5">
-                      <div class="flex flex-wrap justify-end gap-1">
+              <li
+                v-for="rule in target.rules"
+                :key="rule.id"
+                data-testid="rule-row"
+                class="grid gap-x-3 gap-y-1.5 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start"
+              >
+                <div class="min-w-0 space-y-1">
+                  <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <p class="text-xs font-medium text-foreground [overflow-wrap:anywhere]">{{ rule.name }}</p>
+                    <Badge :variant="ruleStatusCopy(rule).tone">{{ ruleStatusCopy(rule).text }}</Badge>
+                    <span class="text-[11px] text-muted-foreground">
+                      v{{ rule.version }}
+                      <span v-if="rule.allow_suggested_tags"> · 允许建议标签试测</span>
+                    </span>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <code
+                      v-for="key in rule.tag_keys"
+                      :key="key"
+                      class="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px] [overflow-wrap:anywhere]"
+                    >
+                      {{ key }}
+                    </code>
+                    <span class="text-[11px] text-muted-foreground">{{ matchModeCopy(rule.match_mode) }}</span>
+                  </div>
+                  <p class="text-[11px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">
+                    <span class="tabular-nums">倍率上限 {{ formatMaxMultiplier(rule.max_multiplier) }}</span>
+                    · 方案 {{ rule.plan.key }} v{{ rule.plan.version }} · {{ rule.plan.rounds }} 轮 ·
+                    {{ rule.plan.checks.map(checkCopy).join('、') }}
+                    <template v-if="!rule.target.group_id"> · 实例内全部目标分组</template>
+                  </p>
+                </div>
+                <div class="flex flex-wrap gap-1 sm:justify-end">
                         <Button
                           variant="ghost"
                           size="sm"
@@ -325,12 +304,9 @@ const chipClass =
                           <Play aria-hidden="true" />
                           入队
                         </Button>
-                      </div>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+                </div>
+              </li>
+            </ul>
           </div>
         </div>
       </section>

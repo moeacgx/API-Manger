@@ -161,7 +161,7 @@ describe('IntakeRulesPanel：目标分组独立折叠', () => {
             button.attributes('aria-expanded') !== undefined && button.text().includes(name),
         )!
     const tableOf = (button: ReturnType<typeof header>) =>
-      button.element.parentElement!.querySelector('table')!
+      button.element.parentElement!.querySelector('[data-testid="rule-rows"]')!
 
     const review = header('demo_codex_review')
     const backup = header('demo_codex_backup')
@@ -208,7 +208,7 @@ describe('IntakeRulesPanel：目标分组独立折叠', () => {
 
     expect(codexReview.attributes('aria-expanded')).toBe('false')
     expect(claudeReview.attributes('aria-expanded')).toBe('true')
-    expect(hiddenByVShow(claudeSection.find('table').element)).toBe(false)
+    expect(hiddenByVShow(claudeSection.find('[data-testid="rule-rows"]').element)).toBe(false)
     wrapper.unmount()
   })
 
@@ -230,7 +230,7 @@ describe('IntakeRulesPanel：目标分组独立折叠', () => {
             button.attributes('aria-expanded') !== undefined && button.text().includes(name),
         )!
     const tableOf = (button: ReturnType<typeof header>) =>
-      button.element.parentElement!.querySelector('table')!
+      button.element.parentElement!.querySelector('[data-testid="rule-rows"]')!
 
     const unspecified = header(UNSPECIFIED_GROUP_NAME)
     const review = header('demo_codex_review')
@@ -264,7 +264,7 @@ describe('IntakeRulesPanel：目标分组独立折叠', () => {
             button.text().includes('demo_codex_review'),
         )!
     const tableOf = (button: ReturnType<typeof headerIn>) =>
-      button.element.parentElement!.querySelector('table')!
+      button.element.parentElement!.querySelector('[data-testid="rule-rows"]')!
 
     const instance1Review = headerIn('instance-1')
     const instance2Review = headerIn('instance-2')

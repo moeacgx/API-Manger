@@ -365,34 +365,32 @@ watch(
 
     <!-- 概览只回答“现在手上有多少”：规则接口整表读取，队列按当前筛选分页。 -->
     <div
-      class="grid grid-cols-2 gap-2 sm:grid-cols-5"
+      class="grid grid-cols-3 gap-1.5 sm:grid-cols-5"
       data-testid="intake-overview"
       aria-label="入库状态概览（当前读取范围）"
     >
-      <div class="rounded-md border bg-card px-3 py-2" data-stat="rules">
+      <div class="min-w-0 rounded-md border bg-card px-2.5 py-1.5" data-stat="rules" title="规则接口整表读取">
         <p class="text-[11px] text-muted-foreground">已读取规则</p>
-        <p class="text-lg font-semibold tabular-nums">{{ ruleCount ?? '—' }}</p>
-        <p class="text-[10px] leading-4 text-muted-foreground">整表读取</p>
+        <p class="text-base font-semibold tabular-nums">{{ ruleCount ?? '—' }}</p>
       </div>
-      <div class="rounded-md border bg-card px-3 py-2" data-stat="queue">
+      <div class="min-w-0 rounded-md border bg-card px-2.5 py-1.5" data-stat="queue">
         <p class="text-[11px] text-muted-foreground">当前筛选队列</p>
-        <p class="text-lg font-semibold tabular-nums">{{ queueTotal ?? '—' }}</p>
-        <p class="text-[10px] leading-4 text-muted-foreground">{{ queueHint }}</p>
+        <p class="flex flex-wrap items-baseline gap-x-1.5">
+          <span class="text-base font-semibold tabular-nums">{{ queueTotal ?? '—' }}</span>
+          <span class="text-[10px] leading-4 text-muted-foreground">{{ queueHint }}</span>
+        </p>
       </div>
-      <div class="rounded-md border bg-card px-3 py-2" data-stat="queued">
+      <div class="min-w-0 rounded-md border bg-card px-2.5 py-1.5" data-stat="queued" title="只统计当前页">
         <p class="text-[11px] text-muted-foreground">本页排队中</p>
-        <p class="text-lg font-semibold tabular-nums">{{ pageCounts.queued }}</p>
-        <p class="text-[10px] leading-4 text-muted-foreground">当前页</p>
+        <p class="text-base font-semibold tabular-nums">{{ pageCounts.queued }}</p>
       </div>
-      <div class="rounded-md border border-success/30 bg-success-soft px-3 py-2" data-stat="pending">
+      <div class="min-w-0 rounded-md border border-success/30 bg-success-soft px-2.5 py-1.5" data-stat="pending" title="模拟达标不等于已同步">
         <p class="text-[11px] text-success">本页待确认</p>
-        <p class="text-lg font-semibold tabular-nums text-success">{{ pageCounts.pending }}</p>
-        <p class="text-[10px] leading-4 text-success/80">模拟达标不等于已同步</p>
+        <p class="text-base font-semibold tabular-nums text-success">{{ pageCounts.pending }}</p>
       </div>
-      <div class="rounded-md border border-danger/30 bg-danger-soft px-3 py-2" data-stat="failed">
+      <div class="min-w-0 rounded-md border border-danger/30 bg-danger-soft px-2.5 py-1.5" data-stat="failed" title="原因见任务详情">
         <p class="text-[11px] text-danger">本页未通过</p>
-        <p class="text-lg font-semibold tabular-nums text-danger">{{ pageCounts.failed }}</p>
-        <p class="text-[10px] leading-4 text-danger/80">原因见任务详情</p>
+        <p class="text-base font-semibold tabular-nums text-danger">{{ pageCounts.failed }}</p>
       </div>
     </div>
 

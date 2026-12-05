@@ -97,32 +97,15 @@ function errorCopy() {
       </Button>
     </div>
 
-    <div v-else class="overflow-x-auto rounded-lg border bg-card">
-      <table
-        data-testid="queue-table"
-        class="w-full min-w-[52rem] border-collapse text-sm"
-      >
-        <caption class="sr-only">
-          试测队列：每个模型线路独立一行；展开行显示每测项每轮的证据与失败原因。
-          达标只表示模拟测试通过并等待管理员确认，不代表已入库或已同步。
-        </caption>
-        <thead>
-          <tr class="border-b bg-muted/60 text-left text-xs text-muted-foreground">
-            <th scope="col" class="w-10 px-2 py-2"><span class="sr-only">展开</span></th>
-            <th scope="col" class="px-3 py-2 font-medium">模型</th>
-            <th scope="col" class="px-3 py-2 font-medium">来源</th>
-            <th scope="col" class="px-3 py-2 font-medium">站点与分组</th>
-            <th scope="col" class="px-3 py-2 font-medium">倍率</th>
-            <th scope="col" class="px-3 py-2 font-medium">方案</th>
-            <th scope="col" class="px-3 py-2 font-medium">轮次</th>
-            <th scope="col" class="px-3 py-2 font-medium">状态</th>
-            <th scope="col" class="px-3 py-2 font-medium">创建时间</th>
-          </tr>
-        </thead>
-        <tbody>
-          <template v-for="job in rows" :key="job.id">
-            <tr class="border-b align-top last:border-b-0">
-              <td class="px-2 py-2">
+    <ul
+      v-else
+      data-testid="queue-table"
+      aria-label="试测队列：每个模型线路独立一行；展开行显示每测项每轮的证据与失败原因。达标只表示模拟测试通过并等待管理员确认，不代表已入库或已同步。"
+      class="divide-y divide-border overflow-hidden rounded-lg border bg-card"
+    >
+      <li v-for="job in rows" :key="job.id" data-testid="queue-row" class="px-3 py-2">
+        <div class="flex items-start gap-2">
+          <div class="shrink-0">
                 <button
                   type="button"
                   class="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -136,42 +119,29 @@ function errorCopy() {
                     aria-hidden="true"
                   />
                 </button>
-              </td>
-              <td class="px-3 py-2">
-                <p class="font-medium text-foreground">{{ jobModelName(job) }}</p>
-                <p class="font-mono text-xs break-all text-muted-foreground">{{ job.candidate.model_key }}</p>
-              </td>
-              <td class="px-3 py-2 text-xs">
-                {{ jobRuleLabel(job) }}
-                <span class="block text-muted-foreground">{{ executorLabel(job) }}</span>
-              </td>
-              <td class="px-3 py-2">
-                <p>{{ jobSiteName(job) }}</p>
-                <p class="text-xs text-muted-foreground">{{ jobGroupName(job) }}</p>
-              </td>
-              <td class="px-3 py-2 tabular-nums">
-                {{ formatSnapshot(job.effective_multiplier) }}
-                <span class="block text-xs text-muted-foreground">上限 {{ formatSnapshot(job.max_multiplier) }}</span>
-              </td>
-              <td class="px-3 py-2 text-xs">
-                v{{ job.plan.version }}
-                <span class="block text-muted-foreground">{{ job.plan.rounds }} 轮</span>
-              </td>
-              <td class="px-3 py-2 text-xs tabular-nums">{{ formatRounds(job) }}</td>
-              <td class="px-3 py-2">
-                <Badge :variant="jobStatusCopy(job.status).tone">
-                  {{ jobStatusCopy(job.status).text }}
-                </Badge>
-                <p v-if="job.reasons.length" class="mt-1 max-w-56 text-xs text-muted-foreground">
-                  {{ reasonList(job.reasons) }}
-                </p>
-              </td>
-              <td class="px-3 py-2 text-xs text-muted-foreground">
-                {{ formatJobTimestamp(job) }}
-              </td>
-            </tr>
-            <tr v-if="expandedId === job.id" class="border-b bg-muted/20 last:border-b-0">
-              <td colspan="9" class="px-3 py-3">
+          </div>
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <p class="text-sm font-medium text-foreground [overflow-wrap:anywhere]">{{ jobModelName(job) }}</p>
+              <Badge :variant="jobStatusCopy(job.status).tone">
+                {{ jobStatusCopy(job.status).text }}
+              </Badge>
+            </div>
+            <p class="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{{ job.candidate.model_key }}</p>
+            <p class="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+              {{ jobSiteName(job) }} · {{ jobGroupName(job) }} · {{ jobRuleLabel(job) }} · {{ executorLabel(job) }}
+            </p>
+            <p class="text-xs tabular-nums text-muted-foreground [overflow-wrap:anywhere]">
+              倍率 {{ formatSnapshot(job.effective_multiplier) }}（上限 {{ formatSnapshot(job.max_multiplier) }}）
+              · 方案 v{{ job.plan.version }} · {{ job.plan.rounds }} 轮 · 已记录 {{ formatRounds(job) }}
+              · {{ formatJobTimestamp(job) }}
+            </p>
+            <p v-if="job.reasons.length" class="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+              {{ reasonList(job.reasons) }}
+            </p>
+          </div>
+        </div>
+        <div v-if="expandedId === job.id" class="mt-2 rounded-md bg-muted/20 px-3 py-3">
                 <JobRounds
                   :job="details[job.id] ?? null"
                   :loading="detailLoadingId === job.id"
@@ -187,11 +157,8 @@ function errorCopy() {
                   @load="emit('load-approval', job.id)"
                   @decide="(decision, version) => emit('decide-approval', job.id, decision, version)"
                 />
-              </td>
-            </tr>
-          </template>
-        </tbody>
-      </table>
-    </div>
+        </div>
+      </li>
+    </ul>
   </div>
 </template>

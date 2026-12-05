@@ -164,7 +164,7 @@ describe('TrafficHistoryPage', () => {
     expect(calls[0]!.url).toBe('/api/v1/traffic/targets?limit=20')
     expect(calls[0]!.init.credentials).toBe('same-origin')
     expect(calls[0]!.init.cache).toBe('no-store')
-    expect(wrapper.text()).toContain('先在左侧选择一个已授权目标')
+    expect(wrapper.text()).toContain('先在上方选择一个已授权目标')
     expect(wrapper.find('[data-field="evidence"]').exists()).toBe(false)
 
     await wrapper.get('[data-target="a"]').trigger('click')
@@ -523,7 +523,11 @@ describe('TrafficHistoryPage', () => {
     expect(calls.filter((call) => call.url.includes('/history'))[0]!.url).toBe(
       '/api/v1/traffic/targets/b/history?limit=20',
     )
-    expect(detail.get('[data-testid="traffic-current"]').text()).toContain('分组 g-plus')
+    const current = detail.get('[data-testid="traffic-current"]')
+    expect(current.get('[data-field="target-instance"]').text()).toBe('主实例')
+    expect(current.get('[data-field="target-group"]').text()).toBe('g-plus')
+    expect(current.get('[data-field="target-model"]').text()).toBe('gpt-5')
+    expect(current.get('[data-field="target-key"]').text()).toBe('b')
     expect(detail.find('[data-state="summary"]').exists()).toBe(true)
     expect(detail.findAll('[data-observation]')).toHaveLength(1)
     wrapper.unmount()

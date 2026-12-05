@@ -60,11 +60,6 @@ const noNewRows = computed(
 const selectedTarget = computed(
   () => targets.value.items.find((item) => item.target === history.value.target) ?? null,
 )
-const selectedLabel = computed(() => {
-  const item = selectedTarget.value
-  if (!item) return history.value.target ?? ''
-  return `${item.instance.label || '未命名实例'} · 分组 ${item.group} · 请求模型 ${item.requested_model}`
-})
 const targetCountHint = computed(() => {
   const count = targets.value.items.length
   const base = `已读取 ${count} 个授权目标`
@@ -125,8 +120,8 @@ function reloadAfterScopeChange() {
       </div>
     </Alert>
 
-    <div class="grid gap-6 lg:grid-cols-[20rem_minmax(0,1fr)] lg:items-start">
-      <!-- 主：左侧目标列表；从：右侧当前目标的历史。选择前右侧不读取任何历史。 -->
+    <div class="space-y-4">
+      <!-- 上方：全宽横向目标选择器；下方主区：所选目标的摘要与历史。选择前不读取任何历史。 -->
       <aside class="traffic-master min-w-0" data-testid="traffic-master" aria-label="流量目标列表">
         <TrafficTargetPicker
           :phase="targets.phase"
@@ -154,19 +149,37 @@ function reloadAfterScopeChange() {
 
         <div
           v-if="history.target"
-          class="rounded-lg border bg-card px-3 py-2"
+          class="rounded-lg border bg-card px-4 py-3"
           data-testid="traffic-current"
         >
           <p class="text-sm font-semibold">当前目标</p>
-          <p class="mt-0.5 text-[11px] leading-5 text-muted-foreground break-words">{{ selectedLabel }}</p>
-          <p class="text-[11px] text-muted-foreground">
-            稳定键 <span class="font-mono break-all">{{ history.target }}</span>
-          </p>
+          <dl class="mt-2 grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-4">
+            <div class="min-w-0">
+              <dt class="text-xs text-muted-foreground">实例</dt>
+              <dd class="truncate text-sm font-medium" data-field="target-instance">{{ selectedTarget?.instance.label || '待观测' }}</dd>
+            </div>
+            <div class="min-w-0">
+              <dt class="text-xs text-muted-foreground">分组</dt>
+              <dd class="truncate text-sm font-medium" data-field="target-group">{{ selectedTarget?.group || '待观测' }}</dd>
+            </div>
+            <div class="min-w-0">
+              <dt class="text-xs text-muted-foreground">请求模型</dt>
+              <dd class="truncate text-sm font-medium" data-field="target-model">{{ selectedTarget?.requested_model || '待观测' }}</dd>
+            </div>
+            <div class="min-w-0">
+              <dt class="text-xs text-muted-foreground">稳定键</dt>
+              <dd class="break-all font-mono text-xs" data-field="target-key">{{ history.target }}</dd>
+            </div>
+          </dl>
         </div>
 
-        <p v-if="!history.target" class="text-sm text-muted-foreground" data-state="no-selection">
-          先在左侧选择一个已授权目标。
-        </p>
+        <div
+          v-if="!history.target"
+          class="rounded-lg border border-dashed bg-card px-4 py-3 text-sm text-muted-foreground"
+          data-state="no-selection"
+        >
+          先在上方选择一个已授权目标；选择后才会读取它的历史，摘要与记录显示在这里。
+        </div>
 
         <p
           v-else-if="history.phase === 'loading'"
@@ -272,12 +285,3 @@ function reloadAfterScopeChange() {
     </div>
   </div>
 </template>
-
-<style scoped>
-/* 左侧主列表在窄栏里保持单列，避免长标签被挤成两行碎片；不影响组件自身的语义。 */
-@media (min-width: 640px) {
-  .traffic-master :deep(ul[aria-label='可选流量目标']) {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-</style>

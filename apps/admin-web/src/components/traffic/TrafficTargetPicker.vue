@@ -116,11 +116,17 @@ function shortKey(target: string): string {
       </p>
     </div>
 
-    <ul v-else-if="items.length > 0" class="grid gap-2 sm:grid-cols-2" aria-label="可选流量目标">
-      <li v-for="item in items" :key="item.target">
+    <!-- Demo 式紧凑目标卡：全宽、横向可浏览；只展示授权列表里真实存在的实例/分组/模型，缺失值写“待观测”。 -->
+    <ul
+      v-else-if="items.length > 0"
+      class="flex snap-x gap-2 overflow-x-auto pb-2"
+      aria-label="可选流量目标"
+      data-testid="traffic-target-strip"
+    >
+      <li v-for="item in items" :key="item.target" class="w-64 shrink-0 snap-start sm:w-72">
         <button
           type="button"
-          class="flex min-h-11 w-full items-start gap-3 rounded-md border bg-card px-3 py-2 text-left transition-colors hover:bg-accent hover:text-accent-foreground"
+          class="flex h-full min-h-11 w-full items-start gap-2 rounded-lg border bg-card px-3 py-2 text-left transition-colors hover:bg-accent hover:text-accent-foreground"
           :class="selected === item.target ? 'border-primary bg-accent text-accent-foreground' : ''"
           :aria-pressed="selected === item.target ? 'true' : 'false'"
           :data-target="item.target"
@@ -128,18 +134,17 @@ function shortKey(target: string): string {
         >
           <component
             :is="selected === item.target ? ChevronDown : ChevronRight"
-            class="mt-1 size-4 shrink-0 text-muted-foreground"
+            class="mt-0.5 size-4 shrink-0 text-muted-foreground"
             aria-hidden="true"
           />
-          <span class="min-w-0 space-y-0.5">
-            <span class="flex flex-wrap items-center gap-x-2 text-sm font-medium">
-              <Server class="size-4 text-muted-foreground" aria-hidden="true" />
-              {{ item.instance.label || '未命名实例' }}
-              <span class="text-xs font-normal text-muted-foreground">#{{ item.instance.id }}</span>
+          <span class="min-w-0 flex-1 space-y-0.5">
+            <span class="flex items-center gap-1.5 text-sm font-medium">
+              <Server class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span class="truncate">{{ item.instance.label || '待观测' }}</span>
+              <span class="shrink-0 text-xs font-normal text-muted-foreground">#{{ item.instance.id || '待观测' }}</span>
             </span>
-            <span class="block truncate text-xs text-muted-foreground">
-              分组 {{ item.group }} · 请求模型 {{ item.requested_model }}
-            </span>
+            <span class="block truncate text-xs text-muted-foreground">分组 {{ item.group || '待观测' }}</span>
+            <span class="block truncate text-xs text-muted-foreground">请求模型 {{ item.requested_model || '待观测' }}</span>
             <span v-if="repeats(item)" class="block truncate text-xs text-muted-foreground">
               同名范围，稳定键 {{ shortKey(item.target) }}
             </span>

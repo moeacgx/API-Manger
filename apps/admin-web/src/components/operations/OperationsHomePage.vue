@@ -1,25 +1,24 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, watch } from 'vue'
 import { LoaderCircle, RefreshCw, TriangleAlert } from '@lucide/vue'
-import type { FinanceApi } from '@/api/finance'
 import type { IntakeApi } from '@/api/intake'
-import type { OperationsApi } from '@/api/operations'
+import type { DemoAlert, DemoCost, OperationsApi } from '@/api/operations'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { useOperationsHome } from '@/composables/useOperationsHome'
 import { useOperationsTodos } from '@/composables/useOperationsTodos'
 import type { AppPage } from '@/lib/app-pages'
-import OperationsFinancePanel from './OperationsFinancePanel.vue'
 import OperationsPendingPanel from './OperationsPendingPanel.vue'
 import OperationsPricePanel from './OperationsPricePanel.vue'
 import OperationsRecentPanel from './OperationsRecentPanel.vue'
 import OperationsScopePicker from './OperationsScopePicker.vue'
 import { describeOperationsError, formatInstant } from './format'
 
-// 运营首页（只读）：首屏依次为「待办」「最近上新」「常用分组成本」，范围选择下沉到成本区。
+// 运营首页（只读）：首屏依次为「待我处理」「最近上新」「常用分组成本」，范围选择下沉到成本区。
 // - 进入后自动读取首个已授权范围作为默认范围，不遍历多个范围、不写入；范围可在成本区切换。
 // - 待办来自 GET /operations/home 的权威待复核结果；名称来自同源 GET /intake/jobs/{id}，
 //   并与待办逐项核对后才显示。点待办按精确 job_id 直达试渠队列并展开，不自动审批。
+// - 页内不再挂载财务目标选择器；完整核对走独立“财务核对”页，这里只保留入口与按种类的模拟提醒。
 // - 财务完整性仍以“财务核对”页为准；这里不显示猜测值或零，无证据时如实显示。
 
 const props = withDefaults(
@@ -27,8 +26,6 @@ const props = withDefaults(
     role: string
     /** 仅测试注入；生产使用同源客户端。 */
     api?: OperationsApi
-    /** 仅测试注入；生产使用同源财务客户端。 */
-    financeApi?: FinanceApi
     /** 仅测试注入；生产使用同源入库客户端（读取待办任务详情）。 */
     intakeApi?: Pick<IntakeApi, 'fetchJob'>
     autoLoad?: boolean
@@ -41,6 +38,13 @@ const ops = useOperationsHome({ api: props.api, autoLoad: props.autoLoad, autoSe
 const { choices, home } = ops
 const todos = useOperationsTodos({ api: props.intakeApi })
 const todoDetails = todos.details
+
+// 本机合成演示投影：只在回环宿主由 API 解码层给出；正式服务没有。
+// 用共享空数组保持模板里的同一引用，避免每次渲染都新建集合。
+const EMPTY_ALERTS: DemoAlert[] = []
+const EMPTY_COSTS: DemoCost[] = []
+const demoAlerts = computed<DemoAlert[]>(() => home.value.data?.demo_home?.alerts ?? EMPTY_ALERTS)
+const demoCosts = computed<DemoCost[]>(() => home.value.data?.demo_home?.costs ?? EMPTY_COSTS)
 
 // 首屏待办状态：无授权范围或读取失败时为“暂不可核对”，与“真正无待办”区分。
 const todoState = computed<'loading' | 'unavailable' | 'ready'>(() => {
@@ -112,14 +116,16 @@ const priceReady = computed(() => home.value.phase === 'ready' && home.value.dat
   <div class="space-y-4" data-testid="operations-home">
     <p class="text-sm text-muted-foreground">先处理待办，再看新上游与分组成本。</p>
 
-    <!-- 首屏第一块：待办（来源于权威待复核结果，名称来自逐项核对的同源任务详情）。 -->
+    <!-- 首屏第一块：待我处理（权威待复核结果 + 本机演示提醒）。 -->
     <OperationsPendingPanel
       :state="todoState"
       :reason="todoReason"
       :pending="home.data?.pending_approvals ?? null"
       :details="todoDetails"
+      :alerts="demoAlerts"
       @open-intake="emit('navigate', 'intake')"
       @open-job="emit('openJob', $event)"
+      @navigate="emit('navigate', $event)"
     />
 
     <!-- 首屏第二块：最近上新（区分可用/不可用/无效/未知形态，不伪造）。 -->
@@ -180,11 +186,9 @@ const priceReady = computed(() => home.value.phase === 'ready' && home.value.dat
       <OperationsPricePanel
         v-else-if="home.phase === 'ready' && home.data"
         :saved="home.data.saved_site_groups"
+        :demo-costs="demoCosts"
         @open-finance="emit('navigate', 'finance')"
       />
     </section>
-
-    <!-- 财务区块独立于目录范围：默认收起、主动打开才读取；角色变化时重新挂载为收起状态。 -->
-    <OperationsFinancePanel :key="role" :api="financeApi" />
   </div>
 </template>

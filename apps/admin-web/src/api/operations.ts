@@ -9,6 +9,9 @@
 // - 响应逐项校验并绑定到所请求的范围，不符即 invalid_response，不显示任何值。
 // - recent_listing available：严格白名单解析，绑定请求范围和顶层 as_of；任何字段不合规时整体
 //   丢弃并返回 { state: 'invalid' }，不显示其中的任何条目或金额。旧的 unavailable 和未知形态保持安全。
+// - saved_site_groups.group_quotes 是可选的加法投影：严格有限字段、最多 24 个稳定唯一的组；
+//   旧后端没有该字段时保持 undefined，界面不得用 fixture 或推断补出正式未知。
+// - demo_home 只在本机回环宿主接受，异常形态整段丢弃；它不影响报价、审批或跳转。
 
 import { CatalogApiError, fetchLines, type CatalogRequestOptions } from './catalog'
 import { sendProtected, TransportError } from './http'
@@ -21,6 +24,12 @@ export const MAX_PENDING_ITEMS = 50
 export const MAX_SAVED_SCAN = 200
 export const MAX_RECENT_ITEMS = 20
 export const RECENT_SCOPE_LIMIT = 200
+/** 组级报价投影最多 24 个安全且唯一的组，超出按稳定顺序截取。 */
+export const MAX_GROUP_QUOTES = 24
+export const MAX_DEMO_ALERTS = 3
+export const MAX_DEMO_COSTS = 3
+/** 本机合成演示投影的来源标识；只有回环宿主上才接受。 */
+export const DEMO_HOME_PROVENANCE = 'synthetic'
 const RECENT_WINDOW_MS = 30 * 24 * 3600 * 1000
 const MAX_RESPONSE_CHARS = 262144
 
@@ -97,6 +106,57 @@ export interface SavedSiteGroups {
   truncated: boolean
   scope_complete: boolean
   minimum_comparable: ComparablePrice | null
+  /**
+   * 可选的加法投影：收藏站点下最多 24 个组的可比最低目录倍率。
+   * 旧后端没有该字段时保持 undefined，界面只能回到可信的单条报价。
+   */
+  group_quotes?: GroupQuoteProjection
+}
+
+/** 组级最低可比报价：站点与组必须与记录本身一致，`checked_at` 不晚于快照。 */
+export interface GroupQuote {
+  site_id: string
+  site_name: string
+  group_id: string
+  group_name: string
+  model_name: string
+  minimum_comparable: ComparablePrice | null
+}
+
+export interface GroupQuoteProjection {
+  items: GroupQuote[]
+  truncated: boolean
+}
+
+export type DemoAlertKind = 'cost_unreconciled' | 'capacity' | 'suspected_loss'
+
+export interface DemoAlert {
+  id: string
+  kind: DemoAlertKind
+  title: string
+  reason: string
+}
+
+export interface DemoCost {
+  site_id: string
+  site_name: string
+  group_id: string
+  group_name: string
+  model_name: string
+  quote_multiplier: string | null
+  actual_multiplier: string | null
+  actual_reason: string | null
+  coverage: string | null
+}
+
+/**
+ * 本机合成演示投影：只在回环宿主接受；任何异常形态整段丢弃。
+ * 它只替换成本卡展示与提醒行，不改变报价、审批资格或跳转目标。
+ */
+export interface DemoHome {
+  provenance: typeof DEMO_HOME_PROVENANCE
+  alerts: DemoAlert[]
+  costs: DemoCost[]
 }
 
 export type RecentListing =
@@ -126,6 +186,8 @@ export interface OperationsHome {
   pending_approvals: PendingApprovals
   saved_site_groups: SavedSiteGroups
   recent_listing: RecentListing
+  /** 仅本机回环演示注入；正式服务不返回。 */
+  demo_home?: DemoHome
 }
 
 const CATEGORY_KEY = /^[a-z][a-z0-9_]{0,63}$/
@@ -227,6 +289,156 @@ function parsePrice(value: unknown): ComparablePrice {
   }
 }
 
+// ---- 组级报价投影（可选的加法字段） ----
+
+const GROUP_QUOTE_KEYS = new Set([
+  'site_id',
+  'site_name',
+  'group_id',
+  'group_name',
+  'model_name',
+  'minimum_comparable',
+])
+
+function onlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): void {
+  if (!Object.keys(value).every((key) => allowed.has(key))) bad()
+}
+
+/** 稳定顺序：站点 ID、组 ID 升序；同键视为重复，不接受。 */
+function compareIds(
+  a: { site_id: string; group_id: string },
+  b: { site_id: string; group_id: string },
+): number {
+  if (a.site_id !== b.site_id) return a.site_id < b.site_id ? -1 : 1
+  if (a.group_id !== b.group_id) return a.group_id < b.group_id ? -1 : 1
+  return 0
+}
+
+/**
+ * 严格解码 `saved_site_groups.group_quotes`。
+ * - 最多 24 个安全且唯一的组，按站点 ID、组 ID 稳定排序。
+ * - 非空最低价必须与记录同站点/同组，且 `checked_at` 不晚于快照。
+ * - 扫描被截断（`scope_complete=false`）时投影必须为空并标明截断。
+ */
+function parseGroupQuotes(
+  value: unknown,
+  asOf: string,
+  complete: boolean,
+): GroupQuoteProjection {
+  const r = rec(value)
+  onlyKeys(r, new Set(['items', 'truncated']))
+  const truncated = flag(r.truncated)
+  if (!Array.isArray(r.items) || r.items.length > MAX_GROUP_QUOTES) bad()
+  if (!complete && (!truncated || r.items.length > 0)) bad()
+  const items = r.items.map((raw) => {
+    const g = rec(raw)
+    onlyKeys(g, GROUP_QUOTE_KEYS)
+    const siteId = text(g.site_id, 256)
+    const groupId = text(g.group_id, 256)
+    const minimum = g.minimum_comparable === null ? null : parsePrice(g.minimum_comparable)
+    if (minimum !== null) {
+      if (minimum.site_id !== siteId || minimum.group_id !== groupId) bad()
+      if (Date.parse(minimum.checked_at) > Date.parse(asOf)) bad()
+    }
+    return {
+      site_id: siteId,
+      site_name: text(g.site_name, 200),
+      group_id: groupId,
+      group_name: text(g.group_name, 200),
+      model_name: text(g.model_name, 200),
+      minimum_comparable: minimum,
+    }
+  })
+  for (let i = 1; i < items.length; i++) {
+    if (compareIds(items[i - 1]!, items[i]!) >= 0) bad()
+  }
+  return { items, truncated }
+}
+
+// ---- 本机合成演示投影 ----
+
+const DEMO_ALERT_KEYS = new Set(['id', 'kind', 'title', 'reason'])
+const DEMO_COST_KEYS = new Set([
+  'site_id',
+  'site_name',
+  'group_id',
+  'group_name',
+  'model_name',
+  'quote_multiplier',
+  'actual_multiplier',
+  'actual_reason',
+  'coverage',
+])
+const DEMO_ALERT_KINDS: readonly DemoAlertKind[] = [
+  'cost_unreconciled',
+  'capacity',
+  'suspected_loss',
+]
+const POSITIVE_DECIMAL = /^(?:0|[1-9]\d{0,27})(?:\.\d{1,28})?$/
+
+/** 规范正十进制字符串：不接受浮点、指数、前导零或 0。 */
+function positiveDecimal(value: unknown): string {
+  const s = text(value, 64)
+  if (!POSITIVE_DECIMAL.test(s) || !/[1-9]/.test(s)) bad()
+  return s
+}
+
+/** 只在本机回环宿主展示合成投影。 */
+export function isLoopbackHost(hostname: string | null | undefined): boolean {
+  if (typeof hostname !== 'string') return false
+  const host = hostname.toLowerCase()
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+}
+
+function currentHostname(): string | null {
+  const location = (globalThis as { location?: { hostname?: string } }).location
+  return typeof location?.hostname === 'string' ? location.hostname : null
+}
+
+/**
+ * 严格解码顶层 `demo_home`：任何异常形态整段丢弃（不使整页失效）。
+ * 非回环宿主一律丢弃，避免把合成数据带到其它环境。
+ */
+export function parseDemoHome(value: unknown, loopback: boolean): DemoHome | undefined {
+  if (value === undefined || !loopback) return undefined
+  try {
+    const r = rec(value)
+    onlyKeys(r, new Set(['provenance', 'alerts', 'costs']))
+    if (r.provenance !== DEMO_HOME_PROVENANCE) return undefined
+    if (!Array.isArray(r.alerts) || r.alerts.length > MAX_DEMO_ALERTS) return undefined
+    if (!Array.isArray(r.costs) || r.costs.length > MAX_DEMO_COSTS) return undefined
+    const seen = new Set<string>()
+    const alerts = r.alerts.map((raw) => {
+      const a = rec(raw)
+      onlyKeys(a, DEMO_ALERT_KEYS)
+      const id = text(a.id, 128)
+      if (seen.has(id)) bad()
+      seen.add(id)
+      const kind = DEMO_ALERT_KINDS.find((candidate) => candidate === a.kind)
+      if (kind === undefined) bad()
+      return { id, kind, title: text(a.title, 120), reason: text(a.reason, 200) }
+    })
+    const costs = r.costs.map((raw) => {
+      const c = rec(raw)
+      onlyKeys(c, DEMO_COST_KEYS)
+      return {
+        site_id: text(c.site_id, 256),
+        site_name: text(c.site_name, 200),
+        group_id: text(c.group_id, 256),
+        group_name: text(c.group_name, 200),
+        model_name: text(c.model_name, 200),
+        quote_multiplier: c.quote_multiplier === null ? null : positiveDecimal(c.quote_multiplier),
+        actual_multiplier: c.actual_multiplier === null ? null : positiveDecimal(c.actual_multiplier),
+        actual_reason: c.actual_reason === null ? null : text(c.actual_reason, 120),
+        coverage: c.coverage === null ? null : text(c.coverage, 64),
+      }
+    })
+    return { provenance: DEMO_HOME_PROVENANCE, alerts, costs }
+  } catch {
+    return undefined
+  }
+}
+
 function parseSaved(value: unknown, scope: OperationsScope): SavedSiteGroups {
   const r = rec(value)
   fixed(r.source, 'catalog_current_quotes')
@@ -240,22 +452,27 @@ function parseSaved(value: unknown, scope: OperationsScope): SavedSiteGroups {
   const truncated = flag(r.truncated)
   const complete = flag(r.scope_complete)
   if (comparable + excluded !== scanned || complete === truncated) bad()
+  const asOf = instant(r.as_of)
   const minimum = r.minimum_comparable === null ? null : parsePrice(r.minimum_comparable)
   // 截断或没有可比报价时不得声称最低价；完整范围内有可比报价就必须给出最低价。
   if (minimum !== null && (!complete || comparable === 0)) bad()
   if (minimum === null && complete && comparable > 0) bad()
+  // 旧后端不带该字段：保持 undefined，界面回到可信的单条报价。
+  const groupQuotes =
+    r.group_quotes === undefined ? undefined : parseGroupQuotes(r.group_quotes, asOf, complete)
   return {
     category_key: scope.category_key,
     model_key: scope.model_key,
     currency,
     billing_unit: billingUnit,
-    as_of: instant(r.as_of),
+    as_of: asOf,
     scanned,
     comparable,
     excluded,
     truncated,
     scope_complete: complete,
     minimum_comparable: minimum,
+    ...(groupQuotes === undefined ? {} : { group_quotes: groupQuotes }),
   }
 }
 
@@ -513,11 +730,14 @@ function parseHome(body: string, scope: OperationsScope, status: number): Operat
   const saved = parseSaved(r.saved_site_groups, scope)
   // 所有报价使用顶层同一个 as_of；不一致说明不是同一次读取。
   if (saved.as_of !== asOf) bad(status)
+  // 合成演示只在回环宿主接受；异常形态整段丢弃，不影响正式字段。
+  const demo = parseDemoHome(r.demo_home, isLoopbackHost(currentHostname()))
   return {
     as_of: asOf,
     pending_approvals: parsePending(r.pending_approvals),
     saved_site_groups: saved,
     recent_listing: parseRecent(r.recent_listing, scope, asOf),
+    ...(demo === undefined ? {} : { demo_home: demo }),
   }
 }
 

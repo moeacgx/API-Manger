@@ -1,13 +1,32 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { IntakeApi, IntakeJob } from '@/api/intake'
-import { OperationsApiError, type OperationsApi, type OperationsHome, type ScopeChoice } from '@/api/operations'
-import { homePayload, intakeJobDetail, job, pending, saved } from '@/api/operations-fixtures'
+import {
+  DEMO_HOME_PROVENANCE,
+  OperationsApiError,
+  type OperationsApi,
+  type OperationsHome,
+  type ScopeChoice,
+} from '@/api/operations'
+import { homePayload, intakeJobDetail, job, pending, price, saved } from '@/api/operations-fixtures'
 import OperationsHomePage from './OperationsHomePage.vue'
 
-// 组件回归：进入自动读取首个授权范围；首屏依次为待办、最近上新、常用分组成本；
+// 组件回归：进入自动读取首个授权范围；首屏依次为待我处理、最近上新、常用分组成本；
 // 待办名称来自逐项核对的同源任务详情；点待办按精确 job_id 直达；无范围时暂不可核对；
-// 有界扫描不冒充总数；截断/无权限/未知上新如实显示；角色变化使旧待办详情失效。
+// 有界扫描不冒充总数；截断/无权限/未知上新如实显示；角色变化使旧待办详情失效；
+// 组级报价按卡片展示、演示提醒只按种类进入既有独立页、页内不再挂载财务目标选择器。
+
+function groupQuote(over: Record<string, unknown> = {}) {
+  return {
+    site_id: 'site-1',
+    site_name: '合成站一',
+    group_id: 'group-1',
+    group_name: '合成组一',
+    model_name: 'fixture-model',
+    minimum_comparable: price(),
+    ...over,
+  }
+}
 
 const A: ScopeChoice = { category_key: 'codex', model_key: 'model-a' }
 const B: ScopeChoice = { category_key: 'claude', model_key: 'model-b' }
@@ -132,12 +151,18 @@ describe('运营首页页面', () => {
     expect(box.findAll('button').some((button) => button.text().includes('重新读取范围'))).toBe(true)
   })
 
-  it('待办口径默认隐藏在帮助入口，点开才显示；可复核条数、扫描说明与行内状态仍在首屏', async () => {
+  it('待办口径默认隐藏在帮助入口，点开才显示；计数、扫描说明与行内状态仍在首屏', async () => {
     const wrapper = await open(makeApi())
-    // 默认不显示解释段落，只留一行可复核条数与本次扫描计数。
+    // 默认不显示解释段落；计数是当前可见条目，覆盖与省略只放进帮助。
     expect(wrapper.text()).not.toContain('不代表同意接入')
-    expect(wrapper.find('[data-testid="ops-pending-summary"]').text()).toContain('3 条省略')
+    expect(wrapper.find('[data-testid="ops-pending-summary"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ops-pending-count"]').text()).toBe('1')
     expect(wrapper.find('button[data-job-id="ready-job"]').text()).toContain('为什么')
+    // 有详情时主行用对象名，不露出规则/实例/线路内部键。
+    const row = wrapper.find('button[data-job-id="ready-job"]').text()
+    expect(row).toContain('Fixture Model')
+    expect(row).not.toContain('home-rule')
+    expect(row).not.toContain('line-1')
 
     const help = wrapper.get('button[aria-label="待办口径：说明"]')
     expect(help.attributes('aria-expanded')).toBe('false')
@@ -147,6 +172,7 @@ describe('运营首页页面', () => {
     expect(panel.textContent).toContain('不代表同意接入')
     expect(panel.textContent).toContain('不是待办总数')
     expect(panel.textContent).toContain('省略数量不代表待办减少')
+    expect(panel.textContent).toContain('3 条省略')
   })
 
   it('待办显示模型、站点、分组与“模拟通过、待人工确认”状态', async () => {
@@ -213,9 +239,14 @@ describe('运营首页页面', () => {
     const capped = pending({ truncated: true, scanned: 50, omitted: 0, items: [job()] })
     const fetchHome = vi.fn(async () => homePayload({ pending_approvals: capped }) as unknown as OperationsHome)
     const wrapper = await open(makeApi({ fetchHome }))
+    // 截断状态仍在首屏可见。
     expect(wrapper.find('[data-state="truncated"]').text()).toContain('仍可能有没有检查到的待审批任务')
     expect(text(wrapper)).toContain('不是待办总数')
-    expect(text(wrapper)).toMatch(/检查了 50 条候选/)
+    // 扫描数量是可打开帮助里的口径，不占首屏。
+    const help = wrapper.get('button[aria-label="待办口径：说明"]')
+    await help.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(document.body.querySelector('[role="dialog"]')!.textContent).toMatch(/检查了 50 条候选/)
   })
 
   it('审批无权限不是“没有待办”', async () => {
@@ -279,5 +310,114 @@ describe('运营首页页面', () => {
     expect(button.classes()).toContain('min-h-11')
     expect(button.classes()).toContain('w-full')
     expect(wrapper.find('[data-testid="operations-home"]').classes().join(' ')).not.toContain('w-[19rem]')
+  })
+
+  it('页内不再挂载财务目标选择器，只保留财务入口', async () => {
+    const wrapper = await open(makeApi())
+    expect(wrapper.find('[data-testid="ops-finance"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ops-finance-open"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ops-open-finance"]').exists()).toBe(true)
+  })
+
+  it('group_quotes 卡片：按组给最低可比倍率，实际倍率保持待核对，缺报价不补 0', async () => {
+    const quotes = {
+      items: [
+        groupQuote({ group_id: 'group-a', group_name: '组 A', minimum_comparable: null }),
+        groupQuote({
+          site_id: 'site-1',
+          group_id: 'group-b',
+          group_name: '组 B',
+          minimum_comparable: price({
+            group_id: 'group-b',
+            effective_multiplier: '0.31',
+            checked_at: '2026-12-03T11:58:00.000000Z',
+          }),
+        }),
+      ],
+      truncated: false,
+    }
+    const fetchHome = vi.fn(async () =>
+      homePayload({ saved_site_groups: saved({ group_quotes: quotes }) }) as unknown as OperationsHome,
+    )
+    const wrapper = await open(makeApi({ fetchHome }))
+
+    const grid = wrapper.get('[data-testid="ops-cost-cards"]')
+    expect(grid.classes().join(' ')).toContain('lg:grid-cols-3')
+    const cards = grid.findAll('article')
+    expect(cards).toHaveLength(2)
+    // 有报价的组：目录报价数值可见，实际倍率没有账单证据时是“待核对”，不补 0。
+    expect(cards[1]!.text()).toContain('0.31×')
+    expect(cards[1]!.text()).toContain('目录报价')
+    expect(cards[1]!.text()).toContain('待核对')
+    expect(cards[1]!.text()).not.toMatch(/实际综合倍率\s*0(?:\.0+)?×/)
+    // 没有可用报价的组：不显示金额，也不借用邻组价格。
+    expect(cards[0]!.text()).toContain('暂无可比报价')
+    expect(cards[0]!.text()).not.toContain('0.31×')
+  })
+
+  it('演示投影：提醒按种类进入既有独立页，成本卡标注演示数据，待审仍按 job 直达', async () => {
+    const demoHome = {
+      provenance: DEMO_HOME_PROVENANCE,
+      alerts: [
+        { id: 'a1', kind: 'cost_unreconciled', title: '成本未对账', reason: '账本缺 2 天' },
+        { id: 'a2', kind: 'capacity', title: '容量告警', reason: '429 升高' },
+        { id: 'a3', kind: 'suspected_loss', title: '疑似亏损', reason: '实付高于收入' },
+      ],
+      costs: [
+        {
+          site_id: 'site-1',
+          site_name: '合成站一',
+          group_id: 'group-1',
+          group_name: '合成组一',
+          model_name: 'fixture-model',
+          quote_multiplier: '0.24',
+          actual_multiplier: '0.31',
+          actual_reason: null,
+          coverage: '对账覆盖 5/7 日',
+        },
+        {
+          site_id: 'site-2',
+          site_name: '合成站二',
+          group_id: 'group-2',
+          group_name: '合成组二',
+          model_name: 'fixture-model',
+          quote_multiplier: null,
+          actual_multiplier: null,
+          actual_reason: '资料不足',
+          coverage: null,
+        },
+      ],
+    }
+    const fetchHome = vi.fn(async () => homePayload({ demo_home: demoHome }) as unknown as OperationsHome)
+    const wrapper = await open(makeApi({ fetchHome }))
+
+    // 计数 = 可复核待办 1 + 提醒 3。
+    expect(wrapper.find('[data-testid="ops-pending-count"]').text()).toBe('4')
+    // 合成提醒同样标明“演示数据”，不冒充服务端待审。
+    expect(wrapper.find('[data-testid="ops-alerts-demo"]').text()).toContain('演示数据')
+
+    const alerts = wrapper.get('[data-testid="ops-alerts"]')
+    const rows = alerts.findAll('button')
+    expect(rows).toHaveLength(3)
+    await rows[0]!.trigger('click')
+    await rows[1]!.trigger('click')
+    await rows[2]!.trigger('click')
+    expect(wrapper.emitted('navigate')).toEqual([['finance'], ['traffic'], ['traffic']])
+    // 提醒不是待审：不会按 job 直达。
+    expect(wrapper.emitted('openJob')).toBeUndefined()
+
+    // 待审仍按精确 job 直达。
+    await wrapper.find('button[data-job-id="ready-job"]').trigger('click')
+    expect(wrapper.emitted('openJob')).toEqual([['ready-job']])
+
+    // 演示成本卡：明确标注演示数据，无证据的数额不显示。
+    const grid = wrapper.get('[data-testid="ops-cost-cards"]')
+    expect(wrapper.find('[data-testid="ops-price-demo"]').text()).toContain('演示数据')
+    const cards = grid.findAll('article')
+    expect(cards).toHaveLength(2)
+    expect(cards[0]!.text()).toContain('0.24×')
+    expect(cards[0]!.text()).toContain('0.31×')
+    expect(cards[1]!.text()).toContain('资料不足')
+    expect(cards[1]!.text()).not.toMatch(/\d+\.\d+×/)
   })
 })

@@ -62,7 +62,7 @@ const cards = computed<CostCard[]>(() => {
     demo: false,
   }))
 })
-const showsCards = computed(() => demo.value.length > 0 || groupQuotes.value !== null)
+const showsCards = computed(() => demo.value.length > 0 || (groupQuotes.value !== null && !props.saved.truncated))
 </script>
 
 <template>

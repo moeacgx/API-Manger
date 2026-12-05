@@ -267,11 +267,15 @@ describe('运营首页页面', () => {
   })
 
   it('价格范围被截断时不给最低倍率，没有可比报价时不写成 0', async () => {
-    const cappedSaved = saved({ scanned: 200, comparable: 150, excluded: 50, truncated: true, scope_complete: false, minimum_comparable: null })
+    const cappedSaved = saved({
+      scanned: 200, comparable: 150, excluded: 50, truncated: true, scope_complete: false,
+      minimum_comparable: null, group_quotes: { items: [], truncated: false },
+    })
     const fetchHome = vi.fn(async () => homePayload({ saved_site_groups: cappedSaved }) as unknown as OperationsHome)
     const wrapper = await open(makeApi({ fetchHome }))
     expect(wrapper.find('[data-state="minimum"]').exists()).toBe(false)
     expect(wrapper.find('[data-state="truncated"]').exists()).toBe(true)
+    expect(wrapper.find('[data-state="no-groups"]').exists()).toBe(false)
     expect(text(wrapper)).toContain('不给出最低倍率')
     const none = saved({ scanned: 3, comparable: 0, excluded: 3, minimum_comparable: null })
     fetchHome.mockResolvedValueOnce(homePayload({ saved_site_groups: none }) as unknown as OperationsHome)

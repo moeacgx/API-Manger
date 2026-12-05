@@ -97,16 +97,15 @@ function retry() {
     <div class="flex items-start gap-3 rounded-lg border bg-card px-4 py-3">
       <MessageSquare class="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
       <div class="min-w-0 flex-1 text-sm">
-        <p class="font-medium">运营助手（只读）</p>
+        <p class="font-medium">运营助手</p>
         <p class="mt-0.5 text-[11px] text-muted-foreground">
-          先选一个获准的目录试测目标，再提问。答复只来自已核验的结构化证据，并附引用、时间窗与样本数。
+          先选一个获准目标，再提问；答复只来自已核验的结构化证据，并附引用、时间窗与样本数。
         </p>
         <details class="mt-1">
           <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">能力边界与数据留存</summary>
           <p class="mt-1 text-[11px] leading-5 text-muted-foreground">
-            目前仅支持已登记的目录试测：真实流量、已对账财务与下游操作历史尚未接入，本页不会预览或执行任何业务操作。
+            目前只接入已登记的目录试测；真实流量、已对账财务与下游操作历史尚未接入，本页不会预览或执行任何业务操作。
             问题只用于本次解释，不保存；离开页面、切换目标或退出登录后问答会清除。
-            选择目标后可显式打开知识条目与版本历史（只读），且不写入、不审批、不回退。
           </p>
         </details>
       </div>
@@ -132,10 +131,7 @@ function retry() {
         aria-labelledby="assistant-chat-heading"
         data-testid="assistant-detail"
       >
-        <div class="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 id="assistant-chat-heading" class="text-sm font-semibold">向当前目标提问</h2>
-          <span class="text-[11px] text-muted-foreground">只读 · 回合只留在本页内存</span>
-        </div>
+        <h2 id="assistant-chat-heading" class="text-sm font-semibold">向当前目标提问</h2>
 
         <Alert v-if="chat.notice === 'reselect'" variant="warning" data-testid="assistant-reselect">
           <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />

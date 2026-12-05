@@ -846,6 +846,22 @@ describe('模型测试页：默认结果优先', () => {
     document.body.innerHTML = ''
   })
 
+  it('页名只由外壳标题承担：首屏不再重复“模型测试”大标题，说明仍保留', async () => {
+    const api = makeApi({
+      fetchEvidence: vi.fn().mockResolvedValue({ items: [evidenceItem()], next_after: null, limit: 50 }),
+    })
+    const wrapper = await mountPage(api)
+
+    const headings = wrapper.findAll('h1, h2').map((node) => node.text().trim())
+    expect(headings).not.toContain('模型测试')
+    // 证据区仍有自己的区块标题，与页名区分。
+    expect(headings).toContain('证据与运行记录')
+    expect(wrapper.text()).toContain('按测试类型分开统计')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
   it('次级方案页签仍可到达，保留版本、计划预算与执行门禁', async () => {
     const api = makeApi({
       fetchEvidence: vi.fn().mockResolvedValue({ items: [evidenceItem()], next_after: null, limit: 50 }),

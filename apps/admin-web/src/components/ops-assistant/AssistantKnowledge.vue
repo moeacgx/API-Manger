@@ -51,12 +51,11 @@ const historyBusy = computed(() => props.history.phase === 'loading')
 <template>
   <section class="min-w-0 space-y-3 rounded-lg border bg-muted/30 p-4" aria-labelledby="assistant-knowledge-heading" data-testid="assistant-knowledge">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 id="assistant-knowledge-heading" class="text-sm font-semibold">知识条目与版本历史（只读）</h2>
+      <h2 id="assistant-knowledge-heading" class="text-sm font-semibold">知识条目与版本历史</h2>
       <Badge variant="neutral">只读</Badge>
     </div>
     <p class="text-xs leading-relaxed text-muted-foreground">
-      仅列出本次打开后服务端返回的知识条目；点击条目才读取该条历史。条目键与显示内容不是操作参数；
-      本页不写入、不审批、不回退。详情不可查看的版本不会猜测原因、证据或状态。
+      条目只来自本次打开后的读取；点击条目才读取该条历史，不写入、不审批、不回退。
     </p>
 
     <p v-if="selector === null" class="rounded-md border border-dashed p-3 text-sm text-muted-foreground" data-testid="assistant-knowledge-prompt">

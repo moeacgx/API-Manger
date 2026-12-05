@@ -579,7 +579,7 @@ function scopeWindowText(): string {
     </section>
 
     <p class="text-xs text-muted-foreground">
-      只读：没有写入、轮询或路由控制。金额与比例原样显示服务端十进制字符串；未知保持未知，已知的 0 显示为 0。
+      金额与比例原样显示服务端十进制字符串；未知保持未知，已知的 0 显示为 0。
       不同目标各自独立，不做跨目标或跨币种求和、毛利或倍率拼接。
     </p>
   </section>

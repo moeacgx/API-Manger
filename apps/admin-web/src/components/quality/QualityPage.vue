@@ -207,11 +207,10 @@ onDeactivated(() => {
 </script>
 
 <template>
-  <section aria-labelledby="quality-title" class="space-y-5">
+  <section aria-label="模型测试" class="space-y-5">
     <header class="flex flex-wrap items-start justify-between gap-4">
       <div class="min-w-0">
-        <h2 id="quality-title" class="text-lg font-semibold">模型测试</h2>
-        <p class="mt-1 max-w-3xl text-sm text-muted-foreground">
+        <p class="max-w-3xl text-sm text-muted-foreground">
           按测试类型分开统计：只对已加载且适用的证据建页签；完成样本计入通过率，未测、证据不足与不适用单列，不跨类型合并。
         </p>
         <details class="mt-1 max-w-3xl">

@@ -24,8 +24,7 @@ const opened = ref(false)
           已授权目标的成本与盈利核对
         </h2>
         <p class="text-xs leading-relaxed text-muted-foreground">
-          只读。证据不完整、未封窗、过期或未结算时只显示已知小计，不会变成完整成本、毛利、亏损或实付倍率；
-          合成样本不代表生产损益；建议需人工复核，没有路由控制。
+          证据不完整、未封窗、过期或未结算时只显示已知小计，不会变成完整成本、毛利、亏损或实付倍率。
         </p>
       </div>
       <Button

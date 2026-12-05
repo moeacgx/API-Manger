@@ -346,7 +346,7 @@ function errorCopy() {
             </StatusBadge>
           </div>
           <p class="-mt-3 text-xs text-muted-foreground">
-            收录、授权与上架互不推断：收录不授权，授权也不代表线路已上架。
+            收录不授权，授权也不代表线路已上架。
           </p>
 
           <div v-if="canReturnToSite">
@@ -358,9 +358,6 @@ function errorCopy() {
 
           <section aria-labelledby="raw-fields-title">
             <h3 id="raw-fields-title" class="text-sm font-semibold text-foreground">原始字段</h3>
-            <p class="mt-0.5 text-xs text-muted-foreground">
-              按后端返回原样展示；空值显示“未提供”，不当作 0。
-            </p>
             <dl
               class="mt-2 grid grid-cols-[minmax(0,10rem)_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-md border bg-background p-3 text-sm"
             >

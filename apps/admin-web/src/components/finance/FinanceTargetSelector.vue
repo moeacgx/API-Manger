@@ -72,8 +72,7 @@ function isDisabled(selector: string): boolean {
     </div>
 
     <p class="text-xs leading-relaxed text-muted-foreground">
-      目标来自服务端预登记；选择器不是权限。每次读取都会重新校验 Cookie、实例授权与来源栅栏。
-      只读，不写入、不修改渠道。
+      目标来自服务端预登记；每次读取都会重新校验 Cookie、实例授权与来源栅栏。
     </p>
 
     <div

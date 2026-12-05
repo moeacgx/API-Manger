@@ -107,6 +107,19 @@ describe('IntakePage：规则分组与显示范围', () => {
     wrapper.unmount()
   })
 
+  it('页名只由外壳标题承担：页内不再重复“渠道入库”大标题', async () => {
+    const wrapper = mount(IntakePage, { props: { api: asApi(makeApi()) } })
+    await flushPromises()
+
+    const headings = wrapper.findAll('h1, h2').map((node) => node.text().trim())
+    expect(headings).not.toContain('渠道入库')
+    // 视图切换仍是页签，不靠重复页名来定位。
+    const tabs = wrapper.findAll('[role="tab"]').map((node) => node.text().trim())
+    expect(tabs.some((label) => label.includes('规则与预览'))).toBe(true)
+    expect(wrapper.text()).toContain('规则按用途分类，再按目标实例浏览')
+    wrapper.unmount()
+  })
+
   it('规则按用途分类、再按目标实例分组，并标注任一/全部匹配', async () => {
     const api = makeApi({
       fetchRules: vi.fn().mockResolvedValue({

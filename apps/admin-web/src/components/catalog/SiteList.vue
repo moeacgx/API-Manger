@@ -356,7 +356,7 @@ function paneErrorCopy() {
             {{
               tab === 'uncollected'
                 ? '收录只保存基础资料与公开快照，不授权、不上架、不提交试测。'
-                : '选中站点后右侧才读取该站点详情；列表只显示站点摘要。'
+                : '选中站点后右侧才读取该站点详情。'
             }}
           </p>
         </section>
@@ -428,7 +428,7 @@ function paneErrorCopy() {
               </div>
             </div>
             <p class="text-[11px] text-muted-foreground">
-              收录、授权与上架互不推断：收录不授权，授权也不代表线路已上架；收藏只属于当前账号。
+              收录不授权，授权也不代表线路已上架；收藏只属于当前账号。
             </p>
           </div>
 

@@ -212,8 +212,8 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
 
     expect(document.querySelector('h1')?.textContent).toBe('登录 API-Manger')
     expect(document.querySelector('nav[aria-label="主导航"]')).toBeNull()
-    expect(document.body.textContent).not.toContain('成本与盈利核对（只读）')
-    expect(document.body.textContent).not.toContain('流量历史（只读）')
+    expect(document.body.textContent).not.toContain('选择已授权的登记目标')
+    expect(document.body.textContent).not.toContain('没有采集或写入控件')
     expect(server.count('GET', '/api/v1/finance')).toBe(0)
     expect(server.count('GET', '/api/v1/traffic')).toBe(0)
   })
@@ -223,7 +223,7 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
 
     // 线上运营默认落在流量历史：进入时只读取目标列表；未显式选择前不读取任何历史。
     expect(currentNav()).toBe('流量历史')
-    expect(document.body.textContent).toContain('流量历史（只读）')
+    expect(document.body.textContent).toContain('没有采集或写入控件')
     expect(document.body.textContent).toContain('请求模型 traffic-model')
     const trafficReads = server.log.filter((entry) => entry.path.startsWith('/api/v1/traffic/targets'))
     expect(trafficReads).toHaveLength(1)
@@ -240,7 +240,7 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
 
     // 财务页：进入时只读取目标列表，不带 Authorization，不预取详情或首页。
     expect(currentNav()).toBe('财务核对')
-    expect(document.body.textContent).toContain('成本与盈利核对（只读）')
+    expect(document.body.textContent).toContain('成本与盈利核对')
     expect(document.body.textContent).toContain('model-fin-1')
     const financeReads = server.log.filter((entry) => entry.path.startsWith('/api/v1/finance/targets'))
     expect(financeReads).toHaveLength(1)
@@ -266,7 +266,7 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
 
     expect(document.querySelector('h1')?.textContent).toBe('登录 API-Manger')
     expect(document.querySelector('nav[aria-label="主导航"]')).toBeNull()
-    expect(document.body.textContent).not.toContain('成本与盈利核对（只读）')
+    expect(document.body.textContent).not.toContain('选择已授权的登记目标')
     expect(document.body.textContent).not.toContain('model-fin-1')
 
     await submitLogin()
@@ -284,12 +284,12 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
     await settle()
 
     expect(document.querySelector('h1')?.textContent).toBe('登录 API-Manger')
-    expect(document.body.textContent).not.toContain('流量历史（只读）')
+    expect(document.body.textContent).not.toContain('没有采集或写入控件')
     expect(document.body.textContent).not.toContain('请求模型 traffic-model')
 
     await submitLogin()
     expect(currentNav()).toBe('首页')
-    expect(document.body.textContent).not.toContain('流量历史（只读）')
+    expect(document.body.textContent).not.toContain('没有采集或写入控件')
   })
 
   it('财务 503 只停在该页并可重试，不会当作退出登录', async () => {

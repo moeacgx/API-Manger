@@ -338,11 +338,10 @@ watch(
 </script>
 
 <template>
-  <section aria-labelledby="intake-title" class="space-y-5">
+  <section aria-label="渠道入库" class="space-y-5">
     <div class="flex flex-wrap items-start justify-between gap-4">
       <div class="min-w-0">
-        <h2 id="intake-title" class="text-lg font-semibold">渠道入库</h2>
-        <p class="mt-1 max-w-3xl text-sm text-muted-foreground">
+        <p class="max-w-3xl text-sm text-muted-foreground">
           规则按用途分类，再按目标实例浏览。预览只读；入队和执行前会复核资格与目标冲突。
         </p>
         <details class="mt-1 max-w-3xl">
@@ -374,7 +373,7 @@ watch(
       <div class="rounded-md border bg-card px-3 py-2" data-stat="rules">
         <p class="text-[11px] text-muted-foreground">已读取规则</p>
         <p class="text-lg font-semibold tabular-nums">{{ ruleCount ?? '—' }}</p>
-        <p class="text-[10px] leading-4 text-muted-foreground">按用途 → 实例 → 分组浏览</p>
+        <p class="text-[10px] leading-4 text-muted-foreground">整表读取</p>
       </div>
       <div class="rounded-md border bg-card px-3 py-2" data-stat="queue">
         <p class="text-[11px] text-muted-foreground">当前筛选队列</p>
@@ -384,7 +383,7 @@ watch(
       <div class="rounded-md border bg-card px-3 py-2" data-stat="queued">
         <p class="text-[11px] text-muted-foreground">本页排队中</p>
         <p class="text-lg font-semibold tabular-nums">{{ pageCounts.queued }}</p>
-        <p class="text-[10px] leading-4 text-muted-foreground">仅统计当前页</p>
+        <p class="text-[10px] leading-4 text-muted-foreground">当前页</p>
       </div>
       <div class="rounded-md border border-success/30 bg-success-soft px-3 py-2" data-stat="pending">
         <p class="text-[11px] text-success">本页待确认</p>

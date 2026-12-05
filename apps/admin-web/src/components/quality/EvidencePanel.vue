@@ -278,12 +278,7 @@ function errorCopy() {
 <template>
   <section aria-labelledby="evidence-heading" class="space-y-4">
     <div class="flex flex-wrap items-baseline justify-between gap-2">
-      <div>
-        <h2 id="evidence-heading" class="text-lg font-semibold">证据与运行记录</h2>
-        <p class="mt-1 text-sm text-muted-foreground">
-          按测试类型分开统计；通过率只取该测项已完成（通过 + 未通过）的样本。
-        </p>
-      </div>
+      <h2 id="evidence-heading" class="text-lg font-semibold">证据与运行记录</h2>
       <p class="text-xs text-muted-foreground">
         已加载 {{ state.items.length }} 条 · {{ appliedSummary }}
       </p>

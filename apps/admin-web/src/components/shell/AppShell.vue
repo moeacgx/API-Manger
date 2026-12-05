@@ -161,7 +161,7 @@ function openReadiness() {
       </div>
     </header>
 
-    <main id="main" tabindex="-1" class="mx-auto w-full flex-1 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
+    <main id="main" tabindex="-1" class="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
       <h1 class="mb-6 text-[27px] font-semibold tracking-[-0.028em] sm:text-[32px]">{{ title }}</h1>
       <slot />
     </main>

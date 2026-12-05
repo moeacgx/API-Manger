@@ -192,15 +192,21 @@ try {
   proved('真实 202、规则执行区域焦点与终态、同组通过第三轮/失败第二轮，只有通过者待确认')
   stage='运营首页页面/打开菜单页';await page.getByRole('button',{name:'首页',exact:true}).click()
   await expect(page.getByTestId('operations-home')).toBeVisible()
-  stage='运营首页页面/等待授权范围';const scopeList=page.getByTestId('ops-scope')
-  const passChoice=scopeList.locator('button[data-category="codex"][data-model="simulation/pass"]');await expect(passChoice).toBeVisible()
-  await expect(page.getByTestId('ops-select-prompt')).toBeVisible();await expect(page.getByTestId('ops-pending')).toHaveCount(0)
-  stage='运营首页页面/选择精确范围'
+  // 首页默认自动读取首个精确范围，范围列表收起为一行摘要；不再有常驻选择列表或“请选择范围”提示。
+  stage='运营首页页面/默认精确范围与收起摘要';const scopeList=page.getByTestId('ops-scope')
+  const scopeSummary=scopeList.getByTestId('ops-scope-summary');await expect(scopeSummary).toBeVisible()
+  await expect(scopeSummary).toHaveAttribute('aria-expanded','false')
+  await expect(scopeList.locator('ul[aria-label="可选范围"]')).toHaveCount(0)
+  await expect(page.getByTestId('ops-pending')).toBeVisible()
+  stage='运营首页页面/显式切换到精确范围'
   const isHomeGet=r=>{const u=new URL(r.url());const q=u.searchParams;return r.request().method()==='GET'&&u.origin===origin&&u.pathname==='/api/v1/operations/home'&&[...q.keys()].length===2&&q.getAll('category_key').length===1&&q.get('category_key')==='codex'&&q.getAll('model_key').length===1&&q.get('model_key')==='simulation/pass'}
+  const passChoice=scopeList.locator('button[data-category="codex"][data-model="simulation/pass"]')
+  await scopeSummary.click();await expect(passChoice).toBeVisible()
   const homeReply=page.waitForResponse(isHomeGet)
   await passChoice.click()
-  await expect(passChoice).toHaveAttribute('aria-pressed','true')
   const homeResponse=await homeReply
+  // 显式切换后列表重新收起，摘要显示当前精确范围。
+  await expect(scopeSummary).toContainText('simulation/pass');await expect(scopeSummary).toHaveAttribute('aria-expanded','false')
   stage='运营首页页面/同源 GET 响应契约'
   assert.equal(homeResponse.status(),200);assert.equal(homeResponse.headers()['cache-control'],'no-store')
   const home=await homeResponse.json();assert.equal(home.schema_version,'operations.home.v1')
@@ -210,7 +216,7 @@ try {
   proved('operations_home.page_get_exact_scope_http_contract')
   stage='运营首页页面/DOM 三项独立事实'
   const pendingPanel=page.getByTestId('ops-pending');await expect(pendingPanel).toBeVisible()
-  const pendingJob=pendingPanel.getByRole('listitem').filter({hasText:passed.id});await expect(pendingJob).toHaveCount(1);await expect(pendingJob).toContainText('模拟规则预检')
+  const pendingJob=pendingPanel.locator(`button[data-job-id="${passed.id}"]`);await expect(pendingJob).toHaveCount(1);await expect(pendingJob).toContainText('模拟规则预检')
   const pricePanel=page.getByTestId('ops-price');await expect(pricePanel.getByTestId('ops-price-identity')).toContainText('用途 codex · 模型 simulation/pass')
   await expect(pricePanel).toContainText('0.2×');await expect(pricePanel).toContainText('目录报价');await expect(pricePanel).toContainText(`线路 ${passLine.id}`)
   const recentPanel=page.getByTestId('ops-recent');await expect(recentPanel.locator('[data-state=unavailable]')).toBeVisible()
@@ -221,7 +227,7 @@ try {
   const financeBlock=page.getByTestId('ops-finance');await expect(financeBlock).toBeVisible()
   await expect(financeBlock.getByTestId('ops-finance-idle')).toBeVisible()
   await expect(financeBlock.getByTestId('ops-finance-open')).toHaveAttribute('aria-expanded','false')
-  await expect(financeBlock.getByTestId('ops-finance-region')).toHaveCount(0);await expect(financeBlock.getByRole('checkbox')).toHaveCount(0)
+  await expect(financeBlock.locator('#ops-finance-region')).toHaveCount(0);await expect(financeBlock.getByRole('checkbox')).toHaveCount(0)
   proved('operations_home.finance_collapsed_no_target_selection')
   stage='运营首页页面/财务目标读取'
   // 原独立财务页面的 m2-fixture 空记录读取已通过；此处才写入独立账本实例的合成账单证据。
@@ -339,7 +345,7 @@ try {
   assert.ok((await evidenceSection.locator('li').count())>=4)
   proved('operations_home.finance_bill_evidence_source_and_ids_visible')
   stage='运营首页页面/试测通过不冒充线上健康'
-  await expect(pendingPanel.getByRole('listitem').filter({hasText:passed.id})).toHaveCount(1)
+  await expect(pendingPanel.locator(`button[data-job-id="${passed.id}"]`)).toHaveCount(1)
   await expect(lossDetail).toContainText('（合成样本，非生产损益）')
   proved('operations_home.trial_pass_coexists_with_synthetic_loss_not_online_health')
   stage='运营首页页面/前往渠道入库'
@@ -385,6 +391,8 @@ try {
   proved('approval.current_decision_simulated_worker_task_and_audit_only')
   stage='390px 手动入队';await page.setViewportSize({width:390,height:844})
   stage='390px 手动入队/返回目录';await page.getByRole('button',{name:'渠道与分组',exact:true}).click()
+  // 当前目录是模型优先：先打开该模型的线路比较，手动入口在模型线路行里。
+  stage='390px 手动入队/打开模型线路';await page.getByRole('button',{name:'打开 首模型通过 的线路比较',exact:true}).click()
   stage='390px 手动入队/定位手动入口';await page.getByRole('button',{name:'把 首模型通过 手动加入试测',exact:true}).click()
   const manual=page.getByRole('dialog',{name:'手动加入试测',exact:true})
   stage='390px 手动入队/等待资格文本';await expect(manual).toContainText('当前折算倍率 0.2×')

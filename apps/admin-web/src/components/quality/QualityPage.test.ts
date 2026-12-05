@@ -206,6 +206,17 @@ async function mountPage(api: ReturnType<typeof makeApi>) {
   return wrapper
 }
 
+/** 方案编辑、预算与手动执行是显式次级页签；默认首屏只看证据与结果。 */
+async function openPlans(wrapper: Awaited<ReturnType<typeof mountPage>>) {
+  const tab = wrapper
+    .findAll('[role="tab"]')
+    .find((item) => item.text().includes('方案与执行'))
+  expect(tab).toBeTruthy()
+  // reka-ui 的页签在 mousedown 上切换。
+  await tab!.trigger('mousedown')
+  await settle()
+}
+
 describe('模型测试页：同组线路各自独立', () => {
   it('一条通过一条未通过时分开显示，候选只出现在服务端返回的那条线路', async () => {
     const passed = job({
@@ -251,6 +262,8 @@ describe('模型测试页：同组线路各自独立', () => {
 
     expect(wrapper.text()).toContain('文本可用性与缓存')
     expect(wrapper.text()).toContain('已启用')
+
+    await openPlans(wrapper)
 
     const execute = wrapper
       .findAll('button')
@@ -317,6 +330,7 @@ describe('模型测试页：同组线路各自独立', () => {
     })
     const wrapper = await mountPage(api)
 
+    await openPlans(wrapper)
     await wrapper
       .findAll('button')
       .find((button) => button.text().trim() === '手动执行')!
@@ -346,6 +360,7 @@ describe('模型测试页：版本冲突', () => {
     })
     const wrapper = await mountPage(api)
 
+    await openPlans(wrapper)
     await wrapper
       .findAll('button')
       .find((button) => button.text().trim() === '编辑')
@@ -403,6 +418,7 @@ describe('模型测试页：执行回执', () => {
     })
     const wrapper = await mountPage(api)
 
+    await openPlans(wrapper)
     await wrapper
       .findAll('button')
       .find((button) => button.text().trim() === '手动执行')!
@@ -437,6 +453,7 @@ describe('模型测试页：执行回执', () => {
     })
     const wrapper = await mountPage(api)
 
+    await openPlans(wrapper)
     await wrapper
       .findAll('button')
       .find((button) => button.text().trim() === '手动执行')!
@@ -587,6 +604,7 @@ describe('模型测试页：公开白名单回执', () => {
     })
     const wrapper = await mountPage(api)
 
+    await openPlans(wrapper)
     await wrapper
       .findAll('button')
       .find((button) => button.text().trim() === '手动执行')!
@@ -624,6 +642,7 @@ describe('模型测试页：公开白名单回执', () => {
       fetchOperation: vi.fn().mockResolvedValue(op),
     })
     const wrapper = await mountPage(api)
+    await openPlans(wrapper)
     await wrapper
       .findAll('button')
       .find((button) => button.text().trim() === '手动执行')!
@@ -661,6 +680,7 @@ describe('模型测试页：公开白名单回执', () => {
         .mockResolvedValue({ status: 'scope_changed', candidate: null, automatic_sync: false }),
     })
     const wrapper = await mountPage(api)
+    await openPlans(wrapper)
     await wrapper
       .findAll('button')
       .find((button) => button.text().trim() === '手动执行')!
@@ -753,6 +773,167 @@ describe('模型测试页：公开白名单回执', () => {
     expect(api.fetchEvidence.mock.calls[1]![1]).toMatchObject({ after: 2 })
     expect(wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr')).toHaveLength(3)
     expect(wrapper.text()).toContain('共 2 条证据参与统计')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('模型测试页：默认结果优先', () => {
+  it('首屏先给测试类型、当前通过率与运行记录，方案编辑与手动执行只在次级页签', async () => {
+    const passed = evidenceItem({ id: 1 })
+    const failedCache = evidenceItem({ id: 2, round: 2, outcome: 'failed' })
+    failedCache.evidence = {
+      ...failedCache.evidence,
+      outcome: 'failed',
+      checks: [
+        {
+          ...failedCache.evidence.checks[0]!,
+          kind: 'cache_stability',
+          outcome: 'failed',
+          reason: 'cache_miss',
+          statistics: {
+            attempted: 4,
+            successful: 1,
+            cache_fields_present: 4,
+            cache_hits: 0,
+            minimum_latency_ms: 120,
+            maximum_latency_ms: 400,
+            observation_ms: 900,
+          },
+        },
+      ],
+    }
+    const api = makeApi({
+      fetchEvidence: vi
+        .fn()
+        .mockResolvedValue({ items: [passed, failedCache], next_after: null, limit: 50 }),
+    })
+    const wrapper = await mountPage(api)
+
+    // 默认停在结果页签，方案页签未被选中也没有渲染执行入口。
+    const tabs = wrapper.findAll('[role="tab"]')
+    const evidenceTab = tabs.find((tab) => tab.text().includes('证据与结果'))!
+    const planTab = tabs.find((tab) => tab.text().includes('方案与执行'))!
+    expect(evidenceTab.attributes('aria-selected')).toBe('true')
+    expect(planTab.attributes('aria-selected')).toBe('false')
+    for (const label of ['手动执行', '编辑', '停用']) {
+      expect(
+        wrapper.findAll('button').some((button) => button.text().trim() === label),
+        label,
+      ).toBe(false)
+    }
+
+    // 测试类型、通过率与运行记录在首屏。
+    expect(wrapper.find('[data-testid="kind-summary"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="evidence-table"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('运行记录')
+    expect(wrapper.text()).toContain('可用性')
+    expect(wrapper.text()).toContain('缓存稳定性')
+
+    // 两种测试类型逐行统计：可用性 1/1、缓存 0/1，不出现合并后的 50%。
+    const summary = wrapper.find('[data-testid="kind-summary"]')
+    const rows = summary.findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    const availabilityRow = rows.find((row) => row.text().includes('可用性'))!
+    const cacheRow = rows.find((row) => row.text().includes('缓存稳定性'))!
+    expect(availabilityRow.findAll('td')[1]!.text()).toBe('100%')
+    expect(cacheRow.findAll('td')[1]!.text()).toBe('0%')
+    expect(cacheRow.findAll('td')[3]!.text()).toBe('4')
+    expect(summary.text()).not.toContain('50%')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('次级方案页签仍可到达，保留版本、计划预算与执行门禁', async () => {
+    const api = makeApi({
+      fetchEvidence: vi.fn().mockResolvedValue({ items: [evidenceItem()], next_after: null, limit: 50 }),
+    })
+    const wrapper = await mountPage(api)
+    await openPlans(wrapper)
+
+    expect(wrapper.text()).toContain('文本可用性与缓存')
+    expect(wrapper.text()).toContain('计划预算')
+    expect(wrapper.text()).toContain('手动执行')
+    expect(wrapper.text()).toContain('编辑')
+    expect(wrapper.text()).toContain('停用')
+    // 证据面板只属于结果页签，切换后不并排出现。
+    expect(wrapper.find('[data-testid="evidence-table"]').exists()).toBe(false)
+
+    // 回到结果页签仍能看到同一方案的证据范围。
+    const evidenceTab = wrapper
+      .findAll('[role="tab"]')
+      .find((tab) => tab.text().includes('证据与结果'))!
+    await evidenceTab.trigger('mousedown')
+    await settle()
+    expect(wrapper.text()).toContain('当前方案')
+    expect(wrapper.find('[data-testid="evidence-table"]').exists()).toBe(true)
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('未测、证据不足与不适用单列，不进入该测项的通过率分母', async () => {
+    const passed = evidenceItem({ id: 1 })
+    const insufficient = evidenceItem({ id: 2, round: 2, outcome: 'insufficient_evidence' })
+    insufficient.evidence = {
+      ...insufficient.evidence,
+      outcome: 'insufficient_evidence',
+      checks: [
+        {
+          ...insufficient.evidence.checks[0]!,
+          outcome: 'insufficient_evidence',
+          reason: 'samples_insufficient',
+          statistics: {
+            ...insufficient.evidence.checks[0]!.statistics,
+            attempted: 3,
+            successful: 1,
+          },
+        },
+      ],
+    }
+    const notApplicable = evidenceItem({ id: 3, round: 3, outcome: 'not_applicable' })
+    notApplicable.evidence = {
+      ...notApplicable.evidence,
+      outcome: 'not_applicable',
+      checks: [
+        {
+          ...notApplicable.evidence.checks[0]!,
+          outcome: 'not_applicable',
+          reason: 'capability_absent',
+        },
+      ],
+    }
+    const notConfigured = evidenceItem({ id: 4, round: 4, outcome: 'not_configured' })
+    notConfigured.evidence = {
+      ...notConfigured.evidence,
+      outcome: 'not_configured',
+      checks: [
+        {
+          ...notConfigured.evidence.checks[0]!,
+          outcome: 'not_configured',
+          reason: 'check_not_configured',
+        },
+      ],
+    }
+    const api = makeApi({
+      fetchEvidence: vi.fn().mockResolvedValue({
+        items: [passed, insufficient, notApplicable, notConfigured],
+        next_after: null,
+        limit: 50,
+      }),
+    })
+    const wrapper = await mountPage(api)
+
+    const row = wrapper.find('[data-testid="kind-summary"] tbody tr')
+    const cells = row.findAll('td')
+    // 通过率只算完成样本：1 通过 / 1 完成；其它三类单独计数。
+    expect(cells[1]!.text()).toBe('100%')
+    expect(cells[2]!.text()).toContain('1 / 1')
+    expect(cells[4]!.text()).toBe('1')
+    expect(cells[5]!.text()).toBe('1')
+    expect(cells[6]!.text()).toBe('1')
 
     wrapper.unmount()
     document.body.innerHTML = ''

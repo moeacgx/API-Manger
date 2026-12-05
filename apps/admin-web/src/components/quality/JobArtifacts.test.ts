@@ -185,6 +185,12 @@ async function settle() {
 }
 
 async function openJob(wrapper: ReturnType<typeof mount>) {
+  // 手动执行与回执在次级「方案与执行」页签里，默认首屏是证据与结果。
+  const plansTab = wrapper
+    .findAll('[role="tab"]')
+    .find((tab) => tab.text().includes('方案与执行'))
+  await plansTab!.trigger('mousedown')
+  await settle()
   await wrapper
     .findAll('button')
     .find((button) => button.text().trim() === '手动执行')!

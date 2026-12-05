@@ -183,7 +183,7 @@ describe('ChannelCatalog 页面', () => {
     wrapper.unmount()
   })
 
-  it('渠道管理：站点行展开后才读取该站点详情，并显示站点→分组→线路', async () => {
+  it('渠道管理：选中站点才读取该站点详情，右侧按站点→分组→线路显示', async () => {
     const detail = {
       site: {
         id: 's1',
@@ -247,24 +247,26 @@ describe('ChannelCatalog 页面', () => {
     })
     await flushPromises()
 
-    // 未展开前不预取站点详情。
+    // 选中前不预取站点详情，也没有右侧内容。
     expect(spy.mock.calls.some(([input]) => String(input).includes('/sites/s1'))).toBe(false)
+    expect(wrapper.find('[data-testid="site-detail-pane"]').text()).toContain('从左侧选择一个站点')
 
-    await wrapper.get('[aria-label="展开 已收录站点 的分组与线路"]').trigger('click')
+    await wrapper.get('[aria-label="选择站点 已收录站点"]').trigger('click')
     await flushPromises()
 
-    const expanded = wrapper.text()
-    expect(expanded).toContain('Plus 分组')
-    expect(expanded).toContain('codex')
-    expect(expanded).toContain('上架 1/1 条')
-    expect(expanded).toContain('最低 0.20×')
-    expect(expanded).toContain('M-gpt')
+    const pane = wrapper.find('[data-testid="site-detail-pane"]')
+    const paneText = pane.text()
+    expect(paneText).toContain('Plus 分组')
+    expect(paneText).toContain('codex')
+    expect(paneText).toContain('上架 1/1 条')
+    expect(paneText).toContain('最低 0.20×')
+    expect(paneText).toContain('M-gpt')
     expect(spy.mock.calls.filter(([input]) => String(input).includes('/sites/s1'))).toHaveLength(1)
 
-    // 再点一次只收起，不重复请求。
-    await wrapper.get('[aria-label="收起 已收录站点 的分组与线路"]').trigger('click')
+    // 再次选中同一站点只保持选中，不重复请求。
+    await wrapper.get('[aria-label="选择站点 已收录站点"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).not.toContain('Plus 分组')
+    expect(wrapper.find('[data-testid="site-detail-pane"]').text()).toContain('Plus 分组')
     expect(spy.mock.calls.filter(([input]) => String(input).includes('/sites/s1'))).toHaveLength(1)
     wrapper.unmount()
   })

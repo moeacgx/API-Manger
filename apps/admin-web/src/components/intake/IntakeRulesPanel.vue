@@ -133,8 +133,8 @@ const chipClass =
           <code class="text-xs text-muted-foreground">{{ item.key }}</code>
         </button>
       </div>
-      <p class="text-xs text-muted-foreground">
-        用途分类取自规则的标签在目录里的类别；用途筛选与分组折叠只改变这里的显示，规则的标签匹配、目标与执行范围不受影响。
+      <p class="text-[11px] text-muted-foreground">
+        用途取自规则标签在目录里的类别；筛选与折叠只影响显示，不改变匹配、目标或执行范围。
       </p>
 
       <p

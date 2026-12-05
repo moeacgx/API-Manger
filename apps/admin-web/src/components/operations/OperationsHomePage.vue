@@ -108,7 +108,7 @@ const hasScope = computed(() => home.value.scope !== null)
 
 <template>
   <div class="space-y-6" data-testid="operations-home">
-    <p class="text-sm text-muted-foreground">先处理待办，再看新上游与分组成本。所有数值都来自服务端已授权的只读结果，没有证据时如实显示。</p>
+    <p class="text-sm text-muted-foreground">先处理待办，再看新上游与分组成本。全部为已授权的只读结果。</p>
 
     <!-- 首屏第一块：待办（来源于权威待复核结果，名称来自逐项核对的同源任务详情）。 -->
     <OperationsPendingPanel

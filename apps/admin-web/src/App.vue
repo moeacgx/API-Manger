@@ -108,7 +108,7 @@ function navigate(target: AppPage) {
         :role="session.user.role"
         initial-tab="collected"
         heading="站点收录"
-        description="这里管理已收录与未收录的站点，以及站点详情、来源与配置。收录只是登记来源，授权接入与上架各自独立。"
+        description="已收录与未收录站点、来源与配置。收录只是登记来源，授权接入与上架各自独立。"
       />
       <SetupPage v-else-if="page === 'setup'" />
       <IntakePage

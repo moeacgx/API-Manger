@@ -94,15 +94,21 @@ function retry() {
 
 <template>
   <div class="space-y-6" data-testid="ops-assistant">
-    <div class="flex items-start gap-3 rounded-lg border bg-muted/40 p-4">
+    <div class="flex items-start gap-3 rounded-lg border bg-card px-4 py-3">
       <MessageSquare class="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <div class="min-w-0 text-sm">
+      <div class="min-w-0 flex-1 text-sm">
         <p class="font-medium">运营助手（只读）</p>
-        <p class="mt-1 leading-relaxed text-muted-foreground">
-          先选一个获准的目录试测目标，再提问。答复只来自已核验的结构化证据，并附稳定引用、时间窗和样本数。
-          目前仅支持已登记的目录试测：真实流量、已对账财务与下游操作历史尚未接入，本页不会预览或执行任何业务操作。
-          问题只用于本次解释，不保存；离开页面、切换目标或退出登录后，本页的问答会清除。选择目标后可显式打开知识条目与版本历史（只读）；只读取本次列表实际返回的条目，且不写入、不审批、不回退。
+        <p class="mt-0.5 text-[11px] text-muted-foreground">
+          先选一个获准的目录试测目标，再提问。答复只来自已核验的结构化证据，并附引用、时间窗与样本数。
         </p>
+        <details class="mt-1">
+          <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">能力边界与数据留存</summary>
+          <p class="mt-1 text-[11px] leading-5 text-muted-foreground">
+            目前仅支持已登记的目录试测：真实流量、已对账财务与下游操作历史尚未接入，本页不会预览或执行任何业务操作。
+            问题只用于本次解释，不保存；离开页面、切换目标或退出登录后问答会清除。
+            选择目标后可显式打开知识条目与版本历史（只读），且不写入、不审批、不回退。
+          </p>
+        </details>
       </div>
     </div>
 

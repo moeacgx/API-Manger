@@ -89,6 +89,36 @@ describe('最近上新面板', () => {
     expect(wrapper.text()).toContain('不代表可调用')
   })
 
+  it('按发布分类筛选：只留所选分类，切回“全部”恢复', async () => {
+    const wrapper = open(available())
+    const chip = (label: string) =>
+      wrapper
+        .findAll('[aria-label="按发布分类筛选最近上新"] button')
+        .find((item) => item.text().startsWith(label))!
+
+    expect(
+      wrapper
+        .findAll('[aria-label="按发布分类筛选最近上新"] button')
+        .map((item) => item.text().replace(/\s+/g, ' ').trim()),
+    ).toEqual(['全部 2', '首次发布 1', '已验真发布 0', '重新上架 1'])
+
+    await chip('重新上架').trigger('click')
+    expect(wrapper.findAll('[data-testid=ops-recent-items] li')).toHaveLength(1)
+    expect(wrapper.find('[data-classification=relist]').exists()).toBe(true)
+    expect(wrapper.find('[data-classification=first_publication]').exists()).toBe(false)
+
+    await chip('首次发布').trigger('click')
+    expect(wrapper.findAll('[data-testid=ops-recent-items] li')).toHaveLength(1)
+    expect(wrapper.find('[data-classification=first_publication]').exists()).toBe(true)
+
+    await chip('已验真发布').trigger('click')
+    expect(wrapper.findAll('[data-testid=ops-recent-items] li')).toHaveLength(0)
+    expect(wrapper.find('[data-state=filtered-empty]').exists()).toBe(true)
+
+    await chip('全部').trigger('click')
+    expect(wrapper.findAll('[data-testid=ops-recent-items] li')).toHaveLength(2)
+  })
+
   it('unavailable/invalid/unsupported：不显示任何条目', () => {
     const unavailable = open({
       state: 'unavailable',

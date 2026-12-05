@@ -94,6 +94,19 @@ function asApi(api: ReturnType<typeof makeApi>): IntakeApi {
 }
 
 describe('IntakePage：规则分组与显示范围', () => {
+  it('执行边界默认收起：标题下只留一句，细则放在可展开的 details 里', async () => {
+    const wrapper = mount(IntakePage, { props: { api: asApi(makeApi()) } })
+    await flushPromises()
+
+    const intro = wrapper.findAll('details').find((item) => item.text().includes('执行边界'))!
+    expect(intro.exists()).toBe(true)
+    expect(intro.attributes('open')).toBeUndefined()
+    expect(intro.find('summary').text()).toContain('执行边界')
+    expect(intro.text()).toContain('模拟测试达标 · 待管理员确认')
+    expect(wrapper.text()).toContain('入队和执行前会复核资格与目标冲突')
+    wrapper.unmount()
+  })
+
   it('规则按用途分类、再按目标实例分组，并标注任一/全部匹配', async () => {
     const api = makeApi({
       fetchRules: vi.fn().mockResolvedValue({

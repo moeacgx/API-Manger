@@ -38,8 +38,7 @@ const props = withDefaults(
   {
     initialTab: 'models',
     heading: '目录',
-    description:
-      '收录、授权与上架各自独立。倍率按充值折算后展示，标称倍率与计费口径其次；缺项显示待核对，不参与最低价比较。',
+    description: '倍率为折算后的服务端原值；缺项显示待核对，不参与最低价比较。收录、授权与上架各自独立。',
   },
 )
 const canManageTaxonomy = computed(() => props.role === 'administrator')
@@ -365,8 +364,10 @@ function onSourceImported() {
             :tags="tags.items"
             :has-filters="hasFilters"
             :busy="mutating"
+            :model-key="view.modelKey"
             @open-site="openSite"
             @focus-model="focusModel"
+            @clear-model="clearModelFilter"
             @manual-intake="manualLine = $event"
             @clear-filters="clearFilters"
             @retry="reload"

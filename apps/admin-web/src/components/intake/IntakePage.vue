@@ -324,9 +324,15 @@ watch(
       <div class="min-w-0">
         <h2 id="intake-title" class="text-lg font-semibold">渠道入库</h2>
         <p class="mt-1 max-w-3xl text-sm text-muted-foreground">
-          规则按用途分类，再按目标实例浏览。预览只读；入队和执行前会复核收录、授权、上架、倍率、标签与目标冲突。
-          当前只有模拟执行器，达标项显示为「模拟测试达标 · 待管理员确认」，不会自动绑定或同步。
+          规则按用途分类，再按目标实例浏览。预览只读；入队和执行前会复核资格与目标冲突。
         </p>
+        <details class="mt-1 max-w-3xl">
+          <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">执行边界</summary>
+          <p class="mt-1 text-[11px] leading-5 text-muted-foreground">
+            当前只有模拟执行器；达标项显示为「模拟测试达标 · 待管理员确认」，不会自动绑定或同步。
+            复核范围包括收录、授权、上架、倍率、标签与目标冲突。
+          </p>
+        </details>
       </div>
       <div class="flex flex-wrap gap-2">
         <Button variant="outline" :disabled="mutating" @click="reload()">

@@ -517,6 +517,56 @@ describe('模型测试页：证据', () => {
     wrapper.unmount()
     document.body.innerHTML = ''
   })
+
+  it('测试类型页签只统计该测项：通过率按完成样本计算，其它类型被筛掉', async () => {
+    const passed = evidenceItem({ id: 1 })
+    const failedCache = evidenceItem({ id: 2, round: 2, outcome: 'failed' })
+    failedCache.evidence = {
+      ...failedCache.evidence,
+      outcome: 'failed',
+      checks: [
+        {
+          ...failedCache.evidence.checks[0]!,
+          kind: 'cache_stability',
+          outcome: 'failed',
+          reason: 'cache_miss',
+          statistics: {
+            attempted: 4,
+            successful: 1,
+            cache_fields_present: 4,
+            cache_hits: 0,
+            minimum_latency_ms: 120,
+            maximum_latency_ms: 400,
+            observation_ms: 900,
+          },
+        },
+      ],
+    }
+    const api = makeApi({
+      fetchEvidence: vi.fn().mockResolvedValue({ items: [passed, failedCache], next_after: null, limit: 50 }),
+    })
+    const wrapper = await mountPage(api)
+
+    // 两个页签都来自已加载证据；“全部”时两行都在。
+    const tabs = wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' ').trim())
+    expect(tabs.some((text) => text.startsWith('可用性'))).toBe(true)
+    expect(tabs.some((text) => text.startsWith('缓存稳定性'))).toBe(true)
+    expect(wrapper.find('[data-testid="evidence-table"] tbody').findAll('tr')).toHaveLength(2)
+
+    const cacheTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('缓存稳定性'))!
+    await cacheTab.trigger('click')
+
+    const body = wrapper.find('[data-testid="evidence-table"] tbody')
+    expect(body.findAll('tr')).toHaveLength(1)
+    // 通过 0 / 完成 1，样本取该测项的尝试数；不把另一测项算进来。
+    expect(wrapper.find('[data-testid="evidence-table"]').text()).toContain('缓存稳定性 结果')
+    expect(wrapper.text()).toContain('通过 0 / 完成 1')
+    expect(wrapper.text()).toContain('样本 4 次')
+    expect(wrapper.text()).toContain('0%')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
 })
 
 describe('模型测试页：公开白名单回执', () => {

@@ -56,6 +56,10 @@ describe('ChannelCatalog 页面', () => {
     }))
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
     await settle()
+    // 模型优先：先打开该模型的线路，再手动加入试测。
+    await wrapper.get('[aria-label="打开 M-pass 的线路比较"]').trigger('click')
+    await flushPromises()
+    expect(calls).toHaveLength(0)
     await wrapper.get('[aria-label="把 M-pass 手动加入试测"]').trigger('click')
     await flushPromises()
     expect(calls).toHaveLength(1)
@@ -179,6 +183,92 @@ describe('ChannelCatalog 页面', () => {
     wrapper.unmount()
   })
 
+  it('渠道管理：站点行展开后才读取该站点详情，并显示站点→分组→线路', async () => {
+    const detail = {
+      site: {
+        id: 's1',
+        name: '已收录站点',
+        entry_url: 'https://example.invalid',
+        collection_state: 'collected',
+        authorization_state: 'authorized',
+        group_count: 1,
+      },
+      groups: [
+        {
+          id: 'g1',
+          name: 'Plus 分组',
+          description: '',
+          category_key: 'codex',
+          confirmed_tag_keys: [],
+          suggested_tag_keys: [],
+          version: 1,
+          lines: [
+            {
+              id: 'l1',
+              model_key: 'k-gpt',
+              model_name: 'M-gpt',
+              listed: true,
+              quote: {
+                state: 'comparable',
+                nominal_multiplier: '2',
+                effective_multiplier: '0.20',
+                currency: 'CNY',
+                billing_unit: 'token_reference',
+                checked_at: '2026-12-01T08:00:00Z',
+              },
+            },
+          ],
+        },
+      ],
+      sources: [],
+    }
+    const spy = stubFetch((url) => {
+      if (url.includes('/tags')) return json({ items: [] })
+      if (url.includes('/sites/s1')) return json(detail)
+      return json({
+        items: [
+          {
+            id: 's1',
+            name: '已收录站点',
+            entry_url: 'https://example.invalid',
+            collection_state: 'collected',
+            authorization_state: 'authorized',
+            group_count: 1,
+          },
+        ],
+        total: 1,
+        page: 1,
+        limit: 25,
+      })
+    })
+    const wrapper = mount(ChannelCatalog, {
+      attachTo: document.body,
+      props: { initialTab: 'collected', heading: '站点收录' },
+    })
+    await flushPromises()
+
+    // 未展开前不预取站点详情。
+    expect(spy.mock.calls.some(([input]) => String(input).includes('/sites/s1'))).toBe(false)
+
+    await wrapper.get('[aria-label="展开 已收录站点 的分组与线路"]').trigger('click')
+    await flushPromises()
+
+    const expanded = wrapper.text()
+    expect(expanded).toContain('Plus 分组')
+    expect(expanded).toContain('codex')
+    expect(expanded).toContain('上架 1/1 条')
+    expect(expanded).toContain('最低 0.20×')
+    expect(expanded).toContain('M-gpt')
+    expect(spy.mock.calls.filter(([input]) => String(input).includes('/sites/s1'))).toHaveLength(1)
+
+    // 再点一次只收起，不重复请求。
+    await wrapper.get('[aria-label="收起 已收录站点 的分组与线路"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Plus 分组')
+    expect(spy.mock.calls.filter(([input]) => String(input).includes('/sites/s1'))).toHaveLength(1)
+    wrapper.unmount()
+  })
+
   it('空目录：显示空态说明', async () => {
     stubFetch((url) =>
       url.includes('/tags')
@@ -189,6 +279,47 @@ describe('ChannelCatalog 页面', () => {
     await settle()
 
     expect(wrapper.text()).toContain('没有符合条件的模型线路')
+    wrapper.unmount()
+  })
+
+  it('模型优先：先按模型汇总，点开后按站点与分组展开线路，可返回全部模型', async () => {
+    const lines = [
+      makeLine('pass', '0.20'),
+      {
+        ...makeLine('plus', '0.35'),
+        model_key: 'k-pass',
+        model_name: 'M-pass',
+        site_id: 's2',
+        site_name: 'PoolAPI',
+        group_id: 'g2',
+        group_name: 'Pro',
+      },
+    ]
+    const spy = stubFetch((url) =>
+      url.includes('/tags') ? json({ items: [] }) : json({ items: lines, total: 2, page: 1, limit: 25 }),
+    )
+    const wrapper = mount(ChannelCatalog, { attachTo: document.body })
+    await settle()
+
+    // 默认是模型汇总：一行一个模型，而不是一条线路一行。
+    expect(wrapper.find('[data-testid="model-lines-table"]').exists()).toBe(true)
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.text()).toContain('2 条')
+    expect(wrapper.text()).toContain('已上架 2')
+
+    await wrapper.get('[aria-label="打开 M-pass 的线路比较"]').trigger('click')
+    await settle()
+
+    // 点开后才展开站点 → 分组 → 线路，并按模型键请求服务端。
+    expect(wrapper.find('[data-testid="model-lines-table"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('DragonAPI · Plus')
+    expect(wrapper.text()).toContain('PoolAPI · Pro')
+    expect(wrapper.findAll('[aria-label="把 M-pass 手动加入试测"]')).toHaveLength(2)
+    expect(spy.mock.calls.some(([input]) => String(input).includes('model_key=k-pass'))).toBe(true)
+
+    await wrapper.findAll('button').find((button) => button.text().includes('全部模型'))!.trigger('click')
+    await settle()
+    expect(wrapper.find('[data-testid="model-lines-table"]').exists()).toBe(true)
     wrapper.unmount()
   })
 })

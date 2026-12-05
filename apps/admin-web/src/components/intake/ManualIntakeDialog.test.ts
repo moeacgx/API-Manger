@@ -77,10 +77,11 @@ describe('目录模型行的手动加入试测', () => {
         },
         tags: [],
         hasFilters: false,
+        modelKey: 'gpt-5',
       },
     })
 
-    const buttons = wrapper.findAll('tbody button').filter((button) => button.text().includes('加入试测'))
+    const buttons = wrapper.findAll('button').filter((button) => button.text().includes('加入试测'))
     expect(buttons).toHaveLength(2)
 
     await buttons[1]!.trigger('click')

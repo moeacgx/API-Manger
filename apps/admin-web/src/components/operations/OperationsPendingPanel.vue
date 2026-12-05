@@ -84,9 +84,9 @@ function canOpen(job: PendingJob): string {
       </Alert>
 
       <template v-else>
-        <p class="text-sm" data-testid="ops-pending-summary">
-          本次检查了 {{ pending.scanned }} 条候选，其中 {{ pending.items.length }} 条可以打开复核，
-          {{ pending.omitted }} 条被省略。
+        <p class="text-xs text-muted-foreground" data-testid="ops-pending-summary">
+          本次检查了 {{ pending.scanned }} 条候选 · {{ pending.items.length }} 条可复核 · {{ pending.omitted }} 条省略
+          <span class="text-muted-foreground/70">· 有界扫描，不是待办总数。</span>
         </p>
         <Alert v-if="pending.truncated" variant="warning" data-state="truncated">
           <Info class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
@@ -103,11 +103,11 @@ function canOpen(job: PendingJob): string {
           <li v-for="job in pending.items" :key="job.job_id">
             <button
               type="button"
-              class="group grid min-h-11 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 bg-card px-4 py-3 text-left transition-colors hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:flex sm:gap-3"
+              class="group flex min-h-11 w-full min-w-0 items-start gap-3 bg-card px-4 py-2.5 text-left transition-colors hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               :data-job-id="job.job_id"
               @click="emit('openJob', job.job_id)"
             >
-              <span class="col-start-1 row-start-1 shrink-0 sm:mt-0.5">
+              <span class="mt-0.5 shrink-0">
                 <Badge
                   v-if="detailOf(job).phase === 'ready' && detailOf(job).job"
                   :variant="jobStatusCopy(detailOf(job).job!.status).tone"
@@ -118,22 +118,22 @@ function canOpen(job: PendingJob): string {
                 <Badge v-else variant="neutral">模拟规则预检</Badge>
               </span>
 
-              <span class="col-start-1 row-start-2 min-w-0 flex-1 sm:row-start-auto">
-                <span class="block text-sm font-medium break-words">{{ canOpen(job) }}</span>
-                <span class="mt-0.5 block text-xs text-muted-foreground">
+              <span class="min-w-0 flex-1">
+                <span class="block text-[13px] font-medium break-words">{{ canOpen(job) }}</span>
+                <span class="mt-0.5 block text-[11px] leading-5 text-muted-foreground">
                   <template v-if="detailOf(job).phase === 'loading'" data-state="detail-loading">正在读取任务详情…</template>
                   <template v-else-if="detailOf(job).phase === 'mismatch'" data-state="detail-mismatch">任务详情与待办不一致，已按无法核对处理。</template>
                   <template v-else-if="detailOf(job).phase === 'error'" data-state="detail-error">暂时读不到任务详情；仍可按任务 ID 直达试测队列核对。</template>
-                  <template v-else data-state="detail-deferred">点此按任务 ID 直达试测队列并展开。</template>
+                  <template v-else>为什么：规则 {{ job.rule_id }} v{{ job.rule_version }} · 实例 {{ job.instance_id }} · 线路 {{ job.line_id }}</template>
                 </span>
               </span>
 
-              <ChevronRight class="col-start-2 row-span-2 row-start-1 mt-1 size-4 shrink-0 text-muted-foreground/50 group-hover:text-foreground" aria-hidden="true" />
+              <ChevronRight class="mt-1 size-4 shrink-0 text-muted-foreground/50 group-hover:text-foreground" aria-hidden="true" />
             </button>
           </li>
         </ul>
-        <p class="text-xs leading-relaxed text-muted-foreground">
-          “可复核”只代表可以打开复核，不代表同意接入或线上健康；复核与批准在“渠道入库”页以正式审批为准。
+        <p class="text-[11px] leading-5 text-muted-foreground/80">
+          “可复核”只代表可以打开复核，不代表同意接入或线上健康；批准以“渠道入库”页的正式审批为准。
         </p>
       </template>
     </template>

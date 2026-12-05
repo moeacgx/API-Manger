@@ -68,16 +68,21 @@ const requestedCount = computed(() => details.value.requestedTargets.length)
 
 <template>
   <div class="space-y-6" data-testid="finance-overview">
-    <div class="flex items-start gap-3 rounded-lg border bg-muted/40 p-4">
+    <div class="flex items-start gap-3 rounded-lg border bg-card px-4 py-3">
       <Banknote class="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <div class="min-w-0 text-sm">
+      <div class="min-w-0 flex-1 text-sm">
         <p class="font-medium">成本与盈利核对（只读）</p>
-        <p class="mt-1 leading-relaxed text-muted-foreground">
-          选择已授权的登记目标，查看该目标在精确口径下的收入、成本与覆盖证据。
-          证据不完整、未封窗、过期或未结算时只显示已知小计，
-          <strong class="font-medium text-foreground">不会</strong>变成完整成本、毛利、亏损或实付倍率；
-          合成样本不代表生产损益。建议只读，需人工复核，没有路由控制。
+        <p class="mt-0.5 text-[11px] text-muted-foreground">
+          选择已授权的登记目标，查看该目标在精确口径下的收入、成本与覆盖证据；各目标独立展示。
         </p>
+        <details class="mt-1">
+          <summary class="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">口径与边界</summary>
+          <p class="mt-1 text-[11px] leading-5 text-muted-foreground">
+            证据不完整、未封窗、过期或未结算时只显示已知小计，
+            <strong class="font-medium text-foreground">不会</strong>变成完整成本、毛利、亏损或实付倍率；
+            合成样本不代表生产损益。建议只读，需人工复核，没有路由控制；不做跨目标或跨币种合计。
+          </p>
+        </details>
       </div>
     </div>
 

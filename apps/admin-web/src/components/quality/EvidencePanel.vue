@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { EyeOff, FileText, LoaderCircle, TriangleAlert } from '@lucide/vue'
-import { isVisibleEvidence, type EvidenceItem, type Source } from '@/api/quality'
+import { isVisibleEvidence, type CheckKind, type EvidenceItem, type Source } from '@/api/quality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -11,7 +11,9 @@ import { evidenceWindowError, type EvidenceState } from '@/composables/useQualit
 import { formatTimestamp } from '@/lib/catalog-format'
 import { describeQualityError, isQualityRetryable } from '@/lib/quality-error'
 import {
+  checkKindLabel,
   formatInt,
+  formatPercent,
   outcomeCopy,
   sourceCopy,
 } from '@/lib/quality-format'
@@ -46,6 +48,8 @@ const fromLocal = ref('')
 const untilLocal = ref('')
 const sourceDraft = ref<Source | null>(null)
 const selected = ref<EvidenceItem | null>(null)
+/** 测试类型筛选：只作用于已加载证据，按照该测项自己的结果统计，不与其它测项合并。 */
+const kindFilter = ref<CheckKind | 'all'>('all')
 
 watch(
   () => props.state.key,
@@ -54,6 +58,7 @@ watch(
     untilLocal.value = ''
     sourceDraft.value = null
     selected.value = null
+    kindFilter.value = 'all'
   },
 )
 
@@ -95,21 +100,86 @@ function lineLabel(item: EvidenceItem): string {
   return props.lineNames[item.line_id] ?? item.snapshot?.binding.request_model ?? item.line_id
 }
 
-function checksPassed(item: EvidenceItem): string {
-  if (!isVisibleEvidence(item)) return '—'
-  const checks = item.evidence.checks ?? []
-  const passed = checks.filter((check) => check.outcome === 'passed').length
-  return `${passed} / ${checks.length}`
-}
-
-function requestsOf(item: EvidenceItem): string {
-  return isVisibleEvidence(item) ? formatInt(item.evidence.requests_used) : '—'
-}
-
 /** 后端对越界历史回执不给来源和证据；这里不推断，也不显示为正式或夹具。 */
 const hiddenCount = computed(
   () => props.state.items.filter((item) => !isVisibleEvidence(item)).length,
 )
+
+/** 已加载证据里实际出现过的测项；未出现的类型不显示，避免空页签。 */
+const presentKinds = computed(() => {
+  const seen = new Set<CheckKind>()
+  const order: CheckKind[] = []
+  for (const item of props.state.items) {
+    if (!isVisibleEvidence(item)) continue
+    for (const check of item.evidence.checks) {
+      if (!seen.has(check.kind)) {
+        seen.add(check.kind)
+        order.push(check.kind)
+      }
+    }
+  }
+  return order
+})
+
+/** 选中某个测项时，一行证据只有在含该测项时才计入；全部时保持原列表。 */
+const visibleRows = computed(() => {
+  if (kindFilter.value === 'all') return props.state.items
+  return props.state.items.filter(
+    (item) =>
+      isVisibleEvidence(item) && item.evidence.checks.some((check) => check.kind === kindFilter.value),
+  )
+})
+
+function checkOf(item: EvidenceItem) {
+  if (kindFilter.value === 'all' || !isVisibleEvidence(item)) return null
+  return item.evidence.checks.find((check) => check.kind === kindFilter.value) ?? null
+}
+
+/** 该测项的通过率只取完成样本（passed / failed）；证据不足、不适用、未配置单列，不进分母。 */
+const kindStats = computed(() => {
+  if (kindFilter.value === 'all') return null
+  let passed = 0
+  let failed = 0
+  let other = 0
+  let samples = 0
+  for (const item of visibleRows.value) {
+    const check = checkOf(item)
+    if (!check) continue
+    samples += check.statistics.attempted
+    if (check.outcome === 'passed') passed += 1
+    else if (check.outcome === 'failed') failed += 1
+    else other += 1
+  }
+  const done = passed + failed
+  return { passed, failed, other, samples, done, rate: done === 0 ? null : passed / done }
+})
+
+/** 选中测项时，行内展示的是该测项自己的结果，而不是整轮结论。 */
+function rowOutcome(item: EvidenceItem) {
+  const check = checkOf(item)
+  return check ? check.outcome : isVisibleEvidence(item) ? item.outcome : 'insufficient_evidence'
+}
+
+const kindLabel = computed(() =>
+  kindFilter.value === 'all' ? '全部' : checkKindLabel(kindFilter.value),
+)
+
+function rowChecksPassed(item: EvidenceItem): string {
+  const check = checkOf(item)
+  if (check) return `${check.statistics.successful} / ${check.statistics.attempted}`
+  if (!isVisibleEvidence(item)) return '—'
+  const checks = item.evidence.checks ?? []
+  const passed = checks.filter((entry) => entry.outcome === 'passed').length
+  return `${passed} / ${checks.length}`
+}
+
+function rowRequests(item: EvidenceItem): string {
+  if (kindFilter.value !== 'all') {
+    const check = checkOf(item)
+    return check ? formatInt(check.statistics.attempted) : '—'
+  }
+  return isVisibleEvidence(item) ? formatInt(item.evidence.requests_used) : '—'
+}
 
 function apply() {
   if (windowError.value) return
@@ -235,6 +305,49 @@ function errorCopy() {
     </div>
 
     <template v-else>
+      <!-- 测试类型页签：按测项分开统计，不跨类型合并通过率。 -->
+      <div
+        v-if="presentKinds.length > 0"
+        class="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b pb-1"
+        role="tablist"
+        aria-label="测试类型"
+      >
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="kindFilter === 'all'"
+          class="rounded-t-md px-2 py-1.5 text-[13px] font-medium transition-colors"
+          :class="kindFilter === 'all' ? 'border-b-2 border-primary text-foreground' : 'text-muted-foreground hover:text-foreground'"
+          @click="kindFilter = 'all'"
+        >
+          全部
+          <span class="ml-1 text-[10px] text-muted-foreground tabular-nums">{{ state.items.length }}</span>
+        </button>
+        <button
+          v-for="kind in presentKinds"
+          :key="kind"
+          type="button"
+          role="tab"
+          :aria-selected="kindFilter === kind"
+          class="rounded-t-md px-2 py-1.5 text-[13px] font-medium transition-colors"
+          :class="kindFilter === kind ? 'border-b-2 border-primary text-foreground' : 'text-muted-foreground hover:text-foreground'"
+          @click="kindFilter = kind"
+        >
+          {{ checkKindLabel(kind) }}
+          <span class="ml-1 text-[10px] text-muted-foreground tabular-nums">
+            {{ state.items.filter((item) => isVisibleEvidence(item) && item.evidence.checks.some((check) => check.kind === kind)).length }}
+          </span>
+        </button>
+      </div>
+
+      <div v-if="kindStats" class="flex flex-wrap items-baseline gap-x-5 gap-y-1 rounded-lg border bg-card px-3 py-2 text-sm">
+        <span class="text-xs text-muted-foreground">{{ kindLabel }} · 已加载记录</span>
+        <span class="tabular-nums text-xl font-semibold">{{ kindStats.rate === null ? '—' : formatPercent(kindStats.passed, kindStats.done) }}</span>
+        <span class="text-xs text-muted-foreground">通过 {{ kindStats.passed }} / 完成 {{ kindStats.done }}</span>
+        <span class="text-xs text-muted-foreground">样本 {{ formatInt(kindStats.samples) }} 次</span>
+        <span v-if="kindStats.other > 0" class="text-xs text-warning">证据不足/不适用 {{ kindStats.other }} 条，不计入</span>
+      </div>
+
       <Alert v-if="state.error" variant="destructive">
         <TriangleAlert class="mt-0.5 size-5 shrink-0 text-danger" aria-hidden="true" />
         <div class="grid gap-1">
@@ -257,9 +370,17 @@ function errorCopy() {
         它们保留在列表和分页里，但不计入下方趋势与统计。
       </p>
 
-      <EvidenceTrend :items="state.items" :has-more="state.hasMore" />
+      <p
+        v-if="kindFilter !== 'all' && visibleRows.length === 0"
+        class="rounded-lg border border-dashed bg-card px-3 py-5 text-center text-sm text-muted-foreground"
+        data-state="kind-empty"
+      >
+        已加载证据里没有「{{ kindLabel }}」记录。切到「全部」或加载更多后重试；这不等于该测项通过或零样本。
+      </p>
 
-      <div class="overflow-x-auto rounded-lg border bg-card">
+      <EvidenceTrend v-if="kindFilter === 'all'" :items="state.items" :has-more="state.hasMore" />
+
+      <div v-if="kindFilter === 'all' || visibleRows.length > 0" class="overflow-x-auto rounded-lg border bg-card">
         <table data-testid="evidence-table" class="hidden w-full min-w-[52rem] border-collapse text-sm md:table">
           <caption class="sr-only">
             逐轮证据：每行一轮；打开详情查看测项版本、样本覆盖、脱敏原因与时间。
@@ -270,14 +391,14 @@ function errorCopy() {
               <th scope="col" class="px-3 py-2 font-medium">轮次</th>
               <th scope="col" class="px-3 py-2 font-medium">来源</th>
               <th scope="col" class="px-3 py-2 font-medium">线路</th>
-              <th scope="col" class="px-3 py-2 font-medium">结果</th>
-              <th scope="col" class="px-3 py-2 font-medium">测项通过</th>
+              <th scope="col" class="px-3 py-2 font-medium">{{ kindFilter === 'all' ? '结果' : `${kindLabel} 结果` }}</th>
+              <th scope="col" class="px-3 py-2 font-medium">样本/测项</th>
               <th scope="col" class="px-3 py-2 font-medium">请求</th>
               <th scope="col" class="px-3 py-2 font-medium">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in state.items" :key="item.id" class="border-b last:border-b-0">
+            <tr v-for="item in visibleRows" :key="item.id" class="border-b last:border-b-0">
               <td class="px-3 py-2 text-xs whitespace-nowrap tabular-nums">
                 {{ formatTimestamp(item.recorded_at) }}
               </td>
@@ -301,13 +422,13 @@ function errorCopy() {
                 <p class="font-mono break-all text-muted-foreground">{{ item.line_id }}</p>
               </td>
               <td class="px-3 py-2">
-                <Badge :variant="outcomeCopy(item.outcome).tone" class="px-2 py-0 text-xs">
-                  <component :is="outcomeCopy(item.outcome).icon" aria-hidden="true" />
-                  {{ outcomeCopy(item.outcome).text }}
+                <Badge :variant="outcomeCopy(rowOutcome(item)).tone" class="px-2 py-0 text-xs">
+                  <component :is="outcomeCopy(rowOutcome(item)).icon" aria-hidden="true" />
+                  {{ outcomeCopy(rowOutcome(item)).text }}
                 </Badge>
               </td>
-              <td class="px-3 py-2 text-xs tabular-nums">{{ checksPassed(item) }}</td>
-              <td class="px-3 py-2 text-xs tabular-nums">{{ requestsOf(item) }}</td>
+              <td class="px-3 py-2 text-xs tabular-nums">{{ rowChecksPassed(item) }}</td>
+              <td class="px-3 py-2 text-xs tabular-nums">{{ rowRequests(item) }}</td>
               <td class="px-3 py-2">
                 <Button variant="ghost" size="sm" @click="selected = item">详情</Button>
               </td>
@@ -317,7 +438,7 @@ function errorCopy() {
 
         <!-- 窄屏：一行证据一张可读卡片。 -->
         <ul class="divide-y md:hidden" data-testid="evidence-list">
-          <li v-for="item in state.items" :key="item.id" class="p-3">
+          <li v-for="item in visibleRows" :key="item.id" class="p-3">
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
                 <p class="text-sm font-medium">第 {{ item.round }} 轮 · {{ lineLabel(item) }}</p>
@@ -325,9 +446,9 @@ function errorCopy() {
                   {{ formatTimestamp(item.recorded_at) }}
                 </p>
               </div>
-              <Badge :variant="outcomeCopy(item.outcome).tone" class="shrink-0">
-                <component :is="outcomeCopy(item.outcome).icon" aria-hidden="true" />
-                {{ outcomeCopy(item.outcome).text }}
+              <Badge :variant="outcomeCopy(rowOutcome(item)).tone" class="shrink-0">
+                <component :is="outcomeCopy(rowOutcome(item)).icon" aria-hidden="true" />
+                {{ outcomeCopy(rowOutcome(item)).text }}
               </Badge>
             </div>
             <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
@@ -344,7 +465,7 @@ function errorCopy() {
                 无可展示证据
               </Badge>
               <span class="text-xs text-muted-foreground tabular-nums">
-                测项 {{ checksPassed(item) }} · 请求 {{ requestsOf(item) }}
+                样本 {{ rowChecksPassed(item) }} · 请求 {{ rowRequests(item) }}
               </span>
             </div>
             <Button variant="outline" size="sm" class="mt-2" @click="selected = item">

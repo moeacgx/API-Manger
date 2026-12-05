@@ -174,17 +174,11 @@ onDeactivated(() => {
 
 <template>
   <div class="space-y-6">
-    <div class="flex items-start gap-3 rounded-lg border bg-muted/40 p-4">
-      <FlaskConical class="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <div class="min-w-0 text-sm">
-        <p class="font-medium">正式模型测试</p>
-        <p class="mt-1 leading-relaxed text-muted-foreground">
-          方案在独立质量队列上运行真实测项，预算按保守上界累计；通过也只会成为单线路的
-          <strong class="font-medium text-foreground">待确认候选</strong>，不会自动入库或同步。
-          它与「渠道入库」里的 M1 确定性模拟试测不是同一条链路。
-        </p>
-      </div>
-    </div>
+    <p class="flex items-center gap-2 text-xs text-muted-foreground">
+      <FlaskConical class="size-3.5 shrink-0" aria-hidden="true" />
+      方案在独立质量队列运行真实测项；通过只成为
+      <strong class="font-medium text-foreground">待确认候选</strong>，不自动入库或同步。与「渠道入库」M1 模拟试测链路分开。
+    </p>
 
     <Alert v-if="notice" :variant="noticeVariant">
       <Info class="mt-0.5 size-5 shrink-0" aria-hidden="true" />

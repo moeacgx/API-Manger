@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ClipboardCheck, Info, LoaderCircle, ShieldAlert, TriangleAlert } from '@lucide/vue'
+import { ChevronRight, ClipboardCheck, Info, LoaderCircle, ShieldAlert, TriangleAlert } from '@lucide/vue'
 import type { PendingApprovals, PendingJob } from '@/api/operations'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -99,16 +99,15 @@ function canOpen(job: PendingJob): string {
         <p v-if="pending.items.length === 0" class="rounded-md border border-dashed p-3 text-sm text-muted-foreground" data-state="no-items">
           本次核对没有可打开复核的任务。已检查的范围有限，这不等于所有渠道都没有待办。
         </p>
-        <ul v-else class="space-y-2" aria-label="待人工确认的入库任务">
+        <ul v-else class="divide-y overflow-hidden rounded-lg border" aria-label="待人工确认的入库任务">
           <li v-for="job in pending.items" :key="job.job_id">
             <button
               type="button"
-              class="flex min-h-11 w-full min-w-0 flex-col items-start gap-1 rounded-md border p-2.5 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              class="group flex min-h-11 w-full min-w-0 items-start gap-3 bg-card px-4 py-3 text-left transition-colors hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               :data-job-id="job.job_id"
               @click="emit('openJob', job.job_id)"
             >
-              <span class="flex w-full flex-wrap items-center gap-2">
-                <span class="font-medium break-all">{{ canOpen(job) }}</span>
+              <span class="mt-0.5 shrink-0">
                 <Badge
                   v-if="detailOf(job).phase === 'ready' && detailOf(job).job"
                   :variant="jobStatusCopy(detailOf(job).job!.status).tone"
@@ -119,22 +118,17 @@ function canOpen(job: PendingJob): string {
                 <Badge v-else variant="neutral">模拟规则预检</Badge>
               </span>
 
-              <span class="text-xs break-all text-muted-foreground">
-                规则 {{ job.rule_id }}（版本 {{ job.rule_version }}）· 实例 #{{ job.instance_id }} · 线路 {{ job.line_id }}
+              <span class="min-w-0 flex-1">
+                <span class="block text-sm font-medium break-all">{{ canOpen(job) }}</span>
+                <span class="mt-0.5 block text-xs text-muted-foreground">
+                  <template v-if="detailOf(job).phase === 'loading'" data-state="detail-loading">正在读取任务详情…</template>
+                  <template v-else-if="detailOf(job).phase === 'mismatch'" data-state="detail-mismatch">任务详情与待办不一致，已按无法核对处理。</template>
+                  <template v-else-if="detailOf(job).phase === 'error'" data-state="detail-error">暂时读不到任务详情；仍可按任务 ID 直达试测队列核对。</template>
+                  <template v-else data-state="detail-deferred">点此按任务 ID 直达试测队列并展开。</template>
+                </span>
               </span>
 
-              <span v-if="detailOf(job).phase === 'loading'" class="text-xs text-muted-foreground" data-state="detail-loading">
-                正在读取任务详情…
-              </span>
-              <span v-else-if="detailOf(job).phase === 'mismatch'" class="text-xs text-warning" data-state="detail-mismatch">
-                任务详情与待办不一致（任务、线路或规则版本不符），已按无法核对处理。
-              </span>
-              <span v-else-if="detailOf(job).phase === 'error'" class="text-xs text-muted-foreground" data-state="detail-error">
-                暂时读不到任务详情；仍可按任务 ID 直达试测队列核对。
-              </span>
-              <span v-else class="text-xs text-muted-foreground" data-state="detail-deferred">
-                点此按任务 ID 直达试测队列并展开。
-              </span>
+              <ChevronRight class="mt-1 size-4 shrink-0 text-muted-foreground/50 group-hover:text-foreground" aria-hidden="true" />
             </button>
           </li>
         </ul>

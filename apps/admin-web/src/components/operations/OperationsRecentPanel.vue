@@ -81,29 +81,34 @@ function fmt(value: string): string {
         窗口内没有已验真的发布记录。这不代表历史上从未发布；窗口外或未授权来源的记录不会出现在这里。
       </div>
 
-      <ul v-else class="space-y-2" aria-label="已验真发布记录" data-testid="ops-recent-items">
+      <ul v-else class="divide-y overflow-hidden rounded-lg border" aria-label="已验真发布记录" data-testid="ops-recent-items">
         <li
           v-for="item in recent.items"
           :key="item.event_id"
-          class="min-w-0 rounded-md border p-2.5 text-sm"
+          class="min-w-0 bg-card px-4 py-3 text-sm"
           :data-classification="item.classification"
           :data-available="item.currently_available ? 'true' : 'false'"
         >
           <div class="flex flex-wrap items-center gap-2">
+            <span class="font-medium">{{ item.site_id }} · {{ item.group_id }}</span>
             <Badge :variant="classVariant(item)" data-testid="ops-recent-classification">{{ classLabel(item) }}</Badge>
             <Badge v-if="!item.currently_available" variant="warning" data-testid="ops-recent-unavailable">已下架</Badge>
           </div>
-          <p class="mt-1 text-xs break-all text-muted-foreground">
-            发生 {{ fmt(item.occurred_at) }} · 记录 {{ fmt(item.recorded_at) }} ·
-            代数 {{ item.generation }}
+          <p class="mt-1 text-xs text-muted-foreground">
+            {{ fmt(item.occurred_at) }} · 来源 {{ item.source }} · 代数 {{ item.generation }}
             <template v-if="item.predecessor"> · 前驱 {{ item.predecessor }}</template>
           </p>
-          <p class="mt-0.5 text-xs break-all text-muted-foreground">
-            分组 {{ item.group_id }} · 站点 {{ item.site_id }} · 来源 {{ item.source }}
-          </p>
-          <p class="mt-0.5 text-xs break-all text-muted-foreground">
-            证据 {{ item.evidence_digest }}
-          </p>
+          <details class="mt-1">
+            <summary class="cursor-pointer text-xs text-muted-foreground/70 hover:text-muted-foreground">
+              证据引用 · 检查范围与限制
+            </summary>
+            <p class="mt-1 break-all text-xs text-muted-foreground">
+              证据 {{ item.evidence_digest }}
+            </p>
+            <p class="text-xs text-muted-foreground">
+              记录 {{ fmt(item.recorded_at) }}
+            </p>
+          </details>
         </li>
       </ul>
 

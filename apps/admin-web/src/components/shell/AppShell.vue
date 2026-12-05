@@ -20,7 +20,7 @@ const emit = defineEmits<{ navigate: [page: AppPage]; logout: [] }>()
 
 const byId = (id: AppPage) => APP_PAGES.find((item) => item.id === id)!
 const primaryItems = computed(() => PRIMARY_PAGES.map(byId))
-// 次导航显示各页自己的名字（流量历史/财务核对/运营助手），而不是一级入口的简称。
+// 次导航显示各页自己的名字（流量历史/财务核对），而不是一级入口的简称。
 const operationsItems = computed(() =>
   OPERATIONS_PAGES.map((id) => ({ id, label: pageTitle(id) })),
 )
@@ -135,7 +135,7 @@ function openReadiness() {
 
         </div>
 
-        <!-- 线上运营区内的次导航：流量历史、财务核对、运营助手；具体页面由这里标记 aria-current。 -->
+        <!-- 线上运营区内的次导航：流量历史、财务核对；具体页面由这里标记 aria-current。 -->
         <nav
           v-if="operationsActive"
           aria-label="线上运营"

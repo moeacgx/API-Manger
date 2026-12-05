@@ -4,7 +4,8 @@ import { Activity, Banknote, FlaskConical, FolderTree, History, LayoutDashboard,
 // 入库页承载规则、只读预览与试测队列，与目录页分开展示但共用同一后端资格口径。
 // 财务核对与流量历史是两个独立只读页：前者不是尚未实现的完整运营首页，
 // 后者也不是稳定性排行；两者都只读取各自服务端已授权的登记目标。
-// 运营助手是独立的只读问答页：目前只支持已登记的目录试测，不是标签助手，也不执行任何业务操作。
+// 运营助手是独立工作台：顶栏一级入口，内部切换对话、运行历史、知识库与 Agent 设置；
+// 它目前只解释已登记的目录试测，不执行任何业务操作（审批仍走已有待确认任务）。
 // 渠道管理复用目录的站点收录/详情/来源/配置能力，是独立页面，不是安装设置。
 export type AppPage =
   | 'operations'
@@ -47,11 +48,19 @@ export const APP_PAGES: AppPageItem[] = [
   { id: 'readiness', label: '运行状态', title: '运行状态', icon: Activity },
 ]
 
-/** 顶部六个一级入口：顺序和文字与原 Demo 一致。 */
-export const PRIMARY_PAGES: AppPage[] = ['operations', 'catalog', 'quality', 'intake', 'traffic', 'channels']
+/** 顶部七个一级入口：运营助手已从「线上运营」二级移出，独立成入口。 */
+export const PRIMARY_PAGES: AppPage[] = [
+  'operations',
+  'catalog',
+  'quality',
+  'intake',
+  'traffic',
+  'ops-assistant',
+  'channels',
+]
 
-/** 线上运营区内的次级入口：保留流量历史、财务核对与运营助手。 */
-export const OPERATIONS_PAGES: AppPage[] = ['traffic', 'finance', 'ops-assistant']
+/** 线上运营区内的次级入口：保留流量历史与财务核对。 */
+export const OPERATIONS_PAGES: AppPage[] = ['traffic', 'finance']
 
 export const DEFAULT_PAGE: AppPage = 'operations'
 

@@ -6,7 +6,7 @@ import SessionStatusPage from '@/components/auth/SessionStatusPage.vue'
 import ChannelCatalog from '@/components/catalog/ChannelCatalog.vue'
 import FinanceOverviewPage from '@/components/finance/FinanceOverviewPage.vue'
 import IntakePage from '@/components/intake/IntakePage.vue'
-import OperationsAssistantPage from '@/components/ops-assistant/OperationsAssistantPage.vue'
+import OperationsAssistantWorkspace from '@/components/ops-assistant/OperationsAssistantWorkspace.vue'
 import OperationsHomePage from '@/components/operations/OperationsHomePage.vue'
 import QualityPage from '@/components/quality/QualityPage.vue'
 import SetupPage from '@/components/setup/SetupPage.vue'
@@ -124,7 +124,7 @@ function navigate(target: AppPage) {
         @navigate="navigate"
         @open-job="openIntakeJob"
       />
-      <OperationsAssistantPage v-else-if="page === 'ops-assistant'" />
+      <OperationsAssistantWorkspace v-else-if="page === 'ops-assistant'" :role="session.user.role" />
       <FinanceOverviewPage v-else-if="page === 'finance'" />
       <TrafficHistoryPage v-else-if="page === 'traffic'" />
       <QualityPage v-else />

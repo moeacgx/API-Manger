@@ -22,8 +22,14 @@ import { INTENT_LABEL, PROVIDER_COPY, describeConsultationError } from './format
 // - 点击示例问题只是提问，不触发任何写入；没有审批、回退或路由操作。
 
 const props = withDefaults(
-  defineProps<{ api?: ConsultationApi; autoLoad?: boolean; knowledgeApi?: KnowledgeApi }>(),
-  { autoLoad: true },
+  defineProps<{
+    api?: ConsultationApi
+    autoLoad?: boolean
+    knowledgeApi?: KnowledgeApi
+    /** 工作台把知识库放到独立页签：这里只隐藏知识区，不改动问答与证据。 */
+    showKnowledge?: boolean
+  }>(),
+  { autoLoad: true, showKnowledge: true },
 )
 
 const c = useConsultation({ api: props.api, autoLoad: props.autoLoad })
@@ -94,13 +100,13 @@ function retry() {
 </script>
 
 <template>
-  <div class="space-y-6" data-testid="ops-assistant">
+  <div class="space-y-6" data-testid="ops-assistant" data-section="assistant-chat">
     <div class="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-4 py-2 text-[11px] text-muted-foreground">
       <MessageSquare class="size-4 shrink-0" aria-hidden="true" />
       <span>答复只来自已核验的结构化证据，并附引用、时间窗与样本数</span>
       <HelpTip label="能力边界与数据留存">
         先选一个获准目标，再提问。目前只接入已登记的目录试测；真实流量、已对账财务与下游操作历史尚未接入，
-        本页不会预览或执行任何业务操作。问题只用于本次解释，不保存；离开页面、切换目标或退出登录后问答会清除。
+        问答不会执行任何业务操作。问题只用于本次解释，不保存；离开页面、切换目标或退出登录后问答会清除。
       </HelpTip>
     </div>
 
@@ -227,6 +233,7 @@ function retry() {
     </div>
 
     <AssistantKnowledge
+      v-if="showKnowledge"
       :selector="chat.target?.selector ?? null"
       :entries="knowledgeEntries"
       :history="knowledgeHistory"

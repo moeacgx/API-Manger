@@ -40,6 +40,8 @@ const handler = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (path.startsWith('/api/v1/ops/') && !session) return json({ error: { code: 'unauthenticated', message: 'x' } }, 401)
   if (path.startsWith('/api/v1/ops/targets')) return json(targetsPage([SEL_A]))
+  // 对话旁的“操作预览”会读取已有审批资格任务；这里没有候选，页面应显示真实空状态。
+  if (path === '/api/v1/ops/agent/candidates') return json({ items: [], truncated: false })
   if (path === '/api/v1/ops/consultation' && method === 'POST') {
     if (consultStatus !== 200) return json({ error: { code: 'x', message: 'x' } }, consultStatus)
     return json(consultation(SEL_A, 4))
@@ -70,9 +72,7 @@ async function login() {
   await settle()
 }
 async function openAssistant() {
-  // 运营助手是线上运营区内的次级入口：先进入线上运营，再点运营助手。
-  buttonByText('线上运营').click()
-  await settle()
+  // 运营助手是顶栏一级入口，不再经过线上运营次导航。
   buttonByText('运营助手').click()
   await settle()
 }
@@ -115,7 +115,13 @@ describe('运营助手在真实外壳中的导航与读取边界', () => {
     expect(count('/api/v1/ops')).toBe(0)
     await openAssistant()
     expect(currentNav()).toBe('运营助手')
-    expect(log.filter((e) => e.path.startsWith('/api/v1/ops')).map((e) => e.path)).toEqual(['/api/v1/ops/targets?limit=10'])
+    const reads = log.filter((e) => e.path.startsWith('/api/v1/ops')).map((e) => e.path)
+    expect(reads).toContain('/api/v1/ops/targets?limit=10')
+    expect(reads).toContain('/api/v1/ops/agent/candidates')
+    // 历史、知识库与设置页签未打开：不预取。
+    expect(count('/api/v1/ops/agent/runs')).toBe(0)
+    expect(count('/api/v1/ops/agent/settings')).toBe(0)
+    expect(count('/api/v1/ops/knowledge')).toBe(0)
     expect(bodyText()).toContain(SEL_A)
     expect(count('/api/v1/ops/consultation')).toBe(0)
     await pickAndAsk()

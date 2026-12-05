@@ -16,7 +16,7 @@ interface Logged {
 
 const ADMIN = { id: 1, login: 'admin', role: 'administrator' }
 const SECRET = 'correct horse battery staple'
-const EXPECTED_NAV = ['首页', '渠道与分组', '模型测试', '渠道入库', '线上运营', '渠道管理']
+const EXPECTED_NAV = ['首页', '渠道与分组', '模型测试', '渠道入库', '线上运营', '运营助手', '渠道管理']
 
 let log: Logged[] = []
 let session: typeof ADMIN | { id: number; login: string; role: string } | null = null
@@ -219,7 +219,7 @@ describe('演示外壳：默认落点与顶部导航', () => {
     expect(count('/api/v1/traffic')).toBe(0)
   })
 
-  it('顶部六个入口顺序与文字逐字一致，副页不占首屏六项', async () => {
+  it('顶部七个入口顺序与文字逐字一致，运营助手独立成一级入口', async () => {
     await mountApp()
     await submitLogin()
 
@@ -229,10 +229,11 @@ describe('演示外壳：默认落点与顶部导航', () => {
       expect(buttons).toHaveLength(EXPECTED_NAV.length)
       expect(buttons[index]!.textContent?.trim()).toBe(label)
     }
-    // 财务核对、运营助手、运行状态、设置都不在首屏六项里。
-    for (const extra of ['财务核对', '运营助手', '运行状态']) {
+    // 财务核对、运行状态、设置不在首屏；运营助手已从线上运营二级移出。
+    for (const extra of ['财务核对', '运行状态', '设置']) {
       expect(navLabels()).not.toContain(extra)
     }
+    expect(navLabels()).toContain('运营助手')
   })
 
   it('每个入口都有可见焦点样式与键盘可达性：是原生 button，且导航带 aria-label', async () => {
@@ -263,7 +264,6 @@ describe('演示外壳：默认落点与顶部导航', () => {
     expect(Array.from(section.querySelectorAll('button')).map((b) => b.textContent?.trim())).toEqual([
       '流量历史',
       '财务核对',
-      '运营助手',
     ])
     // 一级“线上运营”只标 aria-current="true"，整页仍只有一处 page。
     const primary = Array.from(document.querySelectorAll('nav[aria-label="主导航"] button')).find(
@@ -274,6 +274,22 @@ describe('演示外壳：默认落点与顶部导航', () => {
     // 流量页只读自己的目标列表，不读财务。
     expect(count('/api/v1/traffic/targets')).toBe(1)
     expect(count('/api/v1/finance')).toBe(0)
+  })
+
+  it('运营助手是独立一级入口：点击后直接进入工作台，不再经过线上运营次导航', async () => {
+    await mountApp()
+    await submitLogin()
+    buttonByText('运营助手').click()
+    await settle()
+
+    expect(document.querySelector('h1')?.textContent).toBe('运营助手')
+    expect(currentNav()).toBe('运营助手')
+    expect(document.querySelector('nav[aria-label="线上运营"]')).toBeNull()
+    const primary = Array.from(document.querySelectorAll('nav[aria-label="主导航"] button')).find(
+      (b) => b.textContent?.trim() === '运营助手',
+    )!
+    expect(primary.getAttribute('aria-current')).toBe('page')
+    expect(document.querySelectorAll('[aria-current="page"]')).toHaveLength(1)
   })
 })
 

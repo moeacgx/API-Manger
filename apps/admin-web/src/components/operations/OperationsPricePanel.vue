@@ -81,6 +81,7 @@ const showsCards = computed(() => demo.value.length > 0 || groupQuotes.value !==
           </p>
           <p class="mt-1.5">
             只有已对账的账单证据才能给出“实际综合倍率”；未接入证据时保持“待核对”。没有可比报价的组不补 0。
+            每张卡的核对时间与覆盖可在“财务核对”页回查。
           </p>
         </HelpTip>
       </h3>
@@ -118,9 +119,8 @@ const showsCards = computed(() => demo.value.length > 0 || groupQuotes.value !==
               <dt class="flex items-center gap-1 text-[11px] text-muted-foreground">
                 最低可比倍率
               </dt>
-              <dd v-if="card.quote !== null" class="mt-0.5 flex flex-wrap items-baseline gap-2">
+              <dd v-if="card.quote !== null" class="mt-0.5">
                 <span class="text-lg font-semibold tabular-nums">{{ formatMultiplier(card.quote) }}</span>
-                <Badge variant="neutral">目录报价</Badge>
               </dd>
               <dd v-else class="mt-0.5 text-muted-foreground">暂无可比报价</dd>
             </div>
@@ -133,7 +133,6 @@ const showsCards = computed(() => demo.value.length > 0 || groupQuotes.value !==
                 <span class="text-lg font-semibold tabular-nums">{{ formatMultiplier(card.actual) }}</span>
               </dd>
               <dd v-else class="mt-0.5 text-muted-foreground">{{ card.actualNote }}</dd>
-              <dd v-if="card.coverage" class="text-[10px] text-muted-foreground">{{ card.coverage }}</dd>
             </div>
           </dl>
         </article>

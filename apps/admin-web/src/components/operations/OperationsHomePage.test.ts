@@ -185,7 +185,7 @@ describe('运营首页页面', () => {
     expect(body).toContain('Fixture Model')
     expect(body).toContain('Fixture Site')
     expect(body).toContain('Fixture Group')
-    expect(item.find('[data-testid="ops-todo-status"]').text()).toContain('待管理员确认')
+    expect(item.find('[data-testid="ops-todo-status"]').text()).toContain('试测通过待审')
   })
 
   it('点待办按精确 job_id 发出直达事件，不触发通用导航', async () => {
@@ -345,10 +345,12 @@ describe('运营首页页面', () => {
     expect(grid.classes().join(' ')).toContain('lg:grid-cols-3')
     const cards = grid.findAll('article')
     expect(cards).toHaveLength(2)
-    // 有报价的组：目录报价数值可见，实际倍率没有账单证据时是“待核对”，不补 0。
+    // 有报价的组：两种倍率与“待核对”可见；每张卡不再重复来源说明。
+    expect(cards[1]!.text()).toContain('最低可比倍率')
+    expect(cards[1]!.text()).toContain('实际综合倍率')
     expect(cards[1]!.text()).toContain('0.31×')
-    expect(cards[1]!.text()).toContain('目录报价')
     expect(cards[1]!.text()).toContain('待核对')
+    expect(cards[1]!.text()).not.toContain('目录报价')
     expect(cards[1]!.text()).not.toMatch(/实际综合倍率\s*0(?:\.0+)?×/)
     // 没有可用报价的组：不显示金额，也不借用邻组价格。
     expect(cards[0]!.text()).toContain('暂无可比报价')
@@ -391,18 +393,28 @@ describe('运营首页页面', () => {
     const fetchHome = vi.fn(async () => homePayload({ demo_home: demoHome }) as unknown as OperationsHome)
     const wrapper = await open(makeApi({ fetchHome }))
 
-    // 计数 = 可复核待办 1 + 提醒 3。
+    // 计数 = 可复核待办 1 + 提醒 3，并在标题旁只留一个演示提示。
     expect(wrapper.find('[data-testid="ops-pending-count"]').text()).toBe('4')
-    // 合成提醒同样标明“演示数据”，不冒充服务端待审。
-    expect(wrapper.find('[data-testid="ops-alerts-demo"]').text()).toContain('演示数据')
+    expect(wrapper.find('[data-testid="ops-demo-hint"]').text()).toContain('演示数据')
+    // 两组之间没有常驻说明行。
+    expect(wrapper.text()).not.toContain('本机合成提醒')
 
-    const alerts = wrapper.get('[data-testid="ops-alerts"]')
-    const rows = alerts.findAll('button')
-    expect(rows).toHaveLength(3)
-    await rows[0]!.trigger('click')
+    // 真实待审与演示提醒在同一个连续清单里（四条同卡）。
+    const list = wrapper.get('[data-testid="ops-todo-list"]')
+    const rows = list.findAll('li > button')
+    expect(rows).toHaveLength(4)
+    expect(rows[0]!.attributes('data-job-id')).toBe('ready-job')
+    expect(rows.slice(1).map((row) => row.attributes('data-alert-kind'))).toEqual([
+      'cost_unreconciled',
+      'capacity',
+      'suspected_loss',
+    ])
+
+    // 成本未对账与疑似亏损 → 财务核对；容量告警 → 流量历史。
     await rows[1]!.trigger('click')
     await rows[2]!.trigger('click')
-    expect(wrapper.emitted('navigate')).toEqual([['finance'], ['traffic'], ['traffic']])
+    await rows[3]!.trigger('click')
+    expect(wrapper.emitted('navigate')).toEqual([['finance'], ['traffic'], ['finance']])
     // 提醒不是待审：不会按 job 直达。
     expect(wrapper.emitted('openJob')).toBeUndefined()
 

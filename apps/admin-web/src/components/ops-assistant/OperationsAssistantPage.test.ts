@@ -205,6 +205,29 @@ describe('失败不把旧答案当作新结果', () => {
   })
 })
 
+describe('主从布局：目标选择与对话区分开', () => {
+  it('左侧只列获准目标；选择目标不会自动提问，右侧先给出空状态', async () => {
+    const api = makeApi()
+    await open(api)
+
+    const master = q('[data-testid=assistant-master]')!
+    expect(master.querySelectorAll('button[data-selector]')).toHaveLength(2)
+    expect(q('[data-testid=assistant-target-count]')!.textContent).toContain('已读取 2 个获准目标')
+
+    const detail = q('[data-testid=assistant-detail]')!
+    expect(detail.querySelector('[data-testid=assistant-select-prompt]')).not.toBeNull()
+    expect(detail.querySelector('#assistant-question')).toBeNull()
+
+    await pick()
+
+    expect(api.consult).not.toHaveBeenCalled()
+    expect(detail.querySelector('[data-testid=assistant-empty]')!.textContent).toContain(
+      '不会因为选择目标而自动发问',
+    )
+    expect(detail.querySelector('[data-testid=assistant-turns]')).toBeNull()
+  })
+})
+
 describe('空列表', () => {
   it('没有获准目标时明确说明，不等同于没有风险', async () => {
     await open(makeApi({}, { fetchTargets: vi.fn(async () => ({ targets: [], next: null })) }))

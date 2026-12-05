@@ -113,6 +113,25 @@ const tagOptions = computed(() =>
   catalog.tags.value.items.filter((tag) => tag.active).map((tag) => ({ key: tag.key, name: tag.name })),
 )
 
+// 紧凑状态概览：规则接口不分页，队列按筛选与分页读取；
+// 因此队列数只标注“当前筛选/本页”，不把当前结果当成全局总数。
+const ruleCount = computed(() => (rules.value.phase === 'ready' ? rules.value.items.length : null))
+const queueTotal = computed(() => (jobs.value.phase === 'ready' ? jobs.value.total : null))
+const pageCounts = computed(() => {
+  const counts = { queued: 0, pending: 0, failed: 0 }
+  if (jobs.value.phase !== 'ready') return counts
+  for (const job of jobs.value.items) {
+    if (job.status === 'queued') counts.queued += 1
+    else if (job.status === 'passed_pending_confirmation') counts.pending += 1
+    else if (job.status === 'failed') counts.failed += 1
+  }
+  return counts
+})
+const queueHint = computed(() => {
+  if (jobs.value.phase !== 'ready') return '尚未读取'
+  return `本页 ${jobs.value.items.length} 条 · 第 ${jobs.value.page} 页`
+})
+
 function onTab(value: string | number) {
   if (typeof value === 'string') setTab(value as IntakeTab)
 }
@@ -343,6 +362,39 @@ watch(
           <Plus aria-hidden="true" />
           新建规则
         </Button>
+      </div>
+    </div>
+
+    <!-- 概览只回答“现在手上有多少”：规则接口整表读取，队列按当前筛选分页。 -->
+    <div
+      class="grid grid-cols-2 gap-2 sm:grid-cols-5"
+      data-testid="intake-overview"
+      aria-label="入库状态概览（当前读取范围）"
+    >
+      <div class="rounded-md border bg-card px-3 py-2" data-stat="rules">
+        <p class="text-[11px] text-muted-foreground">已读取规则</p>
+        <p class="text-lg font-semibold tabular-nums">{{ ruleCount ?? '—' }}</p>
+        <p class="text-[10px] leading-4 text-muted-foreground">按用途 → 实例 → 分组浏览</p>
+      </div>
+      <div class="rounded-md border bg-card px-3 py-2" data-stat="queue">
+        <p class="text-[11px] text-muted-foreground">当前筛选队列</p>
+        <p class="text-lg font-semibold tabular-nums">{{ queueTotal ?? '—' }}</p>
+        <p class="text-[10px] leading-4 text-muted-foreground">{{ queueHint }}</p>
+      </div>
+      <div class="rounded-md border bg-card px-3 py-2" data-stat="queued">
+        <p class="text-[11px] text-muted-foreground">本页排队中</p>
+        <p class="text-lg font-semibold tabular-nums">{{ pageCounts.queued }}</p>
+        <p class="text-[10px] leading-4 text-muted-foreground">仅统计当前页</p>
+      </div>
+      <div class="rounded-md border border-success/30 bg-success-soft px-3 py-2" data-stat="pending">
+        <p class="text-[11px] text-success">本页待确认</p>
+        <p class="text-lg font-semibold tabular-nums text-success">{{ pageCounts.pending }}</p>
+        <p class="text-[10px] leading-4 text-success/80">模拟达标不等于已同步</p>
+      </div>
+      <div class="rounded-md border border-danger/30 bg-danger-soft px-3 py-2" data-stat="failed">
+        <p class="text-[11px] text-danger">本页未通过</p>
+        <p class="text-lg font-semibold tabular-nums text-danger">{{ pageCounts.failed }}</p>
+        <p class="text-[10px] leading-4 text-danger/80">原因见任务详情</p>
       </div>
     </div>
 

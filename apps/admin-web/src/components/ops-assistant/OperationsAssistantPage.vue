@@ -112,17 +112,30 @@ function retry() {
       </div>
     </div>
 
-    <div class="grid gap-8 md:grid-cols-[19rem_minmax(0,1fr)] md:items-start">
-      <AssistantTargetPicker
-        :state="targets"
-        :selected="chat.target"
-        @select="c.select($event)"
-        @load-more="c.loadMore()"
-        @refresh="c.refresh()"
-      />
+    <div class="grid gap-6 md:grid-cols-[18rem_minmax(0,1fr)] md:items-start">
+      <!-- 主：左侧获准目标；从：右侧当前目标的对话。选择前不展示输入框，也不自动发问。 -->
+      <div class="min-w-0 space-y-2" data-testid="assistant-master">
+        <AssistantTargetPicker
+          :state="targets"
+          :selected="chat.target"
+          @select="c.select($event)"
+          @load-more="c.loadMore()"
+          @refresh="c.refresh()"
+        />
+        <p class="text-[11px] text-muted-foreground" data-testid="assistant-target-count">
+          已读取 {{ targets.items.length }} 个获准目标{{ targets.next !== null ? ' · 仍有续查位置' : '' }}
+        </p>
+      </div>
 
-      <section class="min-w-0 space-y-4" aria-labelledby="assistant-chat-heading">
-        <h2 id="assistant-chat-heading" class="text-sm font-semibold">向当前目标提问</h2>
+      <section
+        class="min-w-0 space-y-4"
+        aria-labelledby="assistant-chat-heading"
+        data-testid="assistant-detail"
+      >
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 id="assistant-chat-heading" class="text-sm font-semibold">向当前目标提问</h2>
+          <span class="text-[11px] text-muted-foreground">只读 · 回合只留在本页内存</span>
+        </div>
 
         <Alert v-if="chat.notice === 'reselect'" variant="warning" data-testid="assistant-reselect">
           <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
@@ -194,6 +207,14 @@ function retry() {
               </div>
             </div>
           </Alert>
+
+          <p
+            v-if="!asking && !failed && shown.length === 0"
+            class="rounded-md border border-dashed p-3 text-sm text-muted-foreground"
+            data-testid="assistant-empty"
+          >
+            还没有提问。输入问题或点上方示例问题开始；不会因为选择目标而自动发问。
+          </p>
 
           <ol v-if="shown.length > 0" class="space-y-4" aria-label="本次问答（仅在当前页面内存中，最近的在上）" data-testid="assistant-turns">
             <li v-for="turn in shown" :key="turn.id" class="min-w-0 space-y-3 rounded-lg border p-4" data-testid="assistant-turn">

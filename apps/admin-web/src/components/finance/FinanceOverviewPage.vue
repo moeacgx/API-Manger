@@ -86,19 +86,32 @@ const requestedCount = computed(() => details.value.requestedTargets.length)
       </div>
     </div>
 
-    <div class="grid gap-8 md:grid-cols-[19rem_minmax(0,1fr)] md:items-start">
-      <FinanceTargetSelector
-        :state="targets"
-        :selected="selection"
-        @toggle="toggleTarget($event)"
-        @load-more="loadMoreTargets()"
-        @refresh="refreshTargets()"
-        @clear="clearSelection()"
-      />
+    <div class="grid gap-6 md:grid-cols-[18rem_minmax(0,1fr)] md:items-start">
+      <!-- 主：左侧已授权目标；从：右侧被显式选中的目标详情，选择前不读取。 -->
+      <div class="min-w-0 space-y-2" data-testid="finance-master">
+        <FinanceTargetSelector
+          :state="targets"
+          :selected="selection"
+          @toggle="toggleTarget($event)"
+          @load-more="loadMoreTargets()"
+          @refresh="refreshTargets()"
+          @clear="clearSelection()"
+        />
+        <p class="text-[11px] text-muted-foreground" data-testid="finance-target-count">
+          已读取 {{ targets.items.length }} 个授权目标{{ targets.hasMore ? ' · 仍有续查位置' : '' }}
+        </p>
+      </div>
 
-      <section class="min-w-0 space-y-4" aria-labelledby="finance-details-heading">
+      <section
+        class="min-w-0 space-y-4"
+        aria-labelledby="finance-details-heading"
+        data-testid="finance-detail-region"
+      >
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h3 id="finance-details-heading" class="text-sm font-semibold">目标详情</h3>
+          <div class="flex flex-wrap items-baseline gap-2">
+            <h3 id="finance-details-heading" class="text-sm font-semibold">目标详情</h3>
+            <span class="text-[11px] text-muted-foreground">已选 {{ selection.length }} 个目标</span>
+          </div>
           <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span v-if="details.asOf !== null">服务端读取时间 {{ formatRecordedAt(details.asOf) }}</span>
             <Button

@@ -164,7 +164,7 @@ describe('TrafficHistoryPage', () => {
     expect(calls[0]!.url).toBe('/api/v1/traffic/targets?limit=20')
     expect(calls[0]!.init.credentials).toBe('same-origin')
     expect(calls[0]!.init.cache).toBe('no-store')
-    expect(wrapper.text()).toContain('先在上方选择一个已授权目标')
+    expect(wrapper.text()).toContain('先在左侧选择一个已授权目标')
     expect(wrapper.find('[data-field="evidence"]').exists()).toBe(false)
 
     await wrapper.get('[data-target="a"]').trigger('click')
@@ -494,5 +494,38 @@ describe('TrafficHistoryPage', () => {
       ])
       wrapper.unmount()
     })
+  })
+
+  it('主从布局：目标列表只在左侧读取；选择后才在右侧渲染所选目标的当前详情', async () => {
+    const { calls } = stubFetch((url) => {
+      if (url.includes('/history')) return json(page([observation(1, 'Observed', 3)]))
+      return json({ items: [target('a'), target('b')], next: null })
+    })
+    const wrapper = mount(TrafficHistoryPage)
+    await settle()
+
+    const master = wrapper.get('[data-testid="traffic-master"]')
+    expect(master.findAll('[data-target]')).toHaveLength(2)
+    expect(master.get('[data-testid="traffic-target-count"]').text()).toContain('已读取 2 个授权目标')
+
+    const detail = wrapper.get('[data-testid="traffic-detail"]')
+    expect(detail.find('[data-state="no-selection"]').exists()).toBe(true)
+    expect(detail.find('[data-testid="traffic-current"]').exists()).toBe(false)
+    expect(calls).toHaveLength(1)
+
+    await wrapper.get('[data-target="b"]').trigger('click')
+    await settle()
+
+    // 目标列表不重读、不预取另一个目标；右侧只展示被选中的目标。
+    expect(master.findAll('[data-target]')).toHaveLength(2)
+    expect(calls.filter((call) => call.url.includes('/traffic/targets?'))).toHaveLength(1)
+    expect(calls.filter((call) => call.url.includes('/history'))).toHaveLength(1)
+    expect(calls.filter((call) => call.url.includes('/history'))[0]!.url).toBe(
+      '/api/v1/traffic/targets/b/history?limit=20',
+    )
+    expect(detail.get('[data-testid="traffic-current"]').text()).toContain('分组 g-plus')
+    expect(detail.find('[data-state="summary"]').exists()).toBe(true)
+    expect(detail.findAll('[data-observation]')).toHaveLength(1)
+    wrapper.unmount()
   })
 })

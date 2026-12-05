@@ -40,6 +40,27 @@ const purposeOptions = computed(() =>
   props.groups.map((group) => ({ key: group.purposeKey, name: group.purposeName })),
 )
 
+/** 用途下的规则数只统计当前已读取的规则，不推断未读取范围。 */
+function ruleCount(purpose: RulePurposeGroup): number {
+  return purpose.instances.reduce(
+    (sum, instance) => sum + instance.groups.reduce((count, target) => count + target.rules.length, 0),
+    0,
+  )
+}
+
+const totalRules = computed(() =>
+  props.groups.reduce((sum, purpose) => sum + ruleCount(purpose), 0),
+)
+
+/** 每个用途的规则数；筛选只改变显示，计数始终来自当前已读取的规则。 */
+const countByPurpose = computed(
+  () => new Map(props.groups.map((group) => [group.purposeKey, ruleCount(group)])),
+)
+
+function enabledCount(rules: readonly IntakeRule[]): number {
+  return rules.filter((rule) => rule.enabled).length
+}
+
 const visible = computed(() =>
   props.purposeKey === null
     ? props.groups
@@ -71,7 +92,7 @@ function errorCopy() {
 }
 
 const chipClass =
-  'inline-flex min-h-9 items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-sm text-foreground transition-colors hover:bg-accent hover:text-accent-foreground aria-pressed:border-primary aria-pressed:bg-accent aria-pressed:text-accent-foreground disabled:pointer-events-none disabled:opacity-60'
+  'inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground aria-pressed:border-primary aria-pressed:bg-accent aria-pressed:text-accent-foreground disabled:pointer-events-none disabled:opacity-60'
 </script>
 
 <template>
@@ -111,8 +132,8 @@ const chipClass =
     </div>
 
     <template v-else>
-      <div class="flex flex-wrap items-center gap-2" role="group" aria-label="按用途浏览规则">
-        <span class="text-xs font-medium text-muted-foreground">用途</span>
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1.5" role="group" aria-label="按用途浏览规则">
+        <span class="text-xs font-medium text-muted-foreground">用途分类</span>
         <button
           type="button"
           :class="chipClass"
@@ -120,6 +141,7 @@ const chipClass =
           @click="emit('purpose', null)"
         >
           全部
+          <span class="text-[11px] tabular-nums opacity-70">{{ totalRules }}</span>
         </button>
         <button
           v-for="item in purposeOptions"
@@ -130,12 +152,15 @@ const chipClass =
           @click="emit('purpose', purposeKey === item.key ? null : item.key)"
         >
           {{ item.name }}
-          <code class="text-xs text-muted-foreground">{{ item.key }}</code>
+          <span class="text-[11px] tabular-nums opacity-70">{{ countByPurpose.get(item.key) ?? 0 }}</span>
         </button>
+        <details class="ml-auto text-[11px] text-muted-foreground">
+          <summary class="cursor-pointer hover:text-foreground">浏览范围说明</summary>
+          <p class="mt-1 max-w-prose leading-5">
+            用途取自规则标签在目录里的类别；筛选、分类与折叠只影响显示，不改变匹配、目标或执行范围。
+          </p>
+        </details>
       </div>
-      <p class="text-[11px] text-muted-foreground">
-        用途取自规则标签在目录里的类别；筛选与折叠只影响显示，不改变匹配、目标或执行范围。
-      </p>
 
       <p
         v-if="hiddenByFilter"
@@ -148,25 +173,28 @@ const chipClass =
         v-for="purpose in visible"
         :key="purpose.purposeKey"
         :aria-label="`用途 ${purpose.purposeName}`"
-        class="space-y-3"
+        class="space-y-2"
       >
-        <h3 class="flex flex-wrap items-center gap-2 text-sm font-semibold">
-          {{ purpose.purposeName }}
-          <code class="rounded border border-border bg-muted px-1.5 py-0.5 text-xs font-normal text-muted-foreground">
-            {{ purpose.purposeKey }}
-          </code>
-        </h3>
+        <div class="flex flex-wrap items-baseline justify-between gap-x-2 px-0.5">
+          <h3 class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[13px] font-semibold text-foreground">
+            {{ purpose.purposeName }}
+            <span class="text-[11px] font-normal text-muted-foreground">
+              {{ ruleCount(purpose) }} 条规则 · {{ purpose.instances.length }} 个下游实例
+            </span>
+          </h3>
+          <span class="text-[11px] text-muted-foreground">同一用途可指向多个目标分组</span>
+        </div>
 
         <div
           v-for="instance in purpose.instances"
           :key="instance.instanceId"
           role="group"
           :aria-label="`目标实例 ${instance.instanceName}`"
-          class="space-y-2 rounded-lg border bg-muted/20 p-2"
+          class="overflow-hidden rounded-lg border bg-card"
         >
-          <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 px-1">
-            <p class="min-w-0 truncate text-sm font-medium">目标实例 {{ instance.instanceName }}</p>
-            <span class="shrink-0 text-xs font-normal text-muted-foreground">
+          <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 border-b bg-muted/40 px-3 py-1.5">
+            <p class="min-w-0 truncate text-xs font-medium text-foreground">目标实例 {{ instance.instanceName }}</p>
+            <span class="shrink-0 text-[11px] font-normal text-muted-foreground">
               {{ instance.groups.length }} 个目标分组
             </span>
           </div>
@@ -174,26 +202,28 @@ const chipClass =
           <div
             v-for="target in instance.groups"
             :key="target.groupId === null ? '~unspecified' : target.groupId"
-            class="overflow-hidden rounded-lg border bg-card"
+            class="border-t border-border first:border-t-0"
           >
             <button
               type="button"
-              class="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b bg-muted/40 px-3 py-2 text-left text-sm font-medium hover:bg-accent/60"
+              class="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-0.5 bg-muted/20 px-3 py-1.5 text-left text-xs font-medium hover:bg-accent/60"
               :aria-expanded="!isCollapsed(collapseKey(purpose.purposeKey, instance.instanceId, target.groupId))"
               @click="toggleCollapse(collapseKey(purpose.purposeKey, instance.instanceId, target.groupId))"
             >
-              <span class="flex min-w-0 flex-1 items-center gap-2">
+              <span class="flex min-w-0 flex-1 items-center gap-1.5">
                 <ChevronDown
-                  class="size-4 shrink-0 transition-transform motion-reduce:transition-none"
+                  class="size-3.5 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none"
                   :class="isCollapsed(collapseKey(purpose.purposeKey, instance.instanceId, target.groupId)) ? '-rotate-90' : ''"
                   aria-hidden="true"
                 />
-                <span class="truncate">{{ target.groupName }}</span>
-                <span class="shrink-0 text-xs font-normal text-muted-foreground">
+                <span class="truncate text-foreground">{{ target.groupName }}</span>
+                <span class="shrink-0 text-[11px] font-normal text-muted-foreground">
                   {{ target.rules.length }} 条规则
                 </span>
               </span>
-              <span class="hidden shrink-0 text-xs font-normal text-muted-foreground sm:inline">折叠只影响显示</span>
+              <span class="shrink-0 text-[11px] font-normal tabular-nums text-muted-foreground">
+                {{ enabledCount(target.rules) }} / {{ target.rules.length }} 条已启用
+              </span>
             </button>
 
             <div
@@ -205,55 +235,55 @@ const chipClass =
                   规则列表：倍率上限为精确十进制；停用规则不会入队。
                 </caption>
                 <thead>
-                  <tr class="border-b text-left text-xs text-muted-foreground">
-                    <th scope="col" class="px-3 py-2 font-medium">规则</th>
-                    <th scope="col" class="px-3 py-2 font-medium">目标分组</th>
-                    <th scope="col" class="px-3 py-2 font-medium">标签</th>
-                    <th scope="col" class="px-3 py-2 font-medium">倍率上限</th>
-                    <th scope="col" class="px-3 py-2 font-medium">测试方案</th>
-                    <th scope="col" class="px-3 py-2 font-medium">状态</th>
-                    <th scope="col" class="sticky right-0 bg-card px-3 py-2 text-right font-medium">操作</th>
+                  <tr class="border-b text-left text-[11px] text-muted-foreground">
+                    <th scope="col" class="px-2.5 py-1.5 font-medium">规则</th>
+                    <th scope="col" class="px-2.5 py-1.5 font-medium">目标分组</th>
+                    <th scope="col" class="px-2.5 py-1.5 font-medium">标签</th>
+                    <th scope="col" class="px-2.5 py-1.5 font-medium">倍率上限</th>
+                    <th scope="col" class="px-2.5 py-1.5 font-medium">测试方案</th>
+                    <th scope="col" class="px-2.5 py-1.5 font-medium">状态</th>
+                    <th scope="col" class="sticky right-0 bg-card px-2.5 py-1.5 text-right font-medium">操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="rule in target.rules" :key="rule.id" class="border-b align-top last:border-b-0">
-                    <td class="px-3 py-2">
-                      <p class="font-medium text-foreground">{{ rule.name }}</p>
-                      <p class="text-xs text-muted-foreground">
+                    <td class="px-2.5 py-1.5">
+                      <p class="text-xs font-medium text-foreground">{{ rule.name }}</p>
+                      <p class="text-[11px] text-muted-foreground">
                         v{{ rule.version }}
                         <span v-if="rule.allow_suggested_tags"> · 允许建议标签试测</span>
                       </p>
                     </td>
-                    <td class="px-3 py-2 text-xs">
+                    <td class="px-2.5 py-1.5 text-[11px]">
                       <span v-if="rule.target.group_id">{{ targetGroupName(rule.target) }}</span>
                       <span v-else class="text-muted-foreground">实例内全部目标分组</span>
                     </td>
-                    <td class="px-3 py-2">
+                    <td class="px-2.5 py-1.5">
                       <div class="flex max-w-64 flex-wrap gap-1">
                         <code
                           v-for="key in rule.tag_keys"
                           :key="key"
-                          class="rounded border border-border bg-muted px-1.5 py-0.5 text-xs"
+                          class="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px]"
                         >
                           {{ key }}
                         </code>
                       </div>
-                      <p class="mt-1 text-xs text-muted-foreground">{{ matchModeCopy(rule.match_mode) }}</p>
+                      <p class="mt-0.5 text-[11px] text-muted-foreground">{{ matchModeCopy(rule.match_mode) }}</p>
                     </td>
-                    <td class="px-3 py-2 text-xs tabular-nums">
+                    <td class="px-2.5 py-1.5 text-[11px] tabular-nums">
                       {{ formatMaxMultiplier(rule.max_multiplier) }}
                     </td>
-                    <td class="px-3 py-2 text-xs">
+                    <td class="px-2.5 py-1.5 text-[11px]">
                       {{ rule.plan.key }}
                       <span class="block text-muted-foreground">
                         v{{ rule.plan.version }} · {{ rule.plan.rounds }} 轮 ·
                         {{ rule.plan.checks.map(checkCopy).join('、') }}
                       </span>
                     </td>
-                    <td class="px-3 py-2">
+                    <td class="px-2.5 py-1.5">
                       <Badge :variant="ruleStatusCopy(rule).tone">{{ ruleStatusCopy(rule).text }}</Badge>
                     </td>
-                    <td class="sticky right-0 bg-card px-3 py-2">
+                    <td class="sticky right-0 bg-card px-2.5 py-1.5">
                       <div class="flex flex-wrap justify-end gap-1">
                         <Button
                           variant="ghost"

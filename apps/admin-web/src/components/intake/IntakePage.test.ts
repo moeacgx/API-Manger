@@ -892,3 +892,55 @@ describe('IntakePage：运营首页待办精确直达', () => {
     expect(panel.text()).not.toContain('GPT-5')
   })
 })
+
+describe('IntakePage：紧凑状态概览只标当前读取范围', () => {
+  it('规则数是已读取整表；队列数标明当前筛选与本页；状态只统计本页', async () => {
+    const api = makeApi({
+      fetchRules: vi.fn().mockResolvedValue({ items: [rule(), rule({ id: 'r2', name: 'Claude 入库' })] }),
+      fetchJobs: vi.fn().mockResolvedValue({
+        items: [
+          job({ id: 'j-queued', status: 'queued' }),
+          job({ id: 'j-pending', status: 'passed_pending_confirmation' }),
+        ],
+        total: 9,
+        page: 2,
+        limit: 2,
+      }),
+    })
+    const wrapper = mount(IntakePage, { props: { api: asApi(api) } })
+    await flushPromises()
+
+    const overview = wrapper.get('[data-testid="intake-overview"]')
+    expect(overview.get('[data-stat="rules"]').text()).toContain('2')
+
+    const queue = overview.get('[data-stat="queue"]').text()
+    expect(queue).toContain('当前筛选队列')
+    expect(queue).toContain('9')
+    expect(queue).toContain('本页 2 条')
+    expect(queue).toContain('第 2 页')
+
+    // 状态计数只来自当前页的两条任务，不用总数推算。
+    expect(overview.get('[data-stat="queued"]').text()).toContain('本页排队中')
+    expect(overview.get('[data-stat="queued"]').text()).toContain('1')
+    expect(overview.get('[data-stat="pending"]').text()).toContain('1')
+    expect(overview.get('[data-stat="failed"]').text()).toContain('0')
+
+    // 概览是派生展示：没有额外请求，也不改变已读取范围。
+    expect(api.fetchRules).toHaveBeenCalledTimes(1)
+    expect(api.fetchJobs).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('队列尚未读取时概览不给数字，避免把未知当成 0', async () => {
+    const api = makeApi({
+      fetchJobs: vi.fn().mockRejectedValue(new IntakeApiError('timeout')),
+    })
+    const wrapper = mount(IntakePage, { props: { api: asApi(api) } })
+    await flushPromises()
+
+    const overview = wrapper.get('[data-testid="intake-overview"]')
+    expect(overview.get('[data-stat="queue"]').text()).toContain('—')
+    expect(overview.get('[data-stat="queue"]').text()).toContain('尚未读取')
+    wrapper.unmount()
+  })
+})

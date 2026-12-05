@@ -275,3 +275,52 @@ describe('IntakeRulesPanel：目标分组独立折叠', () => {
     wrapper.unmount()
   })
 })
+
+describe('IntakeRulesPanel：计数只来自已读取规则', () => {
+  it('用途胶囊、分类标题与分组行分别显示规则数和启用数', async () => {
+    const rules = [
+      rule('r-on', { target: target('instance-1', 'demo_codex_review') }),
+      rule('r-off', { enabled: false, target: target('instance-1', 'demo_codex_review') }),
+      rule('r-claude', {
+        tag_keys: ['claude_max'],
+        target: target('instance-1', 'demo_codex_review'),
+      }),
+    ]
+    const wrapper = mount(IntakeRulesPanel, {
+      props: { state: readyState(rules), groups: groupRules(rules, categoryOf), purposeKey: null },
+    })
+
+    const chips = wrapper.get('[role="group"][aria-label="按用途浏览规则"]').findAll('button')
+    expect(chips[0]!.text()).toContain('全部')
+    expect(chips[0]!.text()).toContain('3')
+    const codexChip = chips.find((chip) => chip.text().includes('codex'))!
+    expect(codexChip.text()).toContain('2')
+    const claudeChip = chips.find((chip) => chip.text().includes('claude'))!
+    expect(claudeChip.text()).toContain('1')
+
+    const codexSection = wrapper
+      .findAll('section')
+      .find((section) => section.attributes('aria-label') === '用途 codex')!
+    expect(codexSection.text()).toContain('2 条规则 · 1 个下游实例')
+
+    const groupHeader = codexSection
+      .findAll('button')
+      .find((button) => button.attributes('aria-expanded') !== undefined && button.text().includes('demo_codex_review'))!
+    expect(groupHeader.text()).toContain('2 条规则')
+    expect(groupHeader.text()).toContain('1 / 2 条已启用')
+    wrapper.unmount()
+  })
+
+  it('浏览范围说明默认收起，避免重复解释占版面', async () => {
+    const rules = sampleRules()
+    const wrapper = mount(IntakeRulesPanel, {
+      props: { state: readyState(rules), groups: groupRules(rules, categoryOf), purposeKey: null },
+    })
+
+    const details = wrapper.findAll('details').find((item) => item.text().includes('浏览范围说明'))!
+    expect(details.exists()).toBe(true)
+    expect(details.attributes('open')).toBeUndefined()
+    expect(details.text()).toContain('只影响显示')
+    wrapper.unmount()
+  })
+})

@@ -585,3 +585,27 @@ describe('选择与页面切换的栅栏', () => {
     expect(() => reportUnauthorized(sessionEpoch())).not.toThrow()
   })
 })
+
+describe('主从布局：目标列表与当前详情分开', () => {
+  it('左侧只列已授权目标；右侧只渲染被显式选中的目标', async () => {
+    const api = makeApi()
+    const wrapper = track(mountPage(api))
+    await settle()
+
+    const master = wrapper.get('[data-testid="finance-master"]')
+    expect(master.findAll('[data-testid="target-list"] li')).toHaveLength(2)
+    expect(master.get('[data-testid="finance-target-count"]').text()).toContain('已读取 2 个授权目标')
+
+    const detail = wrapper.get('[data-testid="finance-detail-region"]')
+    expect(detail.find('[data-testid="finance-select-prompt"]').exists()).toBe(true)
+    expect(api.fetchDetail).not.toHaveBeenCalled()
+
+    await pick(wrapper, 0)
+
+    expect(detail.find('[data-testid="finance-select-prompt"]').exists()).toBe(false)
+    expect(api.fetchDetail).toHaveBeenCalledTimes(1)
+    expect(api.fetchDetail.mock.calls[0]![0]).toBe('t-a')
+    expect(detail.text()).toContain('t-a')
+    expect(detail.text()).not.toContain('t-b')
+  })
+})

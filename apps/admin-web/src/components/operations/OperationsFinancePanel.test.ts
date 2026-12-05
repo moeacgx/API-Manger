@@ -63,6 +63,16 @@ async function pickTarget(wrapper: VueWrapper, index: number) {
   await wrapper.findAll('[data-testid="target-list"] [role="checkbox"]')[index]!.trigger('click')
   await settle()
 }
+/** 首页默认已选中首个范围，范围列表收起为摘要；先展开摘要再点具体范围。 */
+async function pickScope(wrapper: VueWrapper, model = 'model-a') {
+  const summary = wrapper.find('[data-testid="ops-scope-summary"]')
+  if (summary.exists() && summary.attributes('aria-expanded') === 'false') {
+    await summary.trigger('click')
+    await settle()
+  }
+  await wrapper.find(`button[data-model="${model}"]`).trigger('click')
+  await settle()
+}
 function finText(wrapper: VueWrapper): string {
   return wrapper.find('[data-testid="ops-finance"]').text().replace(/\s+/g, ' ')
 }
@@ -77,8 +87,7 @@ describe('运营首页财务区块：主动打开与精确选择', () => {
   it('默认收起：进入首页、选择目录范围都不读取任何财务接口', async () => {
     const fin = makeFin()
     const wrapper = await open(fin)
-    await wrapper.find('button[data-model="model-a"]').trigger('click')
-    await settle()
+    await pickScope(wrapper)
     expect(wrapper.find('[data-testid="ops-finance-idle"]').exists()).toBe(true)
     expect(fin.fetchTargets).not.toHaveBeenCalled()
     expect(fin.fetchDetail).not.toHaveBeenCalled()
@@ -119,8 +128,7 @@ describe('运营首页财务区块：主动打开与精确选择', () => {
 
   it('资料不足不补零；目录最低倍率不冒充实际倍率', async () => {
     const wrapper = await open(makeFin())
-    await wrapper.find('button[data-model="model-a"]').trigger('click')
-    await settle()
+    await pickScope(wrapper)
     expect(wrapper.find('[data-state="minimum"]').text()).toContain('0.2×')
     await openFinance(wrapper)
     await pickTarget(wrapper, 0)
@@ -135,8 +143,7 @@ describe('运营首页财务区块：主动打开与精确选择', () => {
   it('财务详情 403 只清除财务区块，目录三块仍保留', async () => {
     const fin = makeFin({ fetchDetail: vi.fn().mockRejectedValue(new FinanceApiError('forbidden', 403)) })
     const wrapper = await open(fin)
-    await wrapper.find('button[data-model="model-a"]').trigger('click')
-    await settle()
+    await pickScope(wrapper)
     await openFinance(wrapper)
     await pickTarget(wrapper, 0)
     expect(wrapper.find('[data-testid="ops-finance-denied"]').text()).toContain('没有财务读取权限')

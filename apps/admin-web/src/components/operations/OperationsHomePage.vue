@@ -104,10 +104,12 @@ const error = computed(() => describeOperationsError(home.value.error))
 const loading = computed(() => home.value.phase === 'loading')
 const showDenied = computed(() => home.value.phase === 'forbidden' || home.value.phase === 'unauthorized')
 const hasScope = computed(() => home.value.scope !== null)
+/** 价格面板就绪时由它自带的“常用分组成本”标题命名本区，避免同屏出现两个同名标题。 */
+const priceReady = computed(() => home.value.phase === 'ready' && home.value.data !== null)
 </script>
 
 <template>
-  <div class="space-y-6" data-testid="operations-home">
+  <div class="space-y-4" data-testid="operations-home">
     <p class="text-sm text-muted-foreground">先处理待办，再看新上游与分组成本。全部为已授权的只读结果。</p>
 
     <!-- 首屏第一块：待办（来源于权威待复核结果，名称来自逐项核对的同源任务详情）。 -->
@@ -126,13 +128,17 @@ const hasScope = computed(() => home.value.scope !== null)
       最近上新随运营数据一起读取；当前还没有可显示的已验真记录。
     </p>
 
-    <!-- 首屏第三块：常用分组成本（范围选择下沉到这一区）。 -->
-    <section class="min-w-0 space-y-4" aria-labelledby="ops-cost-heading" data-testid="ops-cost-section">
+    <!-- 首屏第三块：常用分组成本（范围选择下沉到这一区，已有精确范围时收成一行摘要）。 -->
+    <section
+      class="min-w-0 space-y-2.5"
+      :aria-labelledby="priceReady ? 'ops-price-heading' : 'ops-cost-heading'"
+      data-testid="ops-cost-section"
+    >
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="ops-cost-heading" class="text-sm font-semibold">常用分组成本</h2>
+        <h2 v-if="!priceReady" id="ops-cost-heading" class="text-sm font-semibold">常用分组成本</h2>
         <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <span v-if="home.data">服务端读取时间 {{ formatInstant(home.data.as_of) }}</span>
-          <Button v-if="hasScope" variant="outline" size="sm" :disabled="loading" @click="ops.reload()">
+          <Button v-if="hasScope" variant="ghost" size="sm" :disabled="loading" @click="ops.reload()">
             <RefreshCw :class="loading ? 'animate-spin motion-reduce:animate-none' : ''" aria-hidden="true" />
             重新读取
           </Button>

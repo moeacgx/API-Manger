@@ -37,7 +37,16 @@ async function open(
   return wrapper
 }
 
+async function revealScope(wrapper: VueWrapper) {
+  const summary = wrapper.find('[data-testid="ops-scope-summary"]')
+  if (summary.exists() && summary.attributes('aria-expanded') === 'false') {
+    await summary.trigger('click')
+    await flushPromises()
+  }
+}
+
 async function pick(wrapper: VueWrapper, model: string) {
+  await revealScope(wrapper)
   await wrapper.find('button[data-model="' + model + '"]').trigger('click')
   await flushPromises()
 }
@@ -68,6 +77,71 @@ describe('运营首页页面', () => {
     const cost = wrapper.find('[data-testid="ops-cost-section"]').element
     expect(precedes(todo, recent)).toBe(true)
     expect(precedes(recent, cost)).toBe(true)
+  })
+
+  it('已选精确范围时范围列表默认收起，摘要给出当前范围与更换入口', async () => {
+    const api = makeApi()
+    const wrapper = await open(api)
+    // 默认范围照旧自动读取，但 7 个模型不再常驻首屏。
+    expect(api.fetchHome).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('ul[aria-label="可选范围"]').exists()).toBe(false)
+    const summary = wrapper.find('[data-testid="ops-scope-summary"]')
+    expect(summary.exists()).toBe(true)
+    expect(summary.text()).toContain('model-a')
+    expect(summary.text()).toContain('codex')
+    expect(summary.text()).toContain('更换范围')
+    expect(summary.attributes('aria-expanded')).toBe('false')
+    // 摘要属于成本区，不会挤到待办、最近上新之前。
+    const cost = wrapper.find('[data-testid="ops-cost-section"]').element
+    expect(cost.contains(summary.element)).toBe(true)
+  })
+
+  it('显式展开后才能更换范围，仍按精确用途与模型键读取并在选择后收起', async () => {
+    const api = makeApi()
+    const wrapper = await open(api)
+    await revealScope(wrapper)
+    expect(wrapper.find('ul[aria-label="可选范围"]').exists()).toBe(true)
+
+    await wrapper.find('button[data-model="model-b"]').trigger('click')
+    await flushPromises()
+    expect(api.fetchHome).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(api.fetchHome).mock.calls[1]![0]).toEqual(B)
+    expect(wrapper.find('ul[aria-label="可选范围"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ops-scope-summary"]').text()).toContain('model-b')
+    expect(wrapper.find('[data-testid="ops-scope-summary"]').attributes('aria-expanded')).toBe('false')
+  })
+
+  it('没有可选范围时选择器空状态直接可见，不套用收起摘要', async () => {
+    const api = makeApi({ fetchChoices: vi.fn(async () => ({ choices: [], page: 1, hasMore: false })) })
+    const wrapper = await open(api)
+    expect(wrapper.find('[data-testid="ops-scope-summary"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ops-scope-empty"]').exists()).toBe(true)
+  })
+
+  it('范围读取被拒绝时错误与重试直接可见，不套用收起摘要', async () => {
+    const api = makeApi({
+      fetchChoices: vi.fn(async () => {
+        throw new OperationsApiError('forbidden', 403)
+      }),
+    })
+    const wrapper = await open(api)
+    expect(wrapper.find('[data-testid="ops-scope-summary"]').exists()).toBe(false)
+    const box = wrapper.find('[data-testid="ops-scope-error"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain('没有读取权限')
+    expect(box.findAll('button').some((button) => button.text().includes('重新读取范围'))).toBe(true)
+  })
+
+  it('待办口径与边界默认收起，可复核条数、扫描说明与行内状态仍在首屏', async () => {
+    const wrapper = await open(makeApi())
+    const notes = wrapper.find('[data-testid="ops-todo-notes"]')
+    expect(notes.exists()).toBe(true)
+    expect((notes.element as HTMLDetailsElement).open).toBe(false)
+    expect(notes.text()).toContain('不代表同意接入')
+    expect(notes.text()).toContain('省略数量不代表待办减少')
+    expect(wrapper.find('[data-testid="ops-pending-summary"]').text()).toContain('3 条省略')
+    expect(text(wrapper)).toContain('有界扫描，不是待办总数')
+    expect(wrapper.find('button[data-job-id="ready-job"]').text()).toContain('为什么')
   })
 
   it('待办显示模型、站点、分组与“模拟通过、待人工确认”状态', async () => {
@@ -187,11 +261,13 @@ describe('运营首页页面', () => {
     expect(wrapper.find('[data-testid="ops-pending"]').exists()).toBe(true)
     await pick(wrapper, 'model-b')
     expect(wrapper.find('[data-testid="ops-error"]').text()).toContain('服务暂时不可用')
+    await revealScope(wrapper)
     expect(wrapper.findAll('ul[aria-label="可选范围"] button')).toHaveLength(2)
   })
 
   it('键盘与窄屏：范围项是原生按钮、触达高度足够，布局不固定宽度', async () => {
     const wrapper = await open(makeApi())
+    await revealScope(wrapper)
     const button = wrapper.find('button[data-model="model-a"]')
     expect(button.element.tagName).toBe('BUTTON')
     expect(button.attributes('type')).toBe('button')

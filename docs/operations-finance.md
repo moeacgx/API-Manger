@@ -419,6 +419,18 @@ manual、未通过、已决定和无法匹配服务端行/快照的旧数据不�
 宣称全收藏范围最低价。来源为 `catalog_current_quotes`；这是目录价格，不能填入财务实付、
 覆盖、收入、成本、完整毛利或实际综合倍率。
 
+`saved_site_groups.group_quotes` 是 `operations.home.v1` 的加法投影：
+`{ items: [{ site_id, site_name, group_id, group_name, model_name, minimum_comparable }], truncated }`。
+名称仅来自上述当前主体收藏、精确用途/模型和同一目录资格内的站点、组与线路；
+未授权、未收录、待复核、组或线路未上架的名称不会返回。安全但没有可用当前报价的组
+保留 `minimum_comparable=null`，不借用其他组的报价。非空值沿用原报价结构、Decimal
+比较和线路 ID 并列兜底，站点/组 ID 与本记录一致，`checked_at` 不晚于请求 `as_of`。
+完整扫描后按站点 ID、组 ID 稳定排序，最多返回 24 个唯一组；超过 24 组仅将该投影的
+`truncated` 设为 true，已返回组仍使用完整扫描的最低值，原全局最低值和覆盖字段不变。
+超过 200 条候选线路时该投影返回空 `items` 且 `truncated=true`，不暴露前缀组价格。
+这不是结算证据，正式 API 不增加实付或实际综合倍率字段。相关 PostgreSQL 合同测试
+仅做本机离线预编译；纯聚合测试可直接运行，不代表已完成数据库验收。
+
 ### 近期上新缺失的权威来源
 
 无当前已验证来源时，`recent_listing` 继续返回 `state=unavailable`、

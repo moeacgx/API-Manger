@@ -382,6 +382,38 @@ async fn scenario(pool: PgPool) {
         line
     );
     assert_eq!(body["saved_site_groups"]["scanned"], 2);
+    let groups = body["saved_site_groups"]["group_quotes"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        body["saved_site_groups"]["group_quotes"]["truncated"],
+        false
+    );
+    for (name, multiplier) in [("converted", "0.2"), ("higher", "1")] {
+        let group = groups.iter().find(|g| g["group_name"] == name).unwrap();
+        assert_eq!(group["site_id"], site.id);
+        assert_eq!(group["site_name"], "收藏测试站");
+        assert_eq!(group["model_name"], "fixture-model");
+        assert_eq!(group["minimum_comparable"]["site_id"], group["site_id"]);
+        assert_eq!(group["minimum_comparable"]["group_id"], group["group_id"]);
+        assert_eq!(
+            group["minimum_comparable"]["effective_multiplier"],
+            multiplier
+        );
+        assert!(
+            group["minimum_comparable"]["checked_at"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<Utc>>()
+                .unwrap()
+                <= body["as_of"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<chrono::DateTime<Utc>>()
+                    .unwrap()
+        );
+    }
     assert_eq!(
         body["recent_listing"]["reason"],
         "verified_first_publication_source_missing"
@@ -493,6 +525,16 @@ async fn scenario(pool: PgPool) {
         "0.2"
     );
     assert_eq!(filtered["saved_site_groups"]["excluded"], 5);
+    let groups = filtered["saved_site_groups"]["group_quotes"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(groups.len(), 7);
+    for name in ["expired", "future", "currency", "unit", "rank"] {
+        assert!(
+            groups.iter().find(|g| g["group_name"] == name).unwrap()["minimum_comparable"]
+                .is_null()
+        );
+    }
     // 未知报价和未上架也不能变成最低价；再验证大于 200 的范围必须放弃最低声明。
     let missing = catalog
         .insert_group(&site.id, "missing", "missing", "", true)
@@ -515,11 +557,125 @@ async fn scenario(pool: PgPool) {
         .unwrap();
     let (_, unknown) = get(&app, &cookie, PATH).await;
     assert_eq!(unknown["saved_site_groups"]["excluded"], 6);
-    sqlx::query("INSERT INTO catalog_groups(id,site_id,upstream_key,name,listed,category_key) SELECT 'bounded-group-'||n,$1,'bounded-group-'||n,'bounded',true,'codex' FROM generate_series(1,201) n").bind(&site.id).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO catalog_lines(group_id,model_key,model_name,listed) SELECT 'bounded-group-'||n,'fixture-model','fixture-model',true FROM generate_series(1,201) n").execute(&pool).await.unwrap();
+    let missing_item = unknown["saved_site_groups"]["group_quotes"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["group_id"] == missing)
+        .unwrap();
+    assert!(missing_item["minimum_comparable"].is_null());
+    // 名称投影必须和报价共用资格；不合格记录仍留在原覆盖计数中。
+    for (change, restore) in [
+        ("collected=false", "collected=true"),
+        ("review_required=true", "review_required=false"),
+        (
+            "authorization_state='expired'",
+            "authorization_state='authorized'",
+        ),
+    ] {
+        sqlx::query(&format!("UPDATE catalog_sites SET {change} WHERE id=$1"))
+            .bind(&site.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, hidden) = get(&app, &cookie, PATH).await;
+        assert_eq!(hidden["saved_site_groups"]["scanned"], 8);
+        assert_eq!(hidden["saved_site_groups"]["excluded"], 8);
+        assert_eq!(
+            hidden["saved_site_groups"]["group_quotes"]["items"],
+            json!([])
+        );
+        assert!(
+            !hidden["saved_site_groups"]
+                .to_string()
+                .contains("收藏测试站")
+        );
+        sqlx::query(&format!("UPDATE catalog_sites SET {restore} WHERE id=$1"))
+            .bind(&site.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for table in ["catalog_groups", "catalog_lines"] {
+        let column = if table == "catalog_groups" {
+            "id"
+        } else {
+            "group_id"
+        };
+        sqlx::query(&format!(
+            "UPDATE {table} SET listed=false WHERE {column}=$1"
+        ))
+        .bind(&missing)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (_, hidden) = get(&app, &cookie, PATH).await;
+        assert!(
+            !hidden["saved_site_groups"]["group_quotes"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["group_id"] == missing)
+        );
+        sqlx::query(&format!("UPDATE {table} SET listed=true WHERE {column}=$1"))
+            .bind(&missing)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // 完整扫描超过 24 组只裁剪投影，不裁剪全局最低价或扫描覆盖。
+    sqlx::query("INSERT INTO catalog_groups(id,site_id,upstream_key,name,listed,category_key) SELECT '!!group-'||lpad(n::text,2,'0'),$1,'cap-'||n,'安全展示组',true,'codex' FROM generate_series(0,24) n")
+        .bind(&site.id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO catalog_lines(id,group_id,model_key,model_name,listed) SELECT '!!line-'||lpad(n::text,2,'0'),'!!group-'||lpad(n::text,2,'0'),'fixture-model','展示模型',true FROM generate_series(0,24) n")
+        .execute(&pool).await.unwrap();
+    let mut cheapest = quote(1);
+    cheapest.nominal_multiplier = Some(Decimal::new(1, 2));
+    catalog.add_quote("!!line-24", 1, cheapest).await.unwrap();
+    catalog.add_quote("!!line-00", 1, quote(2)).await.unwrap();
+    let (_, limited) = get(&app, &cookie, PATH).await;
+    assert_eq!(limited["saved_site_groups"]["scanned"], 33);
+    assert_eq!(limited["saved_site_groups"]["scope_complete"], true);
+    assert_eq!(limited["saved_site_groups"]["truncated"], false);
+    assert_eq!(
+        limited["saved_site_groups"]["group_quotes"]["truncated"],
+        true
+    );
+    assert_eq!(
+        limited["saved_site_groups"]["minimum_comparable"]["effective_multiplier"],
+        "0.01"
+    );
+    let items = limited["saved_site_groups"]["group_quotes"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 24);
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item["group_id"], format!("!!group-{index:02}"));
+    }
+    assert_eq!(items[0]["minimum_comparable"]["effective_multiplier"], "2");
+    sqlx::query("INSERT INTO catalog_groups(id,site_id,upstream_key,name,listed,category_key) SELECT 'bounded-group-'||n,$1,'bounded-group-'||n,'bounded',true,'codex' FROM generate_series(1,168) n").bind(&site.id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO catalog_lines(group_id,model_key,model_name,listed) SELECT 'bounded-group-'||n,'fixture-model','fixture-model',true FROM generate_series(1,167) n").execute(&pool).await.unwrap();
+    let (_, exact) = get(&app, &cookie, PATH).await;
+    assert_eq!(exact["saved_site_groups"]["scanned"], 200);
+    assert_eq!(exact["saved_site_groups"]["scope_complete"], true);
+    assert_eq!(
+        exact["saved_site_groups"]["minimum_comparable"]["effective_multiplier"],
+        "0.01"
+    );
+    assert_eq!(
+        exact["saved_site_groups"]["group_quotes"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        24
+    );
+    sqlx::query("INSERT INTO catalog_lines(group_id,model_key,model_name,listed) VALUES('bounded-group-168','fixture-model','fixture-model',true)").execute(&pool).await.unwrap();
     let (_, capped) = get(&app, &cookie, PATH).await;
     assert_eq!(capped["saved_site_groups"]["truncated"], true);
     assert!(capped["saved_site_groups"]["minimum_comparable"].is_null());
+    assert_eq!(
+        capped["saved_site_groups"]["group_quotes"],
+        json!({"items": [], "truncated": true})
+    );
     sqlx::query("DELETE FROM catalog_favorites WHERE actor_id=$1")
         .bind(actor)
         .execute(&pool)
@@ -528,6 +684,10 @@ async fn scenario(pool: PgPool) {
     let (_, empty) = get(&app, &cookie, PATH).await;
     assert!(empty["saved_site_groups"]["minimum_comparable"].is_null());
     assert_eq!(empty["saved_site_groups"]["scanned"], 0);
+    assert_eq!(
+        empty["saved_site_groups"]["group_quotes"],
+        json!({"items": [], "truncated": false})
+    );
     sqlx::query("UPDATE access_users SET role='agent' WHERE id=$1")
         .bind(actor)
         .execute(&pool)

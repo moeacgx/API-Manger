@@ -228,7 +228,7 @@ describe('useIntake：载入、空结果与错误', () => {
 })
 
 describe('useIntake：规则分组、匹配方式与原因说明', () => {
-  it('规则按用途分类、再按目标实例分组；用途取自标签类别', () => {
+  it('规则按用途分类、再按目标实例与目标分组分组；用途取自标签类别', () => {
     const groups = groupRules(
       [
         rule({ id: 'a', target: { instance_id: 'i1', group_id: null } }),
@@ -239,8 +239,8 @@ describe('useIntake：规则分组、匹配方式与原因说明', () => {
       categoryOf,
     )
     expect(groups.map((item) => item.purposeKey)).toEqual(['codex', 'claude', 'uncategorized'])
-    expect(groups[0]!.targets.map((item) => item.instanceId)).toEqual(['i1', 'i2'])
-    expect(groups[0]!.targets[0]!.rules.map((item) => item.id)).toEqual(['a'])
+    expect(groups[0]!.instances.map((item) => item.instanceId)).toEqual(['i1', 'i2'])
+    expect(groups[0]!.instances[0]!.groups[0]!.rules.map((item) => item.id)).toEqual(['a'])
   })
 
   it('已删除的规则不进入展示分组', () => {

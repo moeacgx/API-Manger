@@ -12,10 +12,11 @@ import {
   formatMaxMultiplier,
   matchModeCopy,
   ruleStatusCopy,
+  targetGroupName,
 } from '@/lib/intake-format'
 import type { RulePurposeGroup } from '@/lib/intake-format'
 
-// 规则按用途分类，再按目标实例分组浏览。
+// 规则按「用途 → 下游实例 → 目标分组」浏览，每一层都可单独折叠。
 // 折叠和用途筛选只影响显示：组内成员、匹配方式和执行范围都来自服务端。
 const props = defineProps<{
   state: ListState<IntakeRule>
@@ -51,6 +52,11 @@ const hiddenByFilter = computed(
 
 function isCollapsed(key: string): boolean {
   return collapsed.value.has(key)
+}
+
+function collapseKey(purposeKey: string, instanceId: string, groupId: string | null): string {
+  // 用途、实例和分组都进入键：不同层级的同名分组各自折叠，互不影响。
+  return `${purposeKey}\u001f${instanceId}\u001f${groupId ?? ''}`
 }
 
 function toggleCollapse(key: string) {
@@ -144,7 +150,7 @@ const chipClass =
         :aria-label="`用途 ${purpose.purposeName}`"
         class="space-y-3"
       >
-        <h3 class="flex items-center gap-2 text-sm font-semibold">
+        <h3 class="flex flex-wrap items-center gap-2 text-sm font-semibold">
           {{ purpose.purposeName }}
           <code class="rounded border border-border bg-muted px-1.5 py-0.5 text-xs font-normal text-muted-foreground">
             {{ purpose.purposeKey }}
@@ -152,112 +158,149 @@ const chipClass =
         </h3>
 
         <div
-          v-for="target in purpose.targets"
-          :key="target.instanceId"
-          class="overflow-hidden rounded-lg border bg-card"
+          v-for="instance in purpose.instances"
+          :key="instance.instanceId"
+          role="group"
+          :aria-label="`目标实例 ${instance.instanceName}`"
+          class="space-y-2 rounded-lg border bg-muted/20 p-2"
         >
-          <button
-            type="button"
-            class="flex w-full items-center justify-between gap-2 border-b bg-muted/40 px-3 py-2 text-left text-sm font-medium hover:bg-accent/60"
-            :aria-expanded="!isCollapsed(`${purpose.purposeKey}:${target.instanceId}`)"
-            @click="toggleCollapse(`${purpose.purposeKey}:${target.instanceId}`)"
-          >
-            <span class="flex min-w-0 items-center gap-2">
-              <ChevronDown
-                class="size-4 shrink-0 transition-transform motion-reduce:transition-none"
-                :class="isCollapsed(`${purpose.purposeKey}:${target.instanceId}`) ? '-rotate-90' : ''"
-                aria-hidden="true"
-              />
-              <span class="truncate">目标实例 {{ target.instanceId }}</span>
-              <span class="text-xs font-normal text-muted-foreground">
-                {{ target.rules.length }} 条规则
-              </span>
+          <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 px-1">
+            <p class="min-w-0 truncate text-sm font-medium">目标实例 {{ instance.instanceName }}</p>
+            <span class="shrink-0 text-xs font-normal text-muted-foreground">
+              {{ instance.groups.length }} 个目标分组
             </span>
-            <span class="shrink-0 text-xs font-normal text-muted-foreground">折叠只影响显示</span>
-          </button>
+          </div>
 
-          <div v-show="!isCollapsed(`${purpose.purposeKey}:${target.instanceId}`)" class="overflow-x-auto">
-            <table class="w-full min-w-[58rem] border-collapse text-sm">
-              <caption class="sr-only">
-                规则列表：倍率上限为精确十进制；停用规则不会入队。
-              </caption>
-              <thead>
-                <tr class="border-b text-left text-xs text-muted-foreground">
-                  <th scope="col" class="px-3 py-2 font-medium">规则</th>
-                  <th scope="col" class="px-3 py-2 font-medium">目标分组</th>
-                  <th scope="col" class="px-3 py-2 font-medium">标签</th>
-                  <th scope="col" class="px-3 py-2 font-medium">倍率上限</th>
-                  <th scope="col" class="px-3 py-2 font-medium">测试方案</th>
-                  <th scope="col" class="px-3 py-2 font-medium">状态</th>
-                  <th scope="col" class="px-3 py-2 text-right font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="rule in target.rules" :key="rule.id" class="border-b align-top last:border-b-0">
-                  <td class="px-3 py-2">
-                    <p class="font-medium text-foreground">{{ rule.name }}</p>
-                    <p class="text-xs text-muted-foreground">
-                      v{{ rule.version }}
-                      <span v-if="rule.allow_suggested_tags"> · 允许建议标签试测</span>
-                    </p>
-                  </td>
-                  <td class="px-3 py-2 text-xs">
-                    <span v-if="rule.target.group_id">{{ rule.target.group_id }}</span>
-                    <span v-else class="text-muted-foreground">实例内全部目标分组</span>
-                  </td>
-                  <td class="px-3 py-2">
-                    <div class="flex max-w-64 flex-wrap gap-1">
-                      <code
-                        v-for="key in rule.tag_keys"
-                        :key="key"
-                        class="rounded border border-border bg-muted px-1.5 py-0.5 text-xs"
-                      >
-                        {{ key }}
-                      </code>
-                    </div>
-                    <p class="mt-1 text-xs text-muted-foreground">{{ matchModeCopy(rule.match_mode) }}</p>
-                  </td>
-                  <td class="px-3 py-2 text-xs tabular-nums">
-                    {{ formatMaxMultiplier(rule.max_multiplier) }}
-                  </td>
-                  <td class="px-3 py-2 text-xs">
-                    {{ rule.plan.key }}
-                    <span class="block text-muted-foreground">
-                      v{{ rule.plan.version }} · {{ rule.plan.rounds }} 轮 ·
-                      {{ rule.plan.checks.map(checkCopy).join('、') }}
-                    </span>
-                  </td>
-                  <td class="px-3 py-2">
-                    <Badge :variant="ruleStatusCopy(rule).tone">{{ ruleStatusCopy(rule).text }}</Badge>
-                  </td>
-                  <td class="px-3 py-2">
-                    <div class="flex flex-wrap justify-end gap-1">
-                      <Button variant="ghost" size="sm" :disabled="busy" @click="emit('preview', rule.id)">
-                        <Eye aria-hidden="true" />
-                        预览
-                      </Button>
-                      <Button variant="ghost" size="sm" :disabled="busy" @click="emit('edit', rule)">
-                        <Pencil aria-hidden="true" />
-                        编辑
-                      </Button>
-                      <Button variant="ghost" size="sm" :disabled="busy" @click="emit('toggle', rule)">
-                        {{ rule.enabled ? '停用' : '启用' }}
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        :disabled="busy || !rule.enabled"
-                        :title="rule.enabled ? '按当前规则版本为可入队模型创建任务' : '规则已停用，启用后才能入队'"
-                        @click="emit('enqueue', rule)"
-                      >
-                        <Play aria-hidden="true" />
-                        入队
-                      </Button>
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+          <div
+            v-for="target in instance.groups"
+            :key="target.groupId === null ? '~unspecified' : target.groupId"
+            class="overflow-hidden rounded-lg border bg-card"
+          >
+            <button
+              type="button"
+              class="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b bg-muted/40 px-3 py-2 text-left text-sm font-medium hover:bg-accent/60"
+              :aria-expanded="!isCollapsed(collapseKey(purpose.purposeKey, instance.instanceId, target.groupId))"
+              @click="toggleCollapse(collapseKey(purpose.purposeKey, instance.instanceId, target.groupId))"
+            >
+              <span class="flex min-w-0 flex-1 items-center gap-2">
+                <ChevronDown
+                  class="size-4 shrink-0 transition-transform motion-reduce:transition-none"
+                  :class="isCollapsed(collapseKey(purpose.purposeKey, instance.instanceId, target.groupId)) ? '-rotate-90' : ''"
+                  aria-hidden="true"
+                />
+                <span class="truncate">{{ target.groupName }}</span>
+                <span class="shrink-0 text-xs font-normal text-muted-foreground">
+                  {{ target.rules.length }} 条规则
+                </span>
+              </span>
+              <span class="hidden shrink-0 text-xs font-normal text-muted-foreground sm:inline">折叠只影响显示</span>
+            </button>
+
+            <div
+              v-show="!isCollapsed(collapseKey(purpose.purposeKey, instance.instanceId, target.groupId))"
+              class="overflow-x-auto"
+            >
+              <table class="w-full min-w-[58rem] border-collapse text-sm">
+                <caption class="sr-only">
+                  规则列表：倍率上限为精确十进制；停用规则不会入队。
+                </caption>
+                <thead>
+                  <tr class="border-b text-left text-xs text-muted-foreground">
+                    <th scope="col" class="px-3 py-2 font-medium">规则</th>
+                    <th scope="col" class="px-3 py-2 font-medium">目标分组</th>
+                    <th scope="col" class="px-3 py-2 font-medium">标签</th>
+                    <th scope="col" class="px-3 py-2 font-medium">倍率上限</th>
+                    <th scope="col" class="px-3 py-2 font-medium">测试方案</th>
+                    <th scope="col" class="px-3 py-2 font-medium">状态</th>
+                    <th scope="col" class="sticky right-0 bg-card px-3 py-2 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="rule in target.rules" :key="rule.id" class="border-b align-top last:border-b-0">
+                    <td class="px-3 py-2">
+                      <p class="font-medium text-foreground">{{ rule.name }}</p>
+                      <p class="text-xs text-muted-foreground">
+                        v{{ rule.version }}
+                        <span v-if="rule.allow_suggested_tags"> · 允许建议标签试测</span>
+                      </p>
+                    </td>
+                    <td class="px-3 py-2 text-xs">
+                      <span v-if="rule.target.group_id">{{ targetGroupName(rule.target) }}</span>
+                      <span v-else class="text-muted-foreground">实例内全部目标分组</span>
+                    </td>
+                    <td class="px-3 py-2">
+                      <div class="flex max-w-64 flex-wrap gap-1">
+                        <code
+                          v-for="key in rule.tag_keys"
+                          :key="key"
+                          class="rounded border border-border bg-muted px-1.5 py-0.5 text-xs"
+                        >
+                          {{ key }}
+                        </code>
+                      </div>
+                      <p class="mt-1 text-xs text-muted-foreground">{{ matchModeCopy(rule.match_mode) }}</p>
+                    </td>
+                    <td class="px-3 py-2 text-xs tabular-nums">
+                      {{ formatMaxMultiplier(rule.max_multiplier) }}
+                    </td>
+                    <td class="px-3 py-2 text-xs">
+                      {{ rule.plan.key }}
+                      <span class="block text-muted-foreground">
+                        v{{ rule.plan.version }} · {{ rule.plan.rounds }} 轮 ·
+                        {{ rule.plan.checks.map(checkCopy).join('、') }}
+                      </span>
+                    </td>
+                    <td class="px-3 py-2">
+                      <Badge :variant="ruleStatusCopy(rule).tone">{{ ruleStatusCopy(rule).text }}</Badge>
+                    </td>
+                    <td class="sticky right-0 bg-card px-3 py-2">
+                      <div class="flex flex-wrap justify-end gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          class="whitespace-nowrap"
+                          :disabled="busy"
+                          @click="emit('preview', rule.id)"
+                        >
+                          <Eye aria-hidden="true" />
+                          预览
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          class="whitespace-nowrap"
+                          :disabled="busy"
+                          @click="emit('edit', rule)"
+                        >
+                          <Pencil aria-hidden="true" />
+                          编辑
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          class="whitespace-nowrap"
+                          :disabled="busy"
+                          @click="emit('toggle', rule)"
+                        >
+                          {{ rule.enabled ? '停用' : '启用' }}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          class="whitespace-nowrap"
+                          :disabled="busy || !rule.enabled"
+                          :title="rule.enabled ? '按当前规则版本为可入队模型创建任务' : '规则已停用，启用后才能入队'"
+                          @click="emit('enqueue', rule)"
+                        >
+                          <Play aria-hidden="true" />
+                          入队
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>

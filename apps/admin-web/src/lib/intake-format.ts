@@ -109,21 +109,62 @@ export function formatPlan(plan: { key: string; version: number; rounds: number 
   return `${plan.key} · v${plan.version} · ${plan.rounds} 轮`
 }
 
+export const UNSPECIFIED_GROUP_NAME = '未指定分组'
+
 export interface RulePurposeGroup {
   purposeKey: string
   purposeName: string
-  targets: RuleTargetGroup[]
+  instances: RuleInstanceGroup[]
+}
+
+export interface RuleInstanceGroup {
+  instanceId: string
+  instanceName: string
+  groups: RuleTargetGroup[]
 }
 
 export interface RuleTargetGroup {
-  instanceId: string
+  /** null 表示规则没有指定目标分组，单独成组。 */
+  groupId: string | null
+  groupName: string
   rules: IntakeRule[]
 }
 
 /**
- * 规则先按用途分类，再按目标实例分组。
+ * 目标上可能由服务端附带可读名称；没有名称时保留稳定标识。
+ * 这里只读不写，名称缺失不影响分组与匹配。
+ */
+type NamedTarget = IntakeRule['target'] & {
+  instance_name?: unknown
+  instanceName?: unknown
+  group_name?: unknown
+  groupName?: unknown
+}
+
+function firstText(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value.trim()
+  }
+  return null
+}
+
+export function targetInstanceName(target: IntakeRule['target']): string {
+  const named = target as NamedTarget
+  return firstText(named.instance_name, named.instanceName) ?? target.instance_id
+}
+
+export function targetGroupName(target: IntakeRule['target']): string {
+  if (target.group_id === null || target.group_id === undefined) return UNSPECIFIED_GROUP_NAME
+  const named = target as NamedTarget
+  return firstText(named.group_name, named.groupName) ?? target.group_id
+}
+
+/**
+ * 规则按「用途 → 下游实例 → 目标分组」聚合。
  * 后端规则没有用途字段：用途取自规则标签在目录中的分类，取第一个可解析的类别，
- * 解析不到时归入“未分类”。这里只决定展示顺序，成员与匹配范围完全来自服务端。
+ * 解析不到时归入“未分类”。同一实例下的不同目标分组各自成组，
+ * 未指定分组（group_id 为空）单独成组，不与其他分组混在一起。
+ * 这里只决定展示结构，成员与匹配范围完全来自服务端。
  */
 export function groupRules(
   rules: readonly IntakeRule[],
@@ -145,14 +186,22 @@ export function groupRules(
 
     let purpose = purposes.get(purposeKey)
     if (!purpose) {
-      purpose = { purposeKey, purposeName, targets: [] }
+      purpose = { purposeKey, purposeName, instances: [] }
       purposes.set(purposeKey, purpose)
     }
+
     const instanceId = rule.target.instance_id
-    let target = purpose.targets.find((item) => item.instanceId === instanceId)
+    let instance = purpose.instances.find((item) => item.instanceId === instanceId)
+    if (!instance) {
+      instance = { instanceId, instanceName: targetInstanceName(rule.target), groups: [] }
+      purpose.instances.push(instance)
+    }
+
+    const groupId = rule.target.group_id ?? null
+    let target = instance.groups.find((item) => item.groupId === groupId)
     if (!target) {
-      target = { instanceId, rules: [] }
-      purpose.targets.push(target)
+      target = { groupId, groupName: targetGroupName(rule.target), rules: [] }
+      instance.groups.push(target)
     }
     target.rules.push(rule)
   }

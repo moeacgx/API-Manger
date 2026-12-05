@@ -31,7 +31,17 @@ import { bumpSiteIcon } from '@/lib/site-icon-refresh'
 
 // 角色来自 App.vue 已由服务端会话确认的身份，不额外请求、不从本地存储推断。
 // 只有精确 administrator 显示分类写入口；其余角色或角色丢失时隐藏，只读摘要与收藏不受影响。
-const props = defineProps<{ role?: string | null }>()
+// initialTab：渠道与分组按模型浏览（默认），渠道管理初始停在“已收录”；两个页面各自持有状态。
+// heading/description：两个页面共用这套目录能力，但页面标题不同，说明文字跟随当前视图。
+const props = withDefaults(
+  defineProps<{ role?: string | null; initialTab?: CatalogTab; heading?: string; description?: string }>(),
+  {
+    initialTab: 'models',
+    heading: '目录',
+    description:
+      '收录、授权与上架各自独立。倍率按充值折算后展示，标称倍率与计费口径其次；缺项显示待核对，不参与最低价比较。',
+  },
+)
 const canManageTaxonomy = computed(() => props.role === 'administrator')
 
 const {
@@ -71,7 +81,7 @@ const {
   reload,
   retryTags,
   dismissNotice,
-} = useCatalog()
+} = useCatalog({ initialTab: props.initialTab })
 
 // 个人收藏：所有者由服务端会话决定，已收藏状态以收藏列表为准。
 const favorites = useFavorites()
@@ -265,9 +275,9 @@ function onSourceImported() {
   <section aria-labelledby="catalog-title" class="space-y-5">
     <div class="flex flex-wrap items-start justify-between gap-4">
       <div class="min-w-0">
-        <h2 id="catalog-title" class="text-lg font-semibold">目录</h2>
+        <h2 id="catalog-title" class="text-lg font-semibold">{{ heading }}</h2>
         <p class="mt-1 max-w-2xl text-sm text-muted-foreground">
-          收录、授权与上架各自独立。倍率按充值折算后展示，标称倍率与计费口径其次；缺项显示待核对，不参与最低价比较。
+          {{ description }}
         </p>
       </div>
       <div class="flex flex-wrap gap-2">

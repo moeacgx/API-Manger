@@ -14,7 +14,7 @@ interface PendingCall {
   respond: (status: number, status_: string) => void
 }
 
-/** 每个请求都先挂起，由测试决定何时、以什么结果返回。 */
+/** 每个健康检查请求都先挂起，由测试决定何时、以什么结果返回。 */
 function controlledFetch() {
   const calls = vi.fn<typeof fetch>()
   const pending: PendingCall[] = []
@@ -31,17 +31,19 @@ function controlledFetch() {
     pending.push(call)
     return promise
   })
-  // 身份校验先于受保护外壳：会话查询立即返回已登录，健康检查仍由用例逐个应答。
-  const routed = vi.fn<typeof fetch>((input, init) =>
-    String(input) === '/api/v1/auth/session'
-      ? Promise.resolve(
-          new Response(JSON.stringify({ id: 1, login: 'admin', role: 'administrator' }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          }),
-        )
-      : calls(input, init),
-  )
+  const json = (body: unknown): Response =>
+    new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  // 身份校验先于受保护外壳；首页自己的只读请求直接返回空结果，只有健康检查走受控队列。
+  const routed = vi.fn<typeof fetch>((input, init) => {
+    const path = String(input)
+    if (path === '/api/v1/auth/session') {
+      return Promise.resolve(json({ id: 1, login: 'admin', role: 'administrator' }))
+    }
+    if (path.startsWith('/api/v1/catalog/lines')) return Promise.resolve(json({ items: [], total: 0, page: 1, limit: 100 }))
+    if (path.startsWith('/api/v1/catalog/tags')) return Promise.resolve(json({ items: [] }))
+    if (path.startsWith('/api/v1/operations/home')) return Promise.resolve(json({ as_of: 1, items: [] }))
+    return calls(input, init)
+  })
   vi.stubGlobal('fetch', routed)
   return { calls, pending }
 }
@@ -54,6 +56,21 @@ function badgeText() {
   return document.querySelector('[role="status"]')?.textContent?.replace(/\s+/g, ' ').trim()
 }
 
+/**
+ * 运行状态不再占主导航、也不是默认页：从账户菜单里按键盘打开。
+ * 这里始终走真实的键盘路径（Enter 展开 → ArrowDown 聚焦 → Enter 选择），
+ * 顺带证明菜单可以用键盘触发。
+ */
+async function openReadinessFromAccountMenu() {
+  const trigger = document.querySelector<HTMLButtonElement>('button[aria-label="账户菜单"]')!
+  trigger.focus()
+  trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  for (let i = 0; i < 3; i++) await flushPromises()
+  const item = document.querySelector<HTMLElement>('[role="menuitem"]')!
+  item.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  for (let i = 0; i < 3; i++) await flushPromises()
+}
+
 describe('ReadinessPanel 键盘焦点（真实 App 与真实 fetch）', () => {
   beforeEach(() => {
     document.body.innerHTML = ''
@@ -63,16 +80,23 @@ describe('ReadinessPanel 键盘焦点（真实 App 与真实 fetch）', () => {
     vi.unstubAllGlobals()
   })
 
-  it('首次自动检查不抢焦点，且只请求一次', async () => {
+  it('启动不预取运行状态；从账户菜单打开后才检查一次，且不抢焦点', async () => {
     const { calls, pending } = controlledFetch()
     const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
 
+    // 登录后默认落在首页，启动阶段不请求健康检查。
+    expect(calls).not.toHaveBeenCalled()
+    expect(document.querySelector('h1')?.textContent).toBe('运营首页')
+
+    await openReadinessFromAccountMenu()
     expect(calls).toHaveBeenCalledTimes(1)
     expect(calls.mock.calls[0]?.[0]).toBe(READINESS_ENDPOINT)
     pending[0]!.respond(200, 'ready')
     await flushPromises()
 
-    expect(document.activeElement).toBe(document.body)
+    // 焦点回到触发菜单的账户按钮，而不是掉到 body；面板本身不抢焦点。
+    expect(document.activeElement).toBe(document.querySelector('button[aria-label="账户菜单"]'))
     expect(badgeText()).toContain('已连接')
 
     wrapper.unmount()
@@ -81,6 +105,8 @@ describe('ReadinessPanel 键盘焦点（真实 App 与真实 fetch）', () => {
   it('503 重试到 200：检查中同一元素保持焦点，结果返回后可继续操作', async () => {
     const { calls, pending } = controlledFetch()
     const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await openReadinessFromAccountMenu()
 
     pending[0]!.respond(503, 'not_ready')
     await flushPromises()
@@ -132,6 +158,8 @@ describe('ReadinessPanel 键盘焦点（真实 App 与真实 fetch）', () => {
   it('503 重试后仍是 503：焦点与按钮保持不变，可反复重试', async () => {
     const { calls, pending } = controlledFetch()
     const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await openReadinessFromAccountMenu()
 
     pending[0]!.respond(503, 'not_ready')
     await flushPromises()

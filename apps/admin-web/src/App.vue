@@ -20,7 +20,8 @@ import { DEFAULT_PAGE, resolveLandingPage, type AppPage } from '@/lib/app-pages'
 const page = ref<AppPage>(DEFAULT_PAGE)
 // 登录前可见的健康页；只显示后端就绪状态，不含管理数据。
 const publicHealth = ref(false)
-const { state, check } = useReadiness()
+// 运行状态是可选排障项：启动时不预取，只在账户菜单或登录页打开时才检查。
+const { state, check } = useReadiness({ autoStart: false })
 const { state: session, loginStatus, refresh, signIn, signOut } = useSession()
 
 // 运营首页待办精确直达：点击某条待办时带上 job_id 与自增 nonce，
@@ -66,6 +67,24 @@ function openHealth() {
   publicHealth.value = true
   void check()
 }
+
+// 打开排障页时才读取一次后端状态；重复进入不叠加请求。
+function openReadiness() {
+  page.value = 'readiness'
+  void check()
+}
+
+function navigate(target: AppPage) {
+  if (target === 'readiness') {
+    openReadiness()
+    return
+  }
+  // 页内链接同样只落到已登记的内部页面；降权目标由 resolveLandingPage 换回默认页。
+  page.value = resolveLandingPage(
+    target,
+    session.value.phase === 'authenticated' ? session.value.user.role : undefined,
+  )
+}
 </script>
 
 <template>
@@ -75,13 +94,22 @@ function openHealth() {
     :key="session.epoch"
     :page="page"
     :user="session.user"
-    @navigate="page = $event"
+    @navigate="navigate"
     @logout="signOut"
   >
-    <!-- 保留目录页的筛选条件，切换页面后返回仍停在原来的视图。 -->
+    <!-- 保留各页筛选与视图条件，切换页面后返回仍停在原来的状态。
+         渠道与分组和渠道管理共用目录组件，但各自的 key 不同，KeepAlive 缓存互不串用。 -->
     <KeepAlive>
       <ReadinessPanel v-if="page === 'readiness'" :view="state" @retry="check" />
-      <ChannelCatalog v-else-if="page === 'catalog'" :role="session.user.role" />
+      <ChannelCatalog v-else-if="page === 'catalog'" key="catalog" :role="session.user.role" />
+      <ChannelCatalog
+        v-else-if="page === 'channels'"
+        key="channels"
+        :role="session.user.role"
+        initial-tab="collected"
+        heading="站点收录"
+        description="这里管理已收录与未收录的站点，以及站点详情、来源与配置。收录只是登记来源，授权接入与上架各自独立。"
+      />
       <SetupPage v-else-if="page === 'setup'" />
       <IntakePage
         v-else-if="page === 'intake'"
@@ -93,7 +121,7 @@ function openHealth() {
       <OperationsHomePage
         v-else-if="page === 'operations'"
         :role="session.user.role"
-        @navigate="page = resolveLandingPage($event, session.user.role)"
+        @navigate="navigate"
         @open-job="openIntakeJob"
       />
       <OperationsAssistantPage v-else-if="page === 'ops-assistant'" />

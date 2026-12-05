@@ -5,41 +5,55 @@ import { Activity, Banknote, FlaskConical, FolderTree, History, LayoutDashboard,
 // 财务核对与流量历史是两个独立只读页：前者不是尚未实现的完整运营首页，
 // 后者也不是稳定性排行；两者都只读取各自服务端已授权的登记目标。
 // 运营助手是独立的只读问答页：目前只支持已登记的目录试测，不是标签助手，也不执行任何业务操作。
+// 渠道管理复用目录的站点收录/详情/来源/配置能力，是独立页面，不是安装设置。
 export type AppPage =
-  | 'readiness'
   | 'operations'
-  | 'ops-assistant'
   | 'catalog'
-  | 'intake'
   | 'quality'
-  | 'finance'
+  | 'intake'
   | 'traffic'
+  | 'channels'
+  | 'finance'
+  | 'ops-assistant'
+  | 'readiness'
   | 'setup'
 
 export interface AppPageItem {
   id: AppPage
+  /** 顶部导航上的文字；与页面标题分开，导航可更短。 */
   label: string
+  /** 页面标题（h1）；缺省时与 label 相同。 */
+  title: string
   icon: Component
   /** 仅辅助：只对该服务端角色显示入口；直接访问、降权与 403 仍由服务端裁决。 */
   showForRole?: string
 }
 
 // 导航只放已经可用的页面：新页面上线时再在这里加入。
+// 顺序与演示外壳一致：首页、渠道与分组、模型测试、渠道入库、线上运营、渠道管理。
 export const APP_PAGES: AppPageItem[] = [
-  { id: 'readiness', label: '运行状态', icon: Activity },
-  // 运营首页是只读入口：默认登录落点仍是“运行状态”，财务完整性仍以“财务核对”页为准。
-  { id: 'operations', label: '运营首页', icon: LayoutDashboard },
-  // 运营助手：只读问答，依据已核验的目录试测证据；不预览、不审批、不写入。
-  { id: 'ops-assistant', label: '运营助手', icon: MessageSquare },
-  { id: 'catalog', label: '渠道与分组', icon: FolderTree },
-  { id: 'intake', label: '渠道入库', icon: Tags },
-  { id: 'quality', label: '模型测试', icon: FlaskConical },
-  { id: 'finance', label: '财务核对', icon: Banknote },
-  { id: 'traffic', label: '流量历史', icon: History },
-  { id: 'setup', label: '设置', icon: Settings, showForRole: 'administrator' },
+  // 首页即运营首页：待办、最近上新与常用分组成本；登录后的默认落点。
+  { id: 'operations', label: '首页', title: '运营首页', icon: LayoutDashboard },
+  { id: 'catalog', label: '渠道与分组', title: '渠道与分组', icon: FolderTree },
+  { id: 'quality', label: '模型测试', title: '模型测试', icon: FlaskConical },
+  { id: 'intake', label: '渠道入库', title: '渠道入库', icon: Tags },
+  // 线上运营默认展示当前流量历史；财务核对与运营助手是它区内的次级入口。
+  { id: 'traffic', label: '线上运营', title: '流量历史', icon: History },
+  { id: 'channels', label: '渠道管理', title: '渠道管理', icon: FolderTree },
+  { id: 'finance', label: '财务核对', title: '财务核对', icon: Banknote },
+  { id: 'ops-assistant', label: '运营助手', title: '运营助手', icon: MessageSquare },
+  { id: 'setup', label: '设置', title: '设置', icon: Settings, showForRole: 'administrator' },
+  // 运行状态不占主导航、不是默认页：只在账户菜单里作为排障入口按需打开。
+  { id: 'readiness', label: '运行状态', title: '运行状态', icon: Activity },
 ]
 
-export const DEFAULT_PAGE: AppPage = 'readiness'
+/** 顶部六个一级入口：顺序和文字与原 Demo 一致。 */
+export const PRIMARY_PAGES: AppPage[] = ['operations', 'catalog', 'quality', 'intake', 'traffic', 'channels']
+
+/** 线上运营区内的次级入口：保留流量历史、财务核对与运营助手。 */
+export const OPERATIONS_PAGES: AppPage[] = ['traffic', 'finance', 'ops-assistant']
+
+export const DEFAULT_PAGE: AppPage = 'operations'
 
 /**
  * 登录后“回到哪里”只允许是上面登记过的内部页面。
@@ -55,4 +69,22 @@ export function resolveLandingPage(candidate: unknown, role?: string): AppPage {
 /** 导航里展示的页面：隐藏无权入口只是辅助，不构成授权。 */
 export function pagesForRole(role: string): AppPageItem[] {
   return APP_PAGES.filter((item) => !item.showForRole || item.showForRole === role)
+}
+
+/** 当前页所属的一级入口；线上运营的三个页面都归到“线上运营”。 */
+export function primaryPageOf(page: AppPage): AppPage {
+  return OPERATIONS_PAGES.includes(page) ? 'traffic' : page
+}
+
+/**
+ * 顶部入口是否显示为当前项。线上运营区内由次级导航标记具体页面，
+ * 一级入口只加 aria-current="true"，保证整页只有一个 aria-current="page"。
+ */
+export function isPrimaryCurrent(item: AppPage, page: AppPage): boolean {
+  return primaryPageOf(page) === item
+}
+
+/** 页面标题：导航文字较短，标题保持各自实际内容的名字。 */
+export function pageTitle(page: AppPage): string {
+  return APP_PAGES.find((item) => item.id === page)?.title ?? DEFAULT_PAGE
 }

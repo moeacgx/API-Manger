@@ -143,6 +143,8 @@ try {
   await expect(page.getByRole('button',{name:`停用实例 ID ${fixtureInstance.id}`,exact:true})).toBeEnabled()
   proved('settings.reversible_instance_ui_readback')
   stage='财务精确目标只读'
+  // 财务核对是“线上运营”区内的次级入口：先进入线上运营，再点次级项。
+  await page.getByRole('button',{name:'线上运营',exact:true}).click()
   const financeTargetsReply=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/finance/targets')
   await page.getByRole('button',{name:'财务核对',exact:true}).click()
   const financeTargetsResponse=await financeTargetsReply;assert.equal(financeTargetsResponse.status(),200)
@@ -188,7 +190,7 @@ try {
   await expect(page.getByText(/未绑定、未同步到任何下游实例/)).toBeVisible()
   await page.getByRole('button',{name:/展开.*simulation\/fail.*逐轮结果/}).click();await expect(page.getByText('simulation_expected_failure',{exact:true}).first()).toBeVisible()
   proved('真实 202、规则执行区域焦点与终态、同组通过第三轮/失败第二轮，只有通过者待确认')
-  stage='运营首页页面/打开菜单页';await page.getByRole('button',{name:'运营首页',exact:true}).click()
+  stage='运营首页页面/打开菜单页';await page.getByRole('button',{name:'首页',exact:true}).click()
   await expect(page.getByTestId('operations-home')).toBeVisible()
   stage='运营首页页面/等待授权范围';const scopeList=page.getByTestId('ops-scope')
   const passChoice=scopeList.locator('button[data-category="codex"][data-model="simulation/pass"]');await expect(passChoice).toBeVisible()

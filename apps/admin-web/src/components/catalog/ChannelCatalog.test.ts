@@ -69,6 +69,45 @@ describe('ChannelCatalog 页面', () => {
     document.body.innerHTML = ''
   })
 
+  it('渠道管理：initial-tab=collected 时初始就取已收录站点并显示站点视图', async () => {
+    const spy = stubFetch((url) =>
+      url.includes('/tags')
+        ? json({ items: [] })
+        : url.includes('/sites')
+          ? json({
+              items: [
+                {
+                  id: 's1',
+                  name: '已收录站点',
+                  entry_url: 'https://example.invalid',
+                  collection_state: 'collected',
+                  authorization_state: 'unconfigured',
+                  group_count: 0,
+                },
+              ],
+              total: 1,
+              page: 1,
+              limit: 25,
+            })
+          : json({ items: [], total: 0, page: 1, limit: 25 }),
+    )
+    const wrapper = mount(ChannelCatalog, {
+      attachTo: document.body,
+      props: { initialTab: 'collected', heading: '站点收录' },
+    })
+    await flushPromises()
+
+    const urls = spy.mock.calls.map(([input]) => String(input))
+    expect(urls.some((url) => url.includes('/sites') && url.includes('collection_state=collected'))).toBe(true)
+    // 初始不读取模型线路；已收录、未收录与模型三个页签都还在。
+    expect(urls.some((url) => url.includes('/catalog/lines'))).toBe(false)
+    expect(document.body.textContent).toContain('已收录站点')
+    expect(document.querySelector('#catalog-title')?.textContent).toBe('站点收录')
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]')).map((el) => el.textContent?.trim())
+    expect(tabs).toEqual(['模型', '已收录', '未收录'])
+    wrapper.unmount()
+  })
+
   it('挂载即用会话 cookie 取数：同源、cache no-store，不带 Authorization', async () => {
     const spy = stubFetch((url) =>
       url.includes('/tags') ? json({ items: [] }) : json({ items: [], total: 0, page: 1, limit: 25 }),

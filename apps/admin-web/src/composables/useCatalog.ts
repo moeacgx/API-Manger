@@ -78,6 +78,11 @@ export interface UseCatalogOptions {
   limit?: number
   /** 默认创建后立即载入列表；身份来自会话 cookie，由受保护页面的挂载时机保证。 */
   autoLoad?: boolean
+  /**
+   * 初始视图。“渠道与分组”按模型浏览（默认 models）；
+   * “渠道管理”初始停在“已收录”站点列表，两者各自持有独立状态。
+   */
+  initialTab?: CatalogTab
 }
 
 const DEFAULT_VIEW: CatalogView = {
@@ -101,7 +106,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   const api = options.api ?? catalogApi
   const limit = options.limit ?? 25
 
-  const view = shallowRef<CatalogView>({ ...DEFAULT_VIEW })
+  const view = shallowRef<CatalogView>({ ...DEFAULT_VIEW, tab: options.initialTab ?? DEFAULT_VIEW.tab })
   const lines = shallowRef<ListState<LineItem>>(emptyList<LineItem>(limit))
   const sites = shallowRef<ListState<SiteSummary>>(emptyList<SiteSummary>(limit))
   const tags = shallowRef<TagState>({ phase: 'idle', items: [], error: null })

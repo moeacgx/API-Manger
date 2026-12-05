@@ -143,6 +143,25 @@ describe('useCatalog', () => {
     expect(api.fetchTags).not.toHaveBeenCalled()
   })
 
+  it('initialTab 默认按模型浏览；传入 collected 时初始就停在已收录并只取站点', async () => {
+    const modelApi = apiWithDefaults()
+    modelApi.fetchLines.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+    const model = useCatalog({ api: modelApi as unknown as CatalogApi })
+    await flushPromises()
+    expect(model.view.value.tab).toBe('models')
+    expect(modelApi.fetchLines).toHaveBeenCalledTimes(1)
+    expect(modelApi.fetchSites).not.toHaveBeenCalled()
+
+    const siteApi = apiWithDefaults()
+    siteApi.fetchSites.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
+    const sites = useCatalog({ api: siteApi as unknown as CatalogApi, initialTab: 'collected' })
+    await flushPromises()
+    expect(sites.view.value.tab).toBe('collected')
+    expect(siteApi.fetchLines).not.toHaveBeenCalled()
+    expect(siteApi.fetchSites).toHaveBeenCalledTimes(1)
+    expect(siteApi.fetchSites.mock.calls[0]![0]).toMatchObject({ collection_state: 'collected' })
+  })
+
   it('创建后同时取标签与模型线路；请求只带查询与取消信号，不带任何令牌参数', async () => {
     const api = apiWithDefaults()
     api.fetchLines.mockResolvedValue({ items: [line('l1', '0.20')], total: 1, page: 1, limit: 25 })

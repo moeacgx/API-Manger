@@ -219,7 +219,24 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
   })
 
   it('登录后导航可进入两页，各自用同源客户端只读自己的授权目标且互不查询', async () => {
-    await loginAndOpen('财务核对')
+    await loginAndOpen('线上运营')
+
+    // 线上运营默认落在流量历史：进入时只读取目标列表；未显式选择前不读取任何历史。
+    expect(currentNav()).toBe('流量历史')
+    expect(document.body.textContent).toContain('流量历史（只读）')
+    expect(document.body.textContent).toContain('请求模型 traffic-model')
+    const trafficReads = server.log.filter((entry) => entry.path.startsWith('/api/v1/traffic/targets'))
+    expect(trafficReads).toHaveLength(1)
+    expect(trafficReads[0]!.path).toBe('/api/v1/traffic/targets?limit=20')
+    expect(trafficReads[0]!.credentials).toBe('same-origin')
+    expect(trafficReads[0]!.headers.get('authorization')).toBeNull()
+    expect(server.count('GET', '/api/v1/traffic/targets/traffic-1/history')).toBe(0)
+    // 流量页从不读取财务范围。
+    expect(server.count('GET', '/api/v1/finance')).toBe(0)
+
+    const trafficBefore = server.count('GET', '/api/v1/traffic')
+    buttonByText('财务核对').click()
+    await settle()
 
     // 财务页：进入时只读取目标列表，不带 Authorization，不预取详情或首页。
     expect(currentNav()).toBe('财务核对')
@@ -232,29 +249,14 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
     expect(financeReads[0]!.headers.get('authorization')).toBeNull()
     expect(server.count('GET', '/api/v1/finance/home')).toBe(0)
     expect(server.count('GET', '/api/v1/finance/targets/fin-1')).toBe(0)
-    // 财务页从不读取流量范围。
-    expect(server.count('GET', '/api/v1/traffic')).toBe(0)
-
-    buttonByText('流量历史').click()
-    await settle()
-
-    // 流量页：进入时只读取目标列表；未显式选择前不读取任何历史。
-    expect(currentNav()).toBe('流量历史')
-    expect(document.body.textContent).toContain('流量历史（只读）')
-    expect(document.body.textContent).toContain('请求模型 traffic-model')
-    const trafficReads = server.log.filter((entry) => entry.path.startsWith('/api/v1/traffic/targets'))
-    expect(trafficReads).toHaveLength(1)
-    expect(trafficReads[0]!.path).toBe('/api/v1/traffic/targets?limit=20')
-    expect(trafficReads[0]!.credentials).toBe('same-origin')
-    expect(trafficReads[0]!.headers.get('authorization')).toBeNull()
-    expect(server.count('GET', '/api/v1/traffic/targets/traffic-1/history')).toBe(0)
-    // 流量页不重新读取、也不扩张财务范围。
-    expect(server.count('GET', '/api/v1/finance/targets')).toBe(1)
-    expect(server.count('GET', '/api/v1/finance/home')).toBe(0)
+    // 财务页不追加读取流量范围。
+    expect(server.count('GET', '/api/v1/traffic')).toBe(trafficBefore)
   })
 
   it('财务读取 401 会清除视图并结束会话，重新登录回到已登记的财务页', async () => {
-    await loginAndOpen('财务核对')
+    await loginAndOpen('线上运营')
+    buttonByText('财务核对').click()
+    await settle()
     expect(document.body.textContent).toContain('model-fin-1')
 
     // 下一次目标读取返回 401：旧会话失效，受保护外壳整体卸载。
@@ -272,11 +274,10 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
     expect(document.body.textContent).toContain('model-fin-1')
     // 首次进入、被 401 拒绝的那次刷新、重新登录后的新会话各读取一次目标列表。
     expect(server.count('GET', '/api/v1/finance/targets')).toBe(3)
-    expect(server.count('GET', '/api/v1/traffic')).toBe(0)
   })
 
   it('主动退出会清空流量视图并回到默认页，而不是上次的运营页', async () => {
-    await loginAndOpen('流量历史')
+    await loginAndOpen('线上运营')
     expect(document.body.textContent).toContain('请求模型 traffic-model')
 
     buttonByText('退出登录').click()
@@ -287,13 +288,15 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
     expect(document.body.textContent).not.toContain('请求模型 traffic-model')
 
     await submitLogin()
-    expect(currentNav()).toBe('运行状态')
+    expect(currentNav()).toBe('首页')
     expect(document.body.textContent).not.toContain('流量历史（只读）')
   })
 
   it('财务 503 只停在该页并可重试，不会当作退出登录', async () => {
     server.financeMode = 'unavailable'
-    await loginAndOpen('财务核对')
+    await loginAndOpen('线上运营')
+    buttonByText('财务核对').click()
+    await settle()
 
     expect(currentNav()).toBe('财务核对')
     expect(document.body.textContent).toContain('财务读取未开启或暂不可用')
@@ -305,12 +308,11 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
 
     expect(document.body.textContent).toContain('model-fin-1')
     expect(server.count('GET', '/api/v1/finance/targets')).toBe(2)
-    expect(server.count('GET', '/api/v1/traffic')).toBe(0)
   })
 
   it('流量 403 保留会话并明确拒绝，不触发注销也不读取财务范围', async () => {
     server.trafficMode = 'forbidden'
-    await loginAndOpen('流量历史')
+    await loginAndOpen('线上运营')
 
     expect(currentNav()).toBe('流量历史')
     expect(document.body.textContent).toContain('没有读取这个目标的权限')

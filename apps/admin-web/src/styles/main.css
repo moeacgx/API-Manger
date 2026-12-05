@@ -2,31 +2,32 @@
 @import "tw-animate-css";
 
 /* 语义色板：组件只引用语义变量，不直接写十六进制。
-   正文与背景对比度均不低于 4.5:1；状态同时用文字和图标表达，不只靠颜色。 */
+   浅色底接近演示外壳的纸色，主色取深松绿；正文与背景对比度均不低于 4.5:1；
+   状态同时用文字和图标表达，不只靠颜色。深色模式单独成组，暗底可读性不受影响。 */
 :root {
   color-scheme: light;
-  --background: #f5f7f8;
-  --foreground: #14202b;
+  --background: #f4f6f2;
+  --foreground: #12180f;
   --card: #ffffff;
-  --card-foreground: #14202b;
-  --muted: #e8eef1;
-  --muted-foreground: #475766;
-  --border: #d0dae1;
-  --input: #b7c4ce;
-  --ring: #0f766e;
-  --primary: #0f766e;
+  --card-foreground: #12180f;
+  --muted: #e9eee5;
+  --muted-foreground: #59634f;
+  --border: #dde3d8;
+  --input: #c2cbb9;
+  --ring: #14624a;
+  --primary: #14624a;
   --primary-foreground: #ffffff;
-  --secondary: #e8eef1;
-  --secondary-foreground: #14202b;
-  --accent: #dcebe9;
-  --accent-foreground: #0b4f49;
-  --destructive: #b42318;
+  --secondary: #edf1e9;
+  --secondary-foreground: #1b231a;
+  --accent: #e4efe8;
+  --accent-foreground: #0e4a37;
+  --destructive: #a63a2b;
   --destructive-foreground: #ffffff;
   --success: #166534;
   --success-soft: #e3f3e8;
-  --warning: #8a4b00;
-  --warning-soft: #fdefd8;
-  --danger: #b42318;
+  --warning: #8a500f;
+  --warning-soft: #fbf1df;
+  --danger: #a63a2b;
   --danger-soft: #fdeae8;
   --sidebar: #ffffff;
   --radius: 0.5rem;

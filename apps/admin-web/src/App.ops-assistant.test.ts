@@ -70,6 +70,9 @@ async function login() {
   await settle()
 }
 async function openAssistant() {
+  // 运营助手是线上运营区内的次级入口：先进入线上运营，再点运营助手。
+  buttonByText('线上运营').click()
+  await settle()
   buttonByText('运营助手').click()
   await settle()
 }
@@ -102,13 +105,13 @@ afterEach(() => {
 })
 
 describe('运营助手在真实外壳中的导航与读取边界', () => {
-  it('未登录不挂载也不读取；登录后默认仍是运行状态，进入只读目标列表，提问才发咨询', async () => {
+  it('未登录不挂载也不读取；登录后默认落在首页，进入只读目标列表，提问才发咨询', async () => {
     wrappers.push(mount(App, { attachTo: document.body }))
     await settle()
     expect(document.querySelector('nav[aria-label=主导航]')).toBeNull()
     expect(count('/api/v1/ops')).toBe(0)
     await login()
-    expect(currentNav()).toBe('运行状态')
+    expect(currentNav()).toBe('首页')
     expect(count('/api/v1/ops')).toBe(0)
     await openAssistant()
     expect(currentNav()).toBe('运营助手')
@@ -122,8 +125,9 @@ describe('运营助手在真实外壳中的导航与读取边界', () => {
     expect(posts[0]!.credentials).toBe('same-origin')
     expect(posts[0]!.headers.get('authorization')).toBeNull()
     expect(bodyText()).toContain(EXPLAIN)
+    // 运营助手不读取财务范围；进入助手前经过的流量页只读自己的目标列表。
     expect(count('/api/v1/finance')).toBe(0)
-    expect(count('/api/v1/traffic')).toBe(0)
+    expect(count('/api/v1/traffic/targets/traffic-1/history')).toBe(0)
   })
 
   it('提问收到 401：清除问答并回到登录，重新登录不带旧答案', async () => {
@@ -153,7 +157,7 @@ describe('运营助手在真实外壳中的导航与读取边界', () => {
     expect(bodyText()).not.toContain(EXPLAIN)
     expect(bodyText()).not.toContain(SEL_A)
     await login()
-    expect(currentNav()).toBe('运行状态')
+    expect(currentNav()).toBe('首页')
     expect(count('/api/v1/ops/consultation')).toBe(1)
   })
 
@@ -180,9 +184,9 @@ describe('运营助手在真实外壳中的导航与读取边界', () => {
     await start()
     await openAssistant()
     await pickAndAsk()
-    buttonByText('运行状态').click()
+    buttonByText('首页').click()
     await settle()
-    expect(currentNav()).toBe('运行状态')
+    expect(currentNav()).toBe('首页')
     expect(bodyText()).not.toContain(EXPLAIN)
     await openAssistant()
     expect(bodyText()).not.toContain(EXPLAIN)

@@ -649,9 +649,11 @@ describe('退出与旧响应', () => {
     server.catalogMode = 'hold'
     await mountApp()
     await submitLogin()
+    // 首页（运营首页）也会读取目录线路；这里只盯进入“渠道与分组”时挂起的那一次。
+    const heldBefore = server.held.length
     buttonByText('渠道与分组').click()
     await settle()
-    expect(server.held).toHaveLength(1)
+    expect(server.held).toHaveLength(heldBefore + 1)
     expect(document.body.textContent).toContain('正在载入模型线路')
 
     buttonByText('退出登录').click()
@@ -659,7 +661,7 @@ describe('退出与旧响应', () => {
     expect(document.querySelector('h1')?.textContent).toBe('登录 API-Manger')
 
     // 旧会话的响应现在才到达（即使 fetch 没有响应取消）。
-    server.held[0]!.release(json({ items: [line('STALE-MODEL')], total: 1, page: 1, limit: 25 }))
+    server.held[heldBefore]!.release(json({ items: [line('STALE-MODEL')], total: 1, page: 1, limit: 25 }))
     await settle()
     expect(document.body.textContent).not.toContain('STALE-MODEL')
 
@@ -678,7 +680,7 @@ describe('退出与旧响应', () => {
     await submitLogin()
     buttonByText('渠道与分组').click()
     await settle()
-    const [stale] = server.held
+    const stale = server.held.at(-1)!
     buttonByText('退出登录').click()
     await settle()
 
@@ -698,6 +700,8 @@ describe('登录后的跳转目标', () => {
   it('只允许已登记的内部页面；URL、路径或未知值一律回到默认页', () => {
     expect(resolveLandingPage('catalog')).toBe('catalog')
     expect(resolveLandingPage('intake')).toBe('intake')
+    expect(resolveLandingPage('channels')).toBe('channels')
+    expect(resolveLandingPage('readiness')).toBe('readiness')
     for (const bad of [
       'https://evil.example/',
       '//evil.example',
@@ -710,7 +714,7 @@ describe('登录后的跳转目标', () => {
       42,
       { id: 'catalog' },
     ]) {
-      expect(resolveLandingPage(bad)).toBe('readiness')
+      expect(resolveLandingPage(bad)).toBe('operations')
     }
   })
 
@@ -720,7 +724,7 @@ describe('登录后的跳转目标', () => {
       await mountApp()
       await submitLogin()
       expect(window.location.href).not.toContain('evil.example/api')
-      expect(document.querySelector('[aria-current="page"]')?.textContent?.trim()).toBe('运行状态')
+      expect(document.querySelector('[aria-current="page"]')?.textContent?.trim()).toBe('首页')
       expect(server.log.every((entry) => !entry.path.includes('evil'))).toBe(true)
     } finally {
       window.history.replaceState(null, '', '/')

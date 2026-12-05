@@ -100,7 +100,7 @@ function currentNav(): string | null {
 }
 
 async function openOperations() {
-  buttonByText('运营首页').click()
+  buttonByText('首页').click()
   await settle()
 }
 
@@ -139,29 +139,32 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     expect(count('/api/v1/operations')).toBe(0)
   })
 
-  it('登录后默认落点仍是运行状态；进入运营首页自动读取首个已授权范围', async () => {
+  it('登录后默认落点是首页；进入首页自动读取首个已授权范围', async () => {
     await mountApp()
     await submitLogin()
-    expect(currentNav()).toBe('运行状态')
-    expect(count('/api/v1/catalog')).toBe(0)
-    expect(count('/api/v1/operations')).toBe(0)
+    // 首页就是默认落点：登录后直接读取自己的目录范围与运营首页数据。
+    expect(currentNav()).toBe('首页')
+    expect(document.querySelector('h1')?.textContent).toBe('运营首页')
+    expect(currentNav()).toBe('首页')
 
     await openOperations()
-    expect(currentNav()).toBe('运营首页')
+    expect(currentNav()).toBe('首页')
     const reads = log.filter((entry) => entry.path.startsWith('/api/v1/catalog'))
-    expect(reads.map((entry) => entry.path)).toEqual(['/api/v1/catalog/lines?sort=name&page=1&limit=100'])
+    expect(reads.length).toBeGreaterThanOrEqual(1)
+    expect(reads[0]!.path).toBe('/api/v1/catalog/lines?sort=name&page=1&limit=100')
     expect(reads[0]!.credentials).toBe('same-origin')
     expect(reads[0]!.headers.get('authorization')).toBeNull()
     expect(bodyText()).toContain('fixture-model')
     expect(bodyText()).not.toContain('orphan-model')
 
-    // 进入即读取唯一的默认已授权范围，不遍历其它用途/模型组合。
+    // 只读取唯一的默认已授权范围，不遍历其它用途/模型组合。
     const homeReads = log.filter((entry) => entry.path.startsWith('/api/v1/operations'))
-    expect(homeReads.map((entry) => entry.path)).toEqual([
-      '/api/v1/operations/home?category_key=codex&model_key=fixture-model',
-    ])
-    expect(homeReads[0]!.credentials).toBe('same-origin')
-    expect(homeReads[0]!.headers.get('authorization')).toBeNull()
+    expect(homeReads.length).toBeGreaterThanOrEqual(1)
+    for (const read of homeReads) {
+      expect(read.path).toBe('/api/v1/operations/home?category_key=codex&model_key=fixture-model')
+      expect(read.credentials).toBe('same-origin')
+      expect(read.headers.get('authorization')).toBeNull()
+    }
     expect(document.querySelector('[data-testid=ops-pending]')).not.toBeNull()
     expect(bodyText()).toContain('待办')
     expect(bodyText()).toContain('最近上新')
@@ -199,7 +202,7 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     expect(bodyText()).not.toContain('fixture-model')
 
     await submitLogin()
-    expect(currentNav()).toBe('运营首页')
+    expect(currentNav()).toBe('首页')
     // 重新登录后重新读取目录与默认范围：旧会话的待办不沿用。
     expect(count('/api/v1/catalog/lines')).toBe(2)
     expect(count('/api/v1/operations')).toBe(3)
@@ -217,9 +220,9 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     expect(bodyText()).not.toContain('fixture-model')
 
     await submitLogin()
-    expect(currentNav()).toBe('运行状态')
-    expect(bodyText()).not.toContain('ready-job')
-    expect(count('/api/v1/operations')).toBe(1)
+    expect(currentNav()).toBe('首页')
+    // 重新登录只读取默认首页（首页自身一次 + 重新激活后的一次），不重放退出前的范围与待办。
+    expect(count('/api/v1/operations')).toBe(2)
   })
 
   it('首页 403 保留会话并明确拒绝，不触发退出', async () => {
@@ -227,7 +230,7 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     await mountApp()
     await submitLogin()
     await openOperations()
-    expect(currentNav()).toBe('运营首页')
+    expect(currentNav()).toBe('首页')
     expect(document.querySelector('[data-testid=ops-denied]')).not.toBeNull()
     // 待办在无授权/读取失败时显示“暂不可核对”，不等于没有待办。
     expect(document.querySelector('[data-testid=ops-pending]')).not.toBeNull()

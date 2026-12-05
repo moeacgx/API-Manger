@@ -190,6 +190,9 @@ try {
   await expect(page.getByText(/未绑定、未同步到任何下游实例/)).toBeVisible()
   await page.getByRole('button',{name:/展开.*simulation\/fail.*逐轮结果/}).click();await expect(page.getByText('simulation_expected_failure',{exact:true}).first()).toBeVisible()
   proved('真实 202、规则执行区域焦点与终态、同组通过第三轮/失败第二轮，只有通过者待确认')
+  let homeFinanceGets=0
+  const watchHomeFinance=r=>{const u=new URL(r.url());if(r.method()==='GET'&&u.origin===origin&&u.pathname.startsWith('/api/v1/finance/'))homeFinanceGets++}
+  page.on('request',watchHomeFinance)
   stage='运营首页页面/打开菜单页';await page.getByRole('button',{name:'首页',exact:true}).click()
   await expect(page.getByTestId('operations-home')).toBeVisible()
   // 首页默认自动读取首个精确范围，范围列表收起为一行摘要；不再有常驻选择列表或“请选择范围”提示。
@@ -216,20 +219,24 @@ try {
   proved('operations_home.page_get_exact_scope_http_contract')
   stage='运营首页页面/DOM 三项独立事实'
   const pendingPanel=page.getByTestId('ops-pending');await expect(pendingPanel).toBeVisible()
-  const pendingJob=pendingPanel.locator(`button[data-job-id="${passed.id}"]`);await expect(pendingJob).toHaveCount(1);await expect(pendingJob).toContainText('模拟规则预检')
-  const pricePanel=page.getByTestId('ops-price');await expect(pricePanel.getByTestId('ops-price-identity')).toContainText('用途 codex · 模型 simulation/pass')
-  await expect(pricePanel).toContainText('0.2×');await expect(pricePanel).toContainText('目录报价');await expect(pricePanel).toContainText(`线路 ${passLine.id}`)
+  const pendingJob=pendingPanel.locator(`button[data-job-id="${passed.id}"]`);await expect(pendingJob).toBeVisible()
+  await expect(pendingJob).toContainText('试测通过待审')
+  const pricePanel=page.getByTestId('ops-price')
+  const groupQuote=home.saved_site_groups.group_quotes.items.find(item=>item.minimum_comparable?.line_id===passLine.id)
+  assert.ok(groupQuote);assert.equal(groupQuote.minimum_comparable.effective_multiplier,'0.2')
+  const priceCard=pricePanel.locator('article').filter({hasText:`${groupQuote.site_name} · ${groupQuote.group_name}`})
+  await expect(priceCard.getByText('0.2×',{exact:true})).toBeVisible()
+  await expect(priceCard.getByText('最低可比倍率',{exact:true})).toBeVisible()
   const recentPanel=page.getByTestId('ops-recent');await expect(recentPanel.locator('[data-state=unavailable]')).toBeVisible()
   await expect(recentPanel).toContainText('服务端还没有可验证的来源，历史覆盖未知');await expect(recentPanel).toContainText('原因 verified_first_publication_source_missing')
   await expect(recentPanel.getByTestId('ops-recent-items')).toHaveCount(0);await expect(recentPanel.getByTestId('ops-recent-classification')).toHaveCount(0)
   proved('operations_home.dom_synthetic_pending_catalog_quote_real_listing_unverified')
-  stage='运营首页页面/财务块默认收起'
-  const financeBlock=page.getByTestId('ops-finance');await expect(financeBlock).toBeVisible()
-  await expect(financeBlock.getByTestId('ops-finance-idle')).toBeVisible()
-  await expect(financeBlock.getByTestId('ops-finance-open')).toHaveAttribute('aria-expanded','false')
-  await expect(financeBlock.locator('#ops-finance-region')).toHaveCount(0);await expect(financeBlock.getByRole('checkbox')).toHaveCount(0)
-  proved('operations_home.finance_collapsed_no_target_selection')
-  stage='运营首页页面/财务目标读取'
+  stage='运营首页页面/无内嵌财务读取'
+  const homePage=page.getByTestId('operations-home')
+  await expect(homePage.getByTestId('ops-finance')).toHaveCount(0)
+  await expect(homePage.getByRole('checkbox')).toHaveCount(0)
+  assert.equal(homeFinanceGets,0);page.off('request',watchHomeFinance)
+  proved('operations_home.no_finance_target_prefetch')
   // 原独立财务页面的 m2-fixture 空记录读取已通过；此处才写入独立账本实例的合成账单证据。
   // 财务种子独立预算：单次执行、不重试；外部运行预算不足 22 秒时固定失败且不启动，也不放宽 55 秒硬限。
   stage='运营首页页面/财务种子/预算'
@@ -241,14 +248,18 @@ try {
     stage=`运营首页页面/财务种子/${{exit:'非零退出',timeout:'超时已回收',spawn:'启动失败',unreaped:'超时未回收',budget:'预算无效'}[financeSeedKind]}`
     throw new Error('finance_seed_failed')
   }
-  stage='运营首页页面/财务目标读取'
+  stage='独立财务核对/财务目标读取'
   let lossDetailGets=0
   page.on('request',r=>{if(new URL(r.url()).pathname==='/api/v1/finance/targets/m2-reconciled-loss')lossDetailGets++})
   const isFinanceTargets=r=>{const u=new URL(r.url());const q=u.searchParams;return r.request().method()==='GET'&&u.origin===origin&&u.pathname==='/api/v1/finance/targets'&&[...q.keys()].length===1&&q.getAll('limit').length===1&&q.get('limit')==='20'}
+  await homePage.getByTestId('ops-open-finance').click()
+  const financeBlock=page.getByTestId('finance-overview');await expect(financeBlock).toBeVisible()
+  await financeBlock.getByRole('button',{name:'清除选择',exact:true}).click()
+  await expect(financeBlock.getByTestId('finance-select-prompt')).toBeVisible()
   const opsTargetsReply=page.waitForResponse(isFinanceTargets)
-  await financeBlock.getByTestId('ops-finance-open').click()
+  await financeBlock.getByTestId('finance-targets').getByRole('button',{name:'刷新',exact:true}).click()
   const opsTargetsResponse=await opsTargetsReply
-  stage='运营首页页面/财务目标 GET 契约'
+  stage='独立财务核对/财务目标 GET 契约'
   assert.equal(opsTargetsResponse.status(),200);assert.equal(opsTargetsResponse.headers()['cache-control'],'no-store')
   const opsTargets=await opsTargetsResponse.json()
   assert.deepEqual(opsTargets.items.map(i=>i.selector),['m2-fixture','m2-reconciled-loss'])
@@ -256,7 +267,7 @@ try {
   assert.equal(lossChoice.instance_label,'隔离模拟实例');assert.equal(lossChoice.group_label,'no-downstream');assert.equal(lossChoice.requested_model_label,'simulation/pass')
   assert.equal(lossChoice.purpose,'chat');assert.equal(lossChoice.billing_unit,'million_tokens');assert.equal(lossChoice.currency,'CNY')
   assert.deepEqual(lossChoice.comparison_window,{start:100,end:200})
-  await expect(financeBlock.getByTestId('ops-finance-prompt')).toBeVisible();assert.equal(lossDetailGets,0)
+  await expect(financeBlock.getByTestId('finance-select-prompt')).toBeVisible();assert.equal(lossDetailGets,0)
   const lossChoiceRow=financeBlock.getByTestId('target-list').locator('li').filter({hasText:'m2-reconciled-loss'})
   await expect(lossChoiceRow).toHaveCount(1)
   for(const text of ['no-downstream','用途 chat','百万 Token','CNY','m2-reconciled-loss'])await expect(lossChoiceRow).toContainText(text)
@@ -323,7 +334,7 @@ try {
   // 合成样本没有真实覆盖：真实覆盖必须是“未知”口径，不能写成观测覆盖。
   const realCoverageCell=multiplierPanel.locator('div').filter({has:page.locator('dt',{hasText:'覆盖 / 真实覆盖'})})
   await expect(realCoverageCell).toHaveCount(1);await expect(realCoverageCell).toContainText(/1(\.0+)? \/ 合成数据无真实覆盖/)
-  await expect(multiplierPanel).not.toContainText('0.2');await expect(pricePanel).toContainText('0.2×');await expect(pricePanel).toContainText('目录报价')
+  await expect(multiplierPanel).not.toContainText('0.2')
   const lossSuggestions=lossDetail.getByTestId('finance-suggestions')
   await expect(lossSuggestions).toContainText('确认亏损');await expect(lossSuggestions).toContainText('需人工复核')
   proved('operations_home.finance_sealed_loss_dom_separate_from_catalog_quote')
@@ -345,11 +356,13 @@ try {
   assert.ok((await evidenceSection.locator('li').count())>=4)
   proved('operations_home.finance_bill_evidence_source_and_ids_visible')
   stage='运营首页页面/试测通过不冒充线上健康'
-  await expect(pendingPanel.locator(`button[data-job-id="${passed.id}"]`)).toHaveCount(1)
   await expect(lossDetail).toContainText('（合成样本，非生产损益）')
+  await page.getByRole('button',{name:'首页',exact:true}).click()
+  await expect(pendingJob).toBeVisible()
+  await expect(priceCard.getByText('0.2×',{exact:true})).toBeVisible()
   proved('operations_home.trial_pass_coexists_with_synthetic_loss_not_online_health')
   stage='运营首页页面/前往渠道入库'
-  await page.getByTestId('ops-open-intake').click()
+  await homePage.getByTestId('ops-open-intake').click()
   await expect(page.getByRole('heading',{level:1,name:'渠道入库',exact:true})).toBeVisible();await expect(page.getByTestId('job-approval')).toBeVisible()
   proved('operations_home.page_navigates_back_to_intake_trial_flow')
   stage='失败任务不可审批'

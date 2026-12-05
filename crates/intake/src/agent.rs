@@ -134,6 +134,11 @@ pub fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.:/".contains(&c))
 }
+fn valid_target_name(value: &str) -> bool {
+    api_manger_catalog::domain::valid_name(value)
+        && value.len() <= 256
+        && !value.chars().any(char::is_control)
+}
 fn administrator(actor: &Actor) -> Result<(), AgentError> {
     if actor.role == Role::Administrator {
         Ok(())
@@ -282,13 +287,13 @@ async fn snapshot(
         || !(1..=MAX_REVISION).contains(&instance)
         || reference.confirmed_tags.len() > 64
         || reference.confirmed_tags.iter().any(|t| !valid_id(t))
+        || !valid_target_name(&reference.target_instance)
+        || !valid_target_name(&reference.target_group)
         || [
             &reference.job_id,
             &reference.rule_id,
             &reference.line_id,
             &reference.model_key,
-            &reference.target_instance,
-            &reference.target_group,
         ]
         .iter()
         .any(|id| !valid_id(id))
@@ -731,5 +736,10 @@ mod tests {
         );
         assert!(!valid_id(""));
         assert!(!valid_id(&"x".repeat(201)));
+        assert!(valid_id("simulation/pass"));
+        assert!(valid_target_name("优享 Pro"));
+        assert!(!valid_target_name(" "));
+        assert!(!valid_target_name("优享\nPro"));
+        assert!(!valid_target_name(&"线".repeat(86)));
     }
 }

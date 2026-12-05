@@ -72,6 +72,10 @@ const showsCards = computed(() => demo.value.length > 0 || (groupQuotes.value !=
         <Banknote class="size-4" aria-hidden="true" />
         常用分组成本
         <HelpTip label="报价口径与覆盖">
+          <p data-testid="ops-price-identity">
+            用途 {{ saved.category_key }} · 模型 {{ saved.model_key }} ·
+            {{ saved.currency }} · {{ saved.billing_unit }} · {{ formatInstant(saved.as_of) }}
+          </p>
           <p class="tabular-nums" data-testid="ops-price-coverage">
             已检查 {{ saved.scanned }} 条线路：{{ saved.comparable }} 条可比，{{ saved.excluded }} 条已排除。
           </p>
@@ -81,23 +85,16 @@ const showsCards = computed(() => demo.value.length > 0 || (groupQuotes.value !=
           </p>
           <p class="mt-1.5">
             只有已对账的账单证据才能给出“实际综合倍率”；未接入证据时保持“待核对”。没有可比报价的组不补 0。
-            每张卡的核对时间与覆盖可在“财务核对”页回查。
+            演示卡使用合成样本，正式账单可在“财务核对”页回查。
           </p>
         </HelpTip>
       </h3>
-      <p class="text-[11px] text-muted-foreground" data-testid="ops-price-identity">
-        用途 {{ saved.category_key }} · 模型 {{ saved.model_key }} · {{ saved.currency }} · {{ saved.billing_unit }} ·
-        {{ formatInstant(saved.as_of) }}
-      </p>
+      <Badge v-if="demo.length > 0" variant="warning" data-testid="ops-price-demo">演示数据</Badge>
     </div>
 
     <!-- 卡片路径：本机演示投影或正式组级投影 -->
     <template v-if="showsCards">
-      <p v-if="demo.length > 0" class="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground" data-testid="ops-price-demo">
-        <Badge variant="warning">演示数据</Badge>
-        本机合成，不连接真实上游或账单；正式报价与审批资格不变。
-      </p>
-      <p v-else-if="groupQuotes?.truncated" class="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground" data-state="cards-truncated">
+      <p v-if="demo.length === 0 && groupQuotes?.truncated" class="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground" data-state="cards-truncated">
         <TriangleAlert class="size-3.5 shrink-0" aria-hidden="true" />
         收藏站点下的组超过上限，这里按站点与组稳定顺序列出前 {{ groupQuotes.items.length }} 个；各组最低价仍来自同一完整扫描。
       </p>
@@ -128,11 +125,15 @@ const showsCards = computed(() => demo.value.length > 0 || (groupQuotes.value !=
             <div>
               <dt class="flex items-center gap-1 text-[11px] text-muted-foreground">
                 实际综合倍率
+                <HelpTip :label="`${card.group}实际综合倍率`">
+                  <p>{{ card.actualNote }}</p>
+                  <p v-if="card.demo && card.coverage">{{ card.coverage }}</p>
+                </HelpTip>
               </dt>
               <dd v-if="card.actual !== null" class="mt-0.5">
                 <span class="text-lg font-semibold tabular-nums">{{ formatMultiplier(card.actual) }}</span>
               </dd>
-              <dd v-else class="mt-0.5 text-muted-foreground">{{ card.actualNote }}</dd>
+              <dd v-else class="mt-0.5 text-muted-foreground">待核对</dd>
             </div>
           </dl>
         </article>

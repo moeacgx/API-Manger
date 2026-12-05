@@ -12,7 +12,7 @@ import OperationsPendingPanel from './OperationsPendingPanel.vue'
 import OperationsPricePanel from './OperationsPricePanel.vue'
 import OperationsRecentPanel from './OperationsRecentPanel.vue'
 import OperationsScopePicker from './OperationsScopePicker.vue'
-import { describeOperationsError, formatInstant } from './format'
+import { describeOperationsError } from './format'
 
 // 运营首页（只读）：首屏依次为「待我处理」「最近上新」「常用分组成本」，范围选择下沉到成本区。
 // - 进入后自动读取首个已授权范围作为默认范围，不遍历多个范围、不写入；范围可在成本区切换。
@@ -143,7 +143,6 @@ const priceReady = computed(() => home.value.phase === 'ready' && home.value.dat
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h2 v-if="!priceReady" id="ops-cost-heading" class="text-sm font-semibold">常用分组成本</h2>
         <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span v-if="home.data">服务端读取时间 {{ formatInstant(home.data.as_of) }}</span>
           <Button v-if="hasScope" variant="ghost" size="sm" :disabled="loading" @click="ops.reload()">
             <RefreshCw :class="loading ? 'animate-spin motion-reduce:animate-none' : ''" aria-hidden="true" />
             重新读取

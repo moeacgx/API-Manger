@@ -103,11 +103,11 @@ function canOpen(job: PendingJob): string {
           <li v-for="job in pending.items" :key="job.job_id">
             <button
               type="button"
-              class="group flex min-h-11 w-full min-w-0 items-start gap-3 bg-card px-4 py-3 text-left transition-colors hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              class="group grid min-h-11 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 bg-card px-4 py-3 text-left transition-colors hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:flex sm:gap-3"
               :data-job-id="job.job_id"
               @click="emit('openJob', job.job_id)"
             >
-              <span class="mt-0.5 shrink-0">
+              <span class="col-start-1 row-start-1 shrink-0 sm:mt-0.5">
                 <Badge
                   v-if="detailOf(job).phase === 'ready' && detailOf(job).job"
                   :variant="jobStatusCopy(detailOf(job).job!.status).tone"
@@ -118,8 +118,8 @@ function canOpen(job: PendingJob): string {
                 <Badge v-else variant="neutral">模拟规则预检</Badge>
               </span>
 
-              <span class="min-w-0 flex-1">
-                <span class="block text-sm font-medium break-all">{{ canOpen(job) }}</span>
+              <span class="col-start-1 row-start-2 min-w-0 flex-1 sm:row-start-auto">
+                <span class="block text-sm font-medium break-words">{{ canOpen(job) }}</span>
                 <span class="mt-0.5 block text-xs text-muted-foreground">
                   <template v-if="detailOf(job).phase === 'loading'" data-state="detail-loading">正在读取任务详情…</template>
                   <template v-else-if="detailOf(job).phase === 'mismatch'" data-state="detail-mismatch">任务详情与待办不一致，已按无法核对处理。</template>
@@ -128,7 +128,7 @@ function canOpen(job: PendingJob): string {
                 </span>
               </span>
 
-              <ChevronRight class="mt-1 size-4 shrink-0 text-muted-foreground/50 group-hover:text-foreground" aria-hidden="true" />
+              <ChevronRight class="col-start-2 row-span-2 row-start-1 mt-1 size-4 shrink-0 text-muted-foreground/50 group-hover:text-foreground" aria-hidden="true" />
             </button>
           </li>
         </ul>

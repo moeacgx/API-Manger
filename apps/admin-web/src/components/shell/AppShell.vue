@@ -69,6 +69,29 @@ function openReadiness() {
             <span class="truncate text-[15px] font-semibold tracking-[-0.01em]">API-Manger</span>
           </div>
 
+          <!-- 一级导航紧跟品牌；窄屏换到第二行，横向滚动仅发生在导航内部。 -->
+          <nav
+            aria-label="主导航"
+            class="order-last -mx-1 flex w-full gap-1 overflow-x-auto pb-2 md:order-none md:mx-0 md:ml-2 md:w-auto md:flex-1 md:items-center md:gap-0.5 md:overflow-visible md:pb-0"
+            style="scrollbar-width: none"
+          >
+            <button
+              v-for="item in primaryItems"
+              :key="item.id"
+              type="button"
+              class="shrink-0 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors md:px-2.5 md:py-1.5 md:text-[13px]"
+              :class="
+                isPrimaryCurrent(item.id, page)
+                  ? 'bg-accent text-accent-foreground'
+                  : 'text-muted-foreground md:hover:bg-secondary md:hover:text-foreground'
+              "
+              :aria-current="primaryCurrent(item.id)"
+              @click="emit('navigate', item.id)"
+            >
+              {{ item.label }}
+            </button>
+          </nav>
+
           <div class="ml-auto flex shrink-0 items-center gap-2 py-2 md:py-0">
             <Button v-if="canSeeSetup" variant="ghost" size="sm" @click="emit('navigate', 'setup')">
               <Settings aria-hidden="true" />
@@ -110,29 +133,6 @@ function openReadiness() {
             </Button>
           </div>
 
-          <!-- 一级入口：宽屏横向排在品牌之后；窄屏 order-last 落到第二行。
-               只在自身横滑，不让整页横溢；全页只有这一处导航声明当前页。 -->
-          <nav
-            aria-label="主导航"
-            class="order-last -mx-1 flex w-full gap-1 overflow-x-auto pb-2 md:order-none md:mx-0 md:ml-2 md:w-auto md:flex-1 md:items-center md:gap-0.5 md:overflow-visible md:pb-0"
-            style="scrollbar-width: none"
-          >
-            <button
-              v-for="item in primaryItems"
-              :key="item.id"
-              type="button"
-              class="shrink-0 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors md:px-2.5 md:py-1.5 md:text-[13px]"
-              :class="
-                isPrimaryCurrent(item.id, page)
-                  ? 'bg-accent text-accent-foreground'
-                  : 'text-muted-foreground md:hover:bg-secondary md:hover:text-foreground'
-              "
-              :aria-current="primaryCurrent(item.id)"
-              @click="emit('navigate', item.id)"
-            >
-              {{ item.label }}
-            </button>
-          </nav>
         </div>
 
         <!-- 线上运营区内的次导航：流量历史、财务核对、运营助手；具体页面由这里标记 aria-current。 -->

@@ -284,7 +284,7 @@ describe('ChannelCatalog 页面', () => {
     wrapper.unmount()
   })
 
-  it('模型优先：先按模型汇总，点开后按站点与分组展开线路，可返回全部模型', async () => {
+  it('模型优先：先按模型汇总，点开后进入模型详情（含概览、紧凑筛选与线路列表），可返回目录', async () => {
     const lines = [
       makeLine('pass', '0.20'),
       {
@@ -312,16 +312,23 @@ describe('ChannelCatalog 页面', () => {
     await wrapper.get('[aria-label="打开 M-pass 的线路比较"]').trigger('click')
     await settle()
 
-    // 点开后才展开站点 → 分组 → 线路，并按模型键请求服务端。
+    // 进入独立的模型详情层级：目录的页签与全局筛选让位给详情页的返回入口与概览。
     expect(wrapper.find('[data-testid="model-lines-table"]').exists()).toBe(false)
+    expect(wrapper.find('[role="tab"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="model-detail-overview"]').exists()).toBe(true)
+    expect(wrapper.get('[aria-label="返回模型目录"]').text()).toContain('返回模型目录')
+    expect(wrapper.text()).toContain('M-pass')
     expect(wrapper.text()).toContain('DragonAPI · Plus')
     expect(wrapper.text()).toContain('PoolAPI · Pro')
     expect(wrapper.findAll('[aria-label="把 M-pass 手动加入试测"]')).toHaveLength(2)
     expect(spy.mock.calls.some(([input]) => String(input).includes('model_key=k-pass'))).toBe(true)
 
-    await wrapper.findAll('button').find((button) => button.text().includes('全部模型'))!.trigger('click')
+    // 返回目录：模型汇总与页签一起回来，不再显示详情页。
+    await wrapper.get('[aria-label="返回模型目录"]').trigger('click')
     await settle()
     expect(wrapper.find('[data-testid="model-lines-table"]').exists()).toBe(true)
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(3)
+    expect(wrapper.find('[data-testid="model-detail-overview"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

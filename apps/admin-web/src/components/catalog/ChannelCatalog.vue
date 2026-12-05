@@ -14,6 +14,7 @@ import { describeCatalogError } from '@/lib/catalog-error'
 import AddSiteDialog from './AddSiteDialog.vue'
 import CatalogFilters from './CatalogFilters.vue'
 import CatalogPagination from './CatalogPagination.vue'
+import ModelDetailView from './ModelDetailView.vue'
 import ModelLinesTable from './ModelLinesTable.vue'
 import SiteDetailDrawer from './SiteDetailDrawer.vue'
 import SiteList from './SiteList.vue'
@@ -230,6 +231,10 @@ function onTab(value: string | number) {
   if (typeof value === 'string') setTab(value as CatalogTab)
 }
 
+// 模型详情是独立层级：只在“模型”页签且带模型键时出现，退出后回到模型目录。
+const detailModelKey = computed(() => view.value.modelKey ?? '')
+const isModelDetail = computed(() => view.value.tab === 'models' && detailModelKey.value !== '')
+
 async function submitAddSite(input: CreateSiteInput) {
   addError.value = null
   const result = await addSite(input)
@@ -325,7 +330,32 @@ function onSourceImported() {
       </div>
     </Alert>
 
-    <Tabs :model-value="view.tab" @update:model-value="onTab">
+    <!-- 模型详情：从模型目录点开单独的层级；退出后回到目录与原来的页签、筛选。 -->
+    <template v-if="isModelDetail">
+      <ModelDetailView
+        :state="lines"
+        :tags="tags.items"
+        :model-key="detailModelKey"
+        :has-filters="hasFilters"
+        :busy="mutating"
+        @back="clearModelFilter"
+        @open-site="openSite"
+        @manual-intake="manualLine = $event"
+        @clear-filters="clearFilters"
+        @retry="reload"
+      />
+      <CatalogPagination
+        v-if="lines.phase === 'ready' && lines.items.length > 0"
+        :page="lines.page"
+        :limit="lines.limit"
+        :total="lines.total"
+        :count="lines.items.length"
+        :disabled="mutating"
+        @page="setPage"
+      />
+    </template>
+
+    <Tabs v-else :model-value="view.tab" @update:model-value="onTab">
       <TabsList aria-label="渠道目录视图">
         <TabsTrigger value="models">
           <ListChecks aria-hidden="true" />
@@ -363,10 +393,9 @@ function onSourceImported() {
             :tags="tags.items"
             :has-filters="hasFilters"
             :busy="mutating"
-            :model-key="view.modelKey"
+            :model-key="null"
             @open-site="openSite"
-            @focus-model="focusModel"
-            @clear-model="clearModelFilter"
+            @open-model="focusModel"
             @manual-intake="manualLine = $event"
             @clear-filters="clearFilters"
             @retry="reload"

@@ -1,0 +1,207 @@
+import { mount } from '@vue/test-utils'
+import { describe, expect, it } from 'vitest'
+import type { LineItem, QuoteState } from '@/api/catalog'
+import type { ListState } from '@/composables/useCatalog'
+import ModelDetailView from './ModelDetailView.vue'
+
+// 模型详情页：只呈现当前接口能给出的字段。
+// 线路总数取服务端分页总数；站点、分组、上架与报价分布只统计当前页返回的线路，
+// 分页时必须写明范围。官方参考价、上下文长度与来源类型不在接口里，页面不虚构。
+
+function makeLine(overrides: Partial<LineItem> = {}): LineItem {
+  return {
+    id: 'l1',
+    model_key: 'openai/gpt-5',
+    model_name: 'GPT-5',
+    listed: true,
+    quote: {
+      state: 'comparable',
+      nominal_multiplier: '2.00',
+      effective_multiplier: '0.20',
+      currency: 'CNY',
+      billing_unit: '1M tokens',
+      checked_at: '2026-12-01T08:00:00Z',
+    },
+    site_id: 's1',
+    site_name: 'DragonAPI',
+    group_id: 'g1',
+    group_name: 'Plus',
+    category_key: 'codex',
+    confirmed_tag_keys: [],
+    ...overrides,
+  }
+}
+
+function lineWith(id: string, quoteState: QuoteState, listed: boolean, site: [string, string]): LineItem {
+  return makeLine({
+    id,
+    listed,
+    site_id: site[0],
+    site_name: site[1],
+    group_id: `g-${id}`,
+    group_name: `G-${id}`,
+    quote: { ...makeLine().quote, state: quoteState, effective_multiplier: quoteState === 'comparable' ? '0.20' : null },
+  })
+}
+
+function stateOf(items: LineItem[], total = items.length): ListState<LineItem> {
+  return { phase: 'ready', items, total, page: 1, limit: 25, error: null }
+}
+
+function mountView(items: LineItem[], total = items.length) {
+  return mount(ModelDetailView, {
+    props: {
+      state: stateOf(items, total),
+      tags: [],
+      modelKey: 'openai/gpt-5',
+      hasFilters: true,
+    },
+  })
+}
+
+describe('模型详情页', () => {
+  it('显示返回入口、模型标题与来源总数；分页时站点与分组只按当前页统计', async () => {
+    const wrapper = mountView(
+      [
+        makeLine({ id: 'l1' }),
+        makeLine({ id: 'l2', site_id: 's2', site_name: 'PoolAPI', group_id: 'g2', group_name: 'Pro' }),
+        makeLine({ id: 'l3', site_id: 's2', site_name: 'PoolAPI', group_id: 'g3', group_name: 'Max' }),
+      ],
+      40,
+    )
+
+    const text = wrapper.text()
+    expect(text).toContain('GPT-5')
+    expect(text).toContain('openai/gpt-5')
+    // 线路总数是服务端总数，不是本页条数。
+    expect(text).toContain('共 40 条线路')
+    expect(text).toContain('当前页 2 个站点 · 3 个分组')
+    // 接口没有官方价与上下文长度，页面不能编造。
+    expect(text).not.toContain('元 / 百万 Token')
+    expect(text).not.toContain('上下文长度 ')
+
+    await wrapper.get('[aria-label="返回模型目录"]').trigger('click')
+    expect(wrapper.emitted('back')).toHaveLength(1)
+  })
+
+  it('整模型都在同一页时按完整数据统计，不写“当前页”', () => {
+    const wrapper = mountView([makeLine({ id: 'l1' }), makeLine({ id: 'l2', site_id: 's2', site_name: 'PoolAPI' })], 2)
+    const text = wrapper.text()
+
+    expect(text).toContain('共 2 条线路')
+    expect(text).toContain('2 个站点')
+    expect(text).not.toContain('当前页 2 个站点')
+    expect(text).not.toContain('（当前页）')
+  })
+
+  it('概览分别统计上架与报价状态，不按站点名称推断质量', () => {
+    const wrapper = mountView([
+      lineWith('a', 'comparable', true, ['s1', 'DragonAPI']),
+      lineWith('b', 'unverified', true, ['s1', 'DragonAPI']),
+      lineWith('c', 'stale', false, ['s2', 'PoolAPI']),
+      lineWith('d', 'incomparable', false, ['s2', 'PoolAPI']),
+    ])
+    const text = wrapper.text()
+
+    expect(text).toContain('已上架 2')
+    expect(text).toContain('未上架 2')
+    expect(text).toContain('可比报价 1')
+    expect(text).toContain('待核对 1')
+    expect(text).toContain('资料过期 1')
+    expect(text).toContain('无可比口径 1')
+  })
+
+  it('来源站点按当前页线路数统计，并标明统计范围', () => {
+    const wrapper = mountView(
+      [
+        makeLine({ id: 'l1' }),
+        makeLine({ id: 'l2' }),
+        makeLine({ id: 'l3', site_id: 's2', site_name: 'PoolAPI', group_id: 'g2' }),
+      ],
+      30,
+    )
+    const text = wrapper.text()
+
+    expect(text).toContain('来源站点（当前页）')
+    expect(text).toContain('DragonAPI 2 条')
+    expect(text).toContain('PoolAPI 1 条')
+  })
+
+  it('紧凑筛选只作用于当前页返回的线路：搜索、报价状态与上架状态', async () => {
+    const wrapper = mountView(
+      [
+        makeLine({ id: 'l1' }),
+        makeLine({ id: 'l2', site_id: 's2', site_name: 'PoolAPI', group_id: 'g2' }),
+        lineWith('l3', 'unverified', false, ['s1', 'DragonAPI']),
+      ],
+      30,
+    )
+    const rows = () => wrapper.findAll('[aria-label$="手动加入试测"]')
+    expect(rows()).toHaveLength(3)
+    expect(wrapper.text()).toContain('已显示 3 / 3 条')
+
+    await wrapper.get('[aria-label="在本模型线路中搜索"]').setValue('pool')
+    expect(rows()).toHaveLength(1)
+    expect(wrapper.text()).toContain('已显示 1 / 3 条')
+    expect(wrapper.text()).not.toContain('DragonAPI · Plus')
+
+    await wrapper.get('[aria-label="在本模型线路中搜索"]').setValue('')
+    await wrapper.get('[aria-label="只看待核对线路"]').trigger('click')
+    expect(rows()).toHaveLength(1)
+    expect(wrapper.emitted('manual-intake')).toBeUndefined()
+
+    await wrapper.get('[aria-label="只看待核对线路"]').trigger('click')
+    await wrapper.get('[aria-label="只看未上架线路"]').trigger('click')
+    expect(rows()).toHaveLength(1)
+  })
+
+  it('本页筛选没有命中时给出清除入口，不清空全局目录条件', async () => {
+    const wrapper = mountView([makeLine({ id: 'l1' })])
+    await wrapper.get('[aria-label="在本模型线路中搜索"]').setValue('nope')
+
+    expect(wrapper.text()).toContain('没有符合条件的模型线路')
+    const clear = wrapper.findAll('button').find((button) => button.text().includes('清除筛选'))!
+    await clear.trigger('click')
+
+    expect(wrapper.findAll('[aria-label$="手动加入试测"]')).toHaveLength(1)
+    // 本页筛选由详情页自己清理，不向上清除目录的搜索与分类条件。
+    expect(wrapper.emitted('clear-filters')).toBeUndefined()
+  })
+
+  it('点线路标题打开该站点详情，加入试测把整条线路交给现有资格检查', async () => {
+    const wrapper = mountView([makeLine({ id: 'l1' })])
+
+    await wrapper.get('[aria-label="查看 GPT-5 的站点详情"]').trigger('click')
+    expect(wrapper.emitted('open-site')![0]).toEqual(['s1'])
+
+    await wrapper.get('[aria-label="把 GPT-5 手动加入试测"]').trigger('click')
+    expect((wrapper.emitted('manual-intake')![0]![0] as LineItem).id).toBe('l1')
+  })
+
+  it('载入中与失败时保留返回入口，不显示概览数字', async () => {
+    const loading = mount(ModelDetailView, {
+      props: {
+        state: { phase: 'loading', items: [], total: 0, page: 1, limit: 25, error: null },
+        tags: [],
+        modelKey: 'openai/gpt-5',
+        hasFilters: false,
+      },
+    })
+    expect(loading.text()).toContain('正在载入模型线路')
+    expect(loading.find('[data-testid="model-detail-overview"]').exists()).toBe(false)
+    expect(loading.find('[aria-label="返回模型目录"]').exists()).toBe(true)
+    loading.unmount()
+
+    const failed = mount(ModelDetailView, {
+      props: {
+        state: { phase: 'error', items: [], total: 0, page: 1, limit: 25, error: new Error('boom') },
+        tags: [],
+        modelKey: 'openai/gpt-5',
+        hasFilters: false,
+      },
+    })
+    expect(failed.find('[data-testid="model-detail-overview"]').exists()).toBe(false)
+    await failed.findAll('button').find((button) => button.text() === '重试')!.trigger('click')
+    expect(failed.emitted('retry')).toHaveLength(1)
+  })
+})

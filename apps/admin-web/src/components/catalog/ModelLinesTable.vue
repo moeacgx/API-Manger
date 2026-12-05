@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import {
-  ArrowLeft,
   ChevronRight,
   Filter,
   FlaskConical,
@@ -29,7 +28,8 @@ import QuoteDisplay from './QuoteDisplay.vue'
 import StatusBadge from './StatusBadge.vue'
 
 // 模型优先：默认按模型汇总这一页线路（模型 → 站点/分组 → 线路）。
-// 点模型后由父组件把 model_key 作为服务端筛选，再按站点 → 分组展开线路；
+// model_key 非空时由父级的模型详情页渲染：这里只负责“站点 → 分组 → 线路”列表，
+// 返回入口、模型标题与概览都在详情页，避免同一层级出现两套标题。
 // 倍率仍是唯一主值，缺项不补 0，也不参与最低价比较。
 
 const props = withDefaults(
@@ -46,8 +46,8 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'open-site': [id: string]
-  'focus-model': [key: string]
-  'clear-model': []
+  /** 打开模型详情页：由父级把 model_key 作为服务端筛选后整页展开。 */
+  'open-model': [key: string]
   /** 手动加入试测：把整条线路交给入库页的资格检查入口。 */
   'manual-intake': [line: LineItem]
   'clear-filters': []
@@ -161,8 +161,6 @@ const groups = computed<GroupBlock[]>(() => {
   }
   return [...blocks.values()]
 })
-
-const focusedName = computed(() => props.state.items[0]?.model_name ?? props.modelKey ?? '')
 </script>
 
 <template>
@@ -232,9 +230,9 @@ const focusedName = computed(() => props.state.items[0]?.model_name ?? props.mod
                   <button
                     type="button"
                     class="mt-0.5 grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-                    :aria-label="`只看模型 ${row.name} 的全部线路`"
-                    :title="`只看 ${row.name} 的全部线路`"
-                    @click="emit('focus-model', row.key)"
+                    :aria-label="`打开 ${row.name} 的模型详情`"
+                    :title="`查看 ${row.name} 的模型详情`"
+                    @click="emit('open-model', row.key)"
                   >
                     <Filter class="size-4" aria-hidden="true" />
                   </button>
@@ -288,7 +286,7 @@ const focusedName = computed(() => props.state.items[0]?.model_name ?? props.mod
                   size="sm"
                   class="whitespace-nowrap"
                   :aria-label="`打开 ${row.name} 的线路比较`"
-                  @click="emit('focus-model', row.key)"
+                  @click="emit('open-model', row.key)"
                 >
                   看线路
                   <ChevronRight aria-hidden="true" />
@@ -306,22 +304,8 @@ const focusedName = computed(() => props.state.items[0]?.model_name ?? props.mod
       </div>
     </template>
 
-    <!-- 单模型视图：返回全部模型 → 站点 → 分组 → 线路。 -->
+    <!-- 单模型视图：站点 → 分组 → 线路；标题与返回入口由模型详情页提供。 -->
     <template v-else>
-      <div class="flex flex-wrap items-baseline justify-between gap-2">
-        <button
-          type="button"
-          class="-ml-1 inline-flex items-center gap-1.5 rounded px-1 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
-          @click="emit('clear-model')"
-        >
-          <ArrowLeft class="size-3.5" aria-hidden="true" />
-          全部模型
-        </button>
-        <p class="text-[11px] text-muted-foreground">
-          {{ focusedName }} · {{ groups.length }} 个分组 · {{ state.items.length }} 条线路
-        </p>
-      </div>
-
       <div v-for="group in groups" :key="group.key" class="overflow-hidden rounded-lg border bg-card">
         <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b bg-muted/40 px-4 py-2">
           <div class="min-w-0">
@@ -350,7 +334,14 @@ const focusedName = computed(() => props.state.items[0]?.model_name ?? props.mod
             class="grid gap-x-3 gap-y-1.5 px-4 py-2.5 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_110px_90px] lg:items-center"
           >
             <div class="min-w-0">
-              <p class="truncate text-[13px] font-medium">{{ line.model_name }}</p>
+              <button
+                type="button"
+                class="block max-w-full truncate text-left text-[13px] font-medium underline-offset-4 hover:underline"
+                :aria-label="`查看 ${line.model_name} 的站点详情`"
+                @click="emit('open-site', line.site_id)"
+              >
+                {{ line.model_name }}
+              </button>
               <p class="font-mono text-[10px] break-all text-muted-foreground">{{ line.id }}</p>
               <div class="mt-0.5 flex flex-wrap gap-1">
                 <span

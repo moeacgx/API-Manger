@@ -210,7 +210,7 @@ impl ReferenceWorkspace {
                 let _ = fs::remove_dir(&probe);
                 return Err(Reason::ReferenceInvalid);
             }
-            return Ok(Self { root });
+            Ok(Self { root })
         }
         #[cfg(not(target_os = "linux"))]
         {

@@ -62,6 +62,16 @@ export const PRIMARY_PAGES: AppPage[] = [
 /** 线上运营区内的次级入口：保留流量历史与财务核对。 */
 export const OPERATIONS_PAGES: AppPage[] = ['traffic', 'finance']
 
+/**
+ * 模型测试证据卡片到「渠道管理」的一次性直达意图：只带精确站点 ID，不带站点名。
+ * nonce 自增，同一目标重复点击也会重新触发；每个 nonce 只会被处理一次。
+ */
+export interface ChannelIntent {
+  siteId: string
+  intent: 'groups' | 'edit'
+  nonce: number
+}
+
 export const DEFAULT_PAGE: AppPage = 'operations'
 
 /**

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { Database, Globe, KeyRound, ListChecks, Plus, Settings, ShieldCheck, Star, Tags, TriangleAlert, X } from '@lucide/vue'
 import type { CatalogMetadata, CreateSiteInput, CreateTagInput, LineItem, ModelLine } from '@/api/catalog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -9,6 +9,8 @@ import { HelpTip } from '@/components/ui/help'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import ManualIntakeDialog from '@/components/intake/ManualIntakeDialog.vue'
+import { isValidSiteId } from '@/api/quality'
+import type { ChannelIntent } from '@/lib/app-pages'
 import { useCatalog, type CatalogTab } from '@/composables/useCatalog'
 import { describeCatalogError } from '@/lib/catalog-error'
 import AddSiteDialog from './AddSiteDialog.vue'
@@ -35,9 +37,19 @@ import { bumpSiteIcon } from '@/lib/site-icon-refresh'
 // 只有精确 administrator 显示分类写入口；其余角色或角色丢失时隐藏，只读摘要与收藏不受影响。
 // initialTab：渠道与分组按模型浏览（默认），渠道管理初始停在“已收录”；两个页面各自持有状态。
 // heading/description：两个页面共用这套目录能力，但页面标题不同，说明文字跟随当前视图。
+// channelIntent：模型测试证据卡片发来的一次性直达意图（带自增 nonce）。
+// 只按精确站点 ID 打开现有站点抽屉；“groups”滚动到分组区，“edit”经已授权的站点资料路径打开编辑，
+// 角色或可写状态没有确认前不会打开编辑，也不触发任何写入。同一 nonce 只处理一次。
 const props = withDefaults(
-  defineProps<{ role?: string | null; initialTab?: CatalogTab; heading?: string; description?: string }>(),
+  defineProps<{
+    role?: string | null
+    initialTab?: CatalogTab
+    heading?: string
+    description?: string
+    channelIntent?: ChannelIntent | null
+  }>(),
   {
+    channelIntent: null,
     initialTab: 'models',
     heading: '目录',
     description: '倍率为折算后的服务端原值；缺项显示待核对，不参与最低价比较。收录、授权与上架各自独立。',
@@ -161,6 +173,87 @@ function onMetadataSaved(metadata: CatalogMetadata) {
   if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
   void reload()
 }
+
+// ---- 模型测试直达意图 ----
+// pending 只在当前站点详情仍是目标站点时有效：详情换成别的站点、关闭、读取失败、页面停用、
+// 意图被撤销或编辑权限被撤销，都会作废它；迟到的详情不会再打开别的渠道或编辑。
+const pendingIntent = ref<ChannelIntent | null>(null)
+let handledNonce = 0
+let scrollTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelScroll() {
+  if (scrollTimer !== null) clearTimeout(scrollTimer)
+  scrollTimer = null
+}
+
+/** 抽屉内容在弹层里渲染，可能晚一拍才出现：有限次重试，找不到就放弃，不影响抽屉本身。 */
+function scrollToGroups(attempt = 0) {
+  cancelScroll()
+  const heading = document.getElementById('groups-title')
+  if (heading) {
+    const section = heading.closest('section') ?? heading
+    if (typeof section.scrollIntoView === 'function') section.scrollIntoView({ block: 'start' })
+    return
+  }
+  if (attempt >= 5) return
+  scrollTimer = setTimeout(() => scrollToGroups(attempt + 1), 0)
+}
+
+watch(
+  () => props.channelIntent,
+  (next) => {
+    if (!next) {
+      pendingIntent.value = null
+      cancelScroll()
+      return
+    }
+    if (next.nonce <= handledNonce) return
+    handledNonce = next.nonce
+    // 站点名不是 ID：只接受合规的精确站点 ID，其余一律忽略。
+    if (!isValidSiteId(next.siteId) || (next.intent !== 'groups' && next.intent !== 'edit')) return
+    pendingIntent.value = { siteId: next.siteId, intent: next.intent, nonce: next.nonce }
+    cancelScroll()
+    openSite(next.siteId)
+  },
+  { immediate: true },
+)
+
+watch(
+  [detail, pendingIntent, () => adminRole.phase.value, canEditMetadata, () => props.role],
+  () => {
+    const pending = pendingIntent.value
+    if (!pending) return
+    const current = detail.value
+    if (current.phase === 'closed' || current.id !== pending.siteId) {
+      pendingIntent.value = null
+      return
+    }
+    if (current.phase === 'loading') return
+    // 失败或回执里的站点不是目标站点（异常响应）：作废，不当作目标渠道处理。
+    if (current.phase === 'error' || current.detail.site?.id !== pending.siteId) {
+      pendingIntent.value = null
+      return
+    }
+    if (pending.intent === 'groups') {
+      pendingIntent.value = null
+      void nextTick(() => scrollToGroups())
+      return
+    }
+    // 编辑：等会话角色读完。读不到或不是管理员时只读，不打开编辑、不写任何东西。
+    if (adminRole.phase.value === 'loading' || adminRole.phase.value === 'idle') return
+    pendingIntent.value = null
+    if (props.role === 'administrator' && canEditMetadata.value) {
+      onEditMetadata({ kind: 'site', id: current.id, name: current.detail.site.name })
+    }
+  },
+  { flush: 'post' },
+)
+
+onDeactivated(() => {
+  pendingIntent.value = null
+  cancelScroll()
+})
+onBeforeUnmount(cancelScroll)
 
 /** 抽屉里“单独试测”复用页面已有的手动试测对话框。 */
 function onDrawerManualIntake(line: ModelLine) {

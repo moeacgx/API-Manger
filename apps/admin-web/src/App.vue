@@ -15,7 +15,8 @@ import ReadinessPanel from '@/components/shell/ReadinessPanel.vue'
 import TrafficHistoryPage from '@/components/traffic/TrafficHistoryPage.vue'
 import { useReadiness } from '@/composables/useReadiness'
 import { useSession } from '@/composables/useSession'
-import { DEFAULT_PAGE, resolveLandingPage, type AppPage } from '@/lib/app-pages'
+import { isValidSiteId } from '@/api/quality'
+import { DEFAULT_PAGE, resolveLandingPage, type AppPage, type ChannelIntent } from '@/lib/app-pages'
 
 const page = ref<AppPage>(DEFAULT_PAGE)
 // 登录前可见的健康页；只显示后端就绪状态，不含管理数据。
@@ -49,6 +50,30 @@ watch(
   () => (session.value.phase === 'authenticated' ? session.value.epoch : null),
   () => {
     intakeFocus.value = null
+    channelIntent.value = null
+  },
+)
+
+// 模型测试证据卡片 → 渠道管理的一次性直达：只带精确站点 ID 与意图，不带站点名。
+// 带自增 nonce，同一目标重复点击会重新触发；离开渠道管理、会话换代或角色变化即作废，
+// 不会把迟到或旧的意图带进别的页面、别的会话。
+const channelIntent = ref<ChannelIntent | null>(null)
+let channelNonce = 0
+function openChannel(payload: { siteId: string; intent: 'groups' | 'edit' }) {
+  if (session.value.phase !== 'authenticated') return
+  if (!payload || !isValidSiteId(payload.siteId)) return
+  if (payload.intent !== 'groups' && payload.intent !== 'edit') return
+  channelNonce += 1
+  channelIntent.value = { siteId: payload.siteId, intent: payload.intent, nonce: channelNonce }
+  page.value = 'channels'
+}
+watch(page, (next) => {
+  if (next !== 'channels') channelIntent.value = null
+})
+watch(
+  () => (session.value.phase === 'authenticated' ? session.value.user.role : null),
+  () => {
+    channelIntent.value = null
   },
 )
 
@@ -124,6 +149,7 @@ function navigate(target: AppPage) {
         key="channels"
         :role="session.user.role"
         initial-tab="collected"
+        :channel-intent="channelIntent"
         heading="站点收录"
         description="已收录与未收录站点、来源与配置。收录只是登记来源，授权接入与上架各自独立。"
         @detail-change="setCatalogDetail"
@@ -135,7 +161,12 @@ function navigate(target: AppPage) {
         :focus-job-id="intakeFocus?.jobId ?? null"
         :focus-nonce="intakeFocus?.nonce ?? 0"
       />
-      <QualityPage v-else-if="page === 'quality'" />
+      <QualityPage
+        v-else-if="page === 'quality'"
+        :user-id="session.user.id"
+        :role="session.user.role"
+        @open-channel="openChannel"
+      />
       <OperationsHomePage
         v-else-if="page === 'operations'"
         :role="session.user.role"

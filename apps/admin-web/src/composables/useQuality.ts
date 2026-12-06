@@ -1,10 +1,12 @@
 import { computed, getCurrentScope, onScopeDispose, shallowRef } from 'vue'
 import {
+  isValidSiteId,
   newOperationKey,
   qualityApi,
   QualityApiError,
   type CandidateResult,
   type EvidenceItem,
+  type EvidenceQuery,
   type Operation,
   type PlanDetail,
   type PlanSpec,
@@ -93,6 +95,8 @@ export interface EvidenceFilters {
   from: string | null
   until: string | null
   source: Source | null
+  /** 正式渠道（站点）筛选；null/缺省表示不限。出站时转为 site_id。 */
+  siteId?: string | null
 }
 
 export interface EvidenceState {
@@ -171,7 +175,7 @@ export interface UseQualityOptions {
   detailConcurrency?: number
 }
 
-const DEFAULT_FILTERS: EvidenceFilters = { from: null, until: null, source: null }
+const DEFAULT_FILTERS: EvidenceFilters = { from: null, until: null, source: null, siteId: null }
 
 function idleOperation(key: string | null = null): OperationState {
   return {
@@ -796,13 +800,15 @@ export function useQuality(options: UseQualityOptions = {}) {
     evidenceController = controller
     const seq = ++evidenceSeq
 
-    const query = {
+    const query: EvidenceQuery = {
       after: reset ? undefined : state.nextAfter ?? undefined,
       limit: state.limit,
       from: state.filters.from ?? undefined,
       until: state.filters.until ?? undefined,
       source: state.filters.source ?? undefined,
     }
+    // 只在指定时才带 site_id；不指定就不出现该键。
+    if (state.filters.siteId) query.site_id = state.filters.siteId
 
     evidence.value = reset
       ? {
@@ -854,9 +860,21 @@ export function useQuality(options: UseQualityOptions = {}) {
   function applyEvidenceFilters(patch: Partial<EvidenceFilters>) {
     const key = selectedKey.value
     if (!key) return
+    const next: Partial<EvidenceFilters> = { ...patch }
+    if ('siteId' in next) {
+      // 空值等同清除；非法 ID 整体拒绝，不改筛选、不发请求。
+      const raw = next.siteId
+      if (raw === undefined || raw === null || raw === '') {
+        next.siteId = null
+      } else if (!isValidSiteId(raw)) {
+        notice.value = { tone: 'error', text: '渠道筛选无效，已忽略本次筛选' }
+        return
+      }
+    }
+    // 任何筛选变化都从头读取：reset 会清空游标与已载入条目。
     evidence.value = {
       ...evidence.value,
-      filters: { ...evidence.value.filters, ...patch },
+      filters: { ...evidence.value.filters, ...next },
     }
     void loadEvidence(true)
   }

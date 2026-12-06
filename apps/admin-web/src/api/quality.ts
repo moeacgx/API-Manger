@@ -230,11 +230,24 @@ interface EvidenceItemBase {
   recorded_at: string
 }
 
+/**
+ * 服务端按精确 scope 投影出的正式渠道归属；只用于展示与跳转，名称不当作 ID 使用。
+ * 缺失或 null 表示归属未知，界面不提供任何渠道操作。
+ */
+export interface EvidenceCatalogRef {
+  site_id: string
+  site_name: string
+  group_id: string
+  group_name: string
+}
+
 export interface VisibleEvidenceItem extends EvidenceItemBase {
   source: Source
   outcome: Outcome
   snapshot: PublicTargetSnapshot
   evidence: RoundEvidence
+  /** 可选；隐藏条目没有该字段，也不额外暴露归属。 */
+  catalog?: EvidenceCatalogRef | null
 }
 
 export interface HiddenEvidenceItem extends EvidenceItemBase {
@@ -322,6 +335,15 @@ export interface EvidenceQuery {
   from?: string
   until?: string
   source?: Source
+  /** 正式渠道（站点）筛选；只在指定时才进入请求，必须是合理的站点 ID。 */
+  site_id?: string
+}
+
+/** 与服务端站点 ID 约束一致：1–200 个 ASCII 字母数字或 - _ . : /。 */
+const SITE_ID_PATTERN = /^[A-Za-z0-9_.:/-]{1,200}$/
+
+export function isValidSiteId(value: unknown): value is string {
+  return typeof value === 'string' && SITE_ID_PATTERN.test(value)
 }
 
 export type QualityErrorKind =
@@ -482,12 +504,16 @@ export function fetchEvidence(
   query: EvidenceQuery = {},
   options: QualityRequestOptions = {},
 ): Promise<EvidencePage> {
+  if (query.site_id !== undefined && !isValidSiteId(query.site_id)) {
+    return Promise.reject(new QualityApiError('invalid'))
+  }
   const suffix = buildQuery({
     after: query.after,
     limit: query.limit,
     from: query.from,
     until: query.until,
     source: query.source,
+    site_id: query.site_id,
   })
   return request<EvidencePage>(`/plans/${encodeURIComponent(key)}/evidence${suffix}`, {
     timeoutMs: EVIDENCE_TIMEOUT_MS,

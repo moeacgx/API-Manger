@@ -367,3 +367,100 @@ describe('useQuality：证据分页与筛选', () => {
     quality.stop()
   })
 })
+
+describe('useQuality：正式渠道筛选', () => {
+  async function ready(responses: unknown[]) {
+    const fetchEvidence = vi.fn()
+    for (const page of responses) fetchEvidence.mockResolvedValueOnce(page)
+    fetchEvidence.mockResolvedValue({ items: [], next_after: null, limit: 2 })
+    const api = makeApi({ fetchEvidence })
+    const quality = useQuality({ api: asApi(api), autoLoad: false, limit: 2 })
+    await quality.loadPlans(true)
+    await settle()
+    return { api, quality }
+  }
+  const queryAt = (api: ReturnType<typeof makeApi>, index: number) =>
+    api.fetchEvidence.mock.calls[index]![1] as Record<string, unknown>
+
+  it('指定 siteId 时出站 site_id，游标清空，其余筛选与方案保持', async () => {
+    const { api, quality } = await ready([
+      { items: [evidenceItem(1), evidenceItem(2)], next_after: 2, limit: 2 },
+      { items: [evidenceItem(3)], next_after: 3, limit: 2 },
+      { items: [evidenceItem(7)], next_after: 7, limit: 2 },
+    ])
+    expect(queryAt(api, 0)).toEqual({ after: undefined, limit: 2 })
+    expect('site_id' in queryAt(api, 0)).toBe(false)
+
+    await quality.loadMoreEvidence()
+    expect(queryAt(api, 1).after).toBe(2)
+    expect('site_id' in queryAt(api, 1)).toBe(false)
+
+    quality.applyEvidenceFilters({ source: 'authorized_trial', siteId: 'site-1' })
+    await settle()
+    expect(queryAt(api, 2)).toEqual({
+      after: undefined,
+      limit: 2,
+      source: 'authorized_trial',
+      site_id: 'site-1',
+    })
+    expect(quality.evidence.value.nextAfter).toBe(7)
+    expect(quality.evidence.value.items.map((item) => item.id)).toEqual([7])
+    expect(quality.evidence.value.filters.siteId).toBe('site-1')
+    expect(quality.selectedKey.value).toBe('p1')
+
+    // 之后只改时间窗：siteId 与来源保持，游标重新开始。
+    quality.applyEvidenceFilters({ from: '2026-12-01T00:00:00.000Z' })
+    await settle()
+    expect(queryAt(api, 3)).toMatchObject({
+      source: 'authorized_trial',
+      site_id: 'site-1',
+      from: '2026-12-01T00:00:00.000Z',
+    })
+    expect(queryAt(api, 3).after).toBeUndefined()
+    quality.stop()
+  })
+
+  it('筛选后的加载更多沿用 siteId 与游标；清除后 site_id 消失', async () => {
+    const { api, quality } = await ready([
+      { items: [evidenceItem(1), evidenceItem(2)], next_after: 2, limit: 2 },
+      { items: [evidenceItem(5), evidenceItem(6)], next_after: 6, limit: 2 },
+      { items: [evidenceItem(8)], next_after: 8, limit: 2 },
+    ])
+    quality.applyEvidenceFilters({ siteId: 'site-1' })
+    await settle()
+    await quality.loadMoreEvidence()
+    expect(queryAt(api, 2)).toMatchObject({ after: 6, site_id: 'site-1' })
+
+    quality.clearEvidenceFilters()
+    await settle()
+    const cleared = queryAt(api, 3)
+    expect('site_id' in cleared).toBe(false)
+    expect(cleared.after).toBeUndefined()
+    expect(quality.evidence.value.filters).toEqual({
+      from: null,
+      until: null,
+      source: null,
+      siteId: null,
+    })
+    quality.stop()
+  })
+
+  it('siteId 传 null 或空串等同清除；非法 ID 整体拒绝，不发请求也不改筛选', async () => {
+    const { api, quality } = await ready([])
+    quality.applyEvidenceFilters({ siteId: 'site-1' })
+    await settle()
+    const before = api.fetchEvidence.mock.calls.length
+
+    quality.applyEvidenceFilters({ siteId: 'bad id?', source: 'protocol_fixture' })
+    await settle()
+    expect(api.fetchEvidence.mock.calls.length).toBe(before)
+    expect(quality.evidence.value.filters).toMatchObject({ siteId: 'site-1', source: null })
+    expect(quality.notice.value?.tone).toBe('error')
+
+    quality.applyEvidenceFilters({ siteId: '' })
+    await settle()
+    expect('site_id' in queryAt(api, before)).toBe(false)
+    expect(quality.evidence.value.filters.siteId).toBeNull()
+    quality.stop()
+  })
+})

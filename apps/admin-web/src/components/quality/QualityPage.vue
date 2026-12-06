@@ -3,7 +3,7 @@ import { computed, onDeactivated, ref } from 'vue'
 import { ArrowLeft, FlaskConical, Info, ListChecks, LoaderCircle, ShieldOff, TriangleAlert, X } from '@lucide/vue'
 import type { fetchLines } from '@/api/catalog'
 import type { ArtifactFile, PlanSpec, QualityApi, QualityJob } from '@/api/quality'
-import { QualityApiError } from '@/api/quality'
+import { isValidSiteId, QualityApiError } from '@/api/quality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { HelpTip } from '@/components/ui/help'
@@ -31,10 +31,21 @@ const props = withDefaults(
     autoLoad?: boolean
     /** 仅测试注入：替换浏览器保存动作。 */
     saveFile?: (file: ArtifactFile) => void
+    /** 当前会话用户 ID：只用于证据列表偏好分区，不参与任何请求。 */
+    userId?: number | string | null
+    /** 当前会话角色：只决定是否出现“编辑渠道”入口，授权仍由目录页与服务端裁决。 */
+    role?: string | null
   }>(),
   // 布尔 prop 缺省会被 Vue 解析成 false；默认开启自动载入。
   { autoLoad: true },
 )
+
+/** 带归属的证据卡片跳转到渠道管理：只携带精确站点 ID 与意图，不带站点名。 */
+interface OpenChannelPayload {
+  siteId: string
+  intent: 'groups' | 'edit'
+}
+const emit = defineEmits<{ 'open-channel': [payload: OpenChannelPayload] }>()
 
 const quality = useQuality({
   api: props.api,
@@ -191,6 +202,20 @@ function onCandidate(jobId: string) {
   void loadCandidate(jobId)
 }
 
+/** 列表偏好分区键：缺失时为 null，面板自行回退到不持久化。 */
+const preferenceOwner = computed(() =>
+  props.userId === null || props.userId === undefined || props.userId === '' ? null : String(props.userId),
+)
+/** 只有精确 administrator 才显示编辑入口；这只是显隐，目录页与服务端再各自裁决。 */
+const canEditChannel = computed(() => props.role === 'administrator')
+
+/** 转发卡片的渠道直达请求；站点 ID 或意图不合规时丢弃，不改变当前方案、筛选或分页。 */
+function onOpenChannel(payload: OpenChannelPayload) {
+  if (!payload || !isValidSiteId(payload.siteId)) return
+  if (payload.intent !== 'groups' && payload.intent !== 'edit') return
+  emit('open-channel', { siteId: payload.siteId, intent: payload.intent })
+}
+
 function onLinePicked(payload: { line_id: string; name: string }) {
   rememberLineNames({ [payload.line_id]: payload.name })
 }
@@ -292,6 +317,9 @@ onDeactivated(() => {
         v-else
         :state="evidence"
         :line-names="mergedNames"
+        :preference-owner="preferenceOwner"
+        :can-edit-channel="canEditChannel"
+        @open-channel="onOpenChannel($event)"
         @apply="applyEvidenceFilters($event)"
         @clear="clearEvidenceFilters()"
         @load-more="loadMoreEvidence()"

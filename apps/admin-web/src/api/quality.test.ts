@@ -113,6 +113,49 @@ describe('quality API：请求形状', () => {
     expect(parsed.searchParams.get('source')).toBe('authorized_trial')
   })
 
+  it('证据 site_id 只在指定时出现；不指定就没有该键，保留既有筛选键', async () => {
+    const mock = vi.fn().mockResolvedValue(response(200, { items: [], next_after: null, limit: 50 }))
+    await fetchEvidence('p1', { limit: 50, source: 'authorized_trial' }, { fetchImpl: asFetch(mock) })
+    const without = new URL((mock.mock.calls[0] as [string])[0], 'http://localhost')
+    expect(without.searchParams.has('site_id')).toBe(false)
+    expect([...without.searchParams.keys()].sort()).toEqual(['limit', 'source'])
+
+    await fetchEvidence(
+      'p1',
+      { after: 9, limit: 50, site_id: 'site:a/1' },
+      { fetchImpl: asFetch(mock) },
+    )
+    const withSite = new URL((mock.mock.calls[1] as [string])[0], 'http://localhost')
+    expect(withSite.searchParams.get('site_id')).toBe('site:a/1')
+    expect(withSite.searchParams.get('after')).toBe('9')
+  })
+
+  it('不合理的 site_id 在发请求前就被拒绝', async () => {
+    const mock = vi.fn()
+    for (const bad of ['', 'a b', 'x?y=1', 'a\nb','a'.repeat(201), '站点']) {
+      await expect(
+        fetchEvidence('p1', { site_id: bad }, { fetchImpl: asFetch(mock) }),
+      ).rejects.toMatchObject({ kind: 'invalid' })
+    }
+    expect(mock).not.toHaveBeenCalled()
+  })
+
+  it('证据条目的可选 catalog 原样保留，隐藏条目没有归属', async () => {
+    const catalog = { site_id: 's1', site_name: 'Dragon', group_id: 'g1', group_name: 'Plus' }
+    const body = {
+      items: [
+        { id: 2, outcome: 'passed', catalog },
+        { id: 1, outcome: 'insufficient_evidence', source: null, snapshot: null, evidence: null },
+      ],
+      next_after: 1,
+      limit: 50,
+    }
+    const mock = vi.fn().mockResolvedValue(response(200, body))
+    const page = await fetchEvidence('p1', {}, { fetchImpl: asFetch(mock) })
+    expect(page.items[0]).toMatchObject({ catalog })
+    expect('catalog' in page.items[1]!).toBe(false)
+  })
+
   it('回执、单任务与候选都按 id 读取', async () => {
     const mock = vi.fn().mockImplementation((url: string) => {
       if (url.includes('/executions/')) {

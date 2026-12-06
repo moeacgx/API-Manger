@@ -46,7 +46,7 @@ jobs:
           session_digest=$(printf '%s' "$session_token" | sha256sum | cut -d' ' -f1)
           echo "::add-mask::$session_token"
           echo "API_MANGER_M1_SESSION=$session_token" >> "$GITHUB_ENV"
-          echo "AUTH_ORIGIN=http://127.0.0.1:4173" >> "$GITHUB_ENV"
+          echo "AUTH_ORIGIN=http://127.0.0.1:8080" >> "$GITHUB_ENV"
           echo "AUTH_INSECURE_LOOPBACK=1" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:

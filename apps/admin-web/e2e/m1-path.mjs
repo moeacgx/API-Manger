@@ -31,7 +31,7 @@ async function api(path, data, method = data === undefined ? 'GET' : 'POST') {
   const response = await context.request.fetch(`${origin}/api/v1/${path}`, {
     method, data, headers: {
       Cookie: `api_manger_local_session=${token}`,
-      Origin: origin,
+      Origin: 'http://127.0.0.1:8080',
     },
   })
   const body = await response.text()

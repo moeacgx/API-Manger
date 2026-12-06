@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, ref, watch } from 'vue'
 import { Database, Globe, KeyRound, ListChecks, Plus, Settings, ShieldCheck, Star, Tags, TriangleAlert, X } from '@lucide/vue'
 import type { CatalogMetadata, CreateSiteInput, CreateTagInput, LineItem, ModelLine } from '@/api/catalog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -43,6 +43,9 @@ const props = withDefaults(
     description: '倍率为折算后的服务端原值；缺项显示待核对，不参与最低价比较。收录、授权与上架各自独立。',
   },
 )
+// 目录页有两种首屏：模型汇总（外壳渲染“渠道与分组”H1）和模型详情（详情页自己渲染模型名 H1）。
+// 只上报“是否处于详情”，由外壳决定是否让出通用页名；不传模型名，也不改变任何请求。
+const emit = defineEmits<{ 'detail-change': [open: boolean] }>()
 const canManageTaxonomy = computed(() => props.role === 'administrator')
 
 const {
@@ -235,6 +238,12 @@ function onTab(value: string | number) {
 const detailModelKey = computed(() => view.value.modelKey ?? '')
 const isModelDetail = computed(() => view.value.tab === 'models' && detailModelKey.value !== '')
 
+// KeepAlive 下页面会被缓存：切回本页时要重新报告当前层级，
+// 否则缓存中的详情页重新出现时，外壳会错误地补回通用页名。
+// 离开本页由 App 在页面切换时复位，不在这里发 false，避免与另一目录实例的激活顺序互相覆盖。
+watch(isModelDetail, (open) => emit('detail-change', open), { immediate: true })
+onActivated(() => emit('detail-change', isModelDetail.value))
+
 async function submitAddSite(input: CreateSiteInput) {
   addError.value = null
   const result = await addSite(input)
@@ -277,8 +286,10 @@ function onSourceImported() {
 </script>
 
 <template>
-  <section aria-labelledby="catalog-title" class="space-y-5">
-    <div class="flex flex-wrap items-start justify-between gap-4">
+  <section :aria-labelledby="isModelDetail ? undefined : 'catalog-title'" class="space-y-5">
+    <!-- 模型详情是独立层级：目录自己的标题行与“添加站点/收藏/标签”等目录操作让位给详情页首屏，
+         与 Demo 一样，进入模型后页面上只剩返回入口和模型本身，不再叠一行“目录”。 -->
+    <div v-if="!isModelDetail" class="flex flex-wrap items-start justify-between gap-4">
       <div class="flex min-w-0 items-center gap-2">
         <h2 id="catalog-title" class="text-lg font-semibold">{{ heading }}</h2>
         <HelpTip label="目录口径">{{ description }}</HelpTip>

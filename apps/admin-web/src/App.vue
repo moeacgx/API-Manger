@@ -24,6 +24,17 @@ const publicHealth = ref(false)
 const { state, check } = useReadiness({ autoStart: false })
 const { state: session, loginStatus, refresh, signIn, signOut } = useSession()
 
+// 模型详情是目录页自己的层级：它把模型名作为页面 H1（与 Demo 一致），
+// 此时外壳不再重复渲染通用页名，避免一屏出现两个页面标题、也避免顶栏区多出一行标题。
+// 详情状态只由目录组件上报，切换页面或离开目录时立即复位，不跨页残留。
+const catalogDetailOpen = ref(false)
+function setCatalogDetail(open: boolean) {
+  catalogDetailOpen.value = open
+}
+watch(page, (next) => {
+  if (next !== 'catalog') catalogDetailOpen.value = false
+})
+
 // 运营首页待办精确直达：点击某条待办时带上 job_id 与自增 nonce，
 // 让 IntakePage 切到试测队列并展开该任务；同一条重复点击也会重新触发。
 const intakeFocus = ref<{ jobId: string; nonce: number } | null>(null)
@@ -94,6 +105,7 @@ function navigate(target: AppPage) {
     :key="session.epoch"
     :page="page"
     :user="session.user"
+    :hide-title="page === 'catalog' && catalogDetailOpen"
     @navigate="navigate"
     @logout="signOut"
   >
@@ -101,7 +113,12 @@ function navigate(target: AppPage) {
          渠道与分组和渠道管理共用目录组件，但各自的 key 不同，KeepAlive 缓存互不串用。 -->
     <KeepAlive>
       <ReadinessPanel v-if="page === 'readiness'" :view="state" @retry="check" />
-      <ChannelCatalog v-else-if="page === 'catalog'" key="catalog" :role="session.user.role" />
+      <ChannelCatalog
+        v-else-if="page === 'catalog'"
+        key="catalog"
+        :role="session.user.role"
+        @detail-change="setCatalogDetail"
+      />
       <ChannelCatalog
         v-else-if="page === 'channels'"
         key="channels"
@@ -109,6 +126,7 @@ function navigate(target: AppPage) {
         initial-tab="collected"
         heading="站点收录"
         description="已收录与未收录站点、来源与配置。收录只是登记来源，授权接入与上架各自独立。"
+        @detail-change="setCatalogDetail"
       />
       <SetupPage v-else-if="page === 'setup'" />
       <IntakePage

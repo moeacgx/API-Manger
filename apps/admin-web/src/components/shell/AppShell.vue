@@ -15,7 +15,9 @@ import {
 } from '@/lib/app-pages'
 import { describeRole } from '@/lib/auth-text'
 
-const props = defineProps<{ page: AppPage; user: SessionUser }>()
+// hideTitle：页内已经用真正的页面级标题（例如模型详情把模型名作为 H1）时，
+// 外壳不再重复渲染通用页名，避免同一屏幕出现两个页面标题。
+const props = defineProps<{ page: AppPage; user: SessionUser; hideTitle?: boolean }>()
 const emit = defineEmits<{ navigate: [page: AppPage]; logout: [] }>()
 
 const byId = (id: AppPage) => APP_PAGES.find((item) => item.id === id)!
@@ -58,9 +60,11 @@ function openReadiness() {
 
     <header class="sticky top-0 z-40 border-b bg-card/95 backdrop-blur">
       <div class="mx-auto w-full max-w-[1440px] px-4 sm:px-6 lg:px-8">
-        <!-- 宽屏一行放完；窄屏品牌与账户占第一行，导航换到第二行并只在自身横滑。 -->
-        <div class="flex min-w-0 flex-wrap items-center gap-x-3 md:h-14 md:flex-nowrap">
-          <div class="flex min-w-0 shrink-0 items-center gap-2.5 py-3 md:py-0">
+        <!-- 宽屏一行放完；窄于 lg（1024px）时品牌与账户占第一行，导航换到第二行并只在自身横滑。
+             807px 这类中屏放不下七个入口加账户操作，若仍强制单行，导航按钮会溢出自己的盒
+             并压到账户区上；所以按容器实际可用宽度切换，而不是沿用更小的 md 断点。 -->
+        <div class="flex min-w-0 flex-wrap items-center gap-x-3 lg:h-14 lg:flex-nowrap">
+          <div class="flex min-w-0 shrink-0 items-center gap-2.5 py-3 lg:py-0">
             <span class="grid size-6 shrink-0 place-items-center rounded-[6px] bg-primary text-primary-foreground">
               <svg viewBox="0 0 20 20" class="size-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
                 <path d="M4 5.5h12M4 10h8M4 14.5h11" />
@@ -72,18 +76,18 @@ function openReadiness() {
           <!-- 一级导航紧跟品牌；窄屏换到第二行，横向滚动仅发生在导航内部。 -->
           <nav
             aria-label="主导航"
-            class="order-last -mx-1 flex w-full gap-1 overflow-x-auto pb-2 md:order-none md:mx-0 md:ml-2 md:w-auto md:flex-1 md:items-center md:gap-0.5 md:overflow-visible md:pb-0"
+            class="order-last -mx-1 flex w-full min-w-0 gap-1 overflow-x-auto pb-2 lg:order-none lg:mx-0 lg:ml-2 lg:w-auto lg:flex-1 lg:items-center lg:gap-0.5 lg:overflow-visible lg:pb-0"
             style="scrollbar-width: none"
           >
             <button
               v-for="item in primaryItems"
               :key="item.id"
               type="button"
-              class="shrink-0 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors md:px-2.5 md:py-1.5 md:text-[13px]"
+              class="shrink-0 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors lg:px-2.5 lg:py-1.5 lg:text-[13px]"
               :class="
                 isPrimaryCurrent(item.id, page)
                   ? 'bg-accent text-accent-foreground'
-                  : 'text-muted-foreground md:hover:bg-secondary md:hover:text-foreground'
+                  : 'text-muted-foreground lg:hover:bg-secondary lg:hover:text-foreground'
               "
               :aria-current="primaryCurrent(item.id)"
               @click="emit('navigate', item.id)"
@@ -92,7 +96,7 @@ function openReadiness() {
             </button>
           </nav>
 
-          <div class="ml-auto flex shrink-0 items-center gap-2 py-2 md:py-0">
+          <div class="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2 py-2 lg:py-0">
             <Button v-if="canSeeSetup" variant="ghost" size="sm" @click="emit('navigate', 'setup')">
               <Settings aria-hidden="true" />
               设置
@@ -162,7 +166,7 @@ function openReadiness() {
     </header>
 
     <main id="main" tabindex="-1" class="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 md:py-8 lg:px-8">
-      <h1 class="mb-6 text-[27px] font-semibold tracking-[-0.028em] sm:text-[32px]">{{ title }}</h1>
+      <h1 v-if="!hideTitle" class="mb-6 text-[27px] font-semibold tracking-[-0.028em] sm:text-[32px]">{{ title }}</h1>
       <slot />
     </main>
 

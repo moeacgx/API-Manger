@@ -329,6 +329,46 @@ describe('运行状态只在账户菜单里按需读取', () => {
   })
 })
 
+describe('模型详情首屏与外壳标题', () => {
+  it('进入模型详情后外壳不再重复通用页名，模型名成为唯一 H1；返回目录后恢复', async () => {
+    await mountApp()
+    await submitLogin()
+
+    buttonByText('渠道与分组').click()
+    await settle()
+    expect(document.querySelector('h1')?.textContent).toBe('渠道与分组')
+
+    document.querySelector<HTMLButtonElement>('[aria-label="打开 MODEL-X 的线路比较"]')!.click()
+    await settle()
+
+    // 详情页把模型名作为页面 H1；外壳的“渠道与分组”让位，一屏只有一个页面标题。
+    const headings = Array.from(document.querySelectorAll('h1'))
+    expect(headings).toHaveLength(1)
+    expect(headings[0]!.textContent).toBe('MODEL-X')
+    // 主导航与账户区仍在，详情只换掉页面标题这一层。
+    expect(document.querySelector('nav[aria-label="主导航"]')).not.toBeNull()
+    expect(document.querySelector('button[aria-label="账户菜单"]')).not.toBeNull()
+    // 目录自己的标题行与站点操作不再叠在详情首屏上。
+    expect(document.querySelector('#catalog-title')).toBeNull()
+    expect(hasButton('添加站点')).toBe(false)
+
+    // 切到别的页面再回来：KeepAlive 缓存的仍是详情层级，外壳必须继续让出通用页名。
+    buttonByText('渠道管理').click()
+    await settle()
+    expect(document.querySelector('h1')?.textContent).toBe('渠道管理')
+    buttonByText('渠道与分组').click()
+    await settle()
+    expect(document.querySelectorAll('h1')).toHaveLength(1)
+    expect(document.querySelector('h1')?.textContent).toBe('MODEL-X')
+
+    document.querySelector<HTMLButtonElement>('[aria-label="返回模型目录"]')!.click()
+    await settle()
+    expect(document.querySelector('h1')?.textContent).toBe('渠道与分组')
+    expect(document.querySelector('#catalog-title')?.textContent).toBe('目录')
+    expect(hasButton('添加站点')).toBe(true)
+  })
+})
+
 describe('角色边界与两个目录页的状态隔离', () => {
   it('管理员能在账户外看到设置；读者看不到设置入口，也不因此多读任何接口', async () => {
     await mountApp()

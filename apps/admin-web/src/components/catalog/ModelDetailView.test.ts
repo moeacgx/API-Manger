@@ -73,6 +73,12 @@ describe('模型详情页', () => {
     const text = wrapper.text()
     expect(text).toContain('GPT-5')
     expect(text).toContain('openai/gpt-5')
+    // 首屏与 Demo 一致：模型名是页面级 H1，整页只有这一个页面标题，
+    // 稳定键作为次要标识紧跟标题，口径入口仍在标题行内。
+    expect(wrapper.findAll('h1')).toHaveLength(1)
+    expect(wrapper.get('h1').text()).toBe('GPT-5')
+    expect(wrapper.find('[aria-label="模型详情口径：说明"]').exists()).toBe(true)
+    expect(wrapper.get('[aria-label="返回模型目录"]').text()).toContain('渠道与分组')
     // 线路总数是服务端总数，不是本页条数。
     expect(text).toContain('共 40 条线路')
     expect(text).toContain('当前页 2 个站点 · 3 个分组')

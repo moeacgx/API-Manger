@@ -312,11 +312,16 @@ describe('ChannelCatalog 页面', () => {
     await wrapper.get('[aria-label="打开 M-pass 的线路比较"]').trigger('click')
     await settle()
 
-    // 进入独立的模型详情层级：目录的页签与全局筛选让位给详情页的返回入口与概览。
+    // 进入独立的模型详情层级：目录的页签、全局筛选与目录标题行让位给详情页首屏与概览。
     expect(wrapper.find('[data-testid="model-lines-table"]').exists()).toBe(false)
     expect(wrapper.find('[role="tab"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="model-detail-overview"]').exists()).toBe(true)
-    expect(wrapper.get('[aria-label="返回模型目录"]').text()).toContain('返回模型目录')
+    expect(wrapper.find('#catalog-title').exists()).toBe(false)
+    expect(wrapper.findAll('h1')).toHaveLength(1)
+    expect(wrapper.get('h1').text()).toBe('M-pass')
+    expect(wrapper.get('[aria-label="返回模型目录"]').text()).toContain('渠道与分组')
+    // 外壳据此让出通用页名，避免同屏两个页面标题。
+    expect(wrapper.emitted('detail-change')?.at(-1)).toEqual([true])
     expect(wrapper.text()).toContain('M-pass')
     expect(wrapper.text()).toContain('DragonAPI · Plus')
     expect(wrapper.text()).toContain('PoolAPI · Pro')
@@ -329,6 +334,10 @@ describe('ChannelCatalog 页面', () => {
     expect(wrapper.find('[data-testid="model-lines-table"]').exists()).toBe(true)
     expect(wrapper.findAll('[role="tab"]')).toHaveLength(3)
     expect(wrapper.find('[data-testid="model-detail-overview"]').exists()).toBe(false)
+    // 回到目录：目录标题行回来，外壳恢复通用页名。
+    expect(wrapper.find('#catalog-title').exists()).toBe(true)
+    expect(wrapper.findAll('h1')).toHaveLength(0)
+    expect(wrapper.emitted('detail-change')?.at(-1)).toEqual([false])
     wrapper.unmount()
   })
 })

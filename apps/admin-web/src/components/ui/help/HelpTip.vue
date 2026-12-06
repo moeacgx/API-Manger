@@ -116,7 +116,10 @@ onBeforeUnmount(cancelClose)
         @blur="onBlur"
         @click="togglePin"
       >
-        <Info class="size-3.5" aria-hidden="true" />
+        <!-- 入口图标可换成结果符号；换成符号时仍由外层 aria-label 提供名称。 -->
+        <slot name="icon">
+          <Info class="size-3.5" aria-hidden="true" />
+        </slot>
       </button>
     </PopoverAnchor>
     <PopoverPortal>

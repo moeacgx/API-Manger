@@ -1,3 +1,5 @@
+import type { Component } from 'vue'
+import { Ban, Check, CircleSlash, CircleX, Clock, LoaderCircle } from '@lucide/vue'
 import type {
   ExecutionOutcome,
   ExecutionStatus,
@@ -32,6 +34,39 @@ export function jobStatusCopy(status: JobStatus): StatusCopy {
       return { text: '已阻止', tone: 'warning' }
     case 'not_applicable':
       return { text: '不适用', tone: 'neutral' }
+  }
+}
+
+/**
+ * 结果符号：先靠形状区分状态，颜色只作辅助，文字仍是最完整的口径。
+ * - 模拟达标只写「通过」，不把「待管理员确认」重复到每个测项；
+ *   任务级的「待确认」只在队列行出现一次。
+ * - 失败、阻止、不适用、排队、运行各有不同图形，同名形状不复用。
+ */
+export interface JobStatusGlyph {
+  icon: Component
+  /** 单条证据的简短结果；通过只说「通过」。 */
+  result: string
+  /** 队列任务行的简短状态；达标尚未确认时写「待确认」。 */
+  queue: string
+  /** 完整状态名，用于说明面板与可访问名称。 */
+  state: string
+}
+
+export function jobStatusGlyph(status: JobStatus): JobStatusGlyph {
+  switch (status) {
+    case 'queued':
+      return { icon: Clock, result: '排队中', queue: '排队中', state: '排队中' }
+    case 'running':
+      return { icon: LoaderCircle, result: '测试中', queue: '测试中', state: '测试中' }
+    case 'passed_pending_confirmation':
+      return { icon: Check, result: '通过', queue: '待确认', state: PASS_PENDING_TEXT }
+    case 'failed':
+      return { icon: CircleX, result: '未通过', queue: '未通过', state: '未通过' }
+    case 'blocked':
+      return { icon: Ban, result: '已阻止', queue: '已阻止', state: '已阻止' }
+    case 'not_applicable':
+      return { icon: CircleSlash, result: '不适用', queue: '不适用', state: '不适用' }
   }
 }
 

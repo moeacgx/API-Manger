@@ -5,6 +5,7 @@ import type { ApprovalDecision, IntakeJob } from '@/api/intake'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import type { ApprovalState, ListState } from '@/composables/useIntake'
 import { describeIntakeError, isIntakeRetryable } from '@/lib/intake-error'
 import {
@@ -17,6 +18,7 @@ import {
   jobRuleLabel,
   jobSiteName,
   jobStatusCopy,
+  jobStatusGlyph,
   reasonList,
 } from '@/lib/intake-format'
 import JobRounds from './JobRounds.vue'
@@ -124,20 +126,33 @@ function errorCopy() {
             <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
               <p class="text-sm font-medium text-foreground [overflow-wrap:anywhere]">{{ jobModelName(job) }}</p>
               <Badge :variant="jobStatusCopy(job.status).tone">
-                {{ jobStatusCopy(job.status).text }}
+                <component :is="jobStatusGlyph(job.status).icon" aria-hidden="true" />
+                {{ jobStatusGlyph(job.status).queue }}
               </Badge>
+              <Badge v-if="job.simulated" variant="neutral" class="font-normal">模拟</Badge>
+              <!-- 标识符、方案 key 与执行器属于技术细节，收进这一行的说明入口。 -->
+              <HelpTip :label="`${jobModelName(job)} 的技术细节`">
+                <div class="grid gap-1">
+                  <p>模型标识 {{ job.candidate.model_key }}</p>
+                  <p>任务 {{ job.id }}</p>
+                  <p>方案 {{ job.plan.key }} · v{{ job.plan.version }} · {{ job.plan.rounds }} 轮</p>
+                  <p>执行器 {{ executorLabel(job) }}</p>
+                </div>
+              </HelpTip>
             </div>
-            <p class="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{{ job.candidate.model_key }}</p>
             <p class="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-              {{ jobSiteName(job) }} · {{ jobGroupName(job) }} · {{ jobRuleLabel(job) }} · {{ executorLabel(job) }}
+              {{ jobSiteName(job) }} · {{ jobGroupName(job) }} · {{ jobRuleLabel(job) }}
             </p>
             <p class="text-xs tabular-nums text-muted-foreground [overflow-wrap:anywhere]">
               倍率 {{ formatSnapshot(job.effective_multiplier) }}（上限 {{ formatSnapshot(job.max_multiplier) }}）
-              · 方案 v{{ job.plan.version }} · {{ job.plan.rounds }} 轮 · 已记录 {{ formatRounds(job) }}
-              · {{ formatJobTimestamp(job) }}
+              · 已记录 {{ formatRounds(job) }} · {{ formatJobTimestamp(job) }}
             </p>
-            <p v-if="job.reasons.length" class="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-              {{ reasonList(job.reasons) }}
+            <p
+              v-if="job.reasons.length"
+              class="text-xs [overflow-wrap:anywhere]"
+              :class="job.status === 'failed' ? 'text-danger' : 'text-muted-foreground'"
+            >
+              原因：{{ reasonList(job.reasons) }}
             </p>
           </div>
         </div>

@@ -407,10 +407,24 @@ describe('IntakeQueueTable：逐模型展示与状态', () => {
     const text = wrapper.text()
     expect(text).toContain('GPT-5')
     expect(text).toContain('GPT-5 mini')
-    expect(text).toContain('模拟测试达标 · 待管理员确认')
+    // 达标徽章缩短为勾图标 + 短「待确认」，模拟属性单独一个短标。
+    expect(text).toContain('待确认')
+    expect(text).not.toContain('模拟测试达标 · 待管理员确认')
     expect(text).toContain('未通过')
     expect(text).toContain('超出倍率上限')
-    expect(text).toContain('模拟执行器')
+    expect(text).toContain('模拟')
+    // 标识符与方案轮数收进这一行的说明入口，队列行不再重复铺开。
+    expect(text).not.toContain('simulation/pass')
+    expect(text).not.toContain('方案 v1')
+    expect(text).toContain('已记录 3/3 轮')
+
+    const badges = wrapper.findAll('[data-testid="queue-row"] [data-slot="badge"]')
+    expect(badges.length).toBeGreaterThanOrEqual(2)
+    expect(badges[0]!.find('svg').exists()).toBe(true)
+    // 达标与未通过用不同图形，不只靠颜色区分。
+    expect(badges[0]!.find('svg').html()).not.toBe(
+      wrapper.findAll('[data-testid="queue-row"]')[1]!.find('[data-slot="badge"] svg').html(),
+    )
     wrapper.unmount()
   })
 
@@ -443,7 +457,7 @@ describe('IntakeQueueTable：逐模型展示与状态', () => {
       },
     })
 
-    expect(wrapper.text()).toContain('模拟执行器')
+    expect(wrapper.text()).toContain('模拟')
     expect(wrapper.text()).toContain('无法连接后端')
     wrapper.unmount()
   })
@@ -490,7 +504,151 @@ describe('JobRounds：轮次、证据与不适用原因', () => {
     expect(text).toContain('可用性')
     expect(text).toContain('文本真实性')
     expect(text).toContain('返回内容缺少必需字段')
-    expect(text).toContain('模拟证据')
+    // 静态行只留测项和符号；模拟标记与执行器收进符号的说明入口。
+    expect(text).not.toContain('模拟证据')
+    expect(text).not.toContain('deterministic_simulation')
+    expect(wrapper.findAll('button[aria-label^="可用性 ·"]')).toHaveLength(1)
+    expect(wrapper.findAll('button[aria-label^="文本真实性 ·"]')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('每轮只有一个轻量分组：不重复达标文案，也不给每个测项套边框卡', () => {
+    const wrapper = mount(JobRounds, {
+      props: {
+        job: job({
+          status: 'passed_pending_confirmation',
+          completed_rounds: 1,
+          evidence: [
+            {
+              round: 1,
+              check: 'availability',
+              status: 'passed_pending_confirmation',
+              reason: null,
+              simulated: true,
+              executor: 'deterministic_simulation',
+              plan_version: 1,
+              recorded_at: '2026-12-01T08:00:00Z',
+            },
+            {
+              round: 1,
+              check: 'text_authenticity',
+              status: 'passed_pending_confirmation',
+              reason: null,
+              simulated: true,
+              executor: 'deterministic_simulation',
+              plan_version: 1,
+              recorded_at: '2026-12-01T08:01:00Z',
+            },
+          ],
+        }),
+      },
+    })
+
+    const rounds = wrapper.findAll('[data-testid="job-round"]')
+    expect(rounds).toHaveLength(1)
+    // 轮次分组只留「第 N 轮」，方案版本只在符号说明里出现。
+    expect(rounds[0]!.text()).toContain('第 1 轮')
+    expect(rounds[0]!.text()).not.toContain('方案 v1')
+
+    // 每个测项只有一行，没有单独一层边框卡。
+    const checks = wrapper.findAll('[data-testid="round-check"]')
+    expect(checks).toHaveLength(2)
+    for (const check of checks) {
+      expect(check.classes()).not.toContain('border')
+      expect(check.classes()).not.toContain('rounded')
+      // 逐项通过只说「通过」，不把任务级「待管理员确认」重复到每个测项。
+      expect(check.text()).not.toContain('模拟测试达标')
+      expect(check.find('span.sr-only').text()).toBe('通过')
+    }
+
+    // 任务级「待确认」与未绑定状态在整块里各出现一次。
+    const text = wrapper.text()
+    expect(text.match(/未绑定、未同步到任何下游实例/g)).toHaveLength(1)
+    expect(text.match(/模拟测试达标 · 待管理员确认/g)).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('结果符号是说明入口：点按可读状态、模拟标记、执行器、记录时间与方案版本', async () => {
+    const wrapper = mount(JobRounds, {
+      props: {
+        job: job({
+          status: 'failed',
+          reasons: ['simulation_fixture_unmapped'],
+          evidence: [
+            {
+              round: 2,
+              check: 'text_authenticity',
+              status: 'failed',
+              reason: '返回内容缺少必需字段',
+              simulated: true,
+              executor: 'deterministic_simulation',
+              plan_version: 7,
+              recorded_at: '2026-12-01T08:01:00Z',
+            },
+          ],
+        }),
+      },
+      attachTo: document.body,
+    })
+
+    const trigger = wrapper.get('button[aria-label^="文本真实性 · 未通过（模拟证据）"]')
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    await trigger.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const panel = document.body.querySelector('[role="dialog"]')!
+    expect(panel).not.toBeNull()
+    const panelText = panel.textContent ?? ''
+    expect(panelText).toContain('未通过')
+    expect(panelText).toContain('模拟证据')
+    expect(panelText).toContain('deterministic_simulation')
+    expect(panelText).toContain('2026')
+    expect(panelText).toContain('方案 v7')
+    // 失败原因仍在测项旁直接可见，不必打开说明。
+    expect(wrapper.get('[data-testid="round-check"]').text()).toContain('返回内容缺少必需字段')
+    wrapper.unmount()
+  })
+
+  it('六种结果各有不同图形和可访问名称，不只靠颜色', () => {
+    const statuses = [
+      'passed_pending_confirmation',
+      'failed',
+      'blocked',
+      'not_applicable',
+      'queued',
+      'running',
+    ] as const
+    const wrapper = mount(JobRounds, {
+      props: {
+        job: job({
+          status: 'failed',
+          evidence: statuses.map((status, index) => ({
+            round: 1,
+            check: 'availability' as const,
+            status,
+            reason: status === 'failed' ? '返回内容缺少必需字段' : null,
+            simulated: true,
+            executor: 'deterministic_simulation',
+            plan_version: 1,
+            recorded_at: `2026-12-01T08:0${index}:00Z`,
+          })),
+        }),
+      },
+    })
+
+    const buttons = wrapper.findAll('button[aria-label^="可用性 ·"]')
+    expect(buttons).toHaveLength(statuses.length)
+    const labels = buttons.map((button) => button.attributes('aria-label')!)
+    expect(new Set(labels).size).toBe(statuses.length)
+    expect(labels.every((label) => label.includes('模拟证据'))).toBe(true)
+
+    const shapes = buttons.map((button) => button.get('svg').html())
+    expect(new Set(shapes).size).toBe(statuses.length)
+
+    const tones = buttons.map((button) => button.classes().find((cls) => cls.startsWith('text-')))
+    expect(tones).toContain('text-success')
+    expect(tones).toContain('text-danger')
+    expect(tones).toContain('text-warning')
     wrapper.unmount()
   })
 

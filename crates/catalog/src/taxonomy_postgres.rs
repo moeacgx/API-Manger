@@ -57,6 +57,7 @@ async fn context(connection: &mut PgConnection, group_id: &str) -> Result<Contex
     let row=sqlx::query("SELECT g.site_id,g.upstream_key,s.version site_version,g.version group_version,g.name,g.description,g.category_key,ARRAY(SELECT tag_key FROM catalog_group_tags WHERE group_id=g.id ORDER BY tag_key) confirmed_tag_keys FROM catalog_groups g JOIN catalog_sites s ON s.id=g.site_id WHERE g.id=$1")
         .bind(group_id).fetch_one(&mut *connection).await?;
     let site_id: String = row.try_get("site_id")?;
+    let group_key: String = row.try_get("upstream_key")?;
     let group_name: String = row.try_get("name")?;
     let group_description: String = row.try_get("description")?;
     let models_value: Value = sqlx::query_scalar("SELECT catalog_taxonomy_models($1)")
@@ -99,7 +100,6 @@ async fn context(connection: &mut PgConnection, group_id: &str) -> Result<Contex
         let key = format!("snapshot:{id}");
         let payload: Value = row.try_get("payload")?;
         let projection = safe_catalog_source(&payload);
-        let group_key = row.try_get::<String, _>("upstream_key")?;
         let model_names = models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>();
         let group_match = projection["fields"]["groups"]["value"]
             .as_array()

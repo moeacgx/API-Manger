@@ -34,8 +34,9 @@ async function api(path, data, method = data === undefined ? 'GET' : 'POST') {
       Origin: origin,
     },
   })
-  assert.ok(response.ok(), `${method} ${path}: HTTP ${response.status()}`)
-  return response.status() === 204 ? null : response.json()
+  const body = await response.text()
+  assert.ok(response.ok(), `${method} ${path}: HTTP ${response.status()} ${body.slice(0, 512)}`)
+  return response.status() === 204 ? null : JSON.parse(body)
 }
 async function eventually(read, predicate) {
   let result

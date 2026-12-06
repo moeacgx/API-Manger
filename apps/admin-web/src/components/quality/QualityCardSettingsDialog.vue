@@ -95,7 +95,7 @@ function close() {
         <div class="min-w-0">
           <DialogTitle>列表设置</DialogTitle>
           <DialogDescription class="mt-1">
-            勾选模型卡片上显示的测项与指标。渠道、分组与模型始终可见；这里只改变本账号的浏览器显示。
+            勾选卡片上显示的测项与指标；渠道、分组和模型始终可见。
           </DialogDescription>
         </div>
         <DialogClose as-child>
@@ -112,14 +112,11 @@ function close() {
           class="rounded-md border border-dashed bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
           data-testid="settings-no-owner"
         >
-          未识别当前账号：本次选择只影响当前页面，不会保存到浏览器。
+          未识别账号：本次选择不会保存到浏览器。
         </p>
 
         <fieldset class="space-y-2">
           <legend class="text-sm font-semibold">测项</legend>
-          <p class="text-[11px] text-muted-foreground">
-            每个测项只按它自己的已完成/有效样本显示；没有证据时留“—”。
-          </p>
           <div class="grid gap-1 sm:grid-cols-2">
             <label
               v-for="kind in CARD_CHECK_ORDER"
@@ -158,9 +155,6 @@ function close() {
           </div>
         </fieldset>
 
-        <p class="rounded-md border border-dashed px-3 py-2 text-[11px] text-muted-foreground">
-          保存后刷新仍按本账号恢复；取消不会修改已保存的设置。恢复默认会替换当前勾选，仍需点保存。
-        </p>
       </div>
 
       <footer class="flex flex-wrap items-center justify-between gap-2 border-t p-4">

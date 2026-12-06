@@ -653,9 +653,9 @@ function errorCopy() {
           class="rounded-md border border-dashed bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground"
           data-testid="local-site-filter-note"
         >
-          渠道筛选只缩小当前已加载页，不代表该渠道的完整记录；加载更多后范围会变化。
+          渠道筛选仅限已加载页，不代表该渠道的完整记录。
           <template v-if="otherSiteCount + unknownSiteCount > 0">
-            另有 {{ otherSiteCount }} 条属于其他渠道、{{ unknownSiteCount }} 条渠道无法核对，未计入本次本地筛选。
+            另有 {{ otherSiteCount }} 条属于其他渠道、{{ unknownSiteCount }} 条渠道无法核对。
           </template>
         </p>
         <p
@@ -663,7 +663,7 @@ function errorCopy() {
           class="rounded-md border border-dashed bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground"
           data-testid="server-site-filter-note"
         >
-          渠道筛选已随查询提交；这里仍只覆盖已加载的分页证据，不是完整历史。
+          渠道筛选已提交，仍只覆盖已加载的分页证据。
         </p>
 
         <QualityModelCards

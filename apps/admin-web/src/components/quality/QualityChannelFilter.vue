@@ -10,7 +10,7 @@ import type { EvidenceSiteProjection } from '@/lib/quality-card'
 // - 已加载证据里的渠道（投影）立刻可选，不必等网络。
 // - 打开或搜索时按需读同源 catalog 站点接口，覆盖任意渠道；支持分页。
 // - 未选择即“全部渠道”；选择后仍需主筛选条的“应用筛选”才提交。
-// - 这里不做本地模糊匹配来猜身份：搜索结果与选项都来自服务端 ID。
+// - 选项默认读名称；只有重名时才并排显示精确 ID 以便区分。选择与提交始终使用 ID。
 
 const props = defineProps<{
   modelValue: string | null
@@ -53,9 +53,25 @@ const selectedName = computed(() => {
   return options.value.find((option) => option.id === props.modelValue)?.name ?? null
 })
 
-const buttonLabel = computed(() =>
-  props.modelValue ? (selectedName.value ?? `渠道 ${props.modelValue}`) : '全部渠道',
-)
+/** 名称重复的渠道：需要把精确 ID 一并显示出来才能区分。 */
+const duplicateNames = computed(() => {
+  const counts = new Map<string, number>()
+  for (const option of options.value) {
+    counts.set(option.name, (counts.get(option.name) ?? 0) + 1)
+  }
+  return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([name]) => name))
+})
+
+function isDuplicate(name: string): boolean {
+  return duplicateNames.value.has(name)
+}
+
+const buttonLabel = computed(() => {
+  if (!props.modelValue) return '全部渠道'
+  const name = selectedName.value
+  if (!name) return `渠道 ${props.modelValue}`
+  return isDuplicate(name) ? `${name} · ${props.modelValue}` : name
+})
 
 const hasMore = computed(
   () => catalogItems.value.length > 0 && catalogItems.value.length < total.value,
@@ -158,7 +174,7 @@ watch(
           v-model="query"
           type="search"
           class="h-8 min-h-8 flex-1 px-2 py-0 text-xs"
-          placeholder="搜索站点名称"
+          placeholder="搜索渠道名称"
           aria-label="搜索渠道"
           data-testid="channel-filter-search"
           @keydown.enter.prevent="search"
@@ -209,13 +225,19 @@ watch(
             @click="choose(option.id)"
           >
             <span class="min-w-0 truncate">{{ option.name }}</span>
-            <span class="shrink-0 font-mono text-[10px] text-muted-foreground">{{ option.id }}</span>
+            <span
+              v-if="isDuplicate(option.name)"
+              class="shrink-0 font-mono text-[10px] text-muted-foreground"
+              data-testid="channel-option-id"
+            >
+              {{ option.id }}
+            </span>
           </button>
         </li>
       </ul>
 
       <p v-if="options.length === 0 && !loading" class="px-2 py-2 text-[11px] text-muted-foreground">
-        没有匹配的渠道；换个关键词，或清除搜索。未选择即全部渠道。
+        没有匹配的渠道，换个关键词试试。
       </p>
 
       <p v-if="loading" class="flex items-center gap-1.5 px-2 py-1.5 text-[11px] text-muted-foreground">
@@ -224,7 +246,7 @@ watch(
       </p>
 
       <p v-if="error" class="px-2 py-1.5 text-[11px] text-danger" data-testid="channel-filter-error">
-        渠道列表读取失败；仍可选择已加载证据里的渠道。
+        渠道列表读取失败，仍可选已加载的渠道。
         <Button variant="ghost" size="sm" class="ml-1 min-h-7 px-1.5 text-[11px]" @click="search">
           重试
         </Button>
@@ -243,9 +265,6 @@ watch(
         </Button>
       </div>
 
-      <p class="mt-1 border-t px-2 pt-1.5 text-[10px] text-muted-foreground">
-        只选择服务端返回的实际渠道 ID；选择后点“应用筛选”才生效。
-      </p>
     </div>
   </div>
 </template>

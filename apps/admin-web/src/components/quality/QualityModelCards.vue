@@ -40,6 +40,6 @@ const emit = defineEmits<{
     class="rounded-lg border border-dashed bg-card px-3 py-4 text-center text-sm text-muted-foreground"
     data-testid="model-cards-empty"
   >
-    当前勾选的测项在这些已加载证据里没有可展示的结果；换一组测项，或从「每次运行」查看逐轮证据。
+    所选测项没有可展示的结果；换一组测项，或在「每次运行」查看。
   </p>
 </template>

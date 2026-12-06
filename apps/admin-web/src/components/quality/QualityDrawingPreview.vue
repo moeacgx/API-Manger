@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Eye, ImageOff } from '@lucide/vue'
+import { ImageOff, TriangleAlert } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import {
   drawingPreviewUrl,
@@ -10,11 +10,11 @@ import {
 import { outcomeCopy } from '@/lib/quality-format'
 
 // HTML 绘画的小状态条：
-// - 默认只展示本轮样本状态，不挂载任何图片。
-// - 只有悬停、键盘聚焦或触屏点按这条状态条，才按需挂载同源静态 PNG。
+// - 默认只展示样本状态条与各状态计数，不挂载任何图片，也没有整段说明。
+// - 只有悬停、键盘聚焦或触屏点按状态条，才在浮层里按需挂载同源静态 PNG；
+//   移开、失焦、再次点按或切换证据都会立即卸载，只影响展示。
 // - 图片地址只由任务、轮次和样本 ID 构造；不解析、不执行、不内嵌原始 HTML，
 //   也不从用户或证据里取任意 URL。
-// - 关闭、失焦离开或切换证据时立刻卸载图片，不保留上一轮的图。
 
 const props = defineProps<{
   round: number | null
@@ -44,8 +44,22 @@ const counts = computed(() => {
   return { passed, failed: failedCount, pending }
 })
 
+/** 计数带图标：不靠颜色传达；只列出非零项。 */
+const countChips = computed(() =>
+  [
+    { key: 'passed', n: counts.value.passed, copy: outcomeCopy('passed') },
+    { key: 'failed', n: counts.value.failed, copy: outcomeCopy('failed') },
+    { key: 'pending', n: counts.value.pending, copy: outcomeCopy('insufficient_evidence') },
+  ].filter((chip) => chip.n > 0),
+)
+
+const summary = computed(
+  () =>
+    `${props.round !== null ? `第 ${props.round} 轮 · ` : ''}样本 ${props.samples.length} 个 · 通过 ${counts.value.passed} · 未通过 ${counts.value.failed} · 待复核 ${counts.value.pending}`,
+)
+
 const barLabel = computed(() => {
-  if (props.samples.length === 0) return '本轮没有 HTML 绘画样本'
+  if (props.samples.length === 0) return 'HTML 绘画：本轮没有样本'
   const parts = props.samples.map((sample, index) => {
     const copy = outcomeCopy(sample.outcome)
     return `样本 ${index + 1} ${sample.sampleId}：${copy.text}${sample.completed ? '' : '（未完成）'}`
@@ -67,11 +81,15 @@ function hide() {
   open.value = false
 }
 
+function close() {
+  pinned.value = false
+  open.value = false
+}
+
 function toggle() {
   if (!canPreview.value) return
   if (pinned.value) {
-    pinned.value = false
-    open.value = false
+    close()
     return
   }
   pinned.value = true
@@ -88,19 +106,8 @@ function onPointerLeave(event: PointerEvent) {
   hide()
 }
 
-function onFocus() {
-  show()
-}
-
-function onBlur() {
-  hide()
-}
-
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') {
-    pinned.value = false
-    open.value = false
-  }
+  if (event.key === 'Escape') close()
 }
 
 function tone(sample: DrawingSampleStatus): string {
@@ -122,30 +129,35 @@ watch(
   () => [props.round, props.preview?.jobId, props.preview?.round, props.preview?.sampleId],
   () => {
     // 切换证据或轮次时，关闭旧图，避免把上一轮的预览留在新卡片上。
-    open.value = false
-    pinned.value = false
+    close()
     failed.value = false
   },
 )
 </script>
 
 <template>
-  <div class="space-y-1.5" data-testid="drawing-status">
-    <button
-      v-if="canPreview"
-      type="button"
-      class="group flex w-full items-center gap-2 rounded-md border border-transparent px-1 py-1 text-left transition-colors hover:border-input focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-      data-testid="drawing-status-toggle"
-      :aria-expanded="open"
-      :aria-label="`${barLabel}。悬停、聚焦或点按查看静态预览`"
+  <div class="relative min-w-0" data-testid="drawing-status">
+    <component
+      :is="canPreview ? 'button' : 'div'"
+      :type="canPreview ? 'button' : undefined"
+      class="flex min-w-0 items-center gap-1.5 rounded-md"
+      :class="
+        canPreview
+          ? 'px-1 py-0.5 transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
+          : 'py-0.5'
+      "
+      :data-testid="canPreview ? 'drawing-status-toggle' : 'drawing-status-bar'"
+      :role="canPreview ? undefined : 'img'"
+      :aria-label="canPreview ? `${barLabel}。悬停、聚焦或点按查看静态预览` : barLabel"
+      :aria-expanded="canPreview ? open : undefined"
       @pointerenter="onPointerEnter"
       @pointerleave="onPointerLeave"
-      @focus="onFocus"
-      @blur="onBlur"
+      @focus="show"
+      @blur="hide"
       @click="toggle"
       @keydown="onKeydown"
     >
-      <span class="flex h-2 min-w-0 flex-1 gap-0.5 overflow-hidden rounded-full" aria-hidden="true">
+      <span class="flex h-2 w-16 gap-0.5 overflow-hidden rounded-full" aria-hidden="true">
         <span
           v-for="(sample, index) in samples"
           :key="`${sample.sampleId}-${index}`"
@@ -153,74 +165,69 @@ watch(
           :class="tone(sample)"
         />
       </span>
-      <span class="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
-        <Eye class="size-3.5" aria-hidden="true" />
-        {{ open ? '收起预览' : '静态预览' }}
+      <span class="flex items-center gap-1.5 text-[11px] tabular-nums" aria-hidden="true">
+        <span v-for="chip in countChips" :key="chip.key" class="flex items-center gap-0.5">
+          <component :is="chip.copy.icon" class="size-3" />
+          {{ chip.n }}
+        </span>
       </span>
-    </button>
-    <div
-      v-else
-      class="flex h-2 gap-0.5 overflow-hidden rounded-full"
-      role="img"
-      :aria-label="barLabel"
-      data-testid="drawing-status-bar"
-    >
-      <span
-        v-for="(sample, index) in samples"
-        :key="`${sample.sampleId}-${index}`"
-        class="h-full min-w-1 flex-1 rounded-full"
-        :class="tone(sample)"
+      <ImageOff
+        v-if="!hasPreview"
+        class="size-3.5 shrink-0 text-muted-foreground"
+        aria-hidden="true"
       />
-    </div>
+      <TriangleAlert
+        v-else-if="!url"
+        class="size-3.5 shrink-0 text-warning"
+        aria-hidden="true"
+      />
+    </component>
 
-    <p class="text-[11px] text-muted-foreground tabular-nums">
-      <template v-if="round !== null">第 {{ round }} 轮 · </template>
-      样本 {{ samples.length }} 个 ·
-      通过 {{ counts.passed }} · 未通过 {{ counts.failed }} · 待复核 {{ counts.pending }}
-    </p>
-
-    <p v-if="!hasPreview" class="text-[11px] text-muted-foreground" data-testid="drawing-no-preview">
-      当前证据没有静态预览。
-    </p>
-    <p
-      v-else-if="!url"
-      class="text-[11px] text-warning"
-      data-testid="drawing-invalid-preview"
-    >
+    <!-- 读屏与按需释义：默认视图不占整段文案。 -->
+    <span class="sr-only">{{ summary }}</span>
+    <span v-if="!hasPreview" class="sr-only" data-testid="drawing-no-preview">当前证据没有静态预览。</span>
+    <span v-else-if="!url" class="sr-only" data-testid="drawing-invalid-preview">
       预览引用无效，已阻止加载；样本状态仍以服务端证据为准。
-    </p>
+    </span>
 
-    <div v-else-if="open" class="space-y-1" data-testid="drawing-preview">
-      <p v-if="failed || !url" class="flex items-start gap-1.5 text-[11px] text-warning" data-testid="drawing-preview-error">
-        <ImageOff class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-        静态预览不可用：可能尚未生成、已过期或当前不可读。样本状态与测项结果不受影响。
-      </p>
-      <template v-else>
+    <div
+      v-if="canPreview && open"
+      class="absolute top-full left-0 z-20 pt-1"
+      data-testid="drawing-preview"
+      @pointerenter="show"
+      @pointerleave="hide"
+    >
+      <div class="w-64 max-w-[calc(100vw-3rem)] space-y-1.5 rounded-lg border bg-card p-2 shadow-lg">
+        <p
+          v-if="failed || !url"
+          class="flex items-start gap-1.5 text-[11px] text-warning"
+          data-testid="drawing-preview-error"
+        >
+          <ImageOff class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          静态预览不可用（未生成、已过期或不可读）
+        </p>
         <img
+          v-else
           :src="url"
           alt="HTML 绘画静态预览（独立 PNG）"
-          class="max-h-56 w-auto max-w-full rounded-md border bg-muted/30 object-contain"
+          class="max-h-56 w-full rounded-md border bg-muted/30 object-contain"
           data-testid="drawing-preview-image"
           decoding="async"
           referrerpolicy="no-referrer"
           @error="failed = true"
         />
-        <p class="text-[11px] text-muted-foreground">
-          独立静态 PNG；不执行、不嵌入原始 HTML。
-        </p>
-      </template>
-    </div>
-
-    <div v-if="canPreview && open" class="flex justify-end">
-      <Button
-        variant="ghost"
-        size="sm"
-        class="min-h-7 px-1.5 text-[11px]"
-        data-testid="drawing-preview-close"
-        @click="pinned = false; open = false"
-      >
-        关闭预览
-      </Button>
+        <div class="flex justify-end">
+          <Button
+            variant="ghost"
+            size="sm"
+            class="min-h-7 px-1.5 text-[11px]"
+            data-testid="drawing-preview-close"
+            @click="close"
+          >
+            关闭预览
+          </Button>
+        </div>
+      </div>
     </div>
   </div>
 </template>

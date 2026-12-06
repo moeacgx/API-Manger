@@ -124,6 +124,24 @@ describe('渠道筛选下拉', () => {
     expect(wrapper.get('[data-testid="channel-filter-trigger"]').text()).toContain('渠道 unknown-id')
   })
 
+  it('默认只读名称；重名渠道才并排显示精确 ID，并仍按 ID 选择', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(page([{ id: 's7', name: '站点一' }, { id: 's8', name: '站点八' }]))
+    const { wrapper } = await mountFilter({ fetcher })
+    await wrapper.get('[data-testid="channel-filter-trigger"]').trigger('click')
+    await flushPromises()
+
+    // s1 与 s7 同名：显示 ID 以区分；名称唯一的渠道不显示内部 ID。
+    expect(wrapper.get('[data-testid="channel-option-s1"]').text()).toContain('s1')
+    expect(wrapper.get('[data-testid="channel-option-s7"]').text()).toContain('s7')
+    expect(wrapper.get('[data-testid="channel-option-s8"]').text()).not.toContain('s8')
+    expect(wrapper.get('[data-testid="channel-filter-panel"]').text()).not.toContain('只选择服务端')
+
+    await wrapper.get('[data-testid="channel-option-s7"]').trigger('click')
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['s7'])
+  })
+
   it('Esc 关闭弹出层', async () => {
     const { wrapper } = await mountFilter()
     await wrapper.get('[data-testid="channel-filter-trigger"]').trigger('click')

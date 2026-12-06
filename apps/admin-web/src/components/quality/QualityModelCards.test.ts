@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type DOMWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
 import type {
   CheckEvidence,
@@ -144,8 +144,15 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
+/** 打开某个测项的帮助浮层并返回其文字：分母、缺值原因与版本明细都按需读取。 */
+async function readHelp(row: Pick<DOMWrapper<Element>, 'get'>): Promise<string> {
+  await row.get('button[aria-haspopup="dialog"]').trigger('click')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  return document.body.textContent ?? ''
+}
+
 describe('模型卡片列表', () => {
-  it('同一模型在不同渠道/分组各自一张卡；定位信息与来源固定可见', () => {
+  it('同一模型在不同渠道/分组各自一张卡；定位信息与来源固定可见', async () => {
     const wrapper = mountCards(
       [
         item({ id: 1, catalog: catalog('s1', 'g1'), checks: [check('candy')] }),
@@ -164,11 +171,20 @@ describe('模型卡片列表', () => {
     expect(cards).toHaveLength(2)
     const g2 = cards.find((card) => card.text().includes('分组 g2'))!
     expect(g2.text()).toContain('站点 s1')
-    expect(g2.text()).toContain('l2')
     expect(g2.text()).toContain('GPT X')
-    expect(g2.text()).toContain('映射 m1')
     expect(g2.text()).toContain('正式授权实测')
-    expect(g2.text()).toContain('1 轮已加载')
+    expect(g2.text()).toContain('1 轮')
+    // 内部标识默认不在卡头，收进「标识详情」帮助。
+    expect(g2.text()).not.toContain('l2')
+    expect(g2.text()).not.toContain('映射')
+    expect(g2.text()).not.toContain('GPT X-2026')
+    await g2.get('button[aria-label="标识详情：说明"]').trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const ids = document.body.textContent ?? ''
+    expect(ids).toContain('l2')
+    expect(ids).toContain('g2')
+    expect(ids).toContain('m1')
+    expect(ids).toContain('GPT X-2026')
   })
 
   it('点击“查看渠道分组”/“编辑渠道”只发出渠道 ID 与意图，编辑按钮仅管理员可见', async () => {
@@ -190,12 +206,13 @@ describe('模型卡片列表', () => {
     const wrapper = mountCards([item({ checks: [check('candy')] })], ['candy'])
     const text = wrapper.get('[data-testid="model-card"]').text()
     expect(text).toContain('未关联渠道')
-    expect(text).toContain('已知分组键')
-    expect(text).toContain('g1')
+    // 空值提示只出现一次；已知分组键在标识详情里。
+    expect(text.match(/未关联/g)).toHaveLength(1)
+    expect(text).not.toContain('g1')
     expect(wrapper.find('[data-testid="open-channel-groups"]').exists()).toBe(false)
   })
 
-  it('测项值按各自样本显示：缓存命中/字段、糖果答对/已评估、Veridrop 的 0 分保留', () => {
+  it('测项值按各自样本显示：缓存命中/字段、糖果答对/已评估、Veridrop 的 0 分保留', async () => {
     const wrapper = mountCards(
       [
         item({
@@ -226,20 +243,28 @@ describe('模型卡片列表', () => {
     )
 
     const card = wrapper.get('[data-testid="model-card"]')
-    expect(card.get('[data-check="cache_stability"]').text()).toContain('0 / 3')
-    expect(card.get('[data-check="cache_stability"]').text()).toContain('命中 / 有字段样本')
-    expect(card.get('[data-check="candy"]').text()).toContain('1 / 2')
-    expect(card.get('[data-check="candy"]').text()).toContain('答对 / 已评估样本')
-    expect(card.get('[data-check="veridrop"]').text()).toContain('0')
-    expect(card.get('[data-check="veridrop"]').text()).toContain('0–100 样本分数')
-    // 未勾选/未出现的测项显示 —，并说明没有已加载证据。
-    expect(card.get('[data-check="availability"]').text()).toContain('—')
-    expect(card.get('[data-check="availability"]').text()).toContain('无已加载证据')
+    // 默认只露短标签和数值；分母与说明不常驻。
+    const cache = card.get('[data-check="cache_stability"]')
+    expect(cache.text()).toContain('缓存')
+    expect(cache.text()).toContain('0/3')
+    expect(cache.text()).not.toContain('命中 / 有字段样本')
+    expect(card.get('[data-check="candy"]').text()).toContain('1/2')
+    expect(card.get('[data-check="candy"]').text()).not.toContain('答对')
+    expect(card.get('[data-check="veridrop"]').text()).toMatch(/Veridrop\s*0/)
+    // 帮助里按需读取分母含义；图标按钮带测项+结果名称，不只靠颜色。
+    expect(cache.get('button[aria-haspopup="dialog"]').attributes('aria-label')).toContain('缓存稳定性')
+    expect(await readHelp(cache)).toContain('命中 / 有字段样本')
+    expect(await readHelp(card.get('[data-check="candy"]'))).toContain('答对 / 已评估样本')
+    expect(await readHelp(card.get('[data-check="veridrop"]'))).toContain('0–100 样本分数')
+    // 未出现的测项显示 —，原因按需读。
+    const availability = card.get('[data-check="availability"]')
+    expect(availability.text()).toContain('—')
+    expect(await readHelp(availability)).toContain('无已加载证据')
     // 生图不在列里。
     expect(card.find('[data-check="image_generation"]').exists()).toBe(false)
   })
 
-  it('缓存字段未知时显示 — 并说明不计未命中，不把 0 当命中率', () => {
+  it('缓存字段未知时显示 — 并说明不计未命中，不把 0 当命中率', async () => {
     const wrapper = mountCards(
       [
         item({
@@ -264,11 +289,12 @@ describe('模型卡片列表', () => {
     )
     const row = wrapper.get('[data-check="cache_stability"]')
     expect(row.text()).toContain('—')
-    expect(row.text()).toContain('缓存字段未知')
-    expect(row.text()).toContain('未通过')
+    expect(row.text()).not.toContain('0/')
+    expect(row.get('button[aria-haspopup="dialog"]').attributes('aria-label')).toContain('未通过')
+    expect(await readHelp(row)).toContain('缓存字段未知，不计为未命中')
   })
 
-  it('版本混合时显示“版本不一致，未合并”和各版本轮次，不显示合并比率', () => {
+  it('版本混合时短提示“版本不一致”，各版本轮次按需读，不显示合并比率', async () => {
     const wrapper = mountCards(
       [
         item({ id: 1, checks: [check('candy', { check_version: '1' })] }),
@@ -282,10 +308,12 @@ describe('模型卡片列表', () => {
       ['candy'],
     )
     const row = wrapper.get('[data-check="candy"]')
-    expect(row.text()).toContain('版本不一致，未合并')
-    expect(row.text()).toContain('v1 × 1')
-    expect(row.text()).toContain('v2 × 1')
+    expect(row.text()).toContain('版本不一致')
     expect(row.text()).not.toContain('%')
+    const help = await readHelp(row)
+    expect(help).toContain('未合并')
+    expect(help).toContain('v1 × 1')
+    expect(help).toContain('v2 × 1')
   })
 
   it('HTML 绘画行显示状态条与样本状态；没有预览时明确说明', () => {
@@ -311,6 +339,33 @@ describe('模型卡片列表', () => {
     expect(row.text()).toContain('第 2 轮')
     expect(row.text()).toContain('待复核 1')
     expect(row.text()).toContain('当前证据没有静态预览')
+  })
+
+  it('绘画卡默认只露状态条；有有效引用时悬停才在浮层里出现同源 PNG', async () => {
+    const wrapper = mountCards(
+      [
+        item({
+          round: 2,
+          checks: [
+            check('html_drawing', {
+              outcome: 'insufficient_evidence',
+              reason: 'manual_review_required',
+              samples: [sample({ sample_id: 'HtmlDrawing-1', outcome: 'insufficient_evidence' })],
+            }),
+          ],
+          preview: { round: 2, sample_id: 'HtmlDrawing-1' },
+        }),
+      ],
+      ['html_drawing'],
+    )
+    expect(wrapper.find('img').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('没有静态预览')
+    await wrapper.get('[data-testid="drawing-status-toggle"]').trigger('pointerenter')
+    expect(wrapper.get('img').attributes('src')).toBe(
+      '/api/v1/quality/jobs/job-1/drawing-preview?round=2&sample_id=HtmlDrawing-1',
+    )
+    await wrapper.get('[data-testid="drawing-status-toggle"]').trigger('pointerleave')
+    expect(wrapper.find('img').exists()).toBe(false)
   })
 
   it('夹具与模拟来源在卡片上明确标注非实测', () => {

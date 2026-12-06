@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ExternalLink } from '@lucide/vue'
+import { CircleSlash, Layers, Pencil, TriangleAlert } from '@lucide/vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { HelpTip } from '@/components/ui/help'
 import {
   cardMetricValue,
   type CardCheckSummary,
@@ -14,8 +15,9 @@ import type { CheckKind, Outcome } from '@/api/quality'
 import QualityDrawingPreview from './QualityDrawingPreview.vue'
 
 // 一张模型卡片 = 精确来源 + 线路 + 分组 + 请求模型 + 映射版本。
-// 渠道/分组与模型是定位信息，固定可见；测项只显示该测项自己的已加载口径。
-// 缺失显示“—”，0 保留为 0；版本混合不合并成一个数。
+// 卡头只露模型名和「渠道 · 上游分组」；内部标识收进帮助。
+// 测项是卡内横向排列的紧凑指标：短标签 + 数字/状态条 + 结果图标；
+// 分母、缺值原因按需在帮助里读。缺失显示“—”，0 保留为 0；版本混合不合并成一个数。
 
 const props = defineProps<{
   card: ModelCard
@@ -30,11 +32,30 @@ const emit = defineEmits<{
 }>()
 
 const METRIC_LABELS: Record<CardMetricKey, string> = {
-  requests: '请求数',
-  last_seen: '最近记录',
+  requests: '请求',
+  last_seen: '最近',
 }
 
+/** 指标短标签；完整名称在帮助里。 */
+const SHORT_LABELS: Record<CheckKind, string> = {
+  availability: '可用',
+  candy: '糖果',
+  cache_stability: '缓存',
+  model_authenticity: '验真',
+  veridrop: 'Veridrop',
+  html_drawing: '绘画',
+  image_generation: '生图',
+}
+
+const TONE_CLASS = {
+  success: 'text-success',
+  danger: 'text-danger',
+  warning: 'text-warning',
+  neutral: 'text-muted-foreground',
+} as const
+
 const source = computed(() => sourceCopy(props.card.source))
+const formal = computed(() => props.card.source === 'authorized_trial')
 
 function summaryOf(kind: CheckKind): CardCheckSummary | null {
   return props.card.checks.find((entry) => entry.kind === kind) ?? null
@@ -59,10 +80,10 @@ function valueOf(kind: CheckKind, summary: CardCheckSummary): string {
       return summary.rate ?? '—'
     case 'candy':
       return summary.candyCorrect !== null && summary.candyEvaluated !== null
-        ? `${summary.candyCorrect} / ${summary.candyEvaluated}`
+        ? `${summary.candyCorrect}/${summary.candyEvaluated}`
         : '—'
     case 'cache_stability':
-      return summary.cacheUnknown ? '—' : `${summary.cacheHits} / ${summary.cacheFields}`
+      return summary.cacheUnknown ? '—' : `${summary.cacheHits}/${summary.cacheFields}`
     case 'model_authenticity':
       return summary.rate ?? '—'
     case 'veridrop':
@@ -74,6 +95,7 @@ function valueOf(kind: CheckKind, summary: CardCheckSummary): string {
   }
 }
 
+/** 分母与缺值原因：按需在帮助里读。 */
 function hintOf(kind: CheckKind, summary: CardCheckSummary): string {
   switch (kind) {
     case 'availability':
@@ -99,7 +121,7 @@ function hintOf(kind: CheckKind, summary: CardCheckSummary): string {
         ? `样本 ${summary.successful} / ${summary.attempted}`
         : '没有已测证据'
     case 'html_drawing':
-      return '状态条只展示样本状态'
+      return '状态条只展示样本状态；悬停或点按查看静态预览（若有）'
   }
 }
 
@@ -109,6 +131,33 @@ function versionChips(summary: CardCheckSummary): string[] {
     chips.push(...summary.bankVersions.map((entry) => `题库 ${entry.version} × ${entry.rounds}`))
   }
   return chips
+}
+
+/** 帮助入口的可访问名称：测项 + 结果，不只靠颜色。 */
+function helpLabel(kind: CheckKind, summary: CardCheckSummary | null): string {
+  const name = checkKindLabel(kind)
+  if (!summary) return `${name} 无已加载证据`
+  if (isMixed(summary)) return `${name} 版本不一致`
+  return summary.latestOutcome ? `${name} ${outcomeText(summary.latestOutcome)}` : name
+}
+
+function iconOf(summary: CardCheckSummary | null) {
+  if (!summary) return CircleSlash
+  if (isMixed(summary)) return TriangleAlert
+  return summary.latestOutcome ? outcomeCopy(summary.latestOutcome).icon : CircleSlash
+}
+
+function iconClass(summary: CardCheckSummary | null): string {
+  if (!summary) return TONE_CLASS.neutral
+  if (isMixed(summary)) return TONE_CLASS.warning
+  return summary.latestOutcome ? TONE_CLASS[outcomeCopy(summary.latestOutcome).tone] : TONE_CLASS.neutral
+}
+
+/** 非通过/未通过的结果给一个短文字（证据不足、未测、不适用…），避免只靠图标。 */
+function shortState(summary: CardCheckSummary | null): string | null {
+  if (!summary || isMixed(summary) || !summary.latestOutcome) return null
+  if (summary.latestOutcome === 'passed' || summary.latestOutcome === 'failed') return null
+  return outcomeText(summary.latestOutcome)
 }
 
 function openChannel(intent: 'groups' | 'edit') {
@@ -124,139 +173,161 @@ function openChannel(intent: 'groups' | 'edit') {
     data-testid="model-card"
     :data-card-key="card.key"
   >
-    <header class="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 border-b px-3 py-2">
+    <header class="flex items-start justify-between gap-2 px-3 pt-2.5">
       <div class="min-w-0">
-        <p class="text-sm font-semibold break-all">{{ card.requestModel }}</p>
-        <p class="mt-0.5 text-[11px] text-muted-foreground" data-testid="card-location">
+        <p class="flex items-center gap-1 text-sm font-semibold">
+          <span class="break-all">{{ card.requestModel }}</span>
+          <HelpTip label="标识详情" side="bottom">
+            <dl class="grid gap-1 font-mono break-all">
+              <div v-if="card.catalog">
+                <dt class="font-sans text-muted-foreground">渠道 ID</dt>
+                <dd>{{ card.catalog.siteId }}</dd>
+              </div>
+              <div>
+                <dt class="font-sans text-muted-foreground">分组键</dt>
+                <dd>{{ card.groupId }}</dd>
+              </div>
+              <div>
+                <dt class="font-sans text-muted-foreground">线路</dt>
+                <dd>{{ card.lineId }}</dd>
+              </div>
+              <div>
+                <dt class="font-sans text-muted-foreground">映射版本</dt>
+                <dd>{{ card.mappingVersion }}</dd>
+              </div>
+              <div>
+                <dt class="font-sans text-muted-foreground">期望模型</dt>
+                <dd>{{ card.expectedModel }}</dd>
+              </div>
+            </dl>
+          </HelpTip>
+        </p>
+        <p class="mt-0.5 text-xs text-muted-foreground" data-testid="card-location">
           <template v-if="card.catalog">
             {{ card.catalog.siteName }} · {{ card.catalog.groupName }}
-            <span class="ml-1 font-mono break-all">{{ card.catalog.siteId }} / {{ card.catalog.groupId }}</span>
           </template>
-          <template v-else>
-            未关联渠道 · 已知分组键 <span class="font-mono break-all">{{ card.groupId }}</span>
-          </template>
-        </p>
-        <p class="mt-0.5 font-mono text-[11px] break-all text-muted-foreground">
-          线路 {{ card.lineId }} · 映射 {{ card.mappingVersion }} · 期望 {{ card.expectedModel }}
+          <template v-else>未关联渠道</template>
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-1.5">
-        <Badge :variant="source.tone" class="px-2 py-0 text-xs">
+      <div class="flex shrink-0 items-center gap-1">
+        <Badge
+          :variant="source.tone"
+          class="px-1.5 py-0 text-[11px]"
+          :title="formal ? undefined : '非正式实测来源'"
+        >
           <component :is="source.icon" aria-hidden="true" />
-          {{ source.text }}
+          <span :class="formal ? 'sr-only' : ''">{{ source.text }}</span>
         </Badge>
-        <Badge variant="neutral" class="px-2 py-0 text-xs tabular-nums">
-          {{ card.rounds }} 轮已加载
-        </Badge>
+        <span class="text-[11px] text-muted-foreground tabular-nums">{{ card.rounds }} 轮</span>
         <template v-if="card.catalog">
           <Button
             variant="ghost"
             size="sm"
-            class="min-h-8 px-2 text-xs"
+            class="size-8 min-h-8 p-0"
             data-testid="open-channel-groups"
+            aria-label="查看渠道分组"
+            title="查看渠道分组"
             @click="openChannel('groups')"
           >
-            查看渠道分组
+            <Layers aria-hidden="true" />
           </Button>
           <Button
             v-if="canEditChannel"
             variant="ghost"
             size="sm"
-            class="min-h-8 px-2 text-xs"
+            class="size-8 min-h-8 p-0"
             data-testid="open-channel-edit"
+            aria-label="编辑渠道"
+            title="编辑渠道"
             @click="openChannel('edit')"
           >
-            编辑渠道
+            <Pencil aria-hidden="true" />
           </Button>
         </template>
-        <span v-else class="flex items-center gap-1 text-[11px] text-muted-foreground">
-          <ExternalLink class="size-3.5" aria-hidden="true" />
-          渠道信息未关联
-        </span>
       </div>
     </header>
 
-    <div class="space-y-2 px-3 py-2">
-      <dl v-if="metrics.length > 0" class="flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
-        <div v-for="metric in metrics" :key="metric" class="flex items-baseline gap-1">
-          <dt class="text-muted-foreground">{{ METRIC_LABELS[metric] }}</dt>
-          <dd class="tabular-nums">{{ cardMetricValue(card, metric) }}</dd>
-        </div>
-      </dl>
-
-      <dl class="divide-y overflow-hidden rounded-md border" data-testid="card-checks">
+    <div class="px-3 pt-2 pb-2.5">
+      <dl class="flex flex-wrap items-stretch gap-1.5" data-testid="card-checks">
         <div
           v-for="kind in checks"
           :key="kind"
-          class="grid gap-1 px-2.5 py-1.5 sm:grid-cols-[7rem_minmax(0,1fr)]"
+          class="flex min-w-0 items-center gap-1.5 rounded-md border px-2 py-1"
           :data-check="kind"
         >
-          <dt class="text-xs font-medium">{{ checkKindLabel(kind) }}</dt>
-          <dd class="min-w-0 text-xs">
+          <dt class="text-[11px] text-muted-foreground">{{ SHORT_LABELS[kind] }}</dt>
+          <dd class="flex min-w-0 items-center gap-1.5 text-sm">
             <template v-if="!summaryOf(kind)">
               <span class="font-medium text-muted-foreground">—</span>
-              <span class="ml-1 text-[11px] text-muted-foreground">无已加载证据</span>
             </template>
 
             <template v-else-if="isMixed(summaryOf(kind)!)">
               <span class="font-medium text-muted-foreground">—</span>
-              <span class="ml-1 text-[11px] text-warning">版本不一致，未合并</span>
-              <span class="mt-0.5 flex flex-wrap gap-1">
-                <span
-                  v-for="chip in versionChips(summaryOf(kind)!)"
-                  :key="chip"
-                  class="rounded border border-dashed px-1 py-0 font-mono text-[10px] text-muted-foreground"
-                >
-                  {{ chip }}
-                </span>
-              </span>
+              <span class="text-[11px] text-warning">版本不一致</span>
             </template>
 
-            <template v-else-if="kind === 'html_drawing' && summaryOf(kind)">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <Badge
-                  v-if="summaryOf(kind)!.latestOutcome"
-                  :variant="outcomeCopy(summaryOf(kind)!.latestOutcome!).tone"
-                  class="px-2 py-0 text-xs"
-                >
-                  <component :is="outcomeCopy(summaryOf(kind)!.latestOutcome!).icon" aria-hidden="true" />
-                  {{ outcomeText(summaryOf(kind)!.latestOutcome!) }}
-                </Badge>
-                <span
-                  v-else
-                  class="text-[11px] text-muted-foreground"
-                >
-                  未测
-                </span>
-              </div>
+            <template v-else-if="kind === 'html_drawing'">
               <QualityDrawingPreview
-                class="mt-1"
                 :round="summaryOf(kind)!.drawingRound"
                 :samples="summaryOf(kind)!.drawingSamples"
                 :preview="summaryOf(kind)!.drawingPreview"
               />
             </template>
 
-            <template v-else-if="summaryOf(kind)">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span
-                  class="text-sm font-semibold tabular-nums"
-                  :class="valueOf(kind, summaryOf(kind)!) === '—' ? 'text-muted-foreground' : 'text-foreground'"
-                >
-                  {{ valueOf(kind, summaryOf(kind)!) }}
-                </span>
-                <Badge
-                  v-if="summaryOf(kind)!.latestOutcome"
-                  :variant="outcomeCopy(summaryOf(kind)!.latestOutcome!).tone"
-                  class="px-2 py-0 text-xs"
-                >
-                  <component :is="outcomeCopy(summaryOf(kind)!.latestOutcome!).icon" aria-hidden="true" />
-                  {{ outcomeText(summaryOf(kind)!.latestOutcome!) }}
-                </Badge>
-              </div>
-              <p class="mt-0.5 text-[11px] text-muted-foreground">{{ hintOf(kind, summaryOf(kind)!) }}</p>
+            <template v-else>
+              <span
+                class="font-semibold tabular-nums"
+                :class="valueOf(kind, summaryOf(kind)!) === '—' ? 'text-muted-foreground' : 'text-foreground'"
+              >
+                {{ valueOf(kind, summaryOf(kind)!) }}
+              </span>
+              <span v-if="shortState(summaryOf(kind))" class="text-[11px] text-muted-foreground">
+                {{ shortState(summaryOf(kind)) }}
+              </span>
             </template>
+
+            <HelpTip :label="helpLabel(kind, summaryOf(kind))" side="bottom" align="center">
+              <template #icon>
+                <component
+                  :is="iconOf(summaryOf(kind))"
+                  class="size-4"
+                  :class="iconClass(summaryOf(kind))"
+                  aria-hidden="true"
+                />
+              </template>
+              <p class="font-medium text-foreground">{{ checkKindLabel(kind) }}</p>
+              <template v-if="!summaryOf(kind)">
+                <p>无已加载证据</p>
+              </template>
+              <template v-else-if="isMixed(summaryOf(kind)!)">
+                <p>版本不一致，未合并</p>
+                <p class="mt-1 flex flex-wrap gap-1">
+                  <span
+                    v-for="chip in versionChips(summaryOf(kind)!)"
+                    :key="chip"
+                    class="rounded border border-dashed px-1 py-0 font-mono text-[10px]"
+                  >
+                    {{ chip }}
+                  </span>
+                </p>
+              </template>
+              <template v-else>
+                <p>{{ hintOf(kind, summaryOf(kind)!) }}</p>
+                <p v-if="summaryOf(kind)!.latestOutcome">
+                  最近结果：{{ outcomeText(summaryOf(kind)!.latestOutcome!) }}
+                </p>
+              </template>
+            </HelpTip>
           </dd>
+        </div>
+
+        <div
+          v-for="metric in metrics"
+          :key="metric"
+          class="flex items-center gap-1 px-1 text-[11px] text-muted-foreground"
+        >
+          <dt>{{ METRIC_LABELS[metric] }}</dt>
+          <dd class="tabular-nums text-foreground">{{ cardMetricValue(card, metric) }}</dd>
         </div>
       </dl>
     </div>

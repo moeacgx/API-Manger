@@ -117,6 +117,7 @@ try {
   console.log('已证实：真实目录加载分组模型；2× × 1/10 = 0.20×，资格一致')
 
   await page.getByRole('button', { name: '渠道入库', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '渠道入库', exact: true })).toBeVisible()
   await loadToken()
   const before = await api('intake/jobs')
   await expect(page.getByText('隔离验收规则', { exact: true })).toBeVisible()
@@ -130,6 +131,9 @@ try {
   await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click()
   console.log('已证实：真实预览合格 2/排除 1，预览前后任务数不变')
 
+  await page.getByRole('button', { name: '渠道入库', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '渠道入库', exact: true })).toBeVisible()
+  await loadToken()
   const execution = await enqueue()
   await eventually(() => api(`intake/executions/${execution.id}`), x => x.status === 'completed')
   const jobs = await eventually(() => api('intake/jobs'), x => x.items.length === 2 && x.items.every(j => ['failed', 'passed_pending_confirmation'].includes(j.status)))

@@ -16,7 +16,8 @@ import {
 } from '@/api/ops-agent-test-fixtures'
 import OperationsAssistantWorkspace from './OperationsAssistantWorkspace.vue'
 
-// 工作台级：默认对话、页签不预取、知识库独立显式读取、历史过滤与详情、设置角色/回执。
+// 工作台级：默认就是聊天；运行历史、知识库、Agent 设置、操作预览收进右上角图标，点开才在抽屉里挂载并读取；
+// 打开/关闭工具不丢聊天问答与草稿；历史过滤与详情、知识库显式读取、设置角色/回执。
 // 接口全部由桩给出；不启动浏览器或真实后端。
 
 let wrappers: VueWrapper[] = []
@@ -121,12 +122,32 @@ function click(testid: string) {
   element.click()
 }
 
-/** Reka 页签在 mousedown 时切换（真实浏览器点击会先发 mousedown）；jsdom 的 click() 不会。 */
-function clickTab(testid: string) {
-  const element = q<HTMLElement>(`[data-testid=${testid}]`)
-  if (!element) throw new Error(`找不到页签 ${testid}`)
-  element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
-  element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+/** 点右上角的工具图标，打开对应抽屉。 */
+async function openTool(id: 'runs' | 'knowledge' | 'settings' | 'actions') {
+  click(`agent-tool-${id}`)
+  await settle()
+}
+
+async function closeByEscape() {
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  await settle()
+}
+
+async function chatType(value: string) {
+  const box = q<HTMLTextAreaElement>('#assistant-question')!
+  box.value = value
+  box.dispatchEvent(new Event('input', { bubbles: true }))
+  await flushPromises()
+}
+
+async function chatAsk(value: string, selector = SEL_A) {
+  click('assistant-target-button')
+  await settle()
+  q<HTMLButtonElement>(`button[data-selector="${selector}"]`)!.click()
+  await settle()
+  await chatType(value)
+  q('[data-testid=assistant-composer]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+  await settle()
 }
 
 afterEach(() => {
@@ -135,14 +156,22 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('页签与预取边界', () => {
-  it('默认对话；未打开运行历史、知识库与设置前不读取这些接口', async () => {
+describe('默认聊天与工具按需加载', () => {
+  it('默认只有聊天：没有页签、侧栏或大标题可见；四个工具图标各有名称，未打开前不读取也不挂载', async () => {
     const { agent, knowledge } = await open()
     expect(q('[data-testid=agent-workspace]')).not.toBeNull()
-    expect(q('[data-testid=agent-tabpanel-chat]')).not.toBeNull()
-    // 未激活的页签内容不挂载（只有隐藏的空壳），因此不会预取列表。
-    expect(q('[data-testid=agent-tabpanel-runs]')?.hasAttribute('hidden')).toBe(true)
-    expect(agent.fetchCandidates).toHaveBeenCalledTimes(1)
+    expect(q('#assistant-question')).not.toBeNull()
+    expect(q('[role=tablist]')).toBeNull()
+    expect(q('[data-testid=agent-action-panel]')).toBeNull()
+    expect(q('[data-testid=agent-tool-drawer]')).toBeNull()
+    expect(q('h1')!.className).toContain('sr-only')
+    expect(q('h1')!.textContent).toBe('运营助手')
+    const names = Array.from(document.querySelectorAll('[data-testid=agent-toolbar] button')).map((button) => button.getAttribute('aria-label'))
+    expect(names).toEqual(['运行历史', '知识库', 'Agent 设置', '操作预览'])
+    for (const button of document.querySelectorAll('[data-testid=agent-toolbar] button')) {
+      expect(button.getAttribute('title')).toBe(button.getAttribute('aria-label'))
+    }
+    expect(agent.fetchCandidates).not.toHaveBeenCalled()
     expect(agent.fetchRuns).not.toHaveBeenCalled()
     expect(agent.fetchSettings).not.toHaveBeenCalled()
     expect(knowledge.fetchEntries).not.toHaveBeenCalled()
@@ -150,26 +179,101 @@ describe('页签与预取边界', () => {
     expect(agent.createPreview).not.toHaveBeenCalled()
   })
 
-  it('切到运行历史才读；切走即卸载，设置与知识仍未被预取', async () => {
+  it('每个工具只在打开时挂载并读取各自的接口；Esc 关闭即卸载', async () => {
     const { agent, knowledge } = await open()
-    clickTab('agent-tab-runs')
-    await settle()
+    await openTool('runs')
+    expect(q('[data-testid=agent-tool-drawer]')).not.toBeNull()
     expect(agent.fetchRuns).toHaveBeenCalledTimes(1)
     expect(document.querySelectorAll('[data-testid=agent-run-row]')).toHaveLength(2)
     expect(agent.fetchSettings).not.toHaveBeenCalled()
+    expect(agent.fetchCandidates).not.toHaveBeenCalled()
     expect(knowledge.fetchEntries).not.toHaveBeenCalled()
 
-    clickTab('agent-tab-chat')
-    await settle()
-    expect(q('[data-testid=agent-tabpanel-runs]')?.hasAttribute('hidden')).toBe(true)
+    await closeByEscape()
+    expect(q('[data-testid=agent-tool-drawer]')).toBeNull()
     expect(q('[data-testid=agent-run-row]')).toBeNull()
+    expect(q('#assistant-question')).not.toBeNull()
+
+    await openTool('settings')
+    expect(agent.fetchSettings).toHaveBeenCalledTimes(1)
+    expect(agent.fetchRuns).toHaveBeenCalledTimes(1)
+    await closeByEscape()
+
+    await openTool('actions')
+    expect(agent.fetchCandidates).toHaveBeenCalledTimes(1)
+    expect(agent.createPreview).not.toHaveBeenCalled()
+    expect(q('[data-testid=agent-action-panel]')).not.toBeNull()
+    await closeByEscape()
+    expect(q('[data-testid=agent-action-panel]')).toBeNull()
+    expect(agent.createPreview).not.toHaveBeenCalled()
+  })
+
+  it('关闭按钮可用；抽屉有名称，关闭后回到聊天', async () => {
+    await open()
+    await openTool('knowledge')
+    expect(q('[data-testid=agent-tool-drawer]')!.textContent).toContain('知识库')
+    const closeButton = q<HTMLButtonElement>('[data-testid=agent-tool-drawer] button[aria-label=关闭]')!
+    closeButton.click()
+    await settle()
+    expect(q('[data-testid=agent-tool-drawer]')).toBeNull()
+    expect(q('#assistant-question')).not.toBeNull()
+  })
+
+  it('操作预览只使用已有待确认任务，打开与选择都不写入；显式生成才发预览请求', async () => {
+    const { agent } = await open('administrator')
+    await openTool('actions')
+    expect(document.querySelectorAll('[data-testid=agent-candidate]')).toHaveLength(1)
+    expect(agent.createPreview).not.toHaveBeenCalled()
+    q<HTMLButtonElement>('[data-testid=agent-candidate]')!.click()
+    await settle()
+    expect(agent.createPreview).not.toHaveBeenCalled()
+    expect(agent.transitionRun).not.toHaveBeenCalled()
+    click('agent-preview-button')
+    await settle()
+    expect(agent.createPreview).toHaveBeenCalledTimes(1)
+    expect(agent.transitionRun).not.toHaveBeenCalled()
+  })
+})
+
+describe('打开工具不丢聊天上下文', () => {
+  it('问答与草稿在打开/关闭历史、知识库、设置、操作预览后保持；聊天不重读目标', async () => {
+    const api = consultationApi()
+    document.body.innerHTML = ''
+    const agent = agentApi()
+    const wrapper = mount(OperationsAssistantWorkspace, {
+      props: { role: 'administrator', agentApi: agent, consultationApi: api, knowledgeApi: knowledgeApi() },
+      attachTo: document.body,
+    })
+    wrappers.push(wrapper)
+    await settle()
+    await chatAsk('第一个问题')
+    await chatType('还没发出的草稿')
+    const targetReads = vi.mocked(api.fetchTargets).mock.calls.length
+    expect(targetReads).toBe(1)
+
+    for (const id of ['runs', 'settings', 'actions'] as const) {
+      await openTool(id)
+      expect(q('[data-testid=agent-tool-drawer]')).not.toBeNull()
+      await closeByEscape()
+      expect(q('[data-testid=agent-tool-drawer]')).toBeNull()
+      expect(document.querySelectorAll('[data-testid=assistant-turn]')).toHaveLength(1)
+      expect(q('[data-testid=assistant-turns]')!.textContent).toContain('第一个问题')
+      expect(q<HTMLTextAreaElement>('#assistant-question')!.value).toBe('还没发出的草稿')
+      expect(q('[data-testid=assistant-context]')!.textContent).toContain(SEL_A)
+    }
+    // 知识库的目标选择器是它自己的读取，不动聊天的目标与问答。
+    await openTool('knowledge')
+    await closeByEscape()
+    expect(document.querySelectorAll('[data-testid=assistant-turn]')).toHaveLength(1)
+    expect(q<HTMLTextAreaElement>('#assistant-question')!.value).toBe('还没发出的草稿')
+    expect(api.consult).toHaveBeenCalledTimes(1)
   })
 })
 
 describe('历史：真实事件过滤与展开详情', () => {
   it('按匹配/标签/分组/审批/执行过滤已读记录', async () => {
     const { agent } = await open()
-    clickTab('agent-tab-runs')
+    await openTool('runs')
     await settle()
 
     q<HTMLButtonElement>('[data-filter=execute]')!.click()
@@ -185,7 +289,7 @@ describe('历史：真实事件过滤与展开详情', () => {
 
   it('展开显示对象、审批版本、期限、队列结果与事件', async () => {
     await open()
-    clickTab('agent-tab-runs')
+    await openTool('runs')
     await settle()
     q<HTMLButtonElement>('[data-run=run-2]')!.click()
     await settle()
@@ -202,7 +306,7 @@ describe('历史：真实事件过滤与展开详情', () => {
 describe('知识库独立视图', () => {
   it('选择目标后仍要显式打开；打开才读条目，点条目才读历史', async () => {
     const { knowledge } = await open()
-    clickTab('agent-tab-knowledge')
+    await openTool('knowledge')
     await settle()
     expect(q('[data-testid=assistant-knowledge-view-prompt]')).not.toBeNull()
     expect(knowledge.fetchEntries).not.toHaveBeenCalled()
@@ -228,7 +332,7 @@ describe('知识库独立视图', () => {
 
   it('切换目标清空已读知识；无权时只显示读取失败，不展示旧条目', async () => {
     const { knowledge } = await open()
-    clickTab('agent-tab-knowledge')
+    await openTool('knowledge')
     await settle()
     q<HTMLButtonElement>(`button[data-selector="${SEL_A}"]`)!.click()
     await settle()
@@ -247,7 +351,7 @@ describe('知识库独立视图', () => {
 describe('Agent 设置：角色与 can_manage 都符合才可写', () => {
   it('读者只读，没有任何保存控件', async () => {
     const { agent } = await open('reader')
-    clickTab('agent-tab-settings')
+    await openTool('settings')
     await settle()
     expect(agent.fetchSettings).toHaveBeenCalledTimes(1)
     expect(document.querySelectorAll('[data-testid=agent-setting]')).toHaveLength(2)
@@ -257,7 +361,7 @@ describe('Agent 设置：角色与 can_manage 都符合才可写', () => {
 
   it('管理员只为 can_manage 的实例提供编辑，并以后端回执更新版本', async () => {
     const { agent } = await open('administrator')
-    clickTab('agent-tab-settings')
+    await openTool('settings')
     await settle()
     expect(document.querySelectorAll('[data-testid=agent-setting-save]')).toHaveLength(1)
     const setting = q('[data-instance="1"]')!
@@ -285,7 +389,7 @@ describe('Agent 设置：角色与 can_manage 都符合才可写', () => {
     const { agent } = await open('administrator', {
       agent: { updateSetting: vi.fn().mockRejectedValue(new OpsAgentApiError('context_changed', 409)) },
     })
-    clickTab('agent-tab-settings')
+    await openTool('settings')
     await settle()
     const setting = q('[data-instance="1"]')!
     setting.querySelector<HTMLButtonElement>('#agent-enabled-1')!.click()

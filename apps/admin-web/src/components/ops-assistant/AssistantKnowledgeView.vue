@@ -47,7 +47,7 @@ onActivated(() => {
 </script>
 
 <template>
-  <section class="grid gap-6 md:grid-cols-[18rem_minmax(0,1fr)] md:items-start" aria-labelledby="agent-knowledge-heading" data-testid="assistant-knowledge-view">
+  <section class="grid gap-6 lg:grid-cols-[18rem_minmax(0,1fr)] lg:items-start" aria-labelledby="agent-knowledge-heading" data-testid="assistant-knowledge-view">
     <div class="min-w-0 space-y-2">
       <h2 id="agent-knowledge-heading" class="flex items-center gap-2 text-sm font-semibold">
         <BookOpen class="size-4" aria-hidden="true" />

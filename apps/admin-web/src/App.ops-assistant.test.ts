@@ -76,12 +76,20 @@ async function openAssistant() {
   buttonByText('运营助手').click()
   await settle()
 }
+async function sendDraft() {
+  document.querySelector('[data-testid=assistant-composer]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+  await settle()
+}
+async function openPicker() {
+  document.querySelector<HTMLButtonElement>('[data-testid=assistant-target-button]')!.click()
+  await settle()
+}
 async function pickAndAsk() {
+  await openPicker()
   document.querySelector<HTMLButtonElement>(`button[data-selector="${SEL_A}"]`)!.click()
   await settle()
   await typeInto('#assistant-question', '最近的试测质量如何？')
-  document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-  await settle()
+  await sendDraft()
 }
 async function start() {
   wrappers.push(mount(App, { attachTo: document.body }))
@@ -117,12 +125,14 @@ describe('运营助手在真实外壳中的导航与读取边界', () => {
     expect(currentNav()).toBe('运营助手')
     const reads = log.filter((e) => e.path.startsWith('/api/v1/ops')).map((e) => e.path)
     expect(reads).toContain('/api/v1/ops/targets?limit=10')
-    expect(reads).toContain('/api/v1/ops/agent/candidates')
-    // 历史、知识库与设置页签未打开：不预取。
+    // 进入只有聊天；历史、知识库、设置与操作预览是右上角工具，未打开不预取。
+    expect(count('/api/v1/ops/agent/candidates')).toBe(0)
     expect(count('/api/v1/ops/agent/runs')).toBe(0)
     expect(count('/api/v1/ops/agent/settings')).toBe(0)
     expect(count('/api/v1/ops/knowledge')).toBe(0)
-    expect(bodyText()).toContain(SEL_A)
+    expect(bodyText()).toContain('开始与运营助手对话')
+    expect(document.querySelector('#assistant-question')).not.toBeNull()
+    expect(bodyText()).not.toContain(SEL_A)
     expect(count('/api/v1/ops/consultation')).toBe(0)
     await pickAndAsk()
     const posts = log.filter((e) => e.method === 'POST' && e.path === '/api/v1/ops/consultation')
@@ -136,6 +146,25 @@ describe('运营助手在真实外壳中的导航与读取边界', () => {
     expect(count('/api/v1/traffic/targets/traffic-1/history')).toBe(0)
   })
 
+  it('右上角工具按需打开：操作预览才读取已有待确认任务，关闭后回到原聊天且问答仍在', async () => {
+    await start()
+    await openAssistant()
+    await pickAndAsk()
+    expect(count('/api/v1/ops/agent/candidates')).toBe(0)
+    await typeInto('#assistant-question', '未发送的草稿')
+    document.querySelector<HTMLButtonElement>('[data-testid=agent-tool-actions]')!.click()
+    await settle()
+    expect(count('/api/v1/ops/agent/candidates')).toBe(1)
+    expect(bodyText()).toContain('当前没有已通过试测、仍待确认的任务')
+    expect(count('/api/v1/ops/agent/runs')).toBe(0)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(document.querySelector('[data-testid=agent-action-panel]')).toBeNull()
+    expect(bodyText()).toContain(EXPLAIN)
+    expect(document.querySelector<HTMLTextAreaElement>('#assistant-question')!.value).toBe('未发送的草稿')
+    expect(log.filter((e) => e.method !== 'GET' && e.path.startsWith('/api/v1/ops/agent'))).toHaveLength(0)
+  })
+
   it('提问收到 401：清除问答并回到登录，重新登录不带旧答案', async () => {
     await start()
     await openAssistant()
@@ -143,15 +172,14 @@ describe('运营助手在真实外壳中的导航与读取边界', () => {
     expect(bodyText()).toContain(EXPLAIN)
     session = null
     await typeInto('#assistant-question', '再问一次')
-    document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-    await settle()
+    await sendDraft()
     expect(document.querySelector('h1')?.textContent).toBe('登录 API-Manger')
     expect(bodyText()).not.toContain(EXPLAIN)
     expect(bodyText()).not.toContain(SEL_A)
     await login()
     expect(currentNav()).toBe('运营助手')
     expect(bodyText()).not.toContain(EXPLAIN)
-    expect(bodyText()).toContain('请先在左侧选择一个目标')
+    expect(bodyText()).toContain('开始与运营助手对话')
   })
 
   it('主动退出清除问答并回到默认页，重新登录不读取旧目标', async () => {
@@ -178,8 +206,12 @@ describe('运营助手在真实外壳中的导航与读取边界', () => {
     expect(count('/api/v1/auth/logout')).toBe(0)
     expect(bodyText()).not.toContain(SEL_A)
     consultStatus = 409
+    await openPicker()
     buttonByText('重新读取目标').click()
     await settle()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await settle()
+    expect(document.querySelector('[data-testid=assistant-target-dialog]')).toBeNull()
     await pickAndAsk()
     expect(document.querySelector('[data-testid=assistant-reselect]')).not.toBeNull()
     expect(count('/api/v1/ops/targets')).toBe(3)
@@ -196,7 +228,7 @@ describe('运营助手在真实外壳中的导航与读取边界', () => {
     expect(bodyText()).not.toContain(EXPLAIN)
     await openAssistant()
     expect(bodyText()).not.toContain(EXPLAIN)
-    expect(bodyText()).toContain('请先在左侧选择一个目标')
+    expect(bodyText()).toContain('开始与运营助手对话')
     expect(count('/api/v1/ops/targets')).toBe(2)
     expect(count('/api/v1/ops/consultation')).toBe(1)
   })

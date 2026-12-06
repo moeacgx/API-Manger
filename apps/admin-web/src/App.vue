@@ -105,7 +105,7 @@ function navigate(target: AppPage) {
     :key="session.epoch"
     :page="page"
     :user="session.user"
-    :hide-title="page === 'catalog' && catalogDetailOpen"
+    :hide-title="(page === 'catalog' && catalogDetailOpen) || page === 'ops-assistant'"
     @navigate="navigate"
     @logout="signOut"
   >

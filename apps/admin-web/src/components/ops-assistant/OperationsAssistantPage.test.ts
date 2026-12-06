@@ -2,22 +2,11 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ConsultationApi } from '@/api/consultation'
 import { ConsultationApiError, parseConsultation } from '@/api/consultation-contract'
-import { SEL_A, SEL_B, consultation, history, historyAvailable, targetsPage } from '@/api/consultation-fixtures'
-import type { KnowledgeApi } from '@/api/knowledge'
-import { KnowledgeApiError, parseKnowledgeEntries, parseKnowledgeHistory } from '@/api/knowledge-contract'
-import {
-  KB_ENTRY_1,
-  KB_ENTRY_2,
-  assessment,
-  details,
-  entriesPage,
-  evidence,
-  historyPage,
-  revision,
-} from '@/api/knowledge-fixtures'
+import { SEL_A, SEL_B, consultation, history, historyAvailable } from '@/api/consultation-fixtures'
 import OperationsAssistantPage from './OperationsAssistantPage.vue'
 
-// 页面级：目标选择、真实结构与各状态渲染、点击建议不产生写入、失败不把旧答案当新结果。
+// 页面级（聊天）：进入只有可用的输入框；目标收在目标图标里，选择不自动发问；无目标发送只引导选择并保留草稿；
+// 记录从旧到新，结论在前、证据按需展开；中文输入法组合与 Shift+Enter 不误发；失败不把旧答案当作新结果。
 // 没有真实后端或浏览器；接口全部由桩给出。
 
 let wrappers: VueWrapper[] = []
@@ -43,28 +32,35 @@ function makeApi(overrides: Record<string, unknown> = {}, over: Partial<Consulta
   }
 }
 
-async function open(api: ConsultationApi, knowledgeApi?: KnowledgeApi) {
+async function open(api: ConsultationApi) {
   document.body.innerHTML = ''
-  wrappers.push(
-    mount(OperationsAssistantPage, {
-      props: knowledgeApi === undefined ? { api } : { api, knowledgeApi },
-      attachTo: document.body,
-    }),
-  )
+  wrappers.push(mount(OperationsAssistantPage, { props: { api }, attachTo: document.body }))
+  await settle()
+}
+async function openPicker() {
+  q<HTMLButtonElement>('[data-testid=assistant-target-button]')!.click()
   await settle()
 }
 async function pick(selector = SEL_A) {
+  if (q('[data-testid=assistant-target-dialog]') === null) await openPicker()
   q<HTMLButtonElement>(`button[data-selector="${selector}"]`)!.click()
   await settle()
 }
-async function ask(value: string) {
+async function type(value: string) {
   const box = q<HTMLTextAreaElement>('#assistant-question')!
   box.value = value
   box.dispatchEvent(new Event('input', { bubbles: true }))
   await flushPromises()
-  q('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+}
+async function send() {
+  q('[data-testid=assistant-composer]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
   await settle()
 }
+async function ask(value: string) {
+  await type(value)
+  await send()
+}
+const draft = () => q<HTMLTextAreaElement>('#assistant-question')!.value
 
 afterEach(() => {
   for (const wrapper of wrappers) wrapper.unmount()
@@ -72,25 +68,190 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('目标与提问', () => {
-  it('进入只列出获准目标，选择前不能提问也不自动提问', async () => {
+describe('进入即聊天：只有可用的输入框', () => {
+  it('空态只有图标与短句；没有目标列表、示例问题、介绍卡或操作预览，也不自动提问', async () => {
     const api = makeApi()
     await open(api)
-    expect(text()).toContain('目录试测登记')
-    expect(text()).toContain(SEL_A)
-    expect(q('[data-testid=assistant-select-prompt]')).not.toBeNull()
-    expect(q('#assistant-question')).toBeNull()
-    expect(api.consult).not.toHaveBeenCalled()
-    await pick()
-    expect(q('[data-testid=assistant-context]')!.textContent).toContain(SEL_A)
+    expect(q('[data-testid=assistant-empty]')!.textContent).toContain('开始与运营助手对话')
+    expect(q('#assistant-question')).not.toBeNull()
+    expect(q<HTMLButtonElement>('[data-testid=assistant-submit]')!.getAttribute('aria-label')).toBe('发送')
+    expect(q('button[data-selector]')).toBeNull()
+    expect(q('[data-testid=assistant-target-dialog]')).toBeNull()
+    expect(q('[data-testid=assistant-context]')).toBeNull()
+    expect(q('h1')).toBeNull()
+    expect(q('[data-testid=agent-action-panel]')).toBeNull()
+    expect(text()).not.toContain('为什么试测通过后仍要复核')
+    expect(api.fetchTargets).toHaveBeenCalledTimes(1)
     expect(api.consult).not.toHaveBeenCalled()
   })
 
-  it('渲染真实结构：固定解释、稳定引用、时间窗与样本、来源未接入、无预览', async () => {
+  it('目标图标才呈现已有选择器；选择目标不自动发问', async () => {
+    const api = makeApi()
+    await open(api)
+    await openPicker()
+    expect(q('[data-testid=assistant-master]')!.querySelectorAll('button[data-selector]')).toHaveLength(2)
+    expect(text()).toContain('目录试测登记')
+    expect(q('[data-testid=assistant-target-count]')!.textContent).toContain('已读取 2 个获准目标')
+    await pick()
+    expect(q('[data-testid=assistant-target-dialog]')).toBeNull()
+    expect(q('[data-testid=assistant-context]')!.textContent).toContain(SEL_A)
+    expect(api.consult).not.toHaveBeenCalled()
+    expect(q('[data-testid=assistant-turns]')).toBeNull()
+  })
+})
+
+describe('无目标时发送：引导选择并保留初始草稿', () => {
+  it('多个目标：打开选择器，草稿保留；选目标不发问，再次发送才提问', async () => {
+    const api = makeApi()
+    await open(api)
+    await type('最近的试测质量如何？')
+    await send()
+    expect(api.consult).not.toHaveBeenCalled()
+    expect(q('[data-testid=assistant-target-dialog]')).not.toBeNull()
+    expect(q('[data-testid=assistant-need-target]')).not.toBeNull()
+    expect(draft()).toBe('最近的试测质量如何？')
+    await pick(SEL_B)
+    expect(api.consult).not.toHaveBeenCalled()
+    expect(draft()).toBe('最近的试测质量如何？')
+    expect(q('[data-testid=assistant-need-target]')).toBeNull()
+    await send()
+    expect(api.consult).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.consult).mock.calls[0]![0]).toEqual({ selector: SEL_B, question: '最近的试测质量如何？', business_version: 4 })
+    expect(draft()).toBe('')
+  })
+
+  it('只有一个获准目标且没有续页：仅在明确发送时使用这个精确目标', async () => {
+    const api = makeApi({}, { fetchTargets: vi.fn(async () => ({ targets: [{ selector: SEL_A, businessVersion: 4 }], next: null })) })
+    await open(api)
+    expect(api.consult).not.toHaveBeenCalled()
+    expect(q('[data-testid=assistant-context]')).toBeNull()
+    await ask('质量')
+    expect(api.consult).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.consult).mock.calls[0]![0]).toEqual({ selector: SEL_A, question: '质量', business_version: 4 })
+    expect(q('[data-testid=assistant-target-dialog]')).toBeNull()
+    expect(document.querySelectorAll('[data-testid=assistant-turn]')).toHaveLength(1)
+  })
+
+  it('只有一个目标但仍有续页：不能代选，引导选择', async () => {
+    const api = makeApi({}, { fetchTargets: vi.fn(async () => ({ targets: [{ selector: SEL_A, businessVersion: 4 }], next: 'cursor-1' })) })
+    await open(api)
+    await ask('质量')
+    expect(api.consult).not.toHaveBeenCalled()
+    expect(q('[data-testid=assistant-target-dialog]')).not.toBeNull()
+    expect(draft()).toBe('质量')
+  })
+
+  it('目标列表未加载完时发送：引导选择，不发问', async () => {
+    const api = makeApi({}, { fetchTargets: vi.fn(() => new Promise<never>(() => {})) })
+    await open(api)
+    await ask('质量')
+    expect(api.consult).not.toHaveBeenCalled()
+    expect(q('[data-testid=assistant-target-dialog]')).not.toBeNull()
+    expect(draft()).toBe('质量')
+  })
+
+  it('目标列表读取失败时发送：引导选择并在选择器里给出重试，不发问', async () => {
+    const api = makeApi({}, { fetchTargets: vi.fn().mockRejectedValue(new ConsultationApiError('unavailable')) })
+    await open(api)
+    await ask('质量')
+    expect(api.consult).not.toHaveBeenCalled()
+    expect(q('[data-testid=assistant-targets-error]')).not.toBeNull()
+    expect(draft()).toBe('质量')
+  })
+
+  it('没有获准目标时明确说明，不等同于没有风险，草稿保留', async () => {
+    await open(makeApi({}, { fetchTargets: vi.fn(async () => ({ targets: [], next: null })) }))
+    await ask('质量')
+    expect(q('[data-testid=assistant-targets-empty]')!.textContent).toContain('不代表没有风险')
+    expect(draft()).toBe('质量')
+  })
+})
+
+describe('输入与提交', () => {
+  it('Enter 提交，Ctrl+Enter 也提交；Shift+Enter 换行不提交', async () => {
+    const api = makeApi()
+    await open(api)
+    await pick()
+    await type('质量')
+    const box = q<HTMLTextAreaElement>('#assistant-question')!
+    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true }))
+    await settle()
+    expect(api.consult).not.toHaveBeenCalled()
+    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await settle()
+    expect(api.consult).toHaveBeenCalledTimes(1)
+    await type('再问')
+    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }))
+    await settle()
+    expect(api.consult).toHaveBeenCalledTimes(2)
+  })
+
+  it('输入法组合期间的 Enter 只确认候选字，不误发', async () => {
+    const api = makeApi()
+    await open(api)
+    await pick()
+    await type('质量')
+    const box = q<HTMLTextAreaElement>('#assistant-question')!
+    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }))
+    const legacy = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(legacy, 'keyCode', { value: 229 })
+    box.dispatchEvent(legacy)
+    await settle()
+    expect(api.consult).not.toHaveBeenCalled()
+    expect(draft()).toBe('质量')
+  })
+
+  it('发送键可用且有名称；空问题不可发送', async () => {
+    const api = makeApi()
+    await open(api)
+    await pick()
+    const button = q<HTMLButtonElement>('[data-testid=assistant-submit]')!
+    expect(button.disabled).toBe(true)
+    await type('质量')
+    expect(button.disabled).toBe(false)
+    button.click()
+    await settle()
+    expect(api.consult).toHaveBeenCalledTimes(1)
+  })
+
+  it('不合规的问题只给简短提示，不发送', async () => {
+    const api = makeApi()
+    await open(api)
+    await pick()
+    await type('x'.repeat(2000))
+    expect(q<HTMLButtonElement>('[data-testid=assistant-submit]')!.disabled).toBe(true)
+    expect(q('#assistant-question-hint')!.textContent).toContain('问题需非空')
+  })
+
+  it('等待回答时新写的草稿不会被清掉', async () => {
+    type Result = ReturnType<typeof parseConsultation>
+    let release: (value: Result) => void = () => {}
+    const consult = vi.fn(
+      () =>
+        new Promise<Result>((resolve) => {
+          release = resolve
+        }),
+    )
+    await open(makeApi({}, { consult }))
+    await pick()
+    await ask('第一个')
+    expect(q('[data-testid=assistant-asking]')).not.toBeNull()
+    expect(q('[data-testid=assistant-pending]')!.textContent).toContain('第一个')
+    await type('第二个草稿')
+    release(parseConsultation(consultation(SEL_A, 4), { selector: SEL_A, businessVersion: 4 }))
+    await settle()
+    expect(draft()).toBe('第二个草稿')
+    expect(document.querySelectorAll('[data-testid=assistant-turn]')).toHaveLength(1)
+  })
+})
+
+describe('回答：结论在前，证据与记录按需展开', () => {
+  it('渲染真实结构：固定解释先显示；证据与记录在默认收起的区域，展开后有稳定引用、时间窗与样本', async () => {
     await open(makeApi())
     await pick()
     await ask('最近的试测质量如何？')
     expect(q('[data-testid=assistant-explanation]')!.textContent).toContain('已核实的目录试测')
+    expect(q<HTMLDetailsElement>('[data-testid=assistant-details]')!.open).toBe(false)
     const item = q('[data-testid=assistant-evidence-item]')!.textContent!
     expect(item).toContain('目录试测（非下游渠道）')
     expect(item).toContain('quality-round:7')
@@ -101,34 +262,42 @@ describe('目标与提问', () => {
     expect(q('[data-testid=assistant-turns]')!.textContent).toContain('最近的试测质量如何？')
   })
 
-  it('低覆盖、矛盾、过时分别说明；点击示例问题只提问，没有写入类按钮', async () => {
+  it('低覆盖、矛盾、过时在回答旁直接标出并在证据里分别说明；没有写入类按钮', async () => {
     const api = makeApi({ assessment: { evidence: [], flags: ['LowCoverage', 'Contradictory', 'Stale'] } })
     await open(api)
     await pick()
-    const quick = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('预览路由复核'))!
-    quick.click()
-    await settle()
+    await ask('我能预览路由复核建议吗？')
     expect(api.consult).toHaveBeenCalledTimes(1)
     for (const flag of ['LowCoverage', 'Contradictory', 'Stale']) expect(q(`[data-flag=${flag}]`)).not.toBeNull()
     expect(q('[data-testid=assistant-evidence-empty]')).not.toBeNull()
-    const labels = Array.from(document.querySelectorAll('button')).map((b) => b.textContent ?? '')
+    const labels = Array.from(document.querySelectorAll('button')).map((b) => `${b.textContent ?? ''}${b.getAttribute('aria-label') ?? ''}`)
     for (const word of ['审批', '回退', '应用', '执行', '降权']) expect(labels.some((l) => l.includes(word))).toBe(false)
     expect(vi.mocked(api.fetchTargets)).toHaveBeenCalledTimes(1)
   })
 
-  it('Ctrl+Enter 提交；问题不合规时提交按钮不可用', async () => {
-    const api = makeApi()
-    await open(api)
-    await pick()
-    const box = q<HTMLTextAreaElement>('#assistant-question')!
-    expect(q<HTMLButtonElement>('[data-testid=assistant-submit]')!.disabled).toBe(true)
-    box.value = '质量'
-    box.dispatchEvent(new Event('input', { bubbles: true }))
-    await flushPromises()
-    expect(q<HTMLButtonElement>('[data-testid=assistant-submit]')!.disabled).toBe(false)
-    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }))
-    await settle()
-    expect(api.consult).toHaveBeenCalledTimes(1)
+  it('记录从旧到新；最新一条滚到可见，输入框始终粘底可见', async () => {
+    const scrollIntoView = vi.fn()
+    Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: scrollIntoView })
+    try {
+      await open(makeApi())
+      await pick()
+      await ask('第一个问题')
+      await ask('第二个问题')
+      await ask('第三个问题')
+      const turns = Array.from(document.querySelectorAll('[data-testid=assistant-turn]'))
+      expect(turns.map((turn) => turn.querySelector('[data-testid=assistant-question-bubble]')!.textContent!.trim())).toEqual([
+        '第一个问题',
+        '第二个问题',
+        '第三个问题',
+      ])
+      expect(turns.at(-1)!.hasAttribute('data-tail')).toBe(true)
+      expect(turns.slice(0, -1).some((turn) => turn.hasAttribute('data-tail'))).toBe(false)
+      expect(scrollIntoView).toHaveBeenCalled()
+      expect(q('[data-testid=assistant-composer]')!.className).toContain('sticky')
+      expect(q('#assistant-question')).not.toBeNull()
+    } finally {
+      Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+    }
   })
 })
 
@@ -156,7 +325,7 @@ describe('操作历史五态分别呈现', () => {
 })
 
 describe('失败不把旧答案当作新结果', () => {
-  it('第二次失败：只显示失败，旧回合仍标明是之前的问答，显式重新提问才再发', async () => {
+  it('第二次失败：只显示失败，旧回合仍保留，显式重新提问才再发', async () => {
     const ok = makeApi()
     const consult = vi.fn().mockImplementationOnce(ok.consult).mockRejectedValueOnce(new ConsultationApiError('unavailable')).mockImplementation(ok.consult)
     const api = makeApi({}, { consult })
@@ -176,7 +345,7 @@ describe('失败不把旧答案当作新结果', () => {
     expect(document.querySelectorAll('[data-testid=assistant-turn]')).toHaveLength(2)
   })
 
-  it('403 清除目标与证据并保留登录提示；409 清旧结果并提示重选', async () => {
+  it('403 清除目标与证据并保留登录提示；409 清旧结果并提示重选；之后不自动重试', async () => {
     for (const [kind, notice] of [['forbidden', 'assistant-denied'], ['context_changed', 'assistant-reselect']] as const) {
       const consult = vi.fn().mockRejectedValue(new ConsultationApiError(kind))
       const api = makeApi({}, { consult })
@@ -185,12 +354,30 @@ describe('失败不把旧答案当作新结果', () => {
       await ask('质量')
       expect(q(`[data-testid=${notice}]`)).not.toBeNull()
       expect(q('[data-testid=assistant-turns]')).toBeNull()
-      expect(q('#assistant-question')).toBeNull()
+      expect(q('[data-testid=assistant-context]')).toBeNull()
       expect(text()).not.toContain('已核实的目录试测')
-      if (kind === 'forbidden') expect(q('[data-testid=assistant-targets-error]')).not.toBeNull()
-      else expect(api.fetchTargets).toHaveBeenCalledTimes(2)
+      if (kind === 'forbidden') {
+        await openPicker()
+        expect(q('[data-testid=assistant-targets-error]')).not.toBeNull()
+      } else {
+        expect(api.fetchTargets).toHaveBeenCalledTimes(2)
+      }
+      expect(consult).toHaveBeenCalledTimes(1)
       for (const wrapper of wrappers.splice(0)) wrapper.unmount()
     }
+  })
+
+  it('409 后没有目标：再次发送只引导重新选择，不自动降级或重试', async () => {
+    const consult = vi.fn().mockRejectedValue(new ConsultationApiError('context_changed'))
+    const api = makeApi({}, { consult })
+    await open(api)
+    await pick()
+    await ask('质量')
+    expect(consult).toHaveBeenCalledTimes(1)
+    await ask('质量')
+    expect(consult).toHaveBeenCalledTimes(1)
+    expect(q('[data-testid=assistant-target-dialog]')).not.toBeNull()
+    expect(draft()).toBe('质量')
   })
 
   it('切换目标会清除草稿和上一个目标的回合', async () => {
@@ -198,224 +385,10 @@ describe('失败不把旧答案当作新结果', () => {
     await pick(SEL_A)
     await ask('第一个问题')
     expect(document.querySelectorAll('[data-testid=assistant-turn]')).toHaveLength(1)
+    await type('旧目标的草稿')
     await pick(SEL_B)
     expect(q('[data-testid=assistant-turns]')).toBeNull()
-    expect(q<HTMLTextAreaElement>('#assistant-question')!.value).toBe('')
+    expect(draft()).toBe('')
     expect(q('[data-testid=assistant-context]')!.textContent).toContain(SEL_B)
-  })
-})
-
-describe('主从布局：目标选择与对话区分开', () => {
-  it('左侧只列获准目标；选择目标不会自动提问，右侧先给出空状态', async () => {
-    const api = makeApi()
-    await open(api)
-
-    const master = q('[data-testid=assistant-master]')!
-    expect(master.querySelectorAll('button[data-selector]')).toHaveLength(2)
-    expect(q('[data-testid=assistant-target-count]')!.textContent).toContain('已读取 2 个获准目标')
-
-    const detail = q('[data-testid=assistant-detail]')!
-    expect(detail.querySelector('[data-testid=assistant-select-prompt]')).not.toBeNull()
-    expect(detail.querySelector('#assistant-question')).toBeNull()
-
-    await pick()
-
-    expect(api.consult).not.toHaveBeenCalled()
-    expect(detail.querySelector('[data-testid=assistant-empty]')!.textContent).toContain(
-      '不会因为选择目标而自动发问',
-    )
-    expect(detail.querySelector('[data-testid=assistant-turns]')).toBeNull()
-  })
-})
-
-describe('空列表', () => {
-  it('没有获准目标时明确说明，不等同于没有风险', async () => {
-    await open(makeApi({}, { fetchTargets: vi.fn(async () => ({ targets: [], next: null })) }))
-    expect(q('[data-testid=assistant-targets-empty]')!.textContent).toContain('不代表没有风险')
-    void targetsPage
-  })
-})
-
-describe('知识条目与版本历史（只读）', () => {
-  function knowledgeApi(over: Partial<KnowledgeApi> = {}): KnowledgeApi {
-    return {
-      fetchEntries: vi.fn(async (request) =>
-        parseKnowledgeEntries(
-          entriesPage([
-            { entry: KB_ENTRY_1, head: 2 },
-            { entry: KB_ENTRY_2, head: 1 },
-          ]),
-          request.limit,
-        ),
-      ),
-      fetchHistory: vi.fn(async (request) =>
-        parseKnowledgeHistory(historyPage(), {
-          after: request.after,
-          through: request.through ?? null,
-          limit: request.limit,
-        }),
-      ),
-      ...over,
-    } as KnowledgeApi
-  }
-
-  function clickByText(value: string) {
-    const button = Array.from(document.querySelectorAll('button')).find((item) => item.textContent?.includes(value))
-    button!.click()
-  }
-  async function openKnowledge() {
-    clickByText('打开知识区')
-    await settle()
-  }
-  async function pickKnowledgeEntry(entry = KB_ENTRY_1) {
-    q<HTMLButtonElement>(`button[data-entry="${entry}"]`)!.click()
-    await settle()
-  }
-
-  it('未显式打开不读取条目；选择目标后才出现打开入口', async () => {
-    const kb = knowledgeApi()
-    await open(makeApi(), kb)
-    expect(q('[data-testid=assistant-knowledge-prompt]')).not.toBeNull()
-    expect(q('[data-testid=assistant-knowledge-open]')).toBeNull()
-    expect(kb.fetchEntries).not.toHaveBeenCalled()
-    await pick()
-    expect(q('[data-testid=assistant-knowledge-open]')).not.toBeNull()
-    expect(kb.fetchEntries).not.toHaveBeenCalled()
-    expect(kb.fetchHistory).not.toHaveBeenCalled()
-  })
-
-  it('打开后列条目；点击条目才读历史并渲染版本、时间与三种头', async () => {
-    const kb = knowledgeApi()
-    await open(makeApi(), kb)
-    await pick()
-    await openKnowledge()
-    expect(kb.fetchEntries).toHaveBeenCalledTimes(1)
-    expect(kb.fetchHistory).not.toHaveBeenCalled()
-    expect(document.querySelectorAll('[data-testid=assistant-knowledge-entry]')).toHaveLength(2)
-    await pickKnowledgeEntry()
-    expect(kb.fetchHistory).toHaveBeenCalledTimes(1)
-    const headers = q('[data-testid=assistant-knowledge-headers]')!.textContent!
-    expect(headers).toContain('列表头')
-    expect(headers).toContain('当前头')
-    expect(headers).toContain('浏览边界')
-    expect(document.querySelectorAll('[data-testid=assistant-knowledge-revision]')).toHaveLength(2)
-    expect(q('[data-testid=assistant-knowledge-revision]')!.textContent).toContain('已复核')
-    expect(text()).toContain('目录试测（非下游渠道）')
-    expect(text()).toContain('样本 24')
-  })
-
-  it('details:null 只显示详情不可查看，不推断状态或证据', async () => {
-    const kb = knowledgeApi({
-      fetchHistory: vi.fn(async (request) =>
-        parseKnowledgeHistory(historyPage({ revisions: [revision({ number: 1, details: null })] }), {
-          after: request.after,
-          through: request.through ?? null,
-          limit: request.limit,
-        }),
-      ),
-    })
-    await open(makeApi(), kb)
-    await pick()
-    await openKnowledge()
-    await pickKnowledgeEntry()
-    expect(q('[data-testid=assistant-knowledge-details-null]')!.textContent).toContain('该版本详情不可查看')
-    expect(q('[data-testid=assistant-knowledge-evidence]')).toBeNull()
-    expect(q('[data-testid=assistant-knowledge-rollback]')).toBeNull()
-  })
-
-  it('展示状态、来源、样本、低样本/矛盾标识与回退形成关联', async () => {
-    const kb = knowledgeApi({
-      fetchHistory: vi.fn(async (request) =>
-        parseKnowledgeHistory(
-          historyPage({
-            revisions: [
-              revision({
-                number: 2,
-                details: details({
-                  change: { lesson: 'ReviewQuality', status: 'NeedsCheck', reason: 'Rollback' },
-                  rollback_of: 1,
-                  evidence: assessment({ flags: ['LowCoverage', 'Contradictory'], evidence: [evidence({ coverage: 3 })] }),
-                }),
-              }),
-            ],
-          }),
-          { after: request.after, through: request.through ?? null, limit: request.limit },
-        ),
-      ),
-    })
-    await open(makeApi(), kb)
-    await pick()
-    await openKnowledge()
-    await pickKnowledgeEntry()
-    const revisionBox = q('[data-testid=assistant-knowledge-revision]')!
-    expect(revisionBox.getAttribute('data-status')).toBe('NeedsCheck')
-    expect(revisionBox.textContent).toContain('待核对')
-    expect(revisionBox.textContent).toContain('目录试测（非下游渠道）')
-    expect(revisionBox.textContent).toContain('样本 3')
-    expect(q('[data-flag=LowCoverage]')).not.toBeNull()
-    expect(q('[data-flag=Contradictory]')).not.toBeNull()
-    expect(q('[data-testid=assistant-knowledge-rollback]')!.textContent).toContain('源版本 v1')
-  })
-
-  it('409 提示刷新或重选，且不复用无效页', async () => {
-    const kb = knowledgeApi({ fetchHistory: vi.fn().mockRejectedValue(new KnowledgeApiError('context_changed')) })
-    await open(makeApi(), kb)
-    await pick()
-    await openKnowledge()
-    await pickKnowledgeEntry()
-    expect(q('[data-testid=assistant-knowledge-reselect]')).not.toBeNull()
-    expect(document.querySelectorAll('[data-testid=assistant-knowledge-revision]')).toHaveLength(0)
-    expect(text()).toContain('刷新条目')
-  })
-
-  it('503 提供人工重试，不自动重发', async () => {
-    const fetchHistory = vi
-      .fn()
-      .mockRejectedValueOnce(new KnowledgeApiError('unavailable', undefined, 'knowledge_not_configured'))
-      .mockImplementationOnce(async (request: Parameters<KnowledgeApi['fetchHistory']>[0]) =>
-        parseKnowledgeHistory(historyPage(), {
-          after: request.after,
-          through: request.through ?? null,
-          limit: request.limit,
-        }),
-      )
-    const kb = knowledgeApi({ fetchHistory })
-    await open(makeApi(), kb)
-    await pick()
-    await openKnowledge()
-    await pickKnowledgeEntry()
-    const error = q('[data-testid=assistant-knowledge-history-error]')!
-    expect(error.textContent).toContain('尚未装配')
-    await settle()
-    expect(fetchHistory).toHaveBeenCalledTimes(1)
-    const retry = Array.from(error.querySelectorAll('button')).find((item) => item.textContent?.includes('重试'))
-    retry!.click()
-    await settle()
-    expect(fetchHistory).toHaveBeenCalledTimes(2)
-    expect(document.querySelectorAll('[data-testid=assistant-knowledge-revision]')).toHaveLength(2)
-  })
-
-  it('403 清除该范围知识状态并保留登录；没有写类按钮', async () => {
-    const kb = knowledgeApi({ fetchEntries: vi.fn().mockRejectedValue(new KnowledgeApiError('forbidden')) })
-    await open(makeApi(), kb)
-    await pick()
-    await openKnowledge()
-    expect(q('[data-testid=assistant-knowledge-error]')!.textContent).toContain('登录会话没有结束')
-    expect(q('[data-testid=assistant-knowledge-entry]')).toBeNull()
-    const labels = Array.from(document.querySelectorAll('button')).map((item) => item.textContent ?? '')
-    for (const word of ['审批', '回退', '应用', '执行', '降权']) expect(labels.some((label) => label.includes(word))).toBe(false)
-  })
-
-  it('切换目标会清除知识条目与历史', async () => {
-    const kb = knowledgeApi()
-    await open(makeApi(), kb)
-    await pick(SEL_A)
-    await openKnowledge()
-    await pickKnowledgeEntry()
-    expect(q('[data-testid=assistant-knowledge-history]')).not.toBeNull()
-    await pick(SEL_B)
-    expect(q('[data-testid=assistant-knowledge-history]')).toBeNull()
-    expect(q('[data-testid=assistant-knowledge-entry]')).toBeNull()
-    expect(kb.fetchEntries).toHaveBeenCalledTimes(1)
   })
 })

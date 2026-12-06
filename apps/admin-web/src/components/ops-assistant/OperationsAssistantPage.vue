@@ -1,71 +1,58 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, ref, watch } from 'vue'
-import { LoaderCircle, MessageSquare, Send, ShieldAlert, TriangleAlert } from '@lucide/vue'
+import { computed, nextTick, onActivated, onDeactivated, ref, watch } from 'vue'
+import {
+  ArrowUp,
+  Crosshair,
+  LoaderCircle,
+  MessageSquare,
+  ShieldAlert,
+  TriangleAlert,
+} from '@lucide/vue'
 import { isValidQuestion, MAX_QUESTION_CHARS, type ConsultationApi } from '@/api/consultation'
-import type { KnowledgeApi } from '@/api/knowledge'
+import type { TargetChoice } from '@/api/consultation-contract'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { HelpTip } from '@/components/ui/help'
-import { Label } from '@/components/ui/label'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
 import { useConsultation } from '@/composables/useConsultation'
-import { useKnowledgeHistory } from '@/composables/useKnowledgeHistory'
 import AssistantEvidence from './AssistantEvidence.vue'
 import AssistantHistory from './AssistantHistory.vue'
-import AssistantKnowledge from './AssistantKnowledge.vue'
 import AssistantTargetPicker from './AssistantTargetPicker.vue'
-import { INTENT_LABEL, PROVIDER_COPY, describeConsultationError } from './format'
+import { FLAG_COPY, INTENT_LABEL, PROVIDER_COPY, describeConsultationError } from './format'
 
-// 运营助手（只读）：先选获准的目录试测目标，再提问；答复只来自已核验的结构化证据。
+// 运营助手聊天（只读）：进入即有输入框，提问时才需要一个获准的目录试测目标；答复只来自已核验的结构化证据。
+// - 目标选择器收进输入框旁的目标图标，点击才呈现；选目标只是选择，绝不自动发问。
+// - 提交时没有目标：本页恰好只有一个获准目标且没有续页，才在用户明确发送时使用这个精确目标；
+//   否则打开选择器并保留草稿。撤权或版本变化（403/409）后必须重新选择，不自动降级或重试。
 // - 回合只在当前登录/目标的内存中；目标切换、离开页面（KeepAlive 停用）、退出与 401/403/409 后清除。
-// - 点击示例问题只是提问，不触发任何写入；没有审批、回退或路由操作。
+// - 没有审批、回退或路由操作；聊天本身不写入任何东西。
 
-const props = withDefaults(
-  defineProps<{
-    api?: ConsultationApi
-    autoLoad?: boolean
-    knowledgeApi?: KnowledgeApi
-    /** 工作台把知识库放到独立页签：这里只隐藏知识区，不改动问答与证据。 */
-    showKnowledge?: boolean
-  }>(),
-  { autoLoad: true, showKnowledge: true },
-)
+const props = withDefaults(defineProps<{ api?: ConsultationApi; autoLoad?: boolean }>(), { autoLoad: true })
 
 const c = useConsultation({ api: props.api, autoLoad: props.autoLoad })
 const { targets, chat } = c
-// 知识条目与版本历史接在运营助手内：只读、显式打开；与咨询回合、目标选择共用当前目标 selector。
-const knowledge = useKnowledgeHistory({ api: props.knowledgeApi })
-const { entries: knowledgeEntries, history: knowledgeHistory } = knowledge
-
-function openKnowledge() {
-  const target = chat.value.target
-  if (target !== null) void knowledge.open(target.selector)
-}
 
 const question = ref('')
-const QUICK = [
-  '为什么试测通过后仍要复核？',
-  '最近的试测质量如何？',
-  '这个范围的操作历史是什么？',
-  '线上流量怎么样？',
-  '我能预览路由复核建议吗？',
-]
+const pickerOpen = ref(false)
+const needTarget = ref(false)
+const messages = ref<HTMLElement | null>(null)
 
-// 目标变化或被清除时，草稿与知识条目/历史一并清除，避免把旧目标的问题或条目带到新目标。
+// 目标从无到有只是“选择”，初始草稿保留；已有目标被切换或清除时，旧目标的草稿一并清除。
 watch(
   () => chat.value.target,
-  () => {
-    question.value = ''
-    knowledge.reset()
+  (_next, previous) => {
+    if (previous !== null) question.value = ''
+    needTarget.value = false
   },
 )
 
 let deactivatedOnce = false
 onDeactivated(() => {
   deactivatedOnce = true
+  pickerOpen.value = false
+  needTarget.value = false
   c.deactivate()
-  knowledge.deactivate()
   question.value = ''
 })
 onActivated(() => {
@@ -75,174 +62,253 @@ onActivated(() => {
 })
 
 const asking = computed(() => chat.value.phase === 'asking')
-const valid = computed(() => isValidQuestion(question.value))
-const count = computed(() => [...question.value].length)
-const shown = computed(() => [...chat.value.turns].reverse())
-const failure = computed(() => describeConsultationError(chat.value.error))
 const failed = computed(() => chat.value.phase === 'failed')
+const valid = computed(() => isValidQuestion(question.value))
+const invalidHint = computed(() => question.value.length > 0 && !valid.value)
+const failure = computed(() => describeConsultationError(chat.value.error))
+const turns = computed(() => chat.value.turns)
+const empty = computed(() => turns.value.length === 0 && !asking.value && !failed.value)
+
+/** 只有本页恰好一个获准目标、已读完且没有续页时，才可用它作为“明确发送”的精确目标。 */
+function soleTarget(): TargetChoice | null {
+  const state = targets.value
+  if (state.phase !== 'ready' || state.next !== null || state.items.length !== 1) return null
+  return state.items[0] ?? null
+}
+
+function askForTarget() {
+  needTarget.value = true
+  pickerOpen.value = true
+}
 
 async function submit() {
   if (!valid.value || asking.value) return
-  await c.ask(question.value)
-  if (chat.value.phase === 'idle' && chat.value.target !== null) question.value = ''
+  if (chat.value.target === null) {
+    const only = soleTarget()
+    if (only === null) return askForTarget()
+    c.select(only)
+    if (chat.value.target === null) return askForTarget()
+  }
+  const sent = question.value
+  await c.ask(sent)
+  // 只清掉刚发出的那份草稿；等待期间用户新写的内容保留。
+  if (chat.value.phase === 'idle' && chat.value.target !== null && question.value === sent) question.value = ''
 }
 
-function quick(text: string) {
-  if (asking.value) return
-  question.value = text
+function onEnter(event: KeyboardEvent) {
+  // 中文等输入法组合期间的 Enter 只是确认候选字，不发送；Shift+Enter 换行。
+  if (event.isComposing || event.keyCode === 229 || event.shiftKey) return
+  event.preventDefault()
   void submit()
+}
+
+function onSelect(target: TargetChoice) {
+  c.select(target)
+  pickerOpen.value = false
+  needTarget.value = false
+  void nextTick(() => document.getElementById('assistant-question')?.focus())
 }
 
 function retry() {
   const pending = chat.value.pending
   if (pending !== null && !asking.value) void c.ask(pending)
 }
+
+// 新回复或等待中的问题出现后，把最新一条滚到可见位置（输入框是粘底的，不会被盖住）。
+watch(
+  () => [turns.value.length, chat.value.phase] as const,
+  async () => {
+    await nextTick()
+    const tail = messages.value?.querySelector<HTMLElement>('[data-tail]')
+    if (!tail || typeof tail.scrollIntoView !== 'function') return
+    const reduce = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    tail.scrollIntoView({ block: 'start', behavior: reduce ? 'auto' : 'smooth' })
+  },
+)
 </script>
 
 <template>
-  <div class="space-y-6" data-testid="ops-assistant" data-section="assistant-chat">
-    <div class="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-4 py-2 text-[11px] text-muted-foreground">
-      <MessageSquare class="size-4 shrink-0" aria-hidden="true" />
-      <span>答复只来自已核验的结构化证据，并附引用、时间窗与样本数</span>
-      <HelpTip label="能力边界与数据留存">
-        先选一个获准目标，再提问。目前只接入已登记的目录试测；真实流量、已对账财务与下游操作历史尚未接入，
-        问答不会执行任何业务操作。问题只用于本次解释，不保存；离开页面、切换目标或退出登录后问答会清除。
-      </HelpTip>
-    </div>
+  <div
+    class="flex min-h-[calc(100dvh-12rem)] flex-col"
+    data-testid="ops-assistant"
+    data-section="assistant-chat"
+  >
+    <div
+      ref="messages"
+      class="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-6 pt-12 pb-6"
+      aria-live="polite"
+      data-testid="assistant-messages"
+    >
+      <Alert v-if="chat.notice === 'reselect'" variant="warning" data-testid="assistant-reselect">
+        <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
+        <div class="grid min-w-0 gap-1">
+          <AlertTitle>{{ failure.title }}</AlertTitle>
+          <AlertDescription>{{ failure.detail }}</AlertDescription>
+        </div>
+      </Alert>
+      <Alert v-else-if="chat.notice === 'denied'" variant="destructive" data-testid="assistant-denied">
+        <ShieldAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
+        <div class="grid min-w-0 gap-1">
+          <AlertTitle>{{ failure.title }}</AlertTitle>
+          <AlertDescription>{{ failure.detail }}登录会话没有结束。</AlertDescription>
+        </div>
+      </Alert>
 
-    <div class="grid gap-6 md:grid-cols-[18rem_minmax(0,1fr)] md:items-start">
-      <!-- 主：左侧获准目标；从：右侧当前目标的对话。选择前不展示输入框，也不自动发问。 -->
-      <div class="min-w-0 space-y-2" data-testid="assistant-master">
-        <AssistantTargetPicker
-          :state="targets"
-          :selected="chat.target"
-          @select="c.select($event)"
-          @load-more="c.loadMore()"
-          @refresh="c.refresh()"
-        />
-        <p class="text-[11px] text-muted-foreground" data-testid="assistant-target-count">
-          已读取 {{ targets.items.length }} 个获准目标{{ targets.next !== null ? ' · 仍有续查位置' : '' }}
+      <div
+        v-if="empty"
+        class="flex flex-1 flex-col items-center justify-center gap-3 text-muted-foreground"
+        data-testid="assistant-empty"
+      >
+        <MessageSquare class="size-10" aria-hidden="true" />
+        <p class="text-sm">开始与运营助手对话</p>
+      </div>
+
+      <ol
+        v-if="turns.length > 0"
+        class="space-y-8"
+        aria-label="本次问答（仅在当前页面内存中，从旧到新）"
+        data-testid="assistant-turns"
+      >
+        <li
+          v-for="(turn, index) in turns"
+          :key="turn.id"
+          class="min-w-0 scroll-mt-28 space-y-3"
+          :data-tail="index === turns.length - 1 && !asking && !failed ? '' : undefined"
+          data-testid="assistant-turn"
+        >
+          <p class="ml-auto w-fit max-w-[85%] rounded-2xl bg-muted px-4 py-2 text-sm break-words whitespace-pre-wrap" data-testid="assistant-question-bubble">
+            {{ turn.question }}
+          </p>
+          <div class="min-w-0 space-y-2">
+            <p class="text-sm leading-relaxed" data-testid="assistant-explanation">{{ turn.result.explanation }}</p>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Badge :variant="turn.result.status === 'explained' ? 'success' : 'warning'">
+                {{ turn.result.status === 'explained' ? '已解释' : '待人工复核' }}
+              </Badge>
+              <Badge>{{ INTENT_LABEL[turn.result.intent] }}</Badge>
+              <Badge v-for="flag in turn.result.flags" :key="flag" variant="warning">{{ FLAG_COPY[flag].label }}</Badge>
+            </div>
+            <p v-if="turn.result.providerFailure" class="text-xs leading-relaxed text-muted-foreground" data-testid="assistant-provider">
+              {{ PROVIDER_COPY[turn.result.providerFailure] }}
+            </p>
+            <details class="group rounded-lg border bg-card/60 px-3 py-2" data-testid="assistant-details">
+              <summary class="cursor-pointer text-xs text-muted-foreground hover:text-foreground">查看证据与记录</summary>
+              <div class="mt-3 space-y-3">
+                <AssistantEvidence :result="turn.result" />
+                <AssistantHistory :history="turn.result.history" />
+              </div>
+            </details>
+          </div>
+        </li>
+      </ol>
+
+      <div v-if="asking" class="min-w-0 scroll-mt-28 space-y-3" data-tail data-testid="assistant-pending">
+        <p v-if="chat.pending" class="ml-auto w-fit max-w-[85%] rounded-2xl bg-muted px-4 py-2 text-sm break-words whitespace-pre-wrap">
+          {{ chat.pending }}
+        </p>
+        <p role="status" class="flex items-center gap-2 text-sm text-muted-foreground" data-testid="assistant-asking">
+          <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          正在核验证据并生成解释…
         </p>
       </div>
 
-      <section
-        class="min-w-0 space-y-4"
-        aria-labelledby="assistant-chat-heading"
-        data-testid="assistant-detail"
-      >
-        <h2 id="assistant-chat-heading" class="text-sm font-semibold">向当前目标提问</h2>
-
-        <Alert v-if="chat.notice === 'reselect'" variant="warning" data-testid="assistant-reselect">
-          <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
-          <div class="grid min-w-0 gap-1">
-            <AlertTitle>{{ failure.title }}</AlertTitle>
-            <AlertDescription>{{ failure.detail }}</AlertDescription>
+      <Alert v-if="failed" class="scroll-mt-28" variant="warning" data-tail data-testid="assistant-error">
+        <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
+        <div class="grid min-w-0 gap-1">
+          <AlertTitle>{{ failure.title }}</AlertTitle>
+          <AlertDescription>
+            {{ failure.detail }}这次没有得到答复，上方只保留之前已成功的问答。
+          </AlertDescription>
+          <div v-if="failure.retryable && chat.pending !== null" class="mt-2">
+            <Button variant="outline" size="sm" @click="retry">重新提问</Button>
           </div>
-        </Alert>
-        <Alert v-else-if="chat.notice === 'denied'" variant="destructive" data-testid="assistant-denied">
-          <ShieldAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
-          <div class="grid min-w-0 gap-1">
-            <AlertTitle>{{ failure.title }}</AlertTitle>
-            <AlertDescription>{{ failure.detail }}登录会话没有结束。</AlertDescription>
-          </div>
-        </Alert>
-        <p v-else-if="chat.target === null" class="rounded-md border border-dashed p-4 text-sm text-muted-foreground" data-testid="assistant-select-prompt">
-          请先在左侧选择一个目标。只有被选中的目标才可提问；不会预取，也不会自动提问。
-        </p>
-
-        <template v-if="chat.target">
-          <p class="rounded-md border bg-card p-3 text-xs leading-relaxed text-muted-foreground" data-testid="assistant-context">
-            当前上下文：目录试测登记 · 业务版本 {{ chat.target.businessVersion }}
-            <span class="block font-mono break-all">{{ chat.target.selector }}</span>
-          </p>
-
-          <form class="space-y-2" @submit.prevent="submit">
-            <Label for="assistant-question">问题（只用于本次解释，不保存）</Label>
-            <Textarea
-              id="assistant-question"
-              v-model="question"
-              class="min-h-20 font-sans text-sm"
-              :disabled="asking"
-              aria-describedby="assistant-question-hint"
-              @keydown.ctrl.enter.prevent="submit"
-              @keydown.meta.enter.prevent="submit"
-            />
-            <p id="assistant-question-hint" class="text-xs text-muted-foreground">
-              {{ count }} / {{ MAX_QUESTION_CHARS }} 字符 · Ctrl/⌘ + Enter 提交
-              <span v-if="question.length > 0 && !valid" class="text-warning">
-                · 问题需非空、不超过 {{ MAX_QUESTION_CHARS }} 字符/1024 字节且不含控制字符。
-              </span>
-            </p>
-            <div class="flex flex-wrap items-center gap-2">
-              <Button type="submit" :disabled="!valid || asking" data-testid="assistant-submit">
-                <LoaderCircle v-if="asking" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                <Send v-else aria-hidden="true" />
-                查看解释
-              </Button>
-            </div>
-            <div class="flex flex-wrap gap-2" role="group" aria-label="示例问题">
-              <Button v-for="text in QUICK" :key="text" type="button" variant="outline" size="sm" :disabled="asking" @click="quick(text)">{{ text }}</Button>
-            </div>
-          </form>
-
-          <p v-if="asking" role="status" class="flex items-center gap-2 rounded-md border border-dashed p-3 text-sm text-muted-foreground" data-testid="assistant-asking">
-            <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-            正在核验证据并生成解释…
-          </p>
-
-          <Alert v-if="failed" variant="warning" data-testid="assistant-error">
-            <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
-            <div class="grid min-w-0 gap-1">
-              <AlertTitle>{{ failure.title }}</AlertTitle>
-              <AlertDescription>
-                {{ failure.detail }}这次没有得到答复，下方只保留之前已成功的问答。
-              </AlertDescription>
-              <div v-if="failure.retryable && chat.pending !== null" class="mt-2">
-                <Button variant="outline" size="sm" @click="retry">重新提问</Button>
-              </div>
-            </div>
-          </Alert>
-
-          <p
-            v-if="!asking && !failed && shown.length === 0"
-            class="rounded-md border border-dashed p-3 text-sm text-muted-foreground"
-            data-testid="assistant-empty"
-          >
-            还没有提问。输入问题或点上方示例问题开始；不会因为选择目标而自动发问。
-          </p>
-
-          <ol v-if="shown.length > 0" class="space-y-4" aria-label="本次问答（仅在当前页面内存中，最近的在上）" data-testid="assistant-turns">
-            <li v-for="turn in shown" :key="turn.id" class="min-w-0 space-y-3 rounded-lg border p-4" data-testid="assistant-turn">
-              <p class="text-sm"><span class="block text-xs text-muted-foreground">问题</span>{{ turn.question }}</p>
-              <div class="flex flex-wrap items-center gap-2">
-                <Badge :variant="turn.result.status === 'explained' ? 'success' : 'warning'">
-                  {{ turn.result.status === 'explained' ? '已解释' : '待人工复核' }}
-                </Badge>
-                <Badge>{{ INTENT_LABEL[turn.result.intent] }}</Badge>
-              </div>
-              <p class="text-sm leading-relaxed" data-testid="assistant-explanation">{{ turn.result.explanation }}</p>
-              <p v-if="turn.result.providerFailure" class="text-xs leading-relaxed text-muted-foreground" data-testid="assistant-provider">
-                {{ PROVIDER_COPY[turn.result.providerFailure] }}
-              </p>
-              <AssistantEvidence :result="turn.result" />
-              <AssistantHistory :history="turn.result.history" />
-            </li>
-          </ol>
-        </template>
-      </section>
+        </div>
+      </Alert>
     </div>
 
-    <AssistantKnowledge
-      v-if="showKnowledge"
-      :selector="chat.target?.selector ?? null"
-      :entries="knowledgeEntries"
-      :history="knowledgeHistory"
-      @open="openKnowledge"
-      @refresh="knowledge.refreshEntries()"
-      @load-more="knowledge.loadMoreEntries()"
-      @select="knowledge.selectEntry($event)"
-      @more-history="knowledge.loadMoreHistory()"
-      @retry-history="knowledge.retryHistory()"
-    />
+    <form
+      class="sticky bottom-0 z-10 mx-auto w-full max-w-3xl space-y-1.5 bg-background pt-2 pb-4"
+      data-testid="assistant-composer"
+      @submit.prevent="submit"
+    >
+      <p v-if="needTarget" role="status" class="px-1 text-xs text-warning" data-testid="assistant-need-target">
+        发送前请先点输入框左侧的目标图标选择目标；草稿已保留，选择后不会自动发送。
+      </p>
+      <div
+        class="flex items-end gap-1 rounded-2xl border bg-card p-1.5 shadow-sm focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring"
+      >
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          class="relative w-9 rounded-full px-0 text-muted-foreground pointer-coarse:min-h-11 pointer-coarse:w-11"
+          aria-label="选择目标"
+          title="选择目标"
+          aria-haspopup="dialog"
+          data-testid="assistant-target-button"
+          @click="pickerOpen = true"
+        >
+          <Crosshair aria-hidden="true" />
+          <span
+            v-if="chat.target"
+            class="absolute top-1.5 right-1.5 size-2 rounded-full bg-primary"
+            aria-hidden="true"
+          />
+        </Button>
+        <Textarea
+          id="assistant-question"
+          v-model="question"
+          rows="1"
+          class="field-sizing-content max-h-40 min-h-9 flex-1 resize-none border-0 bg-transparent px-2 py-1.5 font-sans text-sm shadow-none focus-visible:outline-0"
+          placeholder="向运营助手提问"
+          aria-label="向运营助手提问"
+          :aria-describedby="invalidHint ? 'assistant-question-hint' : undefined"
+          @keydown.enter="onEnter"
+        />
+        <Button
+          type="submit"
+          size="sm"
+          class="w-9 rounded-full px-0 pointer-coarse:min-h-11 pointer-coarse:w-11"
+          aria-label="发送"
+          title="发送"
+          :disabled="!valid || asking"
+          data-testid="assistant-submit"
+        >
+          <LoaderCircle v-if="asking" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          <ArrowUp v-else aria-hidden="true" />
+        </Button>
+      </div>
+      <p v-if="invalidHint" id="assistant-question-hint" class="px-1 text-xs text-warning">
+        问题需非空、不超过 {{ MAX_QUESTION_CHARS }} 字符/1024 字节且不含控制字符。
+      </p>
+      <p
+        v-if="chat.target"
+        class="truncate px-1 font-mono text-[11px] text-muted-foreground"
+        data-testid="assistant-context"
+      >
+        目标 {{ chat.target.selector }} · 业务版本 {{ chat.target.businessVersion }}
+      </p>
+    </form>
+
+    <Dialog :open="pickerOpen" @update:open="pickerOpen = $event">
+      <DialogContent class="w-[min(94vw,32rem)]" data-testid="assistant-target-dialog">
+        <div class="border-b px-5 py-4">
+          <DialogTitle>选择目标</DialogTitle>
+          <DialogDescription class="mt-1">选择只是指定提问范围，不会自动发问。</DialogDescription>
+        </div>
+        <div class="min-w-0 space-y-2 px-5 py-4" data-testid="assistant-master">
+          <AssistantTargetPicker
+            :state="targets"
+            :selected="chat.target"
+            @select="onSelect"
+            @load-more="c.loadMore()"
+            @refresh="c.refresh()"
+          />
+          <p class="text-[11px] text-muted-foreground" data-testid="assistant-target-count">
+            已读取 {{ targets.items.length }} 个获准目标{{ targets.next !== null ? ' · 仍有续查位置' : '' }}
+          </p>
+        </div>
+      </DialogContent>
+    </Dialog>
   </div>
 </template>

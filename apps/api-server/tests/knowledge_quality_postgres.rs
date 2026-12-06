@@ -420,138 +420,136 @@ impl VerifiedEvidence for ConsultationEvidence {
 #[tokio::test]
 async fn consultation_rechecks_base_disclosure_activation_and_quality_expiry_at_commit_gate() {
     run_contract(false, false, false, true).await;
+    for with_operations in [false, true] {
+        run_contract_case(
+            false,
+            false,
+            false,
+            true,
+            Some((with_operations, "target-expiry")),
+        )
+        .await;
+    }
 }
 
-async fn consultation_final_disclosure_contract(pool: &PgPool, user: &(i64, String)) {
+async fn consultation_final_disclosure_contract(
+    pool: &PgPool,
+    user: &(i64, String),
+    original_expiry: chrono::DateTime<chrono::Utc>,
+) {
+    for with_operations in [false, true] {
+        for scenario in ["active", "disclose", "activation"] {
+            consultation_final_disclosure_case(
+                pool,
+                user,
+                with_operations,
+                scenario,
+                original_expiry,
+            )
+            .await;
+        }
+    }
+}
+
+async fn consultation_final_disclosure_case(
+    pool: &PgPool,
+    user: &(i64, String),
+    with_operations: bool,
+    scenario: &str,
+    original_expiry: chrono::DateTime<chrono::Utc>,
+) {
     let identity = RequestIdentity::from_cookie(&user.1).unwrap();
     let digest = format!("{:x}", Sha256::digest(&user.1));
-    let original_snapshot: Value = sqlx::query_scalar(
-        "SELECT snapshot FROM quality_target_versions WHERE line_id='line' AND version=1",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let original_expiry: chrono::DateTime<chrono::Utc> =
-        serde_json::from_value(original_snapshot["expires_at"].clone()).unwrap();
-    for with_operations in [false, true] {
-        for scenario in ["active", "disclose", "activation", "target-expiry"] {
-            // 附属操作历史 grant 缺失，确保 valid_until_us 为空，验证基础证据独立门禁。
-            sqlx::query("DELETE FROM ops_knowledge_quality_operation_grants WHERE selector=$1::text::uuid AND actor_id=$2")
+    sqlx::query("DELETE FROM ops_knowledge_quality_operation_grants WHERE selector=$1::text::uuid AND actor_id=$2")
                 .bind(SELECTOR).bind(user.0).execute(pool).await.unwrap();
-            let deadline: chrono::DateTime<chrono::Utc> =
-                sqlx::query_scalar("SELECT clock_timestamp()+interval '2 seconds'")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            let later = deadline + chrono::Duration::hours(1);
-            let disclosed_until = if scenario == "disclose" {
-                deadline
-            } else {
-                later
-            };
-            sqlx::query("UPDATE ops_knowledge_quality_grants SET enabled=true,expires_at=$1 WHERE selector=$2::text::uuid AND actor_id=$3 AND purpose='disclose'")
+    let deadline: chrono::DateTime<chrono::Utc> = if scenario == "target-expiry" {
+        original_expiry
+    } else {
+        sqlx::query_scalar("SELECT clock_timestamp()+interval '2 seconds'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let later = deadline + chrono::Duration::hours(1);
+    let disclosed_until = if scenario == "disclose" {
+        deadline
+    } else {
+        later
+    };
+    sqlx::query("UPDATE ops_knowledge_quality_grants SET enabled=true,expires_at=$1 WHERE selector=$2::text::uuid AND actor_id=$3 AND purpose='disclose'")
                 .bind(disclosed_until).bind(SELECTOR).bind(user.0).execute(pool).await.unwrap();
-            sqlx::query("UPDATE ops_knowledge_catalog_activation SET enabled=true,expires_at=$1 WHERE selector=$2::text::uuid")
+    sqlx::query("UPDATE ops_knowledge_catalog_activation SET enabled=true,expires_at=$1 WHERE selector=$2::text::uuid")
                 .bind(if scenario == "activation" { deadline } else { later }).bind(SELECTOR)
                 .execute(pool).await.unwrap();
-            let target_expiry = if scenario == "target-expiry" {
-                deadline
-            } else {
-                later
-            };
-            let frozen = if scenario == "target-expiry" {
-                let mut value = original_snapshot.clone();
-                value["expires_at"] = serde_json::to_value(target_expiry).unwrap();
-                value
-            } else {
-                original_snapshot.clone()
-            };
-            sqlx::query("UPDATE quality_target_versions SET expires_at=$1,snapshot=$2 WHERE line_id='line' AND version=1")
-                .bind(target_expiry).bind(&frozen).execute(pool).await.unwrap();
-            sqlx::query("UPDATE quality_jobs SET snapshot=$1 WHERE id='job'")
-                .bind(&frozen)
-                .execute(pool)
-                .await
-                .unwrap();
-            sqlx::query("UPDATE access_sessions SET created_at=clock_timestamp(),last_seen_at=clock_timestamp()-interval '3 minutes' WHERE token_digest=$1")
+    sqlx::query("UPDATE access_sessions SET created_at=clock_timestamp(),last_seen_at=clock_timestamp()-interval '3 minutes' WHERE token_digest=$1")
                 .bind(&digest).execute(pool).await.unwrap();
-            let before = disclosure_state(pool).await;
-            let base_reads = Arc::new(AtomicUsize::new(0));
-            let history_reads = Arc::new(AtomicUsize::new(0));
-            let final_checks = Arc::new(AtomicUsize::new(0));
-            let store = KnowledgeStore::with_trusted_ports(
-                pool.clone(),
-                ConsultationEvidence {
-                    base_reads: base_reads.clone(),
-                    history_reads: history_reads.clone(),
-                    final_checks: final_checks.clone(),
-                    final_deadline: deadline,
-                    wait_before_final: scenario == "activation",
-                },
-                ConsultationClock {
-                    deadline,
-                    wait: !matches!(scenario, "active" | "activation"),
-                    base_reads: base_reads.clone(),
-                    history_reads: history_reads.clone(),
-                    expected_base_reads: if with_operations { 2 } else { 1 },
-                    expected_history_reads: if with_operations { 2 } else { 0 },
-                },
-            );
-            let result = if with_operations {
-                store
-                    .consultation_with_operations(
-                        &identity,
-                        &CatalogQuality,
-                        &Id::new(SELECTOR).unwrap(),
-                        None,
-                    )
-                    .await
-                    .map(|(snapshot, history, now)| {
-                        assert_eq!(history.valid_until_us, None);
-                        assert_eq!(
-                            history.status,
-                            api_manger_ops_assistant::store::OperationHistoryStatus::NotAuthorized
-                        );
-                        (snapshot, now)
-                    })
-            } else {
-                store
-                    .consultation(&identity, &CatalogQuality, &Id::new(SELECTOR).unwrap())
-                    .await
-            };
-            assert_eq!(
-                base_reads.load(Ordering::SeqCst),
-                if with_operations { 2 } else { 1 }
-            );
-            assert_eq!(
-                history_reads.load(Ordering::SeqCst),
-                if with_operations { 2 } else { 0 }
-            );
-            assert_eq!(final_checks.load(Ordering::SeqCst), 1);
-            if scenario == "active" {
-                let (snapshot, _) = result.expect("有效基础披露许可");
-                assert_eq!(snapshot.snapshot.target, target(1));
-            } else {
+    let before = disclosure_state(pool).await;
+    let base_reads = Arc::new(AtomicUsize::new(0));
+    let history_reads = Arc::new(AtomicUsize::new(0));
+    let final_checks = Arc::new(AtomicUsize::new(0));
+    let store = KnowledgeStore::with_trusted_ports(
+        pool.clone(),
+        ConsultationEvidence {
+            base_reads: base_reads.clone(),
+            history_reads: history_reads.clone(),
+            final_checks: final_checks.clone(),
+            final_deadline: deadline,
+            wait_before_final: scenario == "activation",
+        },
+        ConsultationClock {
+            deadline,
+            wait: !matches!(scenario, "active" | "activation"),
+            base_reads: base_reads.clone(),
+            history_reads: history_reads.clone(),
+            expected_base_reads: if with_operations { 2 } else { 1 },
+            expected_history_reads: if with_operations { 2 } else { 0 },
+        },
+    );
+    let result = if with_operations {
+        store
+            .consultation_with_operations(
+                &identity,
+                &CatalogQuality,
+                &Id::new(SELECTOR).unwrap(),
+                None,
+            )
+            .await
+            .map(|(snapshot, history, now)| {
+                assert_eq!(history.valid_until_us, None);
                 assert_eq!(
-                    result.unwrap_err(),
-                    KnowledgeError::Forbidden,
-                    "{with_operations}/{scenario}"
+                    history.status,
+                    api_manger_ops_assistant::store::OperationHistoryStatus::NotAuthorized
                 );
-                assert_eq!(
-                    disclosure_state(pool).await,
-                    before,
-                    "拒绝咨询不刷新活动、不写审计或业务数据"
-                );
-            }
-            // 恢复冻结基准，使下一场景仍逐字节绑定原登记的质量版本。
-            sqlx::query("UPDATE quality_target_versions SET expires_at=$1,snapshot=$2 WHERE line_id='line' AND version=1")
-                .bind(original_expiry).bind(&original_snapshot).execute(pool).await.unwrap();
-            sqlx::query("UPDATE quality_jobs SET snapshot=$1 WHERE id='job'")
-                .bind(&original_snapshot)
-                .execute(pool)
-                .await
-                .unwrap();
-        }
+                (snapshot, now)
+            })
+    } else {
+        store
+            .consultation(&identity, &CatalogQuality, &Id::new(SELECTOR).unwrap())
+            .await
+    };
+    assert_eq!(
+        base_reads.load(Ordering::SeqCst),
+        if with_operations { 2 } else { 1 }
+    );
+    assert_eq!(
+        history_reads.load(Ordering::SeqCst),
+        if with_operations { 2 } else { 0 }
+    );
+    assert_eq!(final_checks.load(Ordering::SeqCst), 1);
+    if scenario == "active" {
+        let (snapshot, _) = result.expect("有效基础披露许可");
+        assert_eq!(snapshot.snapshot.target, target(1));
+    } else {
+        assert_eq!(
+            result.unwrap_err(),
+            KnowledgeError::Forbidden,
+            "{with_operations}/{scenario}"
+        );
+        assert_eq!(
+            disclosure_state(pool).await,
+            before,
+            "拒绝咨询不刷新活动、不写审计或业务数据"
+        );
     }
 }
 
@@ -1090,6 +1088,22 @@ async fn run_contract(
     command_only: bool,
     consultation_only: bool,
 ) {
+    run_contract_case(
+        disclosure_only,
+        read_only,
+        command_only,
+        consultation_only,
+        None,
+    )
+    .await;
+}
+async fn run_contract_case(
+    disclosure_only: bool,
+    read_only: bool,
+    command_only: bool,
+    consultation_only: bool,
+    consultation_case: Option<(bool, &'static str)>,
+) {
     assert!(
         cfg!(target_os = "linux") && std::env::var_os("CI").is_some(),
         "仅后续 Linux 隔离运行"
@@ -1137,6 +1151,7 @@ async fn run_contract(
             read_only,
             command_only,
             consultation_only,
+            consultation_case,
         )
         .await
     });
@@ -1161,6 +1176,7 @@ async fn contract(
     read_only: bool,
     command_only: bool,
     consultation_only: bool,
+    consultation_case: Option<(bool, &'static str)>,
 ) {
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
@@ -1227,15 +1243,21 @@ async fn contract(
     .unwrap();
     sqlx::query("INSERT INTO access_credential_grants(actor_id,instance_id,target_id,purpose) VALUES($1,$2,$3,'model_test')").bind(users[0].0).bind(instance).bind(ct).execute(pool).await.unwrap();
     let now = chrono::Utc::now().timestamp();
+    let target_expiry =
+        if consultation_case.is_some_and(|(_, scenario)| scenario == "target-expiry") {
+            now + 10
+        } else {
+            now + 3600
+        };
     let binding = json!({"line_id":"line","group_id":"group","request_model":"vendor/model.v1","expected_model":"canonical/model.v1","mapping_version":"v1"});
-    let snapshot = json!({"binding":binding,"site_id":"site","site_version":1,"line_version":1,"classification_version":1,"authorization_version":1,"quote_id":"quote","registration_version":1,"instance_id":instance,"upstream_target_id":ct,"credential_id":credential,"credential_version":1,"source":"authorized_trial","authorized":true,"periodic_allowed":false,"validator_configured":true,"credential_ready":true,"request_token_ceiling":4096,"request_cost_micros_cny":1,"billing_version":"synthetic-v1","expires_at":chrono::DateTime::from_timestamp(now+3600,0).unwrap()});
+    let snapshot = json!({"binding":binding,"site_id":"site","site_version":1,"line_version":1,"classification_version":1,"authorization_version":1,"quote_id":"quote","registration_version":1,"instance_id":instance,"upstream_target_id":ct,"credential_id":credential,"credential_version":1,"source":"authorized_trial","authorized":true,"periodic_allowed":false,"validator_configured":true,"credential_ready":true,"request_token_ceiling":4096,"request_cost_micros_cny":1,"billing_version":"synthetic-v1","expires_at":chrono::DateTime::from_timestamp(target_expiry,0).unwrap()});
     let spec = json!({"name":"synthetic-quality","enabled":true,"selections":[{"line_id":"line","group_id":"group","checks":[{"kind":"availability","required":true,"samples":20,"minimum_samples":20}]}],"rounds":1,"interval_seconds":1,"minimum_observation_seconds":0,"sample_observation_ms":0,"periodic_seconds":null,"maximum_concurrency":1,"round_requests":20,"round_timeout_seconds":5,"request_timeout_seconds":1,"line_budget":{"requests":100,"tokens":10000,"cost_micros_cny":100},"plan_budget":{"requests":100,"tokens":10000,"cost_micros_cny":100},"cache_policy":null});
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("INSERT INTO quality_targets(line_id,current_version) VALUES('line',1)")
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO quality_target_versions(line_id,version,instance_id,snapshot,expires_at) VALUES('line',1,$1,$2,to_timestamp($3))").bind(instance).bind(&snapshot).bind(now+3600).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO quality_target_versions(line_id,version,instance_id,snapshot,expires_at) VALUES('line',1,$1,$2,to_timestamp($3))").bind(instance).bind(&snapshot).bind(target_expiry).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO quality_plans(key,current_version,owner_id) VALUES('plan',1,$1)")
         .bind(users[0].0)
         .execute(&mut *tx)
@@ -1286,8 +1308,25 @@ async fn contract(
     );
     let app = trusted_catalog_quality(pool.clone()).install(api_server::router(pool.clone()));
     if consultation_only {
-        consultation_history_final_fence_contract(pool, &users[0]).await;
-        consultation_final_disclosure_contract(pool, &users[0]).await;
+        if let Some((with_operations, scenario)) = consultation_case {
+            let original_expiry = serde_json::from_value(snapshot["expires_at"].clone()).unwrap();
+            consultation_final_disclosure_case(
+                pool,
+                &users[0],
+                with_operations,
+                scenario,
+                original_expiry,
+            )
+            .await;
+        } else {
+            consultation_history_final_fence_contract(pool, &users[0]).await;
+            consultation_final_disclosure_contract(
+                pool,
+                &users[0],
+                serde_json::from_value(snapshot["expires_at"].clone()).unwrap(),
+            )
+            .await;
+        }
         return;
     }
     if command_only {

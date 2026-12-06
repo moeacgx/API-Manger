@@ -131,7 +131,12 @@ jobs:
           timeout 40s target/debug/api-server --migrate
       - name: 本组单元、集成与文档测试（55 秒加 5 秒退出宽限）
         if: matrix.id != 'migration'
-        run: timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS
+        run: |
+          if [ "${{ matrix.id }}" = api-core ]; then
+            timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS -- --test-threads=1
+          else
+            timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS
+          fi
       - name: 隔离迁移计划账本与文档（55 秒加 5 秒退出宽限）
         if: matrix.id == 'migration'
         env:

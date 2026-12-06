@@ -3,11 +3,18 @@ import { chromium, expect } from '@playwright/test'
 import assert from 'node:assert/strict'
 
 const origin = 'http://127.0.0.1:4173'
-const token = process.env.API_MANGER_ADMIN_TOKEN
+const token = process.env.API_MANGER_M1_SESSION
 const workerPid = Number(process.env.M1_WORKER_PID)
 assert.ok(token && Number.isInteger(workerPid) && workerPid > 0)
 const browser = await chromium.launch()
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+await context.addCookies([{
+  name: 'api_manger_local_session',
+  value: token,
+  url: origin,
+  httpOnly: true,
+  sameSite: 'Strict',
+}])
 const page = await context.newPage()
 page.setDefaultTimeout(5000)
 let nativeDialogs = 0
@@ -22,7 +29,10 @@ page.on('request', req => {
 
 async function api(path, data, method = data === undefined ? 'GET' : 'POST') {
   const response = await context.request.fetch(`${origin}/api/v1/${path}`, {
-    method, data, headers: { Authorization: `Bearer ${token}` },
+    method, data, headers: {
+      Cookie: `api_manger_local_session=${token}`,
+      Origin: origin,
+    },
   })
   assert.ok(response.ok(), `${method} ${path}: HTTP ${response.status()}`)
   return response.status() === 204 ? null : response.json()

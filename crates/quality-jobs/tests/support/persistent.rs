@@ -595,11 +595,23 @@ async fn independent_pool(f: &Fixture) -> PgPool {
         .unwrap()
 }
 async fn issue(f: &Fixture, c: &Claim, r: Reference) -> (QualityJobs, AuthorityId) {
+    let endpoint = if c.snapshot.source == Source::AuthorizedTrial {
+        RegisteredEndpoint::trusted(
+            r.scope,
+            c.snapshot.binding.clone(),
+            c.snapshot.registration_version,
+            Source::AuthorizedTrial,
+            "https://synthetic.invalid/v1".into(),
+        )
+        .unwrap()
+    } else {
+        endpoint(c, r)
+    };
     TrustedInstallation::new(f.pool.clone())
         .issue(
             c,
             r,
-            endpoint(c, r),
+            endpoint,
             Utc::now() + chrono::Duration::minutes(5),
             c.periodic,
         )

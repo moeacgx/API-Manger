@@ -255,7 +255,7 @@ impl BindingStore for PostgresBindingStore {
                 claim_token=CASE WHEN $7 THEN claim_token ELSE NULL END,\
                 claim_mode=CASE WHEN $7 THEN claim_mode ELSE NULL END,\
                 current_operation_id=CASE WHEN $7 THEN current_operation_id ELSE NULL END \
-             WHERE id=$1 AND current_operation_id=$2 AND claim_token=$3 AND claim_until>$9\
+             WHERE id=$1 AND current_operation_id=$2 AND claim_token=$3 AND claim_until>$9 \
                AND state IN ('submitting','outcome_unknown')\
                AND (($4 IN ('retryable_not_submitted','conflict') AND state='submitting')\
                     OR ($4 IN ('outcome_unknown','confirmed','unchanged','conflict') AND state='outcome_unknown')\

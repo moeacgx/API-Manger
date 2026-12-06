@@ -42,9 +42,13 @@ jobs:
       - name: 生成并屏蔽本次隔离令牌
         shell: bash
         run: |
-          fixture_token=$(openssl rand -hex 24)
-          echo "::add-mask::$fixture_token"
-          echo "API_MANGER_ADMIN_TOKEN=$fixture_token" >> "$GITHUB_ENV"
+          session_token=$(openssl rand -hex 32)
+          session_digest=$(printf '%s' "$session_token" | sha256sum | cut -d' ' -f1)
+          echo "::add-mask::$session_token"
+          echo "API_MANGER_M1_SESSION=$session_token" >> "$GITHUB_ENV"
+          echo "AUTH_ORIGIN=http://127.0.0.1:4173" >> "$GITHUB_ENV"
+          echo "AUTH_INSECURE_LOOPBACK=1" >> "$GITHUB_ENV"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO access_users(login,password_hash,role) VALUES ('m1_ci_session','isolated-ci-session','administrator'); INSERT INTO access_sessions(token_digest,actor_id,session_version) SELECT '$session_digest',id,session_version FROM access_users WHERE login='m1_ci_session'; INSERT INTO access_initialization(singleton) VALUES (true);"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

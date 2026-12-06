@@ -342,7 +342,6 @@ const groups = computed<GroupBlock[]>(() => {
               >
                 {{ line.model_name }}
               </button>
-              <p class="font-mono text-[10px] break-all text-muted-foreground">{{ line.id }}</p>
               <div class="mt-0.5 flex flex-wrap gap-1">
                 <span
                   v-for="key in visibleTags(line.confirmed_tag_keys).shown"

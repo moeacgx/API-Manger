@@ -1,5 +1,5 @@
 import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import type { LineItem, QuoteState } from '@/api/catalog'
 import type { ListState } from '@/composables/useCatalog'
 import ModelDetailView from './ModelDetailView.vue'
@@ -59,7 +59,39 @@ function mountView(items: LineItem[], total = items.length) {
   })
 }
 
+afterEach(() => {
+  document.body.innerHTML = ''
+})
+
 describe('模型详情页', () => {
+  it('首屏不重复解释：说明合并进标题旁的口径入口，展开后保留全部必要口径', async () => {
+    const wrapper = mount(ModelDetailView, {
+      props: { state: stateOf([makeLine()], 40), tags: [], modelKey: 'openai/gpt-5', hasFilters: false },
+      attachTo: document.body,
+    })
+    const text = wrapper.text()
+    // 标题下的长解释与列表底部的长解释都已删除，不默认展示。
+    expect(text).not.toContain('线路按站点与分组展开')
+    expect(text).not.toContain('沿用现有的服务端资格检查')
+    expect(text).not.toContain('未提供或未检测的字段')
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+
+    await wrapper.get('[aria-label="模型详情口径：说明"]').trigger('focus')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const panel = document.body.querySelector('[role="dialog"]')!
+    expect(panel.getAttribute('aria-label')).toBe('模型详情口径')
+    const tip = panel.textContent ?? ''
+    expect(tip).toContain('模型稳定 key')
+    expect(tip).toContain('openai/gpt-5')
+    expect(tip).toContain('当前页返回的线路')
+    expect(tip).toContain('缺项显示待核对，不补 0')
+    expect(tip).toContain('点线路名打开所在站点详情')
+    expect(tip).toContain('服务端资格检查')
+    // 接口没有的字段不编造。
+    expect(tip).toContain('不在当前接口返回内')
+    wrapper.unmount()
+  })
+
   it('显示返回入口、模型标题与来源总数；分页时站点与分组只按当前页统计', async () => {
     const wrapper = mountView(
       [
@@ -72,9 +104,10 @@ describe('模型详情页', () => {
 
     const text = wrapper.text()
     expect(text).toContain('GPT-5')
-    expect(text).toContain('openai/gpt-5')
-    // 首屏与 Demo 一致：模型名是页面级 H1，整页只有这一个页面标题，
-    // 稳定键作为次要标识紧跟标题，口径入口仍在标题行内。
+    // 首屏与 Demo 一致：模型名是页面级 H1，整页只有这一个页面标题；
+    // 稳定 key 与技术线路 ID 不再默认展示，口径入口仍在标题行内。
+    expect(text).not.toContain('openai/gpt-5')
+    expect(text).not.toContain('l1')
     expect(wrapper.findAll('h1')).toHaveLength(1)
     expect(wrapper.get('h1').text()).toBe('GPT-5')
     expect(wrapper.find('[aria-label="模型详情口径：说明"]').exists()).toBe(true)
@@ -177,6 +210,8 @@ describe('模型详情页', () => {
   it('点线路标题打开该站点详情，加入试测把整条线路交给现有资格检查', async () => {
     const wrapper = mountView([makeLine({ id: 'l1' })])
 
+    // 详情视图不展示技术线路 ID，线路只以模型名 + 站点/分组区分。
+    expect(wrapper.text()).not.toContain('l1')
     await wrapper.get('[aria-label="查看 GPT-5 的站点详情"]').trigger('click')
     expect(wrapper.emitted('open-site')![0]).toEqual(['s1'])
 

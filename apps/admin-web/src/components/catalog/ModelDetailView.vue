@@ -155,19 +155,26 @@ const chipClass =
       渠道与分组
     </button>
 
-    <!-- 首屏层级对齐 Demo 的模型页：返回入口之后就是页面级 H1（模型名），
-         稳定键与口径入口紧跟标题，说明单独一行；总数只在下方概览出现一次。 -->
-    <div class="mt-4 min-w-0">
-      <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
-        <h1 class="text-[26px] font-semibold tracking-[-0.025em] sm:text-[30px]">{{ modelName }}</h1>
-        <code class="max-w-full rounded-[4px] border border-border bg-card px-1.5 py-0.5 font-mono text-[11px] break-all text-muted-foreground">{{ modelKey }}</code>
-        <HelpTip label="模型详情口径">
-          线路总数取服务端分页总数。站点、分组、上架与报价分布只统计当前页返回的线路，分页后随之变化。官方参考价、上下文长度与来源类型不在当前接口返回内，因此不展示；质量只看线路自身的报价状态，不按站点名称推断。
-        </HelpTip>
-      </div>
-      <p class="mt-1.5 max-w-[720px] text-xs leading-5 text-muted-foreground">
-        线路按站点与分组展开，倍率是唯一主值；缺项显示待核对，不补 0，也不参与最低价比较。
-      </p>
+    <!-- 首屏层级对齐 Demo 的模型页：返回入口之后就是页面级 H1（模型名）。
+         稳定 key 与全部口径收进标题旁的 HelpTip，首屏不再重复解释段落，也不默认展示 key。 -->
+    <div class="mt-4 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5">
+      <h1 class="text-[26px] font-semibold tracking-[-0.025em] sm:text-[30px]">{{ modelName }}</h1>
+      <HelpTip label="模型详情口径">
+        <div class="space-y-1.5">
+          <p>
+            模型稳定 key：<code class="font-mono break-all text-foreground" data-testid="model-detail-key">{{ modelKey }}</code>
+          </p>
+          <p>
+            线路总数取服务端分页总数；站点、分组、上架与报价分布只统计当前页返回的线路，分页后随之变化。
+          </p>
+          <p>
+            线路按站点与分组展开，倍率是唯一主值；缺项显示待核对，不补 0，也不参与最低价比较。官方参考价、上下文长度与来源类型不在当前接口返回内，因此不展示，质量只看线路自身的报价状态。
+          </p>
+          <p>
+            点线路名打开所在站点详情；「加入试测」沿用服务端资格检查，只有可入队的线路会创建任务。
+          </p>
+        </div>
+      </HelpTip>
     </div>
 
     <div
@@ -287,9 +294,5 @@ const chipClass =
       @clear-filters="onClearFilters"
       @retry="emit('retry')"
     />
-
-    <p class="text-[11px] leading-5 text-muted-foreground/80">
-      点线路标题打开它所在站点的详情；「加入试测」沿用现有的服务端资格检查，只有可入队的线路会创建任务。未提供或未检测的字段显示为缺项，不按 0 处理。
-    </p>
   </div>
 </template>

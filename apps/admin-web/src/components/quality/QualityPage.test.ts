@@ -825,7 +825,7 @@ describe('模型测试页：公开白名单回执', () => {
 })
 
 describe('模型测试页：默认结果优先', () => {
-  it('首屏先给测试类型、当前通过率与运行记录，方案编辑与手动执行只在次级页签', async () => {
+  it('首屏先给模型卡片；测项趋势、逐轮证据与样本明细收进「每次运行」次级视图', async () => {
     const passed = evidenceItem({ id: 1 })
     const failedCache = evidenceItem({ id: 2, round: 2, outcome: 'failed' })
     failedCache.evidence = {
@@ -875,12 +875,27 @@ describe('模型测试页：默认结果优先', () => {
       ).toBe(false)
     }
 
-    // 测试类型、通过率与运行记录在首屏。
-    expect(wrapper.find('[data-testid="kind-summary"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="evidence-table"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('运行记录')
-    expect(wrapper.text()).toContain('可用性')
-    expect(wrapper.text()).toContain('缓存稳定性')
+    // 默认首屏是模型卡片：一张卡只代表一个精确渠道/分组/模型/来源。
+    expect(wrapper.find('[data-testid="model-cards"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-testid="model-card"]').length).toBeGreaterThan(0)
+
+    // 测项趋势、逐轮证据与样本明细仍在同一页，但收进可展开的次级视图；
+    // 展开后原有的测试类型、通过率与运行记录都可达。
+    const rounds = wrapper.get('[data-testid="round-evidence"]')
+    expect(rounds.element.tagName).toBe('DETAILS')
+    expect((rounds.element as HTMLDetailsElement).open).toBe(false)
+    expect(rounds.text()).toContain('每次运行与逐轮证据')
+    expect(rounds.find('[data-testid="kind-summary"]').exists()).toBe(true)
+    expect(rounds.find('[data-testid="evidence-table"]').exists()).toBe(true)
+    expect(rounds.text()).toContain('可用性')
+    expect(rounds.text()).toContain('缓存稳定性')
+    await rounds.find('summary').trigger('click')
+    expect((wrapper.get('[data-testid="round-evidence"]').element as HTMLDetailsElement).open).toBe(true)
+    // 卡片在逐轮证据之前，默认视线先落在模型结果上。
+    expect(
+      wrapper.get('[data-testid="model-cards"]').element.compareDocumentPosition(rounds.element) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
 
     // 两种测试类型各自独立：可用性 1/1、缓存 0/1，任何页签都不出现合并后的 50%。
     const summaryText = () => wrapper.find('[data-testid="kind-summary"]').text()

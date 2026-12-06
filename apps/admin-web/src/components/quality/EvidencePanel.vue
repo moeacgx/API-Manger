@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { EyeOff, FileText, LoaderCircle, TriangleAlert } from '@lucide/vue'
+import { EyeOff, FileText, ListFilter, LoaderCircle, TriangleAlert } from '@lucide/vue'
 import {
   isVisibleEvidence,
   type CheckKind,
@@ -8,6 +8,7 @@ import {
   type Source,
   type VisibleEvidenceItem,
 } from '@/api/quality'
+import type { fetchSites } from '@/api/catalog'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -25,8 +26,21 @@ import {
   outcomeCopy,
   sourceCopy,
 } from '@/lib/quality-format'
+import {
+  CARD_CHECK_ORDER,
+  buildModelCards,
+  projectEvidenceSites,
+  readCardPreferences,
+  readEvidenceCatalog,
+  writeCardPreferences,
+  type CardPreferences,
+  type PreferenceStorage,
+} from '@/lib/quality-card'
 import EvidenceDrawer from './EvidenceDrawer.vue'
 import EvidenceTrend from './EvidenceTrend.vue'
+import QualityCardSettingsDialog from './QualityCardSettingsDialog.vue'
+import QualityChannelFilter from './QualityChannelFilter.vue'
+import QualityModelCards from './QualityModelCards.vue'
 
 // 证据：真正分页的只读端点。
 // 时间窗左闭右开；分页按记录顺序由早到晚，加载更多得到的是更晚的记录。
@@ -38,14 +52,23 @@ import EvidenceTrend from './EvidenceTrend.vue'
 const props = defineProps<{
   state: EvidenceState
   lineNames: Record<string, string>
+  /** 当前账号 id 的字符串；为空时不读写浏览器偏好。 */
+  preferenceOwner?: string | null
+  /** 管理员才显示“编辑渠道”。 */
+  canEditChannel?: boolean
+  /** 仅测试注入：同源目录渠道读取。 */
+  listSites?: typeof fetchSites
+  /** 仅测试注入：偏好存储；不传时使用 window.localStorage。 */
+  storage?: PreferenceStorage | null
 }>()
 
 const emit = defineEmits<{
-  apply: [{ from: string | null; until: string | null; source: Source | null }]
+  apply: [{ from: string | null; until: string | null; source: Source | null; siteId: string | null }]
   clear: []
   'load-more': []
   refresh: []
   open: [item: EvidenceItem]
+  'open-channel': [{ siteId: string; intent: 'groups' | 'edit' }]
 }>()
 
 const SOURCE_OPTIONS: { value: Source | null; label: string }[] = [
@@ -68,6 +91,91 @@ const chosenTab = ref<Tab | null>(null)
 /** 图表下钻的本地日期（YYYY-MM-DD）；只收窄当前页签。 */
 const dayFilter = ref<string | null>(null)
 
+/** 模型卡片偏好：只保存白名单键，按账号字符串隔离。 */
+const preferences = ref<CardPreferences>(readCardPreferences(props.storage, props.preferenceOwner ?? null))
+const settingsOpen = ref(false)
+/** 渠道下拉的草稿；点“应用筛选”后才提交。 */
+const siteDraft = ref<string | null>(null)
+/** 集成前的本地渠道选择：只有后端状态没有 siteId 字段时才用于本地收窄。 */
+const appliedSiteLocal = ref<string | null>(null)
+
+watch(
+  () => [props.preferenceOwner, props.storage],
+  () => {
+    preferences.value = readCardPreferences(props.storage, props.preferenceOwner ?? null)
+  },
+)
+
+function savePreferences(next: CardPreferences) {
+  writeCardPreferences(props.storage, props.preferenceOwner ?? null, next)
+  preferences.value = next
+  settingsOpen.value = false
+}
+
+/** 后端筛选状态可能还没有 siteId（另一个工位在加）；用结构读取，不假设类型。 */
+const stateSite = computed<{ known: boolean; value: string | null }>(() => {
+  const filters = props.state.filters as { siteId?: unknown }
+  if (Object.prototype.hasOwnProperty.call(filters, 'siteId')) {
+    return { known: true, value: typeof filters.siteId === 'string' ? filters.siteId : null }
+  }
+  return { known: false, value: null }
+})
+const effectiveSiteId = computed(() =>
+  stateSite.value.known ? stateSite.value.value : appliedSiteLocal.value,
+)
+/** 没有后端 siteId 时才在本地收窄；这类页面不能声称覆盖完整渠道。 */
+const localSiteFilter = computed(() => !stateSite.value.known && effectiveSiteId.value !== null)
+
+watch(effectiveSiteId, (value) => {
+  siteDraft.value = value
+}, { immediate: true })
+
+const siteProjection = computed(() => projectEvidenceSites(props.state.items))
+
+/** 本地筛选下被排除的可展示记录：分开“别的渠道”和“无法核对”，不能当作完整渠道。 */
+const unknownSiteCount = computed(() => {
+  if (!localSiteFilter.value) return 0
+  return props.state.items.filter(
+    (item) => isVisibleEvidence(item) && readEvidenceCatalog(item) === null,
+  ).length
+})
+
+const otherSiteCount = computed(() => {
+  if (!localSiteFilter.value) return 0
+  const site = effectiveSiteId.value
+  return props.state.items.filter((item) => {
+    const itemSite = isVisibleEvidence(item) ? readEvidenceCatalog(item)?.siteId : null
+    return typeof itemSite === 'string' && itemSite !== site
+  }).length
+})
+
+const panelItems = computed<EvidenceItem[]>(() => {
+  if (!localSiteFilter.value) return props.state.items
+  const site = effectiveSiteId.value
+  return props.state.items.filter((item) => {
+    if (!isVisibleEvidence(item)) return true
+    return readEvidenceCatalog(item)?.siteId === site
+  })
+})
+
+const visibleItems = computed(() => panelItems.value.filter(isVisibleEvidence))
+const cards = computed(() => buildModelCards(panelItems.value, preferences.value.checks))
+/** 卡片列取所有卡片里出现过的已勾选测项，保证横向可比。 */
+const checkColumns = computed(() =>
+  CARD_CHECK_ORDER.filter((kind) =>
+    cards.value.some((card) => card.checks.some((entry) => entry.kind === kind)),
+  ),
+)
+
+const cardsSummary = computed(() => {
+  const parts = [
+    `已加载 ${formatInt(props.state.items.length)} 条证据`,
+    `可展示 ${formatInt(visibleItems.value.length)} 条`,
+    `${cards.value.length} 张模型卡`,
+  ]
+  return parts.join(' · ')
+})
+
 const KIND_ORDER: readonly CheckKind[] = CHECK_KINDS.map((item) => item.kind)
 
 watch(
@@ -79,6 +187,8 @@ watch(
     selected.value = null
     chosenTab.value = null
     dayFilter.value = null
+    siteDraft.value = null
+    appliedSiteLocal.value = null
   },
 )
 
@@ -100,12 +210,20 @@ const windowError = computed(() => {
 
 const filtersActive = computed(() => {
   const filters = props.state.filters
-  return Boolean(filters.from || filters.until || filters.source)
+  return Boolean(filters.from || filters.until || filters.source || effectiveSiteId.value)
+})
+
+const appliedSiteLabel = computed(() => {
+  const id = effectiveSiteId.value
+  if (!id) return null
+  const site = siteProjection.value.find((entry) => entry.siteId === id)
+  return site ? `${site.siteName}（${site.siteId}）` : `渠道 ${id}`
 })
 
 const appliedSummary = computed(() => {
   const filters = props.state.filters
   const parts: string[] = [filters.source ? sourceCopy(filters.source).text : '全部来源']
+  if (appliedSiteLabel.value) parts.push(appliedSiteLabel.value)
   if (filters.from || filters.until) {
     parts.push(
       `${filters.from ? formatTimestamp(filters.from) : '不限'} 至 ${
@@ -132,7 +250,7 @@ function checksOf(item: EvidenceItem) {
 /** 已加载证据里实际出现过的测项；未出现的类型不显示，避免空页签。 */
 const presentKinds = computed(() => {
   const seen = new Set<CheckKind>()
-  for (const item of props.state.items) {
+  for (const item of panelItems.value) {
     for (const check of checksOf(item)) seen.add(check.kind)
   }
   return [...seen].sort((a, b) => {
@@ -143,7 +261,7 @@ const presentKinds = computed(() => {
 })
 
 /** 没有可展示测项的行（无可展示证据，或服务端没给测项）：单独一页，不并入任何类型。 */
-const otherItems = computed(() => props.state.items.filter((item) => checksOf(item).length === 0))
+const otherItems = computed(() => panelItems.value.filter((item) => checksOf(item).length === 0))
 
 /** 应用筛选后某个测项可能整体消失：页签回落到仍然存在的第一个类型。 */
 const activeTab = computed<Tab | null>(() => {
@@ -170,7 +288,7 @@ function checkOfKind(item: EvidenceItem, kind: CheckKind) {
 }
 
 function itemsOfKind(kind: CheckKind): VisibleEvidenceItem[] {
-  return props.state.items.filter(
+  return panelItems.value.filter(
     (item): item is VisibleEvidenceItem =>
       isVisibleEvidence(item) && checkOfKind(item, kind) !== null,
   )
@@ -359,10 +477,12 @@ function rowRequests(item: EvidenceItem): string {
 
 function apply() {
   if (windowError.value) return
+  appliedSiteLocal.value = siteDraft.value
   emit('apply', {
     from: fromIso.value,
     until: untilIso.value,
     source: sourceDraft.value,
+    siteId: siteDraft.value,
   })
 }
 
@@ -370,6 +490,8 @@ function clearFilters() {
   fromLocal.value = ''
   untilLocal.value = ''
   sourceDraft.value = null
+  siteDraft.value = null
+  appliedSiteLocal.value = null
   emit('clear')
 }
 
@@ -385,45 +507,16 @@ function errorCopy() {
 
 <template>
   <section aria-labelledby="evidence-heading" class="space-y-3">
-    <!-- 页名由外壳承担；区块标题只给读屏用，视觉顺序是：测试类型 → 筛选 → 图与通过率 → 运行列表。 -->
+    <!-- 页名由外壳承担；默认先看模型卡片，逐轮证据与样本收进「每次运行」。 -->
     <h2 id="evidence-heading" class="sr-only">证据与运行记录</h2>
 
-    <!-- 测试类型页签：每个类型独立，没有「全部」合并；只列已加载且适用的证据，不建空页签。 -->
-    <div
-      v-if="activeTab !== null"
-      class="flex flex-wrap items-center gap-x-1 gap-y-1 border-b"
-      role="tablist"
-      aria-label="测试类型"
-    >
-      <button
-        v-for="kind in presentKinds"
-        :key="kind"
-        type="button"
-        role="tab"
-        :aria-selected="activeTab === kind"
-        class="-mb-px rounded-t-md border-b-2 px-3 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring"
-        :class="activeTab === kind ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
-        @click="selectTab(kind)"
-      >
-        {{ checkKindLabel(kind) }}
-        <span class="ml-1 text-[10px] text-muted-foreground tabular-nums">{{ kindCount(kind) }}</span>
-      </button>
-      <button
-        v-if="otherItems.length > 0"
-        type="button"
-        role="tab"
-        :aria-selected="activeTab === 'other'"
-        class="-mb-px rounded-t-md border-b-2 px-3 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring"
-        :class="activeTab === 'other' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
-        @click="selectTab('other')"
-      >
-        其他记录
-        <span class="ml-1 text-[10px] text-muted-foreground tabular-nums">{{ otherItems.length }}</span>
-      </button>
-    </div>
-
-    <!-- 紧凑筛选条：时间窗与来源只缩小当前查询，不改变统计口径。 -->
+    <!-- 紧凑筛选条：时间窗、来源与渠道只缩小当前查询，不改变统计口径。 -->
     <div class="flex flex-wrap items-end gap-x-3 gap-y-2 rounded-lg border border-primary/25 bg-card px-3 py-2">
+      <QualityChannelFilter
+        v-model="siteDraft"
+        :projection="siteProjection"
+        :list-sites="listSites"
+      />
       <div class="grid gap-0.5">
         <Label for="quality-evidence-from" class="text-[10px] font-normal text-muted-foreground">开始时间</Label>
         <Input id="quality-evidence-from" v-model="fromLocal" type="datetime-local" class="h-8 min-h-8 w-[11.5rem] px-2 py-0 text-[13px]" />
@@ -527,6 +620,62 @@ function errorCopy() {
         </div>
       </Alert>
 
+      <!-- 默认视图：按渠道/分组/模型/来源拆开的模型卡片。 -->
+      <section aria-labelledby="model-cards-heading" class="space-y-2" data-testid="model-cards">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <h3 id="model-cards-heading" class="text-sm font-semibold">模型卡片</h3>
+            <HelpTip label="模型卡片口径">
+              一张卡只代表精确的线路、分组、请求模型、来源与映射版本；同一模型在不同渠道/分组分别显示。
+              只汇总已加载的可见证据；没有测项证据显示“—”，0 与缺失分开。Veridrop 只读 0–100 样本分数，
+              模型验真不拿指纹排名当准确率。
+            </HelpTip>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11px] text-muted-foreground tabular-nums" data-testid="model-cards-summary">
+              {{ cardsSummary }}
+            </span>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="min-h-8 px-2 text-xs"
+              data-testid="card-settings-open"
+              @click="settingsOpen = true"
+            >
+              <ListFilter aria-hidden="true" />
+              列表设置
+            </Button>
+          </div>
+        </div>
+
+        <p
+          v-if="localSiteFilter"
+          class="rounded-md border border-dashed bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground"
+          data-testid="local-site-filter-note"
+        >
+          渠道筛选只缩小当前已加载页，不代表该渠道的完整记录；加载更多后范围会变化。
+          <template v-if="otherSiteCount + unknownSiteCount > 0">
+            另有 {{ otherSiteCount }} 条属于其他渠道、{{ unknownSiteCount }} 条渠道无法核对，未计入本次本地筛选。
+          </template>
+        </p>
+        <p
+          v-else-if="effectiveSiteId"
+          class="rounded-md border border-dashed bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground"
+          data-testid="server-site-filter-note"
+        >
+          渠道筛选已随查询提交；这里仍只覆盖已加载的分页证据，不是完整历史。
+        </p>
+
+        <QualityModelCards
+          :key="state.key ?? 'no-plan'"
+          :cards="cards"
+          :checks="checkColumns"
+          :metrics="preferences.metrics"
+          :can-edit-channel="canEditChannel"
+          @open-channel="emit('open-channel', $event)"
+        />
+      </section>
+
       <p
         v-if="hiddenCount > 0"
         class="rounded-md border border-dashed bg-muted/30 px-2 py-1.5 text-[11px] text-muted-foreground"
@@ -536,11 +685,57 @@ function errorCopy() {
         它们在「其他记录」页签里，不计入任何测试类型的图表与统计。
       </p>
 
-      <!-- 所选类型：近 7 天可点击柱图 + 当前筛选通过率。 -->
-      <div
-        v-if="activeKind && summary"
-        class="grid gap-3 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]"
+      <!-- 次级视图：原有的测项趋势、逐轮证据与样本明细按需展开。 -->
+      <details
+        class="overflow-hidden rounded-lg border border-primary/25 bg-card"
+        data-testid="round-evidence"
       >
+        <summary
+          class="cursor-pointer px-3 py-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          每次运行与逐轮证据（含测项趋势、样本明细）
+        </summary>
+
+        <div class="space-y-3 border-t px-3 py-3">
+          <!-- 测试类型页签：每个类型独立，没有「全部」合并；只列已加载且适用的证据，不建空页签。 -->
+          <div
+            v-if="activeTab !== null"
+            class="flex flex-wrap items-center gap-x-1 gap-y-1 border-b"
+            role="tablist"
+            aria-label="测试类型"
+          >
+            <button
+              v-for="kind in presentKinds"
+              :key="kind"
+              type="button"
+              role="tab"
+              :aria-selected="activeTab === kind"
+              class="-mb-px rounded-t-md border-b-2 px-3 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring"
+              :class="activeTab === kind ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
+              @click="selectTab(kind)"
+            >
+              {{ checkKindLabel(kind) }}
+              <span class="ml-1 text-[10px] text-muted-foreground tabular-nums">{{ kindCount(kind) }}</span>
+            </button>
+            <button
+              v-if="otherItems.length > 0"
+              type="button"
+              role="tab"
+              :aria-selected="activeTab === 'other'"
+              class="-mb-px rounded-t-md border-b-2 px-3 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring"
+              :class="activeTab === 'other' ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'"
+              @click="selectTab('other')"
+            >
+              其他记录
+              <span class="ml-1 text-[10px] text-muted-foreground tabular-nums">{{ otherItems.length }}</span>
+            </button>
+          </div>
+
+          <!-- 所选类型：近 7 天可点击柱图 + 当前筛选通过率。 -->
+          <div
+            v-if="activeKind && summary"
+            class="grid gap-3 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]"
+          >
         <EvidenceTrend
           :kind="activeKind"
           :points="dayPoints"
@@ -751,7 +946,17 @@ function errorCopy() {
           证据按记录顺序由早到晚分页；这里加载的是更晚的记录。图表与统计只覆盖已加载部分。
         </HelpTip>
       </div>
+        </div>
+      </details>
     </template>
+
+    <QualityCardSettingsDialog
+      :open="settingsOpen"
+      :preferences="preferences"
+      :owner="preferenceOwner ?? null"
+      @update:open="settingsOpen = $event"
+      @save="savePreferences"
+    />
 
     <EvidenceDrawer
       :item="selected"

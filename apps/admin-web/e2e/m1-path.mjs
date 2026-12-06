@@ -47,8 +47,9 @@ async function eventually(read, predicate) {
   return result
 }
 async function loadToken() {
-  await page.locator('input#catalog-token, input#intake-token').fill(token)
-  await page.getByRole('button', { name: '载入令牌', exact: true }).click()
+  const session = await api('auth/session')
+  assert.equal(session.login, 'm1_ci_session')
+  await expect(page.getByRole('heading', { name: '登录 API-Manger' })).toHaveCount(0)
 }
 async function enqueue() {
   await page.getByRole('button', { name: '入队', exact: true }).click()

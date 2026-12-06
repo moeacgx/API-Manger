@@ -80,7 +80,8 @@ describe('站点详情的资料编辑入口', () => {
 
     expect(buttonByLabel('编辑站点资料：DragonAPI')?.textContent).toContain('编辑站点资料')
     expect(buttonByLabel('编辑分组资料：Plus')?.textContent).toContain('编辑分组资料')
-    expect(buttonByLabel('编辑线路资料：GPT-5')?.textContent).toContain('编辑线路资料')
+    // 可见文字按界面口径用「模型」；可访问名称仍与目录页共用「编辑线路资料」。
+    expect(buttonByLabel('编辑线路资料：GPT-5')?.textContent).toContain('编辑模型资料')
   })
 
   it('点击入口发出对应对象的目标，不按名称猜 ID', async () => {

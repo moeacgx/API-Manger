@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import {
   ArrowLeft,
+  ChevronRight,
   Eye,
   FlaskConical,
   LoaderCircle,
@@ -16,6 +17,7 @@ import type { GroupInfo, MetadataKind, TagItem } from '@/api/catalog'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { HelpTip } from '@/components/ui/help'
 import type {
   ClassificationFailure,
   DetailRefreshState,
@@ -24,11 +26,13 @@ import type {
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import {
   authorizationStatus,
+  classificationDiff,
   collectionStatus,
   formatRawValue,
   formatTimestamp,
   listingCounts,
 } from '@/lib/catalog-format'
+import { upstreamReferencePrices } from '@/lib/upstream-price'
 import ClassificationEditor from './ClassificationEditor.vue'
 import GroupClassificationSummary from './GroupClassificationSummary.vue'
 import SourceLink from './SourceLink.vue'
@@ -96,6 +100,12 @@ const emit = defineEmits<{
 }>()
 
 const editing = ref<string | null>(null)
+/** 分组内「分类与设置」的展开状态；编辑器、分析或预览打开时不受它控制。 */
+const openSettings = ref<ReadonlySet<string>>(new Set())
+/** 站点级「站点资料与来源」按需展开，默认收起。 */
+const detailsOpen = ref(false)
+/** 上游参考价按需展开；换站点或关闭抽屉后回到收起态。 */
+const priceExpanded = ref(false)
 
 // 本组多选试测与显式分析的状态只对当前站点有效，换站点或关闭后清空。
 const intake = useGroupIntake()
@@ -125,6 +135,7 @@ watch(
     analysis.reset()
     analysisOpen.value = null
     preview.close()
+    priceExpanded.value = false
   },
 )
 
@@ -232,6 +243,62 @@ const title = computed(() => site.value?.name ?? '站点详情')
 const rateLines = computed(() =>
   groups.value.flatMap((group) => group.lines.map((line) => ({ ...line, group_name: group.name }))),
 )
+
+// 上游参考价只读抽屉已经在读的来源快照，不新增请求，也不改原来的读取时机。
+// 能力清单给出唯一可用的授权信号：已启用且许可已登记。
+const authorizedSources = computed(() =>
+  (props.sources?.capabilities.value.data?.sources ?? []).filter(
+    (entry) => entry.enabled && entry.permission_configured,
+  ),
+)
+const referencePrices = computed(() =>
+  upstreamReferencePrices(
+    props.sources?.history.value.items ?? [],
+    props.sources?.capabilities.value.data?.sources ?? [],
+  ),
+)
+/** 一次铺开太多行会挤占抽屉；超出部分不另造视图，仍可在「站点资料与来源」里分页查看。 */
+const PRICE_DISPLAY_LIMIT = 20
+const shownPrices = computed(() => referencePrices.value.slice(0, PRICE_DISPLAY_LIMIT))
+const hiddenPriceCount = computed(() => referencePrices.value.length - shownPrices.value.length)
+const sourcesReading = computed(
+  () =>
+    props.sources !== undefined &&
+    props.sources.history.value.phase === 'loading' &&
+    props.sources.history.value.items.length === 0,
+)
+
+function groupDiff(group: GroupInfo) {
+  return classificationDiff(group.confirmed_tag_keys, group.suggested_tag_keys)
+}
+
+/** 只有确实存在建议、且与确认值不同时才算冲突；没有建议只是没声明，不是冲突。 */
+function hasConflict(group: GroupInfo): boolean {
+  return group.suggested_tag_keys.length > 0 && groupDiff(group).differs
+}
+
+function tagNamesFor(keys: readonly string[]): string {
+  return keys.map((key) => tagLabels.value[key] ?? key).join('、')
+}
+
+function settingsHint(group: GroupInfo): string {
+  const suggestions = group.suggested_tag_keys.length
+  return `已确认 ${group.confirmed_tag_keys.length}${suggestions ? ` · 建议 ${suggestions}` : ''}`
+}
+
+/** 编辑器、分析或预览打开时保持二级区域展开，不让操作落进收起的区域里。 */
+function settingsOpen(group: GroupInfo): boolean {
+  if (openSettings.value.has(group.id)) return true
+  const previewing = preview.state.value.groupId === group.id && preview.state.value.phase !== 'idle'
+  return editing.value === group.id || analysisOpen.value === group.id || previewing
+}
+
+function toggleSettings(group: GroupInfo) {
+  const next = new Set(openSettings.value)
+  if (next.has(group.id)) next.delete(group.id)
+  else next.add(group.id)
+  openSettings.value = next
+}
 
 function toggleEditor(groupId: string) {
   if (!props.canWriteTaxonomy) return
@@ -342,7 +409,7 @@ function errorCopy() {
             <StatusBadge :tone="listing.listed > 0 ? 'success' : 'neutral'">
               <PackageCheck v-if="listing.listed > 0" aria-hidden="true" />
               <PackageX v-else aria-hidden="true" />
-              已上架 {{ listing.listed }}/{{ listing.total }} 条线路
+              已上架 {{ listing.listed }}/{{ listing.total }} 个模型
             </StatusBadge>
           </div>
           <p class="-mt-3 text-xs text-muted-foreground">
@@ -356,43 +423,73 @@ function errorCopy() {
             </Button>
           </div>
 
-          <section aria-labelledby="raw-fields-title">
-            <h3 id="raw-fields-title" class="text-sm font-semibold text-foreground">原始字段</h3>
-            <dl
-              class="mt-2 grid grid-cols-[minmax(0,10rem)_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-md border bg-background p-3 text-sm"
-            >
-              <template v-for="[key, value] in rawEntries" :key="key">
-                <dt class="font-mono text-xs break-all text-muted-foreground">{{ key }}</dt>
-                <dd class="break-words">{{ formatRawValue(value) }}</dd>
-              </template>
-            </dl>
-          </section>
-
-          <section aria-labelledby="sources-title">
-            <h3 id="sources-title" class="text-sm font-semibold text-foreground">来源</h3>
-            <ul v-if="siteSources.length" class="mt-2 space-y-2">
-              <li
-                v-for="(source, index) in siteSources"
-                :key="`${source.url}-${index}`"
-                class="rounded-md border bg-background p-3"
+          <section
+            v-if="referencePrices.length || authorizedSources.length"
+            aria-labelledby="upstream-price-title"
+            class="space-y-1.5"
+            data-upstream-price
+          >
+            <div class="flex items-center gap-1.5">
+              <h3 id="upstream-price-title" class="text-sm font-semibold text-foreground">
+                上游参考价
+              </h3>
+              <HelpTip label="上游参考价口径">
+                只从当前站点已启用、许可已登记的来源快照里读取站方自报的模型单价，且要求状态为
+                reported、没有待核对标记。来源的安全投影不含分组归属，所以这些价格只是站点公开参考，不归入某个分组，
+                也不把不同比例或时点合并成最低价；缺金额时不会补 0。
+              </HelpTip>
+            </div>
+            <p class="text-xs leading-5 text-muted-foreground">
+              站点公开参考：按来源和采集时间分别列出，不归入具体分组，也不代表本站成交价。
+            </p>
+            <p v-if="sourcesReading" role="status" class="text-xs text-muted-foreground">
+              正在读取来源记录…
+            </p>
+            <p v-else-if="!referencePrices.length" class="text-xs leading-5 text-muted-foreground">
+              已授权来源没有记录明确的单价（未公开／待核对）；这里不补 0，也不借用别的分组报价。
+            </p>
+            <template v-else>
+              <Button
+                variant="outline"
+                size="sm"
+                :aria-expanded="priceExpanded"
+                :aria-controls="priceExpanded ? 'upstream-price-list' : undefined"
+                @click="priceExpanded = !priceExpanded"
               >
-                <SourceLink :name="source.name" :url="source.url" />
-                <p class="mt-1 text-xs text-muted-foreground">
-                  采集于 {{ formatTimestamp(source.captured_at) }}
-                </p>
-              </li>
-            </ul>
-            <p v-else class="mt-2 text-sm text-muted-foreground">没有记录来源。</p>
+                <ChevronRight
+                  class="transition-transform motion-reduce:transition-none"
+                  :class="priceExpanded && 'rotate-90'"
+                  aria-hidden="true"
+                />
+                {{ priceExpanded ? '收起参考价' : `查看参考价（${referencePrices.length}）` }}
+              </Button>
+              <ul
+                v-if="priceExpanded"
+                id="upstream-price-list"
+                class="divide-y rounded-md border bg-background"
+              >
+                <li v-for="entry in shownPrices" :key="entry.key" class="px-3 py-2">
+                  <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                    <span class="text-[13px] font-medium break-words text-foreground">
+                      {{ entry.modelName }}
+                    </span>
+                    <span class="text-[13px] font-semibold tabular-nums text-foreground">
+                      {{ entry.price }} {{ entry.currency }}
+                      <span class="text-[11px] font-normal text-muted-foreground">
+                        / {{ entry.billingUnit }}
+                      </span>
+                    </span>
+                  </div>
+                  <p class="mt-0.5 text-[11px] break-all text-muted-foreground">
+                    {{ entry.sourceId }} · 采集于 {{ formatTimestamp(entry.capturedAt) }}
+                  </p>
+                </li>
+              </ul>
+              <p v-if="priceExpanded && hiddenPriceCount > 0" class="text-[11px] text-muted-foreground">
+                还有 {{ hiddenPriceCount }} 条记录，可在「站点资料与来源」里分页查看。
+              </p>
+            </template>
           </section>
-
-          <SourcesPanel
-            v-if="sources"
-            :site-id="site.id"
-            :sources="sources"
-            @imported="emit('imported')"
-          />
-
-          <LowRatePanel :lines="rateLines" />
 
           <section aria-labelledby="groups-title">
             <div class="flex flex-wrap items-baseline justify-between gap-2">
@@ -415,12 +512,13 @@ function errorCopy() {
 
             <ul v-if="groups.length" class="mt-2 space-y-3">
               <li v-for="group in groups" :key="group.id" class="rounded-lg border bg-background p-3">
-                <div class="flex flex-wrap items-start justify-between gap-2">
+                <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
                   <div class="min-w-0">
-                    <p class="font-medium break-words text-foreground">{{ group.name }}</p>
+                    <p class="text-sm font-medium break-words text-foreground">{{ group.name }}</p>
                     <p
                       v-if="group.description"
-                      class="mt-0.5 text-sm break-words whitespace-pre-line text-muted-foreground"
+                      class="mt-0.5 line-clamp-2 text-xs break-words text-muted-foreground"
+                      :title="group.description"
                     >
                       {{ group.description }}
                     </p>
@@ -428,73 +526,47 @@ function errorCopy() {
                       原站没有提供分组描述。
                     </p>
                   </div>
-                  <StatusBadge :tone="group.category_key ? 'neutral' : 'warning'">
-                    <code v-if="group.category_key" class="text-xs">{{ group.category_key }}</code>
-                    <span v-else>待判断</span>
-                  </StatusBadge>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span
+                      class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px]"
+                      :class="
+                        group.category_key
+                          ? 'border-border bg-muted text-foreground'
+                          : 'border-warning/40 bg-warning/5 text-warning'
+                      "
+                    >
+                      分类 {{ group.category_key ?? '待判断' }}
+                    </span>
+                    <span
+                      v-for="key in group.confirmed_tag_keys"
+                      :key="key"
+                      class="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px] break-words text-foreground"
+                    >
+                      {{ tagLabels[key] ?? key }}
+                    </span>
+                  </div>
                 </div>
 
-                <GroupClassificationSummary :group="group" :tags="tags" />
-
-                <div v-if="canWriteTaxonomy" class="mt-3">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    :aria-expanded="preview.state.value.groupId === group.id && preview.state.value.phase !== 'idle'"
-                    :aria-label="`预览分类变量：${group.name}`"
-                    @click="togglePreview(group)"
-                  >
-                    <Eye aria-hidden="true" />
-                    预览分类变量
-                  </Button>
-                  <GroupTaxonomyPreview
-                    v-if="preview.state.value.groupId === group.id && preview.state.value.phase !== 'idle'"
-                    :state="preview.state.value"
-                  />
+                <div
+                  v-if="hasConflict(group)"
+                  class="mt-2 flex items-start gap-1.5 rounded-md border border-warning/40 bg-warning/5 px-2.5 py-1.5"
+                  data-classification-conflict
+                >
+                  <TriangleAlert class="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+                  <p class="min-w-0 text-[11px] leading-5 break-words text-foreground">
+                    最新建议与确认值不同：
+                    <template v-if="groupDiff(group).suggestedOnly.length">
+                      建议新增 {{ tagNamesFor(groupDiff(group).suggestedOnly) }}
+                    </template>
+                    <template v-if="groupDiff(group).suggestedOnly.length && groupDiff(group).confirmedOnly.length">
+                      ；
+                    </template>
+                    <template v-if="groupDiff(group).confirmedOnly.length">
+                      确认独有 {{ tagNamesFor(groupDiff(group).confirmedOnly) }}
+                    </template>
+                    。在「分类与设置」里核对。
+                  </p>
                 </div>
-
-                <div class="mt-3 flex flex-wrap gap-2">
-                  <Button v-if="canWriteTaxonomy" variant="outline" size="sm" @click="toggleEditor(group.id)">
-                    <SquarePen aria-hidden="true" />
-                    {{ editing === group.id ? '收起分类编辑' : '确认 / 修订分类' }}
-                  </Button>
-                  <Button
-                    v-if="canEditMetadata"
-                    variant="outline"
-                    size="sm"
-                    :aria-label="`编辑分组资料：${group.name}`"
-                    @click="
-                      emit('edit-metadata', { kind: 'group', id: group.id, name: group.name })
-                    "
-                  >
-                    <SquarePen aria-hidden="true" />
-                    编辑分组资料
-                  </Button>
-                  <Button
-                    v-if="canEditMetadata"
-                    variant="outline"
-                    size="sm"
-                    :aria-label="`在分组下新增模型线路：${group.name}`"
-                    @click="emit('add-manual', { kind: 'line', parentId: group.id, parentName: group.name })"
-                  >
-                    <Plus aria-hidden="true" />
-                    新增模型线路
-                  </Button>
-                </div>
-
-                <ClassificationEditor
-                  v-if="editing === group.id && canWriteTaxonomy"
-                  :group="group"
-                  :categories="categories"
-                  :tags="tags"
-                  :saving="saving"
-                  :error="failureFor(group.id)"
-                  :refreshing="refreshing"
-                  :refresh-error="refreshError"
-                  @save="(payload) => onSave(group.id, payload)"
-                  @cancel="editing = null"
-                  @reload="onReload"
-                />
 
                 <GroupLinesPanel
                   :lines="group.lines"
@@ -508,34 +580,182 @@ function errorCopy() {
                   "
                 />
 
-                <div v-if="canWriteTaxonomy" class="mt-3">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    :aria-expanded="analysisOpen === group.id"
-                    @click="analysisOpen = analysisOpen === group.id ? null : group.id"
+                <div class="mt-2 border-t pt-1">
+                  <button
+                    type="button"
+                    class="flex w-full min-h-9 cursor-pointer flex-wrap items-center gap-x-2 gap-y-1 rounded py-1.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    :aria-expanded="settingsOpen(group)"
+                    :aria-controls="`group-settings-${group.id}`"
+                    :aria-label="`分类与设置：${group.name}`"
+                    @click="toggleSettings(group)"
                   >
-                    <FlaskConical aria-hidden="true" />
-                    {{ analysisOpen === group.id ? '收起分类分析' : '分类分析（离线夹具）' }}
-                  </Button>
-                  <GroupAnalysisPanel
-                    v-if="analysisOpen === group.id"
-                    class="mt-3"
-                    :attempt="attemptFor(group.id)"
-                    :policy-version="policyVersion ?? null"
-                    :labels="tagLabels"
-                    @analyze="runAnalysis(group, false)"
-                    @analyze-new="runAnalysis(group, true)"
-                    @reload="onReload"
-                  />
+                    <ChevronRight
+                      class="size-3.5 shrink-0 transition-transform motion-reduce:transition-none"
+                      :class="settingsOpen(group) && 'rotate-90'"
+                      aria-hidden="true"
+                    />
+                    <span class="font-medium text-foreground">分类与设置</span>
+                    <span class="text-[11px]">{{ settingsHint(group) }}</span>
+                  </button>
+
+                  <div v-show="settingsOpen(group)" :id="`group-settings-${group.id}`" class="mt-1 space-y-3 pb-1">
+                    <GroupClassificationSummary :group="group" :tags="tags" />
+
+                    <div class="flex flex-wrap gap-2">
+                      <Button
+                        v-if="canWriteTaxonomy"
+                        variant="outline"
+                        size="sm"
+                        @click="toggleEditor(group.id)"
+                      >
+                        <SquarePen aria-hidden="true" />
+                        {{ editing === group.id ? '收起分类编辑' : '确认 / 修订分类' }}
+                      </Button>
+                      <Button
+                        v-if="canWriteTaxonomy"
+                        variant="outline"
+                        size="sm"
+                        :aria-expanded="preview.state.value.groupId === group.id && preview.state.value.phase !== 'idle'"
+                        :aria-label="`预览分类变量：${group.name}`"
+                        @click="togglePreview(group)"
+                      >
+                        <Eye aria-hidden="true" />
+                        预览分类变量
+                      </Button>
+                      <Button
+                        v-if="canEditMetadata"
+                        variant="outline"
+                        size="sm"
+                        :aria-label="`编辑分组资料：${group.name}`"
+                        @click="
+                          emit('edit-metadata', { kind: 'group', id: group.id, name: group.name })
+                        "
+                      >
+                        <SquarePen aria-hidden="true" />
+                        编辑分组资料
+                      </Button>
+                      <!-- aria-label 由另一个工位的 ChannelCatalog.manual.test 固定；改名须与该测试同步。 -->
+                      <Button
+                        v-if="canEditMetadata"
+                        variant="outline"
+                        size="sm"
+                        :aria-label="`在分组下新增模型线路：${group.name}`"
+                        @click="emit('add-manual', { kind: 'line', parentId: group.id, parentName: group.name })"
+                      >
+                        <Plus aria-hidden="true" />
+                        添加模型
+                      </Button>
+                    </div>
+
+                    <GroupTaxonomyPreview
+                      v-if="preview.state.value.groupId === group.id && preview.state.value.phase !== 'idle'"
+                      :state="preview.state.value"
+                    />
+
+                    <ClassificationEditor
+                      v-if="editing === group.id && canWriteTaxonomy"
+                      :group="group"
+                      :categories="categories"
+                      :tags="tags"
+                      :saving="saving"
+                      :error="failureFor(group.id)"
+                      :refreshing="refreshing"
+                      :refresh-error="refreshError"
+                      @save="(payload) => onSave(group.id, payload)"
+                      @cancel="editing = null"
+                      @reload="onReload"
+                    />
+
+                    <div v-if="canWriteTaxonomy" class="border-t pt-3">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        :aria-expanded="analysisOpen === group.id"
+                        @click="analysisOpen = analysisOpen === group.id ? null : group.id"
+                      >
+                        <FlaskConical aria-hidden="true" />
+                        {{ analysisOpen === group.id ? '收起分类分析' : '分类分析（离线夹具）' }}
+                      </Button>
+                      <GroupAnalysisPanel
+                        v-if="analysisOpen === group.id"
+                        class="mt-3"
+                        :attempt="attemptFor(group.id)"
+                        :policy-version="policyVersion ?? null"
+                        :labels="tagLabels"
+                        @analyze="runAnalysis(group, false)"
+                        @analyze-new="runAnalysis(group, true)"
+                        @reload="onReload"
+                      />
+                    </div>
+                  </div>
                 </div>
               </li>
             </ul>
             <p v-else class="mt-2 text-sm text-muted-foreground">这个站点还没有分组记录。</p>
           </section>
 
+          <LowRatePanel :lines="rateLines" />
+
+          <div class="rounded-lg border bg-background">
+            <button
+              type="button"
+              class="flex w-full items-center gap-x-2 gap-y-1 rounded-lg p-3 text-left text-sm font-semibold text-foreground transition-colors hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              :aria-expanded="detailsOpen"
+              aria-controls="site-details"
+              @click="detailsOpen = !detailsOpen"
+            >
+              <ChevronRight
+                class="size-4 shrink-0 transition-transform motion-reduce:transition-none"
+                :class="detailsOpen && 'rotate-90'"
+                aria-hidden="true"
+              />
+              站点资料与来源
+              <span class="text-xs font-normal text-muted-foreground">
+                原始字段、来源记录与刷新回执
+              </span>
+            </button>
+
+            <div v-show="detailsOpen" id="site-details" class="space-y-6 border-t p-3">
+              <section aria-labelledby="raw-fields-title">
+                <h3 id="raw-fields-title" class="text-sm font-semibold text-foreground">原始字段</h3>
+                <dl
+                  class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 rounded-md border bg-background p-3 text-sm sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)] sm:gap-y-2"
+                >
+                  <template v-for="[key, value] in rawEntries" :key="key">
+                    <dt class="font-mono text-xs break-all text-muted-foreground">{{ key }}</dt>
+                    <dd class="break-words">{{ formatRawValue(value) }}</dd>
+                  </template>
+                </dl>
+              </section>
+
+              <section aria-labelledby="sources-title">
+                <h3 id="sources-title" class="text-sm font-semibold text-foreground">来源</h3>
+                <ul v-if="siteSources.length" class="mt-2 space-y-2">
+                  <li
+                    v-for="(source, index) in siteSources"
+                    :key="`${source.url}-${index}`"
+                    class="rounded-md border bg-background p-3"
+                  >
+                    <SourceLink :name="source.name" :url="source.url" />
+                    <p class="mt-1 text-xs text-muted-foreground">
+                      采集于 {{ formatTimestamp(source.captured_at) }}
+                    </p>
+                  </li>
+                </ul>
+                <p v-else class="mt-2 text-sm text-muted-foreground">没有记录来源。</p>
+              </section>
+
+              <SourcesPanel
+                v-if="sources"
+                :site-id="site.id"
+                :sources="sources"
+                @imported="emit('imported')"
+              />
+            </div>
+          </div>
+
           <p class="text-xs text-muted-foreground">
-            本组线路可逐条加入试测，通过后只进入待管理员确认；下游同步不在这里进行。
+            本组模型可逐条加入试测，通过后只进入待管理员确认；下游同步不在这里进行。
           </p>
         </template>
       </div>

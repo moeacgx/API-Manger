@@ -10,10 +10,10 @@ import ModelLinesTable from './ModelLinesTable.vue'
 
 // 模型详情：从模型目录进入，退出回到目录本身。
 // 数据只来自父级已按 model_key 读到的分页结果：
-// - 线路总数用服务端 total，是完整事实；
-// - 站点、分组、上架与报价分布只统计本页返回的线路，分页时标题写明“当前页”；
+// - 覆盖按站点 ID + 分组 ID 去重统计，不用接口返回的记录条数冒充分组数；
+// - 上架按报价记录计数，分页时写明“当前页”；
 // - 官方参考价、上下文长度、来源类型不在目录接口里，页面不编造，也不拿站点名推断质量。
-// 紧凑筛选只过滤当前页的线路，不改变服务端的模型条件、分类与标签筛选。
+// 紧凑筛选只过滤当前页的记录，不改变服务端的模型条件、分类与标签筛选。
 const props = withDefaults(
   defineProps<{
     state: ListState<LineItem>
@@ -35,34 +35,12 @@ const emit = defineEmits<{
 
 const items = computed(() => props.state.items)
 const modelName = computed(() => items.value[0]?.model_name ?? props.modelKey)
-/** 整模型是否都在这一页：只有这时站点、分组与状态计数才是完整统计。 */
+/** 整模型是否都在这一页：只有这时覆盖与上架计数才是完整统计。 */
 const allLoaded = computed(() => items.value.length > 0 && items.value.length >= props.state.total)
 const scopeSuffix = computed(() => (allLoaded.value ? '' : '（当前页）'))
 const siteScope = computed(() => (allLoaded.value ? '' : '当前页 '))
 
-const siteCount = computed(() => new Set(items.value.map((line) => line.site_id)).size)
-const groupCount = computed(
-  () => new Set(items.value.map((line) => `${line.site_id}\u0000${line.group_id}`)).size,
-)
-const listedCount = computed(() => items.value.filter((line) => line.listed).length)
-
-/** 来源站点：这是接口里唯一能对应”来源”的字段，按当前页线路数统计。 */
-const siteRows = computed(() => {
-  const rows = new Map<string, { name: string; count: number }>()
-  for (const line of items.value) {
-    const row = rows.get(line.site_id)
-    if (row) row.count += 1
-    else rows.set(line.site_id, { name: line.site_name, count: 1 })
-  }
-  return [...rows.values()].sort((a, b) => b.count - a.count)
-})
-const siteSummary = computed(() => {
-  const shown = siteRows.value.slice(0, 3).map((row) => `${row.name} ${row.count} 条`)
-  const rest = siteRows.value.length - shown.length
-  return `${shown.join('、')}${rest > 0 ? ` 等 ${siteRows.value.length} 站` : ''}`
-})
-
-// 紧凑筛选：只作用于当前页返回的线路，翻页后按新的一页继续生效。
+// 紧凑筛选：只作用于当前页返回的记录，翻页后按新的一页继续生效。
 const search = ref('')
 const listingFilter = ref<'all' | 'listed' | 'unlisted'>('all')
 
@@ -91,6 +69,35 @@ const visibleItems = computed(() => {
 })
 
 const visibleState = computed<ListState<LineItem>>(() => ({ ...props.state, items: visibleItems.value }))
+
+// 覆盖只认去重后的站点与分组：同一站点的同一分组无论有多少条报价记录都只算一个分组，
+// 接口返回的记录条数不会被当成组数。本页筛选生效时，覆盖跟着筛选结果走。
+const coverageItems = computed(() => (localActive.value ? visibleItems.value : items.value))
+const siteCount = computed(() => new Set(coverageItems.value.map((line) => line.site_id)).size)
+const groupCount = computed(
+  () => new Set(coverageItems.value.map((line) => `${line.site_id}\u0000${line.group_id}`)).size,
+)
+const coverageScope = computed(() => {
+  if (localActive.value) return allLoaded.value ? '筛选结果 ' : '当前页筛选结果 '
+  return siteScope.value
+})
+
+/** 上架按记录计数，保留下架记录也能被单独筛出的原有行为。 */
+const listedCount = computed(() => items.value.filter((line) => line.listed).length)
+
+/** 来源站点：接口里唯一能对应“来源”的字段，按首次出现顺序列出当前页站点名。 */
+const siteRows = computed(() => {
+  const rows = new Map<string, string>()
+  for (const line of items.value) {
+    if (!rows.has(line.site_id)) rows.set(line.site_id, line.site_name)
+  }
+  return [...rows.values()]
+})
+const siteSummary = computed(() => {
+  const shown = siteRows.value.slice(0, 3)
+  const rest = siteRows.value.length - shown.length
+  return `${shown.join('、')}${rest > 0 ? ` 等 ${siteRows.value.length} 站` : ''}`
+})
 
 function toggleListing(value: 'listed' | 'unlisted') {
   listingFilter.value = listingFilter.value === value ? 'all' : value
@@ -136,13 +143,13 @@ const chipClass =
             模型稳定 key：<code class="font-mono break-all text-foreground" data-testid="model-detail-key">{{ modelKey }}</code>
           </p>
           <p>
-            线路总数取服务端分页总数；站点、分组、上架与报价分布只统计当前页返回的线路，分页后随之变化。
+            覆盖按站点 ID 与分组 ID 去重统计：同一站点的同一分组有多条报价记录时只算一个分组，接口返回的记录条数不会被当成分组数；分页时只代表当前页。
           </p>
           <p>
-            线路按站点与分组展开，倍率是唯一主值；缺项显示待核对，不补 0，也不参与最低价比较。官方参考价、上下文长度与来源类型不在当前接口返回内，因此不展示，质量只看线路自身的报价状态。
+            按站点与分组展开，同一分组保留原站返回的每条报价记录。有效折算倍率是唯一主值，旁边给出原站标称倍率与计价单位；缺少可比倍率时显示「—」，不补 0，也不参与最低价比较。官方参考价、上下文长度与来源类型不在当前接口返回内，因此不展示。
           </p>
           <p>
-            点线路名打开所在站点详情；「加入试测」沿用服务端资格检查，只有可入队的线路会创建任务。
+            点分组名打开所在站点详情；「加入试测」沿用服务端资格检查，只有可入队的记录会创建任务。
           </p>
         </div>
       </HelpTip>
@@ -151,12 +158,11 @@ const chipClass =
     <div
       v-if="state.phase === 'ready' && items.length > 0"
       data-testid="model-detail-overview"
-      class="grid gap-x-8 gap-y-4 border-y py-3.5 sm:grid-cols-2 xl:grid-cols-4"
+      class="grid gap-x-8 gap-y-4 border-y py-3.5 sm:grid-cols-3"
     >
       <div>
         <div class="text-[11px] text-muted-foreground">覆盖</div>
-        <p class="mt-1 text-sm">共 {{ state.total }} 条线路</p>
-        <p class="text-[11px] text-muted-foreground">{{ siteScope }}{{ siteCount }} 个站点 · {{ groupCount }} 个分组</p>
+        <p class="mt-1 text-sm">{{ coverageScope }}{{ siteCount }} 个站点 · {{ groupCount }} 个分组</p>
       </div>
 
       <div>
@@ -179,7 +185,7 @@ const chipClass =
         <Input
           v-model="search"
           type="search"
-          aria-label="在本模型线路中搜索"
+          aria-label="在本模型分组中搜索"
           placeholder="搜索站点、分组或标签"
           class="max-w-xs"
           autocomplete="off"
@@ -203,7 +209,7 @@ const chipClass =
           type="button"
           :class="chipClass"
           :aria-pressed="listingFilter === 'listed'"
-          aria-label="只看已上架线路"
+          aria-label="只看已上架记录"
           @click="toggleListing('listed')"
         >
           已上架 <span class="tabular-nums text-muted-foreground">{{ listedCount }}</span>
@@ -212,7 +218,7 @@ const chipClass =
           type="button"
           :class="chipClass"
           :aria-pressed="listingFilter === 'unlisted'"
-          aria-label="只看未上架线路"
+          aria-label="只看未上架记录"
           @click="toggleListing('unlisted')"
         >
           未上架 <span class="tabular-nums text-muted-foreground">{{ items.length - listedCount }}</span>

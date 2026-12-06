@@ -197,10 +197,11 @@ describe('分类编辑：页面内流程', () => {
   async function openEditor() {
     const wrapper = mount(ChannelCatalog, { props: { role: 'administrator' }, attachTo: document.body })
     await flushPromises()
-    await wrapper
-      .findAll('tbody tr button')
-      .find((button) => button.text().includes('DragonAPI'))!
-      .trigger('click')
+    // 模型目录里的站点名单是同模型的多站汇总，不承担单站导航：
+    // 先进入该模型的分组视图，再点组名打开它所在的站点抽屉。
+    await wrapper.get('[aria-label="查看 GPT X 的分组"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="查看 DragonAPI · Plus 分组 所在站点"]').trigger('click')
     await flushPromises()
     bodyButton('确认 / 修订分类')!.click()
     await flushPromises()

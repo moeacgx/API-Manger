@@ -8,22 +8,21 @@ import {
   PackageX,
   TriangleAlert,
 } from '@lucide/vue'
-import type { LineItem, TagItem } from '@/api/catalog'
+import type { LineItem, Quote, TagItem } from '@/api/catalog'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { HelpTip } from '@/components/ui/help'
 import type { ListState } from '@/composables/useCatalog'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import {
-  formatTimestamp,
+  formatNominal,
+  formatPriceBasis,
   lineRowKey,
   listingStatus,
   quotePrimary,
-  quoteStatus,
   rankLines,
 } from '@/lib/catalog-format'
 import { compareDecimal, parsePositiveDecimal, type PositiveDecimal } from '@/lib/decimal-multiplier'
-import QuoteDisplay from './QuoteDisplay.vue'
 import StatusBadge from './StatusBadge.vue'
 
 // 模型优先：默认按模型汇总这一页线路（模型 → 站点/分组 → 线路）。
@@ -65,6 +64,19 @@ function visibleTags(keys: readonly string[]): { shown: string[]; rest: number }
 
 function errorCopy() {
   return describeCatalogError(props.state.error)
+}
+
+/**
+ * 单模型分组的报价事实：有效折算倍率是主值，原站标称与计价单位只作参考。
+ * 缺项保持缺项：主值没有时由模板显示「—」，不补 0，也不冒用其他口径。
+ */
+function quoteText(quote: Quote): { value: string | null; detail: string } {
+  const nominal = formatNominal(quote)
+  const basis = formatPriceBasis(quote)
+  return {
+    value: quotePrimary(quote).value,
+    detail: [nominal ? `原站${nominal}` : null, basis].filter(Boolean).join(' · '),
+  }
 }
 
 interface ModelRow {
@@ -186,7 +198,7 @@ const groups = computed<GroupBlock[]>(() => {
       v-else-if="state.items.length === 0"
       class="rounded-lg border border-dashed bg-card p-8 text-center"
     >
-      <p class="font-medium text-foreground">没有符合条件的模型线路</p>
+      <p class="font-medium text-foreground">{{ modelKey === null ? '没有符合条件的模型线路' : '没有符合条件的分组' }}</p>
       <p class="mx-auto mt-1 max-w-prose text-sm text-muted-foreground">
         {{ hasFilters ? '当前搜索或筛选没有命中记录。' : '目录里还没有模型线路；先收录站点后才会出现。' }}
       </p>
@@ -195,41 +207,38 @@ const groups = computed<GroupBlock[]>(() => {
       </Button>
     </div>
 
-    <!-- 模型视图：一行一个模型；点开后才看它的站点、分组与线路。 -->
+    <!-- 模型视图：一行一个模型；点开后才看它的站点、分组与记录。站点名单只是同模型的多站汇总，
+         不是单站入口，因此保持纯文字，导航统一交给「看分组」。 -->
     <template v-else-if="modelKey === null">
-      <div class="overflow-hidden rounded-lg border bg-card">
+      <div class="overflow-x-auto rounded-lg border bg-card">
         <table class="w-full border-collapse text-sm" data-testid="model-lines-table">
           <caption class="sr-only">
-            按模型汇总当前页线路：含该模型的站点与分组、最低折算倍率；分组按站点 ID 与分组 ID 统计，无可比倍率时显示「—」。
+            按模型汇总当前页记录：含该模型的站点与分组、最低折算倍率；分组按站点 ID 与分组 ID 统计，无可比倍率时显示「—」。
           </caption>
           <thead>
             <tr class="border-b bg-muted/50 text-left text-[11px] text-muted-foreground">
-              <th scope="col" class="px-4 py-2 font-medium">模型</th>
-              <th scope="col" class="px-4 py-2 font-medium">站点 · 分组</th>
-              <th scope="col" class="px-4 py-2 text-right font-medium">最低折算倍率</th>
-              <th scope="col" class="px-4 py-2 font-medium">用途 · 标签</th>
-              <th scope="col" class="px-4 py-2 text-right font-medium"><span class="sr-only">操作</span></th>
+              <th scope="col" class="px-2 py-2 font-medium sm:px-4">模型</th>
+              <th scope="col" class="px-2 py-2 font-medium sm:px-4">站点 · 分组</th>
+              <th scope="col" class="px-2 py-2 text-right font-medium sm:px-4">最低折算倍率</th>
+              <th scope="col" class="hidden px-4 py-2 font-medium sm:table-cell">用途 · 标签</th>
+              <th scope="col" class="px-2 py-2 text-right font-medium sm:px-4"><span class="sr-only">操作</span></th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="row in models" :key="row.key" class="border-b align-top last:border-b-0">
-              <td class="px-4 py-2.5">
+              <td class="px-2 py-2.5 sm:px-4">
                 <div class="min-w-0">
-                  <p class="font-medium text-foreground">{{ row.name }}</p>
-                  <p class="font-mono text-[11px] break-all text-muted-foreground">{{ row.key }}</p>
+                  <p class="break-words font-medium text-foreground">{{ row.name }}</p>
+                  <p class="hidden font-mono text-[11px] break-all text-muted-foreground sm:block">{{ row.key }}</p>
                 </div>
               </td>
-              <td class="px-4 py-2.5">
-                <button
-                  type="button"
-                  class="text-left text-[13px] font-medium text-foreground underline-offset-4 hover:underline"
-                  @click="emit('open-site', row.lines[0]!.site_id)"
-                >
+              <td class="px-2 py-2.5 sm:px-4">
+                <p class="break-words text-[13px] font-medium text-foreground">
                   {{ row.sites.slice(0, 2).join('、') }}<span v-if="row.sites.length > 2" class="text-muted-foreground"> 等 {{ row.sites.length }} 站</span>
-                </button>
+                </p>
                 <p class="text-[11px] text-muted-foreground">{{ row.groups }} 个分组</p>
               </td>
-              <td class="px-4 py-2.5 text-right">
+              <td class="px-2 py-2.5 text-right sm:px-4">
                 <template v-if="row.min">
                   <p class="tabular-nums text-[13px] font-semibold">
                     {{ quotePrimary(row.min.line.quote).value }}
@@ -243,7 +252,7 @@ const groups = computed<GroupBlock[]>(() => {
                   </HelpTip>
                 </p>
               </td>
-              <td class="px-4 py-2.5">
+              <td class="hidden px-4 py-2.5 sm:table-cell">
                 <div class="flex flex-wrap gap-1">
                   <code v-for="key in row.categories" :key="key" class="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px]">{{ key }}</code>
                   <span v-if="row.categories.length === 0" class="text-[11px] text-muted-foreground">待判断</span>
@@ -261,7 +270,7 @@ const groups = computed<GroupBlock[]>(() => {
                   </span>
                 </div>
               </td>
-              <td class="px-4 py-2.5 text-right">
+              <td class="px-2 py-2.5 text-right sm:px-4">
                 <Button
                   variant="ghost"
                   size="sm"
@@ -285,14 +294,21 @@ const groups = computed<GroupBlock[]>(() => {
       </div>
     </template>
 
-    <!-- 单模型视图：站点 → 分组 → 线路；标题与返回入口由模型详情页提供。 -->
+    <!-- 单模型视图：站点 → 分组 → 记录；标题与返回入口由模型详情页提供。 -->
     <template v-else>
       <div v-for="group in groups" :key="group.key" class="overflow-hidden rounded-lg border bg-card">
-        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b bg-muted/40 px-4 py-2">
+        <div class="border-b bg-muted/40 px-4 py-2">
           <div class="min-w-0">
-            <p class="text-[13px] font-medium">
-              {{ group.siteName }} · {{ group.groupName }}
-            </p>
+            <!-- 组名就是入口：原生按钮，Tab 可达、回车/空格可触发；目标仍是该分组所在站点。 -->
+            <button
+              type="button"
+              class="-mx-1 flex min-h-9 max-w-full items-center gap-1 rounded px-1 text-left text-[13px] font-medium text-foreground underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2"
+              :aria-label="`查看 ${group.siteName} · ${group.groupName} 所在站点`"
+              @click="emit('open-site', group.siteId)"
+            >
+              <span class="break-words">{{ group.siteName }} · {{ group.groupName }}</span>
+              <ChevronRight class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            </button>
             <p class="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
               <code v-if="group.category" class="rounded border border-border bg-card px-1 py-0.5">{{ group.category }}</code>
               <span v-else class="rounded border border-dashed px-1 py-0.5">待判断</span>
@@ -300,13 +316,10 @@ const groups = computed<GroupBlock[]>(() => {
               <span v-if="group.min" class="tabular-nums">最低 {{ group.min }}</span>
             </p>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <Button variant="ghost" size="sm" @click="emit('open-site', group.siteId)">打开站点</Button>
-          </div>
         </div>
 
         <div class="hidden grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_110px_90px] gap-3 border-b px-4 py-1.5 text-[11px] text-muted-foreground lg:grid">
-          <span>分组内线路</span><span>折算倍率</span><span>状态</span><span class="text-right">试测</span>
+          <span>分组内报价</span><span>折算倍率</span><span>上架</span><span class="text-right">试测</span>
         </div>
         <ul class="divide-y">
           <li
@@ -337,17 +350,24 @@ const groups = computed<GroupBlock[]>(() => {
                 <span v-if="line.confirmed_tag_keys.length === 0" class="text-[10px] text-muted-foreground">未确认标签</span>
               </div>
             </div>
-            <div>
-              <QuoteDisplay :quote="line.quote" compact />
+            <!-- 单模型视图只给价格事实：有效折算倍率 + 原站标称 + 计价单位。
+                 不贴可比/待核对标签，也不显示报价核对时间；缺少可比倍率时保持「—」。 -->
+            <div class="min-w-0">
+              <p class="flex items-center gap-1.5 text-[13px] font-semibold tabular-nums text-foreground">
+                <span>{{ quoteText(line.quote).value ?? '—' }}</span>
+                <span class="sr-only">折算倍率</span>
+                <HelpTip v-if="quoteText(line.quote).value === null" label="折算倍率为何是「—」">
+                  这条报价没有可比的折算倍率（可能待核对、已过期或计费口径不同）。原站标称倍率与计价单位只作参考，不会补 0，也不参与最低价比较。
+                </HelpTip>
+              </p>
+              <p v-if="quoteText(line.quote).detail" class="break-words text-[11px] leading-relaxed text-muted-foreground">
+                {{ quoteText(line.quote).detail }}
+              </p>
             </div>
-            <div class="flex flex-wrap items-center gap-1.5">
+            <div>
               <StatusBadge :tone="listingStatus(line.listed).tone" :icon="line.listed ? PackageCheck : PackageX">
                 {{ listingStatus(line.listed).text }}
               </StatusBadge>
-              <StatusBadge :tone="quoteStatus(line.quote.state).tone">
-                {{ quoteStatus(line.quote.state).text }}
-              </StatusBadge>
-              <span class="text-[10px] text-muted-foreground">{{ formatTimestamp(line.quote.checked_at) }}</span>
             </div>
             <div class="lg:text-right">
               <!-- 手动入口与规则试测走同一个后端资格检查；这里不推算资格。 -->

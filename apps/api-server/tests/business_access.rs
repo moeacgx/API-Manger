@@ -922,10 +922,16 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         .0,
         StatusCode::OK
     );
+    let quote_changed_line_version: i64 =
+        sqlx::query_scalar("SELECT version FROM catalog_lines WHERE id=$1")
+            .bind(&guarded_lines[1])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     catalog
         .add_quote(
             &guarded_lines[1],
-            1,
+            quote_changed_line_version,
             QuoteInput {
                 nominal_multiplier: Some("0.2".parse().unwrap()),
                 already_effective: true,

@@ -461,13 +461,11 @@ async fn refresh_discovery(
     )
     .await
     .map_err(|_| HttpError(Error::Unavailable))??;
-    let mut did_start = false;
     if reservation.should_execute() {
         let start = state
             .discovery
             .start_fetch(config, &input.operation_id, &config_version)
             .await?;
-        did_start = start;
         if start {
             let fetched = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
@@ -522,12 +520,7 @@ async fn refresh_discovery(
         .discovery
         .fetch_operation(&id, &input.operation_id)
         .await?;
-    if did_start {
-        state
-            .catalog
-            .audit_discovery_fetch(&id, &input.operation_id, receipt.version)
-            .await?;
-    }
+    // 导入或失败回执事务已记录 discovery_fetch，不在 HTTP 层重复写成功审计。
     Ok(Json(receipt))
 }
 

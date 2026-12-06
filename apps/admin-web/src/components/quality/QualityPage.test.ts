@@ -388,14 +388,28 @@ describe('模型测试页：版本冲突', () => {
     input!.dispatchEvent(new Event('input'))
     await settle()
 
+    // 向导主线：名称 → 测试对象 → 测项 → 启用 → 复核；保存只发生在复核页。
+    for (let step = 0; step < 4; step += 1) {
+      buttonByText('下一步')?.click()
+      await settle()
+    }
+    expect(document.getElementById('quality-plan-name')).toBeNull()
+
     buttonByText('保存为新版本')?.click()
     await settle()
 
     expect(dialogText()).toContain('版本冲突：草稿未被覆盖')
+    expect(dialogText()).toContain('草稿新名字')
+    expect(api.enqueuePlan).not.toHaveBeenCalled()
+
+    // 回到名称步骤仍能看到未提交的草稿，再回到复核继续处理冲突。
+    buttonByText('修改名称')?.click()
+    await settle()
     expect((document.getElementById('quality-plan-name') as HTMLInputElement).value).toBe(
       '草稿新名字',
     )
-    expect(api.enqueuePlan).not.toHaveBeenCalled()
+    buttonByText('回到复核')?.click()
+    await settle()
 
     api.fetchPlan.mockResolvedValueOnce(detail(5, '服务端方案'))
     buttonByText('读取服务端版本')?.click()

@@ -130,7 +130,7 @@ function catalog(siteId = 's1', groupId = 'g1') {
 
 function mountCards(items: VisibleEvidenceItem[], checks: CheckKind[], canEditChannel = false) {
   const cards = buildModelCards(items, checks)
-  return mount(QualityModelCards, {
+  const wrapper = mount(QualityModelCards, {
     props: {
       cards,
       checks,
@@ -138,9 +138,14 @@ function mountCards(items: VisibleEvidenceItem[], checks: CheckKind[], canEditCh
       canEditChannel,
     },
   })
+  mountedCards.push(wrapper)
+  return wrapper
 }
 
+const mountedCards: ReturnType<typeof mount>[] = []
+
 afterEach(() => {
+  for (const wrapper of mountedCards.splice(0)) wrapper.unmount()
   document.body.innerHTML = ''
 })
 
@@ -358,14 +363,17 @@ describe('模型卡片列表', () => {
       ],
       ['html_drawing'],
     )
-    expect(wrapper.find('img').exists()).toBe(false)
+    expect(document.body.querySelector('img')).toBeNull()
     expect(wrapper.text()).not.toContain('没有静态预览')
-    await wrapper.get('[data-testid="drawing-status-toggle"]').trigger('pointerenter')
-    expect(wrapper.get('img').attributes('src')).toBe(
+    const toggle = wrapper.get('[data-testid="drawing-status-toggle"]')
+    toggle.element.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(document.body.querySelector('img')?.getAttribute('src')).toBe(
       '/api/v1/quality/jobs/job-1/drawing-preview?round=2&sample_id=HtmlDrawing-1',
     )
-    await wrapper.get('[data-testid="drawing-status-toggle"]').trigger('pointerleave')
-    expect(wrapper.find('img').exists()).toBe(false)
+    toggle.element.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }))
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    expect(document.body.querySelector('img')).toBeNull()
   })
 
   it('夹具与模拟来源在卡片上明确标注非实测', () => {

@@ -57,7 +57,7 @@ describe('ChannelCatalog 页面', () => {
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
     await settle()
     // 模型优先：先打开该模型的线路，再手动加入试测。
-    await wrapper.get('[aria-label="打开 M-pass 的线路比较"]').trigger('click')
+    await wrapper.get('[aria-label="查看 M-pass 的分组"]').trigger('click')
     await flushPromises()
     expect(calls).toHaveLength(0)
     await wrapper.get('[aria-label="把 M-pass 手动加入试测"]').trigger('click')
@@ -148,7 +148,6 @@ describe('ChannelCatalog 页面', () => {
     const rows = wrapper.findAll('tbody tr')
     const order = rows.map((row) => /^M-(\w+)$/.exec(row.find('td p').text().trim())?.[1])
     expect(order).toEqual(['low', 'high', 'unknown'])
-    expect(wrapper.text()).toContain('报价待核对')
     expect(wrapper.text()).toContain('0.20×')
     wrapper.unmount()
   })
@@ -306,10 +305,9 @@ describe('ChannelCatalog 页面', () => {
     // 默认是模型汇总：一行一个模型，而不是一条线路一行。
     expect(wrapper.find('[data-testid="model-lines-table"]').exists()).toBe(true)
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
-    expect(wrapper.text()).toContain('2 条')
-    expect(wrapper.text()).toContain('已上架 2')
+    expect(wrapper.text()).toContain('2 个分组')
 
-    await wrapper.get('[aria-label="打开 M-pass 的线路比较"]').trigger('click')
+    await wrapper.get('[aria-label="查看 M-pass 的分组"]').trigger('click')
     await settle()
 
     // 进入独立的模型详情层级：目录的页签、全局筛选与目录标题行让位给详情页首屏与概览。

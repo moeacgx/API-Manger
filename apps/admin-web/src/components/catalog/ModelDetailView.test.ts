@@ -133,7 +133,7 @@ describe('模型详情页', () => {
     expect(text).not.toContain('（当前页）')
   })
 
-  it('概览分别统计上架与报价状态，不按站点名称推断质量', () => {
+  it('概览分别统计上架，不按站点名称推断质量', () => {
     const wrapper = mountView([
       lineWith('a', 'comparable', true, ['s1', 'DragonAPI']),
       lineWith('b', 'unverified', true, ['s1', 'DragonAPI']),
@@ -144,10 +144,11 @@ describe('模型详情页', () => {
 
     expect(text).toContain('已上架 2')
     expect(text).toContain('未上架 2')
-    expect(text).toContain('可比报价 1')
-    expect(text).toContain('待核对 1')
-    expect(text).toContain('资料过期 1')
-    expect(text).toContain('无可比口径 1')
+    // 报价质量卡片已移除
+    expect(text).not.toContain('可比报价 1')
+    expect(text).not.toContain('待核对 1')
+    expect(text).not.toContain('资料过期 1')
+    expect(text).not.toContain('无可比口径 1')
   })
 
   it('来源站点按当前页线路数统计，并标明统计范围', () => {
@@ -166,7 +167,7 @@ describe('模型详情页', () => {
     expect(text).toContain('PoolAPI 1 条')
   })
 
-  it('紧凑筛选只作用于当前页返回的线路：搜索、报价状态与上架状态', async () => {
+  it('紧凑筛选只作用于当前页返回的线路：搜索与上架状态', async () => {
     const wrapper = mountView(
       [
         makeLine({ id: 'l1' }),
@@ -185,13 +186,9 @@ describe('模型详情页', () => {
     expect(wrapper.text()).not.toContain('DragonAPI · Plus')
 
     await wrapper.get('[aria-label="在本模型线路中搜索"]').setValue('')
-    await wrapper.get('[aria-label="只看待核对线路"]').trigger('click')
-    expect(rows()).toHaveLength(1)
-    expect(wrapper.emitted('manual-intake')).toBeUndefined()
-
-    await wrapper.get('[aria-label="只看待核对线路"]').trigger('click')
     await wrapper.get('[aria-label="只看未上架线路"]').trigger('click')
     expect(rows()).toHaveLength(1)
+    expect(wrapper.emitted('manual-intake')).toBeUndefined()
   })
 
   it('本页筛选没有命中时给出清除入口，不清空全局目录条件', async () => {

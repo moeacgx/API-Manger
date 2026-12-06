@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { ArrowLeft } from '@lucide/vue'
-import type { LineItem, QuoteState, TagItem } from '@/api/catalog'
+import type { LineItem, TagItem } from '@/api/catalog'
 import { Button } from '@/components/ui/button'
 import { HelpTip } from '@/components/ui/help'
 import { Input } from '@/components/ui/input'
 import type { ListState } from '@/composables/useCatalog'
-import { quoteStatus } from '@/lib/catalog-format'
 import ModelLinesTable from './ModelLinesTable.vue'
 
 // 模型详情：从模型目录进入，退出回到目录本身。
@@ -34,8 +33,6 @@ const emit = defineEmits<{
   retry: []
 }>()
 
-const QUOTE_STATES: QuoteState[] = ['comparable', 'unverified', 'stale', 'incomparable']
-
 const items = computed(() => props.state.items)
 const modelName = computed(() => items.value[0]?.model_name ?? props.modelKey)
 /** 整模型是否都在这一页：只有这时站点、分组与状态计数才是完整统计。 */
@@ -49,26 +46,7 @@ const groupCount = computed(
 )
 const listedCount = computed(() => items.value.filter((line) => line.listed).length)
 
-const quoteCounts = computed(() => {
-  const counts: Record<QuoteState, number> = {
-    comparable: 0,
-    unverified: 0,
-    stale: 0,
-    incomparable: 0,
-  }
-  for (const line of items.value) counts[line.quote.state] += 1
-  return counts
-})
-
-const quoteOptions = computed(() =>
-  QUOTE_STATES.filter((state) => quoteCounts.value[state] > 0).map((state) => ({
-    state,
-    label: quoteStatus(state).text,
-    count: quoteCounts.value[state],
-  })),
-)
-
-/** 来源站点：这是接口里唯一能对应“来源”的字段，按当前页线路数统计。 */
+/** 来源站点：这是接口里唯一能对应”来源”的字段，按当前页线路数统计。 */
 const siteRows = computed(() => {
   const rows = new Map<string, { name: string; count: number }>()
   for (const line of items.value) {
@@ -86,19 +64,17 @@ const siteSummary = computed(() => {
 
 // 紧凑筛选：只作用于当前页返回的线路，翻页后按新的一页继续生效。
 const search = ref('')
-const quoteFilter = ref<QuoteState | 'all'>('all')
 const listingFilter = ref<'all' | 'listed' | 'unlisted'>('all')
 
 const tagNames = computed(() => new Map(props.tags.map((tag) => [tag.key, tag.name])))
 
 const localActive = computed(
-  () => search.value.trim() !== '' || quoteFilter.value !== 'all' || listingFilter.value !== 'all',
+  () => search.value.trim() !== '' || listingFilter.value !== 'all',
 )
 
 const visibleItems = computed(() => {
   const query = search.value.trim().toLowerCase()
   return items.value.filter((line) => {
-    if (quoteFilter.value !== 'all' && line.quote.state !== quoteFilter.value) return false
     if (listingFilter.value === 'listed' && !line.listed) return false
     if (listingFilter.value === 'unlisted' && line.listed) return false
     if (!query) return true
@@ -116,21 +92,16 @@ const visibleItems = computed(() => {
 
 const visibleState = computed<ListState<LineItem>>(() => ({ ...props.state, items: visibleItems.value }))
 
-function toggleQuote(state: QuoteState) {
-  quoteFilter.value = quoteFilter.value === state ? 'all' : state
-}
-
 function toggleListing(value: 'listed' | 'unlisted') {
   listingFilter.value = listingFilter.value === value ? 'all' : value
 }
 
 function clearLocal() {
   search.value = ''
-  quoteFilter.value = 'all'
   listingFilter.value = 'all'
 }
 
-/** 列表里的“清除筛选”先清本页条件；本页没有条件时才交给父级清除目录筛选。 */
+/** 列表里的”清除筛选”先清本页条件；本页没有条件时才交给父级清除目录筛选。 */
 function onClearFilters() {
   if (localActive.value) {
     clearLocal()
@@ -195,16 +166,6 @@ const chipClass =
       </div>
 
       <div>
-        <div class="text-[11px] text-muted-foreground">报价质量{{ scopeSuffix }}</div>
-        <div class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-          <span v-for="option in quoteOptions" :key="option.state">
-            {{ option.label }} <span class="tabular-nums text-foreground">{{ option.count }}</span>
-          </span>
-        </div>
-        <p class="mt-0.5 text-[11px] text-muted-foreground">按线路自身的报价状态统计</p>
-      </div>
-
-      <div>
         <div class="text-[11px] text-muted-foreground">来源站点{{ scopeSuffix }}</div>
         <p class="mt-1 text-[11px] text-muted-foreground">{{ siteSummary }}</p>
       </div>
@@ -219,36 +180,12 @@ const chipClass =
           v-model="search"
           type="search"
           aria-label="在本模型线路中搜索"
-          placeholder="搜索站点、分组、线路或标签"
+          placeholder="搜索站点、分组或标签"
           class="max-w-xs"
           autocomplete="off"
         />
         <span class="text-[11px] text-muted-foreground">已显示 {{ visibleItems.length }} / {{ items.length }} 条</span>
         <Button v-if="localActive" variant="ghost" size="sm" @click="clearLocal">清除本页筛选</Button>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2" role="group" aria-label="按报价状态筛选">
-        <span class="text-xs font-medium text-muted-foreground">报价</span>
-        <button
-          type="button"
-          :class="chipClass"
-          :aria-pressed="quoteFilter === 'all'"
-          aria-label="查看全部报价状态"
-          @click="quoteFilter = 'all'"
-        >
-          全部
-        </button>
-        <button
-          v-for="option in quoteOptions"
-          :key="option.state"
-          type="button"
-          :class="chipClass"
-          :aria-pressed="quoteFilter === option.state"
-          :aria-label="`只看${option.label}线路`"
-          @click="toggleQuote(option.state)"
-        >
-          {{ option.label }} <span class="tabular-nums text-muted-foreground">{{ option.count }}</span>
-        </button>
       </div>
 
       <div class="flex flex-wrap items-center gap-2" role="group" aria-label="按上架状态筛选">

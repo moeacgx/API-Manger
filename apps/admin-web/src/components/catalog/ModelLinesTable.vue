@@ -2,7 +2,6 @@
 import { computed } from 'vue'
 import {
   ChevronRight,
-  Filter,
   FlaskConical,
   LoaderCircle,
   PackageCheck,
@@ -74,10 +73,7 @@ interface ModelRow {
   lines: LineItem[]
   sites: string[]
   groups: number
-  listed: number
-  total: number
   min: { line: LineItem; value: PositiveDecimal } | null
-  unverified: number
   categories: string[]
   tagKeys: string[]
 }
@@ -106,10 +102,7 @@ function modelRows(items: readonly LineItem[]): ModelRow[] {
       lines,
       sites: [...new Set(lines.map((line) => line.site_name))],
       groups: new Set(lines.map((line) => `${line.site_id}\u0000${line.group_id}`)).size,
-      listed: lines.filter((line) => line.listed).length,
-      total: lines.length,
       min,
-      unverified: lines.filter((line) => line.quote.state !== 'comparable').length,
       categories: [...new Set(lines.map((line) => line.category_key).filter(Boolean))],
       tagKeys: [...new Set(lines.flatMap((line) => line.confirmed_tag_keys))],
     })
@@ -207,13 +200,12 @@ const groups = computed<GroupBlock[]>(() => {
       <div class="overflow-hidden rounded-lg border bg-card">
         <table class="w-full border-collapse text-sm" data-testid="model-lines-table">
           <caption class="sr-only">
-            按模型汇总当前页线路：站点与分组数、已上架线路、最低折算倍率；待核对或不可比报价不参与最低价。
+            按模型汇总当前页线路：含该模型的站点与分组、最低折算倍率；分组按站点 ID 与分组 ID 统计，无可比倍率时显示「—」。
           </caption>
           <thead>
             <tr class="border-b bg-muted/50 text-left text-[11px] text-muted-foreground">
               <th scope="col" class="px-4 py-2 font-medium">模型</th>
               <th scope="col" class="px-4 py-2 font-medium">站点 · 分组</th>
-              <th scope="col" class="px-4 py-2 text-right font-medium">线路</th>
               <th scope="col" class="px-4 py-2 text-right font-medium">最低折算倍率</th>
               <th scope="col" class="px-4 py-2 font-medium">用途 · 标签</th>
               <th scope="col" class="px-4 py-2 text-right font-medium"><span class="sr-only">操作</span></th>
@@ -222,20 +214,9 @@ const groups = computed<GroupBlock[]>(() => {
           <tbody>
             <tr v-for="row in models" :key="row.key" class="border-b align-top last:border-b-0">
               <td class="px-4 py-2.5">
-                <div class="flex items-start gap-2">
-                  <div class="min-w-0">
-                    <p class="font-medium text-foreground">{{ row.name }}</p>
-                    <p class="font-mono text-[11px] break-all text-muted-foreground">{{ row.key }}</p>
-                  </div>
-                  <button
-                    type="button"
-                    class="mt-0.5 grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-                    :aria-label="`打开 ${row.name} 的模型详情`"
-                    :title="`查看 ${row.name} 的模型详情`"
-                    @click="emit('open-model', row.key)"
-                  >
-                    <Filter class="size-4" aria-hidden="true" />
-                  </button>
+                <div class="min-w-0">
+                  <p class="font-medium text-foreground">{{ row.name }}</p>
+                  <p class="font-mono text-[11px] break-all text-muted-foreground">{{ row.key }}</p>
                 </div>
               </td>
               <td class="px-4 py-2.5">
@@ -249,18 +230,18 @@ const groups = computed<GroupBlock[]>(() => {
                 <p class="text-[11px] text-muted-foreground">{{ row.groups }} 个分组</p>
               </td>
               <td class="px-4 py-2.5 text-right">
-                <p class="tabular-nums text-[13px]">{{ row.total }} 条</p>
-                <p class="text-[11px] text-muted-foreground">已上架 {{ row.listed }}</p>
-              </td>
-              <td class="px-4 py-2.5 text-right">
                 <template v-if="row.min">
                   <p class="tabular-nums text-[13px] font-semibold">
                     {{ quotePrimary(row.min.line.quote).value }}
                   </p>
                   <p class="text-[11px] text-muted-foreground">{{ row.min.line.site_name }} · {{ row.min.line.group_name }}</p>
                 </template>
-                <p v-else class="text-[11px] text-muted-foreground">暂无可比报价</p>
-                <p v-if="row.unverified > 0" class="text-[10px] text-warning">报价待核对 · {{ row.unverified }} 条</p>
+                <p v-else class="flex items-center justify-end gap-1 text-[13px] text-muted-foreground">
+                  —
+                  <HelpTip label="倍率为何是「—」">
+                    当前页这个模型的所有分组都没有可比的折算倍率：报价可能待核对、已过期或无可比计费口径。倍率缺项不补 0，也不参与最低价比较；可在模型详情里按分组查看原站标称倍率与折算口径。
+                  </HelpTip>
+                </p>
               </td>
               <td class="px-4 py-2.5">
                 <div class="flex flex-wrap gap-1">
@@ -285,10 +266,10 @@ const groups = computed<GroupBlock[]>(() => {
                   variant="ghost"
                   size="sm"
                   class="whitespace-nowrap"
-                  :aria-label="`打开 ${row.name} 的线路比较`"
+                  :aria-label="`查看 ${row.name} 的分组`"
                   @click="emit('open-model', row.key)"
                 >
-                  看线路
+                  看分组
                   <ChevronRight aria-hidden="true" />
                 </Button>
               </td>
@@ -297,9 +278,9 @@ const groups = computed<GroupBlock[]>(() => {
         </table>
       </div>
       <div class="flex items-center gap-1 text-[11px] leading-5 text-muted-foreground/80">
-        <span>模型汇总</span>
+        <span>模型汇总 · 当前页</span>
         <HelpTip label="模型汇总口径">
-          这里按当前筛选结果的模型汇总；点模型后按站点与分组展开线路。倍率为折算后的服务端原值，缺项不补 0。
+          这里按当前筛选与分页返回的线路按模型汇总：分组按站点 ID 与分组 ID 去重统计，只代表当前页覆盖，不是全局分组数；倍率为折算后的服务端原值，缺项显示「—」，不补 0，也不参与最低价比较。
         </HelpTip>
       </div>
     </template>
@@ -325,7 +306,7 @@ const groups = computed<GroupBlock[]>(() => {
         </div>
 
         <div class="hidden grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_110px_90px] gap-3 border-b px-4 py-1.5 text-[11px] text-muted-foreground lg:grid">
-          <span>线路</span><span>折算倍率</span><span>状态</span><span class="text-right">试测</span>
+          <span>分组内线路</span><span>折算倍率</span><span>状态</span><span class="text-right">试测</span>
         </div>
         <ul class="divide-y">
           <li

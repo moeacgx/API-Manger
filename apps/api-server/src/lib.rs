@@ -391,7 +391,7 @@ fn router_configured(
         #[cfg(any(test, feature = "m1-path-fixture"))]
         admin_token,
         #[cfg(any(test, feature = "m1-path-fixture"))]
-        allow_authorization_fixture: cfg!(test)
+        allow_authorization_fixture: (cfg!(test) || cfg!(feature = "m1-path-fixture"))
             && std::env::var("API_MANGER_ENABLE_AUTH_FIXTURE").as_deref() == Ok("true"),
     };
     let discovery = Router::new()

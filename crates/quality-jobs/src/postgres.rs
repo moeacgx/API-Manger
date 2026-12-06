@@ -7,6 +7,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use std::sync::{Arc, Mutex};
 
 mod candidate_evidence;
+mod history;
 
 #[derive(Clone)]
 pub struct QualityJobs {
@@ -272,9 +273,33 @@ impl QualityJobs {
         if !exists {
             return Err(Error::NotFound);
         }
-        // 版本数可能增长，因此只对实际返回的最多 100 项版本鉴权。
-        let rows=sqlx::query("SELECT r.*,j.line_id,j.plan_version FROM quality_rounds r JOIN quality_jobs j ON j.id=r.job_id WHERE j.plan_key=$1 AND r.id>$2 AND ($3::timestamptz IS NULL OR r.recorded_at >= $3) AND ($4::timestamptz IS NULL OR r.recorded_at < $4) AND ($5::text IS NULL OR r.source=$5) ORDER BY r.id LIMIT $6")
-            .bind(key).bind(query.after.unwrap_or(0)).bind(query.from).bind(query.until).bind(query.source.map(Source::as_str)).bind(query.limit.unwrap_or(50)).fetch_all(&mut *tx).await?;
+        if query.site_id.is_some() {
+            // 渠道参数不能绕过撤权版本，也不能按错误/空页探测其站点归属。
+            // 先按实例 ID 加锁，再读取目录；仅取去重实例，不加载全部历史版本。
+            let instances: Vec<i64> = sqlx::query_scalar(
+                "SELECT DISTINCT instance_id FROM quality_plan_scopes WHERE plan_key=$1 AND instance_id IS NOT NULL ORDER BY instance_id",
+            )
+            .bind(key)
+            .fetch_all(&mut *tx)
+            .await?;
+            let identity = self.identity.as_ref().ok_or(Error::Unauthenticated)?;
+            for instance in instances {
+                identity
+                    .instance(&mut tx, instance, Permission::Read)
+                    .await?;
+            }
+        }
+        // 保留逐行版本门禁；无渠道参数时仍只鉴权实际返回的最多 100 项。
+        let rows = sqlx::query(history::QUERY)
+            .bind(key)
+            .bind(query.after.unwrap_or(0))
+            .bind(query.from)
+            .bind(query.until)
+            .bind(query.source.map(Source::as_str))
+            .bind(query.limit.unwrap_or(50))
+            .bind(&query.site_id)
+            .fetch_all(&mut *tx)
+            .await?;
         let mut items = Vec::new();
         let mut next = None;
         for row in rows {
@@ -290,20 +315,27 @@ impl QualityJobs {
                 Some(row.try_get("snapshot")?),
             )
             .await?;
-            let (snapshot, source, evidence) = match snapshot {
-                Some(snapshot) => (
-                    crate::presentation::snapshot(&snapshot),
-                    json!(snapshot.source),
-                    crate::presentation::evidence(&row.try_get::<Value, _>("evidence")?, &snapshot),
-                ),
-                None => (Value::Null, Value::Null, Value::Null),
+            let (snapshot, source, evidence, catalog) = match snapshot {
+                Some(snapshot) => {
+                    let catalog = history::catalog(&mut tx, &snapshot).await?;
+                    (
+                        crate::presentation::snapshot(&snapshot),
+                        json!(snapshot.source),
+                        crate::presentation::evidence(
+                            &row.try_get::<Value, _>("evidence")?,
+                            &snapshot,
+                        ),
+                        catalog,
+                    )
+                }
+                None => (Value::Null, Value::Null, Value::Null, Value::Null),
             };
             let outcome = if snapshot.is_null() {
                 "insufficient_evidence"
             } else {
                 row.try_get::<&str, _>("outcome")?
             };
-            items.push(json!({"id":id,"job_id":row.try_get::<String,_>("job_id")?,"line_id":row.try_get::<String,_>("line_id")?,"round":row.try_get::<i32,_>("round")?,"source":source,"outcome":outcome,"snapshot":snapshot,"evidence":evidence,"recorded_at":row.try_get::<chrono::DateTime<Utc>,_>("recorded_at")?}));
+            items.push(json!({"id":id,"job_id":row.try_get::<String,_>("job_id")?,"line_id":row.try_get::<String,_>("line_id")?,"round":row.try_get::<i32,_>("round")?,"source":source,"outcome":outcome,"snapshot":snapshot,"evidence":evidence,"catalog":catalog,"recorded_at":row.try_get::<chrono::DateTime<Utc>,_>("recorded_at")?}));
         }
         tx.commit().await?;
         Ok(json!({"items":items,"next_after":next,"limit":query.limit.unwrap_or(50)}))

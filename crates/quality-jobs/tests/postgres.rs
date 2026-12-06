@@ -895,10 +895,272 @@ async fn moved_scope_never_stores_or_exposes_the_new_instance_snapshot() {
     assert!(legacy_history["items"][0]["snapshot"].is_null());
     assert!(legacy_history["items"][0]["evidence"].is_null());
     assert!(legacy_history["items"][0]["source"].is_null());
+    assert!(legacy_history["items"][0]["catalog"].is_null());
     assert_eq!(legacy_candidate["status"], "scope_changed");
     assert!(legacy_candidate["candidate"].is_null());
     assert_eq!(unregistered["items"][0]["reason"], "scope_changed");
     assert!(unregistered["items"][0]["snapshot"].is_null());
+}
+
+/// 只写隔离历史夹具，不启动执行器或出站请求。
+async fn history_round(f: &Fixture, job: &str, round: i32, snapshot: &TargetSnapshot) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO quality_rounds(job_id,round,fence,source,outcome,evidence,snapshot) \
+         VALUES($1,$2,1,'protocol_fixture','passed',$3,$4) RETURNING id",
+    )
+    .bind(job)
+    .bind(round)
+    .bind(json!({"outcome":"passed","debug":"never-expose","credential_id":991}))
+    .bind(json!(snapshot))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn history_channels_are_exact_and_paginate_before_limit() {
+    let f = Fixture::new().await;
+    let a = f.line("channel-a").await;
+    let mut b = f.line("channel-b").await;
+    sqlx::raw_sql("INSERT INTO catalog_sites(id,name,entry_url) VALUES('site-b','渠道乙','https://fixture.invalid/b');
+        INSERT INTO catalog_groups(id,site_id,upstream_key,name) VALUES('group-b','site-b','b','乙组');
+        UPDATE catalog_lines SET group_id='group-b',model_name='channel-a' WHERE id='channel-b';")
+        .execute(&f.pool).await.unwrap();
+    b.registration_version = 2;
+    b.binding.group_id = "group-b".into();
+    b.site_id = "site-b".into();
+    f.register(&b).await;
+    let mut spec = one(&["channel-a", "channel-b"]);
+    spec.selections[1].group_id = "group-b".into();
+    let receipt = f.enqueue("channel_history", spec).await;
+    let job_a = job_id(&receipt, 0);
+    let job_b = job_id(&receipt, 1);
+    let mut hidden = a.clone();
+    hidden.binding.group_id = "group-b".into();
+    hidden.site_id = "site-b".into();
+    history_round(&f, &job_a, 1, &hidden).await;
+    let first_a = history_round(&f, &job_a, 2, &a).await;
+    let first_b = history_round(&f, &job_b, 1, &b).await;
+    let second_a = history_round(&f, &job_a, 3, &a).await;
+    let second_b = history_round(&f, &job_b, 2, &b).await;
+    for (site, ids, group) in [
+        ("site", [first_a, second_a], "group"),
+        ("site-b", [first_b, second_b], "group-b"),
+    ] {
+        let mut after = None;
+        for id in ids {
+            let page = f
+                .admin
+                .history(
+                    "channel_history",
+                    History {
+                        site_id: Some(site.into()),
+                        after,
+                        limit: Some(1),
+                        source: Some(Source::ProtocolFixture),
+                        from: Some(Utc::now() - chrono::Duration::minutes(1)),
+                        until: Some(Utc::now() + chrono::Duration::minutes(1)),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_public_projection(&page);
+            assert_eq!(page["items"].as_array().unwrap().len(), 1);
+            assert_eq!(page["items"][0]["id"], id);
+            assert_eq!(page["next_after"], id);
+            assert_eq!(page["items"][0]["catalog"]["site_id"], site);
+            assert_eq!(page["items"][0]["catalog"]["group_id"], group);
+            assert_eq!(page["items"][0]["catalog"].as_object().unwrap().len(), 4);
+            after = Some(id);
+        }
+        let end = f
+            .admin
+            .history(
+                "channel_history",
+                History {
+                    site_id: Some(site.into()),
+                    after,
+                    limit: Some(1),
+                    ..History::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(end["items"], json!([]));
+        assert!(end["next_after"].is_null());
+    }
+    for site in ["sit", "SITE", "site%", "channel-a", "不存在"] {
+        let page = f
+            .admin
+            .history(
+                "channel_history",
+                History {
+                    site_id: Some(site.into()),
+                    ..History::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page["items"], json!([]));
+        assert!(page["next_after"].is_null());
+    }
+    let legacy = f
+        .admin
+        .history("channel_history", History::default())
+        .await
+        .unwrap();
+    assert_eq!(legacy["items"].as_array().unwrap().len(), 5);
+    assert!(legacy["items"][0]["snapshot"].is_null());
+    assert!(legacy["items"][0]["catalog"].is_null());
+    assert_eq!(legacy["items"][1]["catalog"]["site_name"], "合成站点");
+    assert_eq!(legacy["items"][2]["catalog"]["site_name"], "渠道乙");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn history_catalog_is_current_exact_and_missing_after_identity_drift() {
+    let f = Fixture::new().await;
+    let snapshot = f.line("catalog-history").await;
+    let receipt = f
+        .enqueue("catalog_history", one(&["catalog-history"]))
+        .await;
+    history_round(&f, &job_id(&receipt, 0), 1, &snapshot).await;
+    sqlx::raw_sql(
+        "UPDATE catalog_sites SET name='当前站名' WHERE id='site';
+        UPDATE catalog_groups SET name='当前组名' WHERE id='group';",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let current = f
+        .admin
+        .history("catalog_history", History::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        current["items"][0]["catalog"],
+        json!({
+            "site_id":"site","site_name":"当前站名","group_id":"group","group_name":"当前组名"
+        })
+    );
+    // 线路改组时旧证据仍可读，但不能附新组名称；历史原组仍能确认原渠道。
+    sqlx::raw_sql("INSERT INTO catalog_groups(id,site_id,upstream_key,name) VALUES('moved-group','site','moved','新组');
+        UPDATE catalog_lines SET group_id='moved-group' WHERE id='catalog-history';")
+        .execute(&f.pool).await.unwrap();
+    let moved = f
+        .admin
+        .history(
+            "catalog_history",
+            History {
+                site_id: Some("site".into()),
+                ..History::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved["items"].as_array().unwrap().len(), 1);
+    assert!(moved["items"][0]["catalog"].is_null());
+    assert!(!moved["items"][0]["snapshot"].is_null());
+    // 分组改站后已经无法用当前目录证明旧渠道；不猜测，不改写历史。
+    sqlx::raw_sql("INSERT INTO catalog_sites(id,name,entry_url) VALUES('moved-site','新站','https://fixture.invalid/new');
+        UPDATE catalog_groups SET site_id='moved-site' WHERE id='group';")
+        .execute(&f.pool).await.unwrap();
+    let old = f
+        .admin
+        .history("catalog_history", History::default())
+        .await
+        .unwrap();
+    assert!(old["items"][0]["catalog"].is_null());
+    assert!(!old["items"][0]["evidence"].is_null());
+    for site in ["site", "moved-site"] {
+        let missing = f
+            .admin
+            .history(
+                "catalog_history",
+                History {
+                    site_id: Some(site.into()),
+                    ..History::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing["items"], json!([]));
+        assert!(missing["next_after"].is_null());
+    }
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn history_channel_cannot_probe_revoked_or_out_of_scope_rows() {
+    let f = Fixture::new().await;
+    let mut snapshot = f.line("private-history").await;
+    let receipt = f
+        .enqueue("private_history", one(&["private-history"]))
+        .await;
+    let other: i64 = sqlx::query_scalar(
+        "INSERT INTO access_instances(display_name) VALUES('无授权实例') RETURNING id",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    snapshot.instance_id = Some(other);
+    snapshot.registration_version = 2;
+    f.register(&snapshot).await;
+    sqlx::query("UPDATE quality_jobs SET snapshot=$2,target_version=2 WHERE id=$1")
+        .bind(job_id(&receipt, 0))
+        .bind(json!(snapshot))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    history_round(&f, &job_id(&receipt, 0), 1, &snapshot).await;
+    let legacy = f
+        .admin
+        .history("private_history", History::default())
+        .await
+        .unwrap();
+    assert!(legacy["items"][0]["snapshot"].is_null());
+    assert!(legacy["items"][0]["catalog"].is_null());
+    for site in ["site", "unknown-site"] {
+        let page = f
+            .admin
+            .history(
+                "private_history",
+                History {
+                    site_id: Some(site.into()),
+                    ..History::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page["items"], json!([]));
+        assert!(page["next_after"].is_null());
+    }
+    sqlx::query(
+        "DELETE FROM access_grants WHERE actor_id=$1 AND instance_id=$2 AND permission='read'",
+    )
+    .bind(f.actor)
+    .bind(f.instance)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    // 撤权版本在任何渠道、游标和来源条件下都保持相同拒绝。
+    for site in ["site", "unknown-site"] {
+        assert_eq!(
+            f.admin
+                .history(
+                    "private_history",
+                    History {
+                        site_id: Some(site.into()),
+                        after: Some(i64::MAX),
+                        source: Some(Source::AuthorizedTrial),
+                        ..History::default()
+                    }
+                )
+                .await,
+            Err(Error::Forbidden)
+        );
+    }
+    f.cleanup().await;
 }
 
 #[tokio::test]

@@ -272,11 +272,13 @@ pub struct History {
     pub from: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
     pub source: Option<Source>,
+    pub site_id: Option<String>,
 }
 impl History {
     pub fn validate(&self) -> Result<(), Error> {
         if self.after.is_some_and(|v| v < 0)
             || self.limit.is_some_and(|v| !(1..=100).contains(&v))
+            || self.site_id.as_ref().is_some_and(|v| !text(v))
             || matches!((self.from,self.until),(Some(a),Some(b)) if a>=b || (b-a).num_days()>366)
         {
             return Err(Error::Invalid);
@@ -288,6 +290,39 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_decodes_exact_optional_site_and_existing_filters() {
+        let query: History = serde_json::from_value(serde_json::json!({
+            "site_id":"site-exact", "after":7, "limit":1,
+            "from":"2026-12-01T00:00:00Z", "until":"2026-12-02T00:00:00Z",
+            "source":"protocol_fixture"
+        }))
+        .unwrap();
+        query.validate().unwrap();
+        assert_eq!(query.site_id.as_deref(), Some("site-exact"));
+        assert_eq!(query.after, Some(7));
+        assert_eq!(query.source, Some(Source::ProtocolFixture));
+        History::default().validate().unwrap();
+        for site in [
+            std::iter::repeat_n('a', 129).collect::<String>(),
+            "site\nother".into(),
+        ] {
+            assert!(
+                History {
+                    site_id: Some(site),
+                    ..History::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for invalid in [
+            serde_json::json!({"site_id":1}),
+            serde_json::json!({"site":"forged"}),
+        ] {
+            assert!(serde_json::from_value::<History>(invalid).is_err());
+        }
+    }
     #[test]
     fn conservative_budgets_reject_zero_unknown_and_overflow() {
         let cap = Budget {

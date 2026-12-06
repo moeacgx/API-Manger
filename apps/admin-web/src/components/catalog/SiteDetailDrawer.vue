@@ -244,29 +244,18 @@ const rateLines = computed(() =>
   groups.value.flatMap((group) => group.lines.map((line) => ({ ...line, group_name: group.name }))),
 )
 
-// 上游参考价只读抽屉已经在读的来源快照，不新增请求，也不改原来的读取时机。
-// 能力清单给出唯一可用的授权信号：已启用且许可已登记。
-const authorizedSources = computed(() =>
-  (props.sources?.capabilities.value.data?.sources ?? []).filter(
-    (entry) => entry.enabled && entry.permission_configured,
-  ),
-)
-const referencePrices = computed(() =>
-  upstreamReferencePrices(
-    props.sources?.history.value.items ?? [],
-    props.sources?.capabilities.value.data?.sources ?? [],
-  ),
-)
+// 只采用当前站点已加载的来源快照，避免切换站点时沿用上一站的报价。
+const referencePrices = computed(() => {
+  const history = props.sources?.history.value
+  const capabilities = props.sources?.capabilities.value
+  if (!site.value || history?.siteId !== site.value.id || history.phase !== 'ready' ||
+      capabilities?.phase !== 'ready') return []
+  return upstreamReferencePrices(history.items, capabilities.data?.sources ?? [])
+})
 /** 一次铺开太多行会挤占抽屉；超出部分不另造视图，仍可在「站点资料与来源」里分页查看。 */
 const PRICE_DISPLAY_LIMIT = 20
 const shownPrices = computed(() => referencePrices.value.slice(0, PRICE_DISPLAY_LIMIT))
 const hiddenPriceCount = computed(() => referencePrices.value.length - shownPrices.value.length)
-const sourcesReading = computed(
-  () =>
-    props.sources !== undefined &&
-    props.sources.history.value.phase === 'loading' &&
-    props.sources.history.value.items.length === 0,
-)
 
 function groupDiff(group: GroupInfo) {
   return classificationDiff(group.confirmed_tag_keys, group.suggested_tag_keys)
@@ -424,33 +413,20 @@ function errorCopy() {
           </div>
 
           <section
-            v-if="referencePrices.length || authorizedSources.length"
+            v-if="referencePrices.length"
             aria-labelledby="upstream-price-title"
             class="space-y-1.5"
             data-upstream-price
           >
-            <div class="flex items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
               <h3 id="upstream-price-title" class="text-sm font-semibold text-foreground">
                 上游参考价
               </h3>
               <HelpTip label="上游参考价口径">
-                只从当前站点已启用、许可已登记的来源快照里读取站方自报的模型单价，且要求状态为
-                reported、没有待核对标记。来源的安全投影不含分组归属，所以这些价格只是站点公开参考，不归入某个分组，
-                也不把不同比例或时点合并成最低价；缺金额时不会补 0。
+                价格来自已获准的站点来源快照，按来源和采集时间展示。
               </HelpTip>
-            </div>
-            <p class="text-xs leading-5 text-muted-foreground">
-              站点公开参考：按来源和采集时间分别列出，不归入具体分组，也不代表本站成交价。
-            </p>
-            <p v-if="sourcesReading" role="status" class="text-xs text-muted-foreground">
-              正在读取来源记录…
-            </p>
-            <p v-else-if="!referencePrices.length" class="text-xs leading-5 text-muted-foreground">
-              已授权来源没有记录明确的单价（未公开／待核对）；这里不补 0，也不借用别的分组报价。
-            </p>
-            <template v-else>
               <Button
-                variant="outline"
+                variant="ghost"
                 size="sm"
                 :aria-expanded="priceExpanded"
                 :aria-controls="priceExpanded ? 'upstream-price-list' : undefined"
@@ -463,8 +439,10 @@ function errorCopy() {
                 />
                 {{ priceExpanded ? '收起参考价' : `查看参考价（${referencePrices.length}）` }}
               </Button>
+            </div>
+            <template v-if="priceExpanded">
+              <p class="text-xs text-muted-foreground">站点公开参考，不归入具体分组。</p>
               <ul
-                v-if="priceExpanded"
                 id="upstream-price-list"
                 class="divide-y rounded-md border bg-background"
               >
@@ -480,12 +458,13 @@ function errorCopy() {
                       </span>
                     </span>
                   </div>
-                  <p class="mt-0.5 text-[11px] break-all text-muted-foreground">
-                    {{ entry.sourceId }} · 采集于 {{ formatTimestamp(entry.capturedAt) }}
+                  <p class="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-[11px] text-muted-foreground">
+                    <SourceLink :name="entry.sourceId" :url="entry.url" />
+                    <span>采集于 {{ formatTimestamp(entry.capturedAt) }}</span>
                   </p>
                 </li>
               </ul>
-              <p v-if="priceExpanded && hiddenPriceCount > 0" class="text-[11px] text-muted-foreground">
+              <p v-if="hiddenPriceCount > 0" class="text-[11px] text-muted-foreground">
                 还有 {{ hiddenPriceCount }} 条记录，可在「站点资料与来源」里分页查看。
               </p>
             </template>
@@ -496,7 +475,6 @@ function errorCopy() {
               <h3 id="groups-title" class="text-sm font-semibold text-foreground">
                 分组（{{ groups.length }}）
               </h3>
-              <span class="text-xs text-muted-foreground">原站名称与描述保持原样</span>
             </div>
             <div v-if="canEditMetadata" class="mt-2">
               <Button
@@ -639,7 +617,7 @@ function errorCopy() {
                         v-if="canEditMetadata"
                         variant="outline"
                         size="sm"
-                        :aria-label="`在分组下新增模型线路：${group.name}`"
+                        :aria-label="`在分组下添加模型：${group.name}`"
                         @click="emit('add-manual', { kind: 'line', parentId: group.id, parentName: group.name })"
                       >
                         <Plus aria-hidden="true" />
@@ -754,9 +732,6 @@ function errorCopy() {
             </div>
           </div>
 
-          <p class="text-xs text-muted-foreground">
-            本组模型可逐条加入试测，通过后只进入待管理员确认；下游同步不在这里进行。
-          </p>
         </template>
       </div>
     </DialogContent>

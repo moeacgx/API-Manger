@@ -121,7 +121,7 @@ async function setUp(options: {
     attachTo: document.body,
   })
   await flushPromises()
-  return { wrapper, api }
+  return { wrapper, api, sources }
 }
 
 function byText(text: string): HTMLButtonElement | undefined {
@@ -247,12 +247,27 @@ describe('站点抽屉：上游参考价', () => {
     wrapper.unmount()
   })
 
-  it('未记录金额时不显示空折叠，也不补 0', async () => {
+  it('未记录金额时隐藏参考价区块', async () => {
     const { wrapper } = await setUp({ items: [historyItem([{ name: 'Gemini Pro', price: null }])] })
 
     expect(byText('查看参考价')).toBeUndefined()
-    expect(document.body.textContent).toContain('不补 0')
+    expect(document.querySelector('[data-upstream-price]')).toBeNull()
     expect(document.body.textContent).not.toContain('1.28')
+    wrapper.unmount()
+  })
+
+  it('来源记录属于另一个站点时不显示其价格', async () => {
+    const { wrapper, sources } = await setUp({
+      items: [
+        historyItem([{ name: 'Gemini Pro', price: '1.28', currency: 'CNY', billing_unit: '百万输入 Token' }]),
+      ],
+    })
+    expect(document.querySelector('[data-upstream-price]')).not.toBeNull()
+
+    await sources.loadHistory('other-site')
+    await flushPromises()
+
+    expect(document.querySelector('[data-upstream-price]')).toBeNull()
     wrapper.unmount()
   })
 
@@ -281,7 +296,7 @@ describe('站点抽屉：上游参考价', () => {
     })
 
     expect(byText('查看参考价')).toBeUndefined()
-    expect(document.querySelector('[data-upstream-price]')?.textContent).not.toContain('1.28')
+    expect(document.querySelector('[data-upstream-price]')).toBeNull()
     wrapper.unmount()
   })
 

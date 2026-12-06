@@ -117,7 +117,7 @@ describe('分组模型面板', () => {
     const { wrapper } = setup()
     expect(wrapper.text()).toContain('单独试测')
     expect(wrapper.text()).toContain('查看该模型的分组')
-    expect(wrapper.find('[aria-label="编辑线路资料：M-l1"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="编辑模型资料：M-l1"]').exists()).toBe(false)
   })
 
   it('管理员才看到编辑模型资料的入口', () => {
@@ -126,8 +126,8 @@ describe('分组模型面板', () => {
     const withAdmin = mount(GroupLinesPanel, {
       props: { lines: [line('l1', '0.2')], site: authorized, intake, canEditMetadata: true },
     })
-    expect(withAdmin.get('[aria-label="编辑线路资料：M-l1"]').text()).toContain('编辑模型资料')
-    expect(wrapper.find('[aria-label="编辑线路资料：M-l1"]').exists()).toBe(false)
+    expect(withAdmin.get('[aria-label="编辑模型资料：M-l1"]').text()).toContain('编辑模型资料')
+    expect(wrapper.find('[aria-label="编辑模型资料：M-l1"]').exists()).toBe(false)
   })
 
   it('没有选中模型时提交按钮禁用', () => {

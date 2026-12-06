@@ -71,7 +71,7 @@ describe('站点详情的资料编辑入口', () => {
 
     expect(document.querySelector('button[aria-label^="编辑站点资料"]')).toBeNull()
     expect(document.querySelector('button[aria-label^="编辑分组资料"]')).toBeNull()
-    expect(document.querySelector('button[aria-label^="编辑线路资料"]')).toBeNull()
+    expect(document.querySelector('button[aria-label^="编辑模型资料"]')).toBeNull()
   })
 
   it('管理员看到分别对应本对象的三个入口', async () => {
@@ -80,8 +80,7 @@ describe('站点详情的资料编辑入口', () => {
 
     expect(buttonByLabel('编辑站点资料：DragonAPI')?.textContent).toContain('编辑站点资料')
     expect(buttonByLabel('编辑分组资料：Plus')?.textContent).toContain('编辑分组资料')
-    // 可见文字按界面口径用「模型」；可访问名称仍与目录页共用「编辑线路资料」。
-    expect(buttonByLabel('编辑线路资料：GPT-5')?.textContent).toContain('编辑模型资料')
+    expect(buttonByLabel('编辑模型资料：GPT-5')?.textContent).toContain('编辑模型资料')
   })
 
   it('点击入口发出对应对象的目标，不按名称猜 ID', async () => {
@@ -90,7 +89,7 @@ describe('站点详情的资料编辑入口', () => {
 
     buttonByLabel('编辑站点资料：DragonAPI')!.click()
     buttonByLabel('编辑分组资料：Plus')!.click()
-    buttonByLabel('编辑线路资料：GPT-5')!.click()
+    buttonByLabel('编辑模型资料：GPT-5')!.click()
 
     expect(wrapper.emitted('edit-metadata')).toEqual([
       [{ kind: 'site', id: 's1', name: 'DragonAPI' }],

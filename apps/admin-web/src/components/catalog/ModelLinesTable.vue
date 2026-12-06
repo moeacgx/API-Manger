@@ -373,7 +373,7 @@ const groups = computed<GroupBlock[]>(() => {
               <!-- 手动入口与规则试测走同一个后端资格检查；这里不推算资格。 -->
               <button
                 type="button"
-                class="inline-flex min-h-9 items-center gap-1.5 rounded-md px-2 text-sm font-medium text-foreground hover:bg-accent hover:text-accent-foreground"
+                class="inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-medium text-foreground hover:bg-accent hover:text-accent-foreground"
                 :aria-label="`把 ${line.model_name} 手动加入试测`"
                 @click="emit('manual-intake', line)"
               >

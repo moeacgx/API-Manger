@@ -145,7 +145,7 @@ describe('目录页：资料编辑入口的角色与保存刷新', () => {
     expect(calls.some((call) => call.url.includes('/auth/session'))).toBe(true)
     expect(buttonByLabel('编辑站点资料：DragonAPI')).toBeDefined()
     expect(buttonByLabel('编辑分组资料：Plus')).toBeDefined()
-    expect(buttonByLabel('编辑线路资料：GPT-5')).toBeDefined()
+    expect(buttonByLabel('编辑模型资料：GPT-5')).toBeDefined()
   })
 
   it('非管理员看不到任何资料编辑入口', async () => {
@@ -157,7 +157,7 @@ describe('目录页：资料编辑入口的角色与保存刷新', () => {
 
     expect(buttonByLabel('编辑站点资料：DragonAPI')).toBeUndefined()
     expect(buttonByLabel('编辑分组资料：Plus')).toBeUndefined()
-    expect(buttonByLabel('编辑线路资料：GPT-5')).toBeUndefined()
+    expect(buttonByLabel('编辑模型资料：GPT-5')).toBeUndefined()
   })
 
   it('用编辑器保存站点资料后：列表与详情真实重读，图标换新同源地址', async () => {

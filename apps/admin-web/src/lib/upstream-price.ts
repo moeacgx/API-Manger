@@ -64,11 +64,12 @@ export function upstreamReferencePrices(
   const seen = new Set<string>()
 
   for (const item of items) {
-    if (item.review_required) continue
+    if (item.review_required || item.raw_snapshot?.projection !== 'catalog.source.v1') continue
     const sourceId = capabilitySourceId(item.source_id)
     if (!authorized.has(sourceId)) continue
 
-    declaredModels(item.raw_snapshot?.fields?.declared_models).forEach((raw, index) => {
+    const field = item.raw_snapshot.fields?.declared_models
+    declaredModels(field).forEach((raw, index) => {
       if (!raw || typeof raw !== 'object') return
       const record = raw as Record<string, unknown>
       const modelName = text(record.name)
@@ -90,7 +91,7 @@ export function upstreamReferencePrices(
         currency,
         billingUnit,
         capturedAt: item.captured_at,
-        url: item.url,
+        url: field?.source_url ?? item.url,
       })
     })
   }

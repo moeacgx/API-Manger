@@ -122,18 +122,18 @@ describe('目录页：管理员手动新增入口', () => {
   it('管理员在站点与分组上看到两个入口，非管理员一个也看不到', async () => {
     await mountCatalog('administrator')
     expect(buttonByLabel('在站点下新增分组：DragonAPI')).toBeDefined()
-    expect(buttonByLabel('在分组下新增模型线路：Plus')).toBeDefined()
+    expect(buttonByLabel('在分组下添加模型：Plus')).toBeDefined()
     document.body.innerHTML = ''
 
     await mountCatalog('operator')
     expect(buttonByLabel('在站点下新增分组：DragonAPI')).toBeUndefined()
-    expect(buttonByLabel('在分组下新增模型线路：Plus')).toBeUndefined()
+    expect(buttonByLabel('在分组下添加模型：Plus')).toBeUndefined()
   })
 
   it('打开分组入口只显式 GET 当前分组资料，不预取也不提交', async () => {
     const calls = await mountCatalog('administrator')
     expect(calls.some((c) => c.url.endsWith('/groups/g1/metadata'))).toBe(false)
-    buttonByLabel('在分组下新增模型线路：Plus')!.click()
+    buttonByLabel('在分组下添加模型：Plus')!.click()
     await flushPromises()
     await flushPromises()
     expect(calls.filter((c) => c.url.endsWith('/groups/g1/metadata') && c.method === 'GET')).toHaveLength(1)
@@ -154,7 +154,7 @@ describe('目录页：管理员手动新增入口', () => {
     const calls = await mountCatalog('administrator', () => json(lineReceipt, 201))
     const beforeList = calls.filter((c) => c.url.includes('/catalog/sites?')).length
     const beforeDetail = calls.filter((c) => /\/catalog\/sites\/s1$/.test(c.url)).length
-    buttonByLabel('在分组下新增模型线路：Plus')!.click()
+    buttonByLabel('在分组下添加模型：Plus')!.click()
     await flushPromises()
     await flushPromises()
     await fillAndSubmit('vendor/dialogue-v2', '示例对话模型')
@@ -170,7 +170,7 @@ describe('目录页：管理员手动新增入口', () => {
     expect(calls.filter((c) => c.url.includes('/catalog/sites?')).length).toBeGreaterThan(beforeList)
     expect(calls.filter((c) => /\/catalog\/sites\/s1$/.test(c.url)).length).toBeGreaterThan(beforeDetail)
     expect(document.body.textContent).toContain('已创建')
-    expect(buttonByLabel('在分组下新增模型线路：Plus')).toBeDefined()
+    expect(buttonByLabel('在分组下添加模型：Plus')).toBeDefined()
     expect(document.body.textContent).toContain('DragonAPI')
   })
 
@@ -179,7 +179,7 @@ describe('目录页：管理员手动新增入口', () => {
       document.body.innerHTML = ''
       const calls = await mountCatalog('administrator', failing)
       const beforeDetail = calls.filter((c) => /\/catalog\/sites\/s1$/.test(c.url)).length
-      buttonByLabel('在分组下新增模型线路：Plus')!.click()
+      buttonByLabel('在分组下添加模型：Plus')!.click()
       await flushPromises()
       await flushPromises()
       await fillAndSubmit('vendor/dialogue-v2', '示例对话模型')

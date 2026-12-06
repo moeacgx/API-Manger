@@ -199,19 +199,16 @@ function submit() {
               variant="ghost"
               size="sm"
               :aria-label="`查看 ${line.model_name} 的分组`"
-              :title="`只看 ${line.model_name} 所在的分组与线路`"
               @click="emit('show-model', line.model_key)"
             >
               <ListFilter aria-hidden="true" />
               查看该模型的分组
             </Button>
-            <!-- 可见文字用「模型」；可访问名称仍是 ChannelCatalog.metadata.test 与抽屉
-                 既有入口共用的「编辑线路资料」，改名须与那个工位一起改。 -->
             <Button
               v-if="canEditMetadata"
               variant="ghost"
               size="sm"
-              :aria-label="`编辑线路资料：${line.model_name}`"
+              :aria-label="`编辑模型资料：${line.model_name}`"
               @click="emit('edit-metadata', line)"
             >
               <SquarePen aria-hidden="true" />

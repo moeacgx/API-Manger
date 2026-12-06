@@ -24,6 +24,7 @@ const props = defineProps<{
   loading?: boolean
   error?: unknown
   job?: IntakeJob | null
+  inQueue?: boolean
 }>()
 
 const emit = defineEmits<{ retry: [] }>()
@@ -99,7 +100,7 @@ function evidenceLabel(item: JobEvidence): string {
     </Alert>
 
     <template v-else-if="job">
-      <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
+      <div v-if="!inQueue" class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
         <span class="inline-flex items-center gap-1.5 font-medium text-foreground">
           <FlaskConical class="size-3.5" aria-hidden="true" />
           {{ executorLabel(job) }}
@@ -110,8 +111,12 @@ function evidenceLabel(item: JobEvidence): string {
         <span>{{ job.completed_rounds }}/{{ job.plan.rounds }} 轮</span>
       </div>
 
-      <p v-if="job.status === 'passed_pending_confirmation'" class="mt-2 text-sm font-medium text-success">
-        {{ PASS_PENDING_TEXT }}；未绑定、未同步到任何下游实例。
+      <p
+        v-if="job.status === 'passed_pending_confirmation'"
+        class="text-xs text-muted-foreground"
+        :class="inQueue ? '' : 'mt-2'"
+      >
+        <template v-if="!inQueue">{{ PASS_PENDING_TEXT }}；</template>未绑定、未同步到任何下游实例。
       </p>
       <p v-else-if="job.reasons.length" class="mt-2 text-sm" :class="job.status === 'failed' ? 'text-danger' : 'text-warning'">
         {{ job.status === 'not_applicable' ? '不适用原因' : '原因' }}：{{ reasonList(job.reasons) }}
@@ -119,7 +124,7 @@ function evidenceLabel(item: JobEvidence): string {
       <p v-if="job.conflicts.length" class="mt-1 text-sm text-warning">
         目标冲突：{{ job.conflicts.join('、') }}
       </p>
-      <p v-if="job.simulated && job.label" class="mt-1 text-xs text-muted-foreground">
+      <p v-if="!inQueue && job.simulated && job.label" class="mt-1 text-xs text-muted-foreground">
         {{ job.label }}
       </p>
 
@@ -144,12 +149,32 @@ function evidenceLabel(item: JobEvidence): string {
               v-for="item in group.items"
               :key="`${item.round}-${item.check}-${item.recorded_at ?? ''}`"
               data-testid="round-check"
-              class="flex items-start justify-between gap-2 py-1"
+              class="flex items-start gap-1.5"
             >
+              <!-- 结果符号本身就是说明入口：状态、模拟标记、执行器、记录时间与实际方案版本。 -->
+              <HelpTip
+                :label="evidenceLabel(item)"
+                :class="['size-7 pointer-coarse:size-8', symbolTone(item.status)]"
+              >
+                <template #icon>
+                  <component :is="jobStatusGlyph(item.status).icon" class="size-4" aria-hidden="true" />
+                </template>
+                <div class="grid gap-1">
+                  <p class="font-medium text-foreground">{{ evidenceLabel(item) }}</p>
+                  <p>{{ item.simulated ? '模拟证据，不是真实模型请求。' : '该结果未被标记为模拟。' }}</p>
+                  <p>执行器 {{ item.executor }}</p>
+                  <p>记录于 {{ formatTimestamp(item.recorded_at) }}</p>
+                  <p>方案 v{{ item.plan_version }}</p>
+                </div>
+              </HelpTip>
               <div class="min-w-0 flex-1">
-                <p class="text-sm text-foreground [overflow-wrap:anywhere]">
-                  {{ checkCopy(item.check) }}
-                </p>
+                <div class="flex min-h-7 flex-wrap items-center gap-x-2 text-sm text-foreground pointer-coarse:min-h-8">
+                  <p class="[overflow-wrap:anywhere]">{{ checkCopy(item.check) }}</p>
+                  <span v-if="isPass(item)" class="sr-only">通过</span>
+                  <span v-else class="text-xs" :class="symbolTone(item.status)">
+                    {{ jobStatusGlyph(item.status).result }}
+                  </span>
+                </div>
                 <p
                   v-if="item.reason"
                   class="text-xs [overflow-wrap:anywhere]"
@@ -157,30 +182,6 @@ function evidenceLabel(item: JobEvidence): string {
                 >
                   {{ item.reason }}
                 </p>
-              </div>
-
-              <div class="flex shrink-0 items-center gap-1.5">
-                <span
-                  v-if="!isPass(item)"
-                  class="text-xs"
-                  :class="item.status === 'failed' ? 'text-danger' : item.status === 'blocked' || item.status === 'running' ? 'text-warning' : 'text-muted-foreground'"
-                >
-                  {{ jobStatusGlyph(item.status).result }}
-                </span>
-                <!-- 结果符号本身就是说明入口：状态、模拟标记、执行器、记录时间与实际方案版本。 -->
-                <HelpTip :label="evidenceLabel(item)" :class="symbolTone(item.status)">
-                  <template #icon>
-                    <component :is="jobStatusGlyph(item.status).icon" class="size-4" aria-hidden="true" />
-                  </template>
-                  <div class="grid gap-1">
-                    <p class="font-medium text-foreground">{{ evidenceLabel(item) }}</p>
-                    <p>{{ item.simulated ? '模拟证据，不是真实模型请求。' : '该结果未被标记为模拟。' }}</p>
-                    <p>执行器 {{ item.executor }}</p>
-                    <p>记录于 {{ formatTimestamp(item.recorded_at) }}</p>
-                    <p>方案 v{{ item.plan_version }}</p>
-                  </div>
-                </HelpTip>
-                <span v-if="isPass(item)" class="sr-only">通过</span>
               </div>
             </li>
           </ul>

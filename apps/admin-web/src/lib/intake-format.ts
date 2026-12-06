@@ -49,24 +49,22 @@ export interface JobStatusGlyph {
   result: string
   /** 队列任务行的简短状态；达标尚未确认时写「待确认」。 */
   queue: string
-  /** 完整状态名，用于说明面板与可访问名称。 */
-  state: string
 }
 
 export function jobStatusGlyph(status: JobStatus): JobStatusGlyph {
   switch (status) {
     case 'queued':
-      return { icon: Clock, result: '排队中', queue: '排队中', state: '排队中' }
+      return { icon: Clock, result: '排队中', queue: '排队中' }
     case 'running':
-      return { icon: LoaderCircle, result: '测试中', queue: '测试中', state: '测试中' }
+      return { icon: LoaderCircle, result: '测试中', queue: '测试中' }
     case 'passed_pending_confirmation':
-      return { icon: Check, result: '通过', queue: '待确认', state: PASS_PENDING_TEXT }
+      return { icon: Check, result: '通过', queue: '待确认' }
     case 'failed':
-      return { icon: CircleX, result: '未通过', queue: '未通过', state: '未通过' }
+      return { icon: CircleX, result: '未通过', queue: '未通过' }
     case 'blocked':
-      return { icon: Ban, result: '已阻止', queue: '已阻止', state: '已阻止' }
+      return { icon: Ban, result: '已阻止', queue: '已阻止' }
     case 'not_applicable':
-      return { icon: CircleSlash, result: '不适用', queue: '不适用', state: '不适用' }
+      return { icon: CircleSlash, result: '不适用', queue: '不适用' }
   }
 }
 

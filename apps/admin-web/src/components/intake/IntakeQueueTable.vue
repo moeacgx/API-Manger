@@ -161,6 +161,7 @@ function errorCopy() {
                   :job="details[job.id] ?? null"
                   :loading="detailLoadingId === job.id"
                   :error="detailError"
+                  in-queue
                   @retry="emit('retry-detail', job.id)"
                 />
                 <JobApprovalPanel

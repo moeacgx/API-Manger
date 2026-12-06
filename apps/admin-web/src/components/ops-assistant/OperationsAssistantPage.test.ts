@@ -85,6 +85,19 @@ describe('进入即聊天：只有可用的输入框', () => {
     expect(api.consult).not.toHaveBeenCalled()
   })
 
+  it('目标弹窗有可访问的关闭按钮，关闭不选择也不发问', async () => {
+    const api = makeApi()
+    await open(api)
+    await openPicker()
+    const close = q<HTMLButtonElement>('[data-testid=assistant-target-dialog] button[aria-label=关闭]')!
+    expect(close.getAttribute('title')).toBe('关闭')
+    close.click()
+    await settle()
+    expect(q('[data-testid=assistant-target-dialog]')).toBeNull()
+    expect(q('[data-testid=assistant-target-button]')!.getAttribute('aria-label')).toBe('选择目标')
+    expect(api.consult).not.toHaveBeenCalled()
+  })
+
   it('目标图标才呈现已有选择器；选择目标不自动发问', async () => {
     const api = makeApi()
     await open(api)
@@ -94,7 +107,14 @@ describe('进入即聊天：只有可用的输入框', () => {
     expect(q('[data-testid=assistant-target-count]')!.textContent).toContain('已读取 2 个获准目标')
     await pick()
     expect(q('[data-testid=assistant-target-dialog]')).toBeNull()
-    expect(q('[data-testid=assistant-context]')!.textContent).toContain(SEL_A)
+    // 选中状态只体现在目标图标上；UUID 与业务版本留在点开的选择器里，输入框下不常驻。
+    expect(q('[data-testid=assistant-context]')).toBeNull()
+    expect(q('[data-testid=assistant-target-button]')!.getAttribute('aria-label')).toBe('更换目标')
+    expect(q('[data-testid=assistant-composer]')!.textContent).not.toContain(SEL_A)
+    await openPicker()
+    const chosen = q(`button[data-selector="${SEL_A}"]`)!
+    expect(chosen.getAttribute('aria-pressed')).toBe('true')
+    expect(chosen.textContent).toContain('业务版本 4')
     expect(api.consult).not.toHaveBeenCalled()
     expect(q('[data-testid=assistant-turns]')).toBeNull()
   })
@@ -186,6 +206,31 @@ describe('输入与提交', () => {
     expect(api.consult).toHaveBeenCalledTimes(2)
   })
 
+  it('Shift+Enter 的换行可以继续发送：只在提问副本折成空格，草稿与显示保持原文；其他控制字符仍拒绝', async () => {
+    const api = makeApi()
+    await open(api)
+    await pick()
+    await type('第一行\n第二行')
+    expect(q<HTMLButtonElement>('[data-testid=assistant-submit]')!.disabled).toBe(false)
+    expect(draft()).toBe('第一行\n第二行')
+    q<HTMLTextAreaElement>('#assistant-question')!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    )
+    await settle()
+    expect(api.consult).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.consult).mock.calls[0]![0]).toEqual({ selector: SEL_A, question: '第一行 第二行', business_version: 4 })
+    expect(q('[data-testid=assistant-question-bubble]')!.textContent).toContain('第一行\n第二行')
+    expect(draft()).toBe('')
+
+    await type('\r\n\r\n')
+    expect(q<HTMLButtonElement>('[data-testid=assistant-submit]')!.disabled).toBe(true)
+    await type('含控制字符\u0007')
+    expect(q<HTMLButtonElement>('[data-testid=assistant-submit]')!.disabled).toBe(true)
+    await type('含制表\t符')
+    expect(q<HTMLButtonElement>('[data-testid=assistant-submit]')!.disabled).toBe(true)
+    expect(api.consult).toHaveBeenCalledTimes(1)
+  })
+
   it('输入法组合期间的 Enter 只确认候选字，不误发', async () => {
     const api = makeApi()
     await open(api)
@@ -260,6 +305,30 @@ describe('回答：结论在前，证据与记录按需展开', () => {
     expect(q('[data-testid=assistant-preview]')!.textContent).toContain('未提供')
     expect(q('[data-testid=assistant-preview]')!.textContent).toContain('不是下游渠道')
     expect(q('[data-testid=assistant-turns]')!.textContent).toContain('最近的试测质量如何？')
+  })
+
+  it('普通状态、意图与外部提供者说明收进「查看证据与记录」；待人工复核与低样本类标识留在正文旁', async () => {
+    await open(makeApi({ provider_failure: 'deadline' }))
+    await pick()
+    await ask('质量')
+    const details = q<HTMLDetailsElement>('[data-testid=assistant-details]')!
+    expect(details.querySelector('summary')!.textContent).toBe('查看证据与记录')
+    expect(details.textContent).toContain('已解释')
+    expect(details.querySelector('[data-testid=assistant-provider]')).not.toBeNull()
+    const outside = q('[data-testid=assistant-turn]')!.cloneNode(true) as HTMLElement
+    outside.querySelector('[data-testid=assistant-details]')!.remove()
+    expect(outside.textContent).toContain('已核实的目录试测')
+    expect(outside.textContent).not.toContain('已解释')
+    expect(outside.querySelector('[data-testid=assistant-provider]')).toBeNull()
+
+    for (const wrapper of wrappers.splice(0)) wrapper.unmount()
+    await open(makeApi({ status: 'manual_review', assessment: { evidence: [], flags: ['LowCoverage'] } }))
+    await pick()
+    await ask('质量')
+    const visible = q('[data-testid=assistant-turn]')!.cloneNode(true) as HTMLElement
+    visible.querySelector('[data-testid=assistant-details]')!.remove()
+    expect(visible.textContent).toContain('待人工复核')
+    expect(visible.textContent).toContain('低覆盖')
   })
 
   it('低覆盖、矛盾、过时在回答旁直接标出并在证据里分别说明；没有写入类按钮', async () => {
@@ -367,6 +436,50 @@ describe('失败不把旧答案当作新结果', () => {
     }
   })
 
+  it('403/409 后重新读取只剩一项：发送只打开选择器；显式选择不提问；再次发送才提问', async () => {
+    for (const kind of ['forbidden', 'context_changed'] as const) {
+      const ok = makeApi()
+      const consult = vi.fn().mockRejectedValueOnce(new ConsultationApiError(kind)).mockImplementation(ok.consult)
+      const two = [{ selector: SEL_A, businessVersion: 4 }, { selector: SEL_B, businessVersion: 4 }]
+      const fetchTargets = vi
+        .fn()
+        .mockImplementationOnce(async () => ({ targets: two, next: null }))
+        .mockImplementation(async () => ({ targets: [{ selector: SEL_A, businessVersion: 4 }], next: null }))
+      await open(makeApi({}, { consult, fetchTargets }))
+      await pick(SEL_A)
+      await ask('质量')
+      expect(consult).toHaveBeenCalledTimes(1)
+      expect(q(`[data-testid=${kind === 'forbidden' ? 'assistant-denied' : 'assistant-reselect'}]`)).not.toBeNull()
+      if (kind === 'forbidden') {
+        // 403 后用户手动重新读取目标；409 已经自动重读（只读）。
+        await openPicker()
+        Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('重新读取目标'))!.click()
+        await settle()
+        q<HTMLButtonElement>('[data-testid=assistant-target-dialog] button[aria-label=关闭]')!.click()
+        await settle()
+      }
+      expect(fetchTargets).toHaveBeenCalledTimes(2)
+
+      // 只剩一个选项、无续页，也不能代选：发送只打开选择器并保留草稿。
+      await ask('第二次输入')
+      expect(consult).toHaveBeenCalledTimes(1)
+      expect(q('[data-testid=assistant-target-dialog]')).not.toBeNull()
+      expect(q('[data-testid=assistant-need-target]')).not.toBeNull()
+      expect(draft()).toBe('第二次输入')
+
+      // 显式选择只是选择：不提问，草稿保留；再次发送才提问，请求带这个精确目标。
+      await pick(SEL_A)
+      expect(consult).toHaveBeenCalledTimes(1)
+      expect(draft()).toBe('第二次输入')
+      expect(q('[data-testid=assistant-reselect]')).toBeNull()
+      expect(q('[data-testid=assistant-denied]')).toBeNull()
+      await send()
+      expect(consult).toHaveBeenCalledTimes(2)
+      expect(consult.mock.calls[1]![0]).toEqual({ selector: SEL_A, question: '第二次输入', business_version: 4 })
+      for (const wrapper of wrappers.splice(0)) wrapper.unmount()
+    }
+  })
+
   it('409 后没有目标：再次发送只引导重新选择，不自动降级或重试', async () => {
     const consult = vi.fn().mockRejectedValue(new ConsultationApiError('context_changed'))
     const api = makeApi({}, { consult })
@@ -389,6 +502,9 @@ describe('失败不把旧答案当作新结果', () => {
     await pick(SEL_B)
     expect(q('[data-testid=assistant-turns]')).toBeNull()
     expect(draft()).toBe('')
-    expect(q('[data-testid=assistant-context]')!.textContent).toContain(SEL_B)
+    expect(q('[data-testid=assistant-target-button]')!.getAttribute('aria-label')).toBe('更换目标')
+    await openPicker()
+    expect(q(`button[data-selector="${SEL_B}"]`)!.getAttribute('aria-pressed')).toBe('true')
+    expect(q(`button[data-selector="${SEL_A}"]`)!.getAttribute('aria-pressed')).toBe('false')
   })
 })

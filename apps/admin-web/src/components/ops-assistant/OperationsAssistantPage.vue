@@ -7,13 +7,15 @@ import {
   MessageSquare,
   ShieldAlert,
   TriangleAlert,
+  X,
 } from '@lucide/vue'
 import { isValidQuestion, MAX_QUESTION_CHARS, type ConsultationApi } from '@/api/consultation'
 import type { TargetChoice } from '@/api/consultation-contract'
+import type { Turn } from '@/composables/useConsultation'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
 import { useConsultation } from '@/composables/useConsultation'
 import AssistantEvidence from './AssistantEvidence.vue'
@@ -24,7 +26,7 @@ import { FLAG_COPY, INTENT_LABEL, PROVIDER_COPY, describeConsultationError } fro
 // 运营助手聊天（只读）：进入即有输入框，提问时才需要一个获准的目录试测目标；答复只来自已核验的结构化证据。
 // - 目标选择器收进输入框旁的目标图标，点击才呈现；选目标只是选择，绝不自动发问。
 // - 提交时没有目标：本页恰好只有一个获准目标且没有续页，才在用户明确发送时使用这个精确目标；
-//   否则打开选择器并保留草稿。撤权或版本变化（403/409）后必须重新选择，不自动降级或重试。
+//   否则打开选择器并保留草稿。撤权或版本变化（403/409）后必须显式重新选择，即使刷新后只剩一个目标，也不自动降级或重试。
 // - 回合只在当前登录/目标的内存中；目标切换、离开页面（KeepAlive 停用）、退出与 401/403/409 后清除。
 // - 没有审批、回退或路由操作；聊天本身不写入任何东西。
 
@@ -34,6 +36,11 @@ const c = useConsultation({ api: props.api, autoLoad: props.autoLoad })
 const { targets, chat } = c
 
 const question = ref('')
+// Shift+Enter 的换行只在发出的提问副本里折成空格；草稿与显示仍用用户输入的原文。
+// 折叠后照常走严格的字符/字节/控制字符校验，其他控制字符继续被拒绝。
+const asked = ref(new Map<number, string>())
+const lastSent = ref('')
+const foldNewlines = (value: string) => value.replace(/\r\n|\r|\n/g, ' ')
 const pickerOpen = ref(false)
 const needTarget = ref(false)
 const messages = ref<HTMLElement | null>(null)
@@ -43,6 +50,7 @@ watch(
   () => chat.value.target,
   (_next, previous) => {
     if (previous !== null) question.value = ''
+    asked.value = new Map()
     needTarget.value = false
   },
 )
@@ -54,6 +62,7 @@ onDeactivated(() => {
   needTarget.value = false
   c.deactivate()
   question.value = ''
+  asked.value = new Map()
 })
 onActivated(() => {
   if (!deactivatedOnce) return
@@ -63,7 +72,7 @@ onActivated(() => {
 
 const asking = computed(() => chat.value.phase === 'asking')
 const failed = computed(() => chat.value.phase === 'failed')
-const valid = computed(() => isValidQuestion(question.value))
+const valid = computed(() => isValidQuestion(foldNewlines(question.value)))
 const invalidHint = computed(() => question.value.length > 0 && !valid.value)
 const failure = computed(() => describeConsultationError(chat.value.error))
 const turns = computed(() => chat.value.turns)
@@ -76,6 +85,21 @@ function soleTarget(): TargetChoice | null {
   return state.items[0] ?? null
 }
 
+const pendingShown = computed(() => {
+  const pending = chat.value.pending
+  return pending !== null && foldNewlines(lastSent.value) === pending ? lastSent.value : pending
+})
+const shownQuestion = (turn: Turn) => asked.value.get(turn.id) ?? turn.question
+
+/** 记下最新回合对应的原文（用于显示）；只在提问副本与折叠后的原文一致时记录。 */
+function remember(original: string) {
+  const latest = chat.value.turns.at(-1)
+  if (latest === undefined || asked.value.has(latest.id) || latest.question !== foldNewlines(original)) return
+  const next = new Map(asked.value)
+  next.set(latest.id, original)
+  asked.value = next
+}
+
 function askForTarget() {
   needTarget.value = true
   pickerOpen.value = true
@@ -84,13 +108,17 @@ function askForTarget() {
 async function submit() {
   if (!valid.value || asking.value) return
   if (chat.value.target === null) {
+    // 只有首次正常聊天才可代选唯一目标；撤权或版本变化（有提示）后必须显式选择。
+    if (chat.value.notice !== null) return askForTarget()
     const only = soleTarget()
     if (only === null) return askForTarget()
     c.select(only)
     if (chat.value.target === null) return askForTarget()
   }
   const sent = question.value
-  await c.ask(sent)
+  lastSent.value = sent
+  await c.ask(foldNewlines(sent))
+  remember(sent)
   // 只清掉刚发出的那份草稿；等待期间用户新写的内容保留。
   if (chat.value.phase === 'idle' && chat.value.target !== null && question.value === sent) question.value = ''
 }
@@ -111,7 +139,10 @@ function onSelect(target: TargetChoice) {
 
 function retry() {
   const pending = chat.value.pending
-  if (pending !== null && !asking.value) void c.ask(pending)
+  if (pending === null || asking.value) return
+  void c.ask(pending).then(() => {
+    if (foldNewlines(lastSent.value) === pending) remember(lastSent.value)
+  })
 }
 
 // 新回复或等待中的问题出现后，把最新一条滚到可见位置（输入框是粘底的，不会被盖住）。
@@ -177,23 +208,24 @@ watch(
           data-testid="assistant-turn"
         >
           <p class="ml-auto w-fit max-w-[85%] rounded-2xl bg-muted px-4 py-2 text-sm break-words whitespace-pre-wrap" data-testid="assistant-question-bubble">
-            {{ turn.question }}
+            {{ shownQuestion(turn) }}
           </p>
           <div class="min-w-0 space-y-2">
             <p class="text-sm leading-relaxed" data-testid="assistant-explanation">{{ turn.result.explanation }}</p>
-            <div class="flex flex-wrap items-center gap-1.5">
-              <Badge :variant="turn.result.status === 'explained' ? 'success' : 'warning'">
-                {{ turn.result.status === 'explained' ? '已解释' : '待人工复核' }}
-              </Badge>
-              <Badge>{{ INTENT_LABEL[turn.result.intent] }}</Badge>
+            <div v-if="turn.result.status !== 'explained' || turn.result.flags.length > 0" class="flex flex-wrap items-center gap-1.5">
+              <Badge v-if="turn.result.status !== 'explained'" variant="warning">待人工复核</Badge>
               <Badge v-for="flag in turn.result.flags" :key="flag" variant="warning">{{ FLAG_COPY[flag].label }}</Badge>
             </div>
-            <p v-if="turn.result.providerFailure" class="text-xs leading-relaxed text-muted-foreground" data-testid="assistant-provider">
-              {{ PROVIDER_COPY[turn.result.providerFailure] }}
-            </p>
             <details class="group rounded-lg border bg-card/60 px-3 py-2" data-testid="assistant-details">
               <summary class="cursor-pointer text-xs text-muted-foreground hover:text-foreground">查看证据与记录</summary>
               <div class="mt-3 space-y-3">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <Badge v-if="turn.result.status === 'explained'" variant="success">已解释</Badge>
+                  <Badge>{{ INTENT_LABEL[turn.result.intent] }}</Badge>
+                </div>
+                <p v-if="turn.result.providerFailure" class="text-xs leading-relaxed text-muted-foreground" data-testid="assistant-provider">
+                  {{ PROVIDER_COPY[turn.result.providerFailure] }}
+                </p>
                 <AssistantEvidence :result="turn.result" />
                 <AssistantHistory :history="turn.result.history" />
               </div>
@@ -204,7 +236,7 @@ watch(
 
       <div v-if="asking" class="min-w-0 scroll-mt-28 space-y-3" data-tail data-testid="assistant-pending">
         <p v-if="chat.pending" class="ml-auto w-fit max-w-[85%] rounded-2xl bg-muted px-4 py-2 text-sm break-words whitespace-pre-wrap">
-          {{ chat.pending }}
+          {{ pendingShown }}
         </p>
         <p role="status" class="flex items-center gap-2 text-sm text-muted-foreground" data-testid="assistant-asking">
           <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
@@ -242,8 +274,8 @@ watch(
           variant="ghost"
           size="sm"
           class="relative w-9 rounded-full px-0 text-muted-foreground pointer-coarse:min-h-11 pointer-coarse:w-11"
-          aria-label="选择目标"
-          title="选择目标"
+          :aria-label="chat.target ? '更换目标' : '选择目标'"
+          :title="chat.target ? '更换目标' : '选择目标'"
           aria-haspopup="dialog"
           data-testid="assistant-target-button"
           @click="pickerOpen = true"
@@ -281,20 +313,20 @@ watch(
       <p v-if="invalidHint" id="assistant-question-hint" class="px-1 text-xs text-warning">
         问题需非空、不超过 {{ MAX_QUESTION_CHARS }} 字符/1024 字节且不含控制字符。
       </p>
-      <p
-        v-if="chat.target"
-        class="truncate px-1 font-mono text-[11px] text-muted-foreground"
-        data-testid="assistant-context"
-      >
-        目标 {{ chat.target.selector }} · 业务版本 {{ chat.target.businessVersion }}
-      </p>
     </form>
 
     <Dialog :open="pickerOpen" @update:open="pickerOpen = $event">
       <DialogContent class="w-[min(94vw,32rem)]" data-testid="assistant-target-dialog">
-        <div class="border-b px-5 py-4">
-          <DialogTitle>选择目标</DialogTitle>
-          <DialogDescription class="mt-1">选择只是指定提问范围，不会自动发问。</DialogDescription>
+        <div class="flex items-start justify-between gap-3 border-b px-5 py-4">
+          <div class="min-w-0">
+            <DialogTitle>选择目标</DialogTitle>
+            <DialogDescription class="mt-1">选择只是指定提问范围，不会自动发问。</DialogDescription>
+          </div>
+          <DialogClose as-child>
+            <Button type="button" variant="ghost" size="sm" class="w-9 px-0 pointer-coarse:min-h-11 pointer-coarse:w-11" aria-label="关闭" title="关闭">
+              <X aria-hidden="true" />
+            </Button>
+          </DialogClose>
         </div>
         <div class="min-w-0 space-y-2 px-5 py-4" data-testid="assistant-master">
           <AssistantTargetPicker

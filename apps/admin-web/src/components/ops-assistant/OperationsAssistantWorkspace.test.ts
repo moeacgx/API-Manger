@@ -259,7 +259,7 @@ describe('打开工具不丢聊天上下文', () => {
       expect(document.querySelectorAll('[data-testid=assistant-turn]')).toHaveLength(1)
       expect(q('[data-testid=assistant-turns]')!.textContent).toContain('第一个问题')
       expect(q<HTMLTextAreaElement>('#assistant-question')!.value).toBe('还没发出的草稿')
-      expect(q('[data-testid=assistant-context]')!.textContent).toContain(SEL_A)
+      expect(q('[data-testid=assistant-target-button]')!.getAttribute('aria-label')).toBe('更换目标')
     }
     // 知识库的目标选择器是它自己的读取，不动聊天的目标与问答。
     await openTool('knowledge')

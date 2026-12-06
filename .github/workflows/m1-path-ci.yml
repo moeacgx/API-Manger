@@ -48,7 +48,6 @@ jobs:
           echo "API_MANGER_M1_SESSION=$session_token" >> "$GITHUB_ENV"
           echo "AUTH_ORIGIN=http://127.0.0.1:4173" >> "$GITHUB_ENV"
           echo "AUTH_INSECURE_LOOPBACK=1" >> "$GITHUB_ENV"
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO access_users(login,password_hash,role) VALUES ('m1_ci_session','isolated-ci-session','administrator'); INSERT INTO access_sessions(token_digest,actor_id,session_version) SELECT '$session_digest',id,session_version FROM access_users WHERE login='m1_ci_session'; INSERT INTO access_initialization(singleton) VALUES (true);"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -71,6 +70,11 @@ jobs:
           pnpm --dir apps/admin-web build
       - name: 显式迁移隔离库
         run: timeout --signal=TERM --kill-after=5s 55s target/debug/api-server --migrate
+      - name: 写入仅供本次隔离验收的 Cookie 会话
+        shell: bash
+        run: |
+          session_digest=$(printf '%s' "$API_MANGER_M1_SESSION" | sha256sum | cut -d' ' -f1)
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO access_users(login,password_hash,role) VALUES ('m1_ci_session','isolated-ci-session','administrator'); INSERT INTO access_sessions(token_digest,actor_id,session_version) SELECT '$session_digest',id,session_version FROM access_users WHERE login='m1_ci_session'; INSERT INTO access_initialization(singleton) VALUES (true);"
       - name: 同应用真实路径（最多 60 秒，不保存 trace 或令牌）
         shell: bash
         run: |

@@ -68,8 +68,7 @@ try {
   execFileSync('psql', [
     process.env.DATABASE_URL,
     '-v', 'ON_ERROR_STOP=1',
-    '-v', `site_id=${site.id}`,
-    '-c', "UPDATE catalog_sites SET authorization_state='authorized',version=version+1 WHERE id=:'site_id' AND NOT review_required",
+    '-c', `UPDATE catalog_sites SET authorization_state='authorized',version=version+1 WHERE id='${site.id}' AND NOT review_required`,
   ], { stdio: 'ignore' })
   await api('catalog/tags', { key: 'm1_fixture', name: '隔离验收标签', category_key: 'codex' })
   const group = await api(`catalog/sites/${site.id}/groups`, {

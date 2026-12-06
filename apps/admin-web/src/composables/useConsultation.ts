@@ -50,6 +50,11 @@ export interface UseConsultationOptions {
 const idleTargets = (): TargetsState => ({ phase: 'idle', items: [], next: null, loadingMore: false, error: null })
 const idleChat = (): ChatState => ({ target: null, turns: [], phase: 'idle', pending: null, error: null, notice: null })
 
+/** 聊天允许分行输入，服务端提问仍用已有的单行合同。 */
+export function consultationQuestionForRequest(question: string): string {
+  return question.replace(/\r\n|\r|\n/g, ' ')
+}
+
 function kindOf(error: unknown): string | null {
   return error instanceof ConsultationApiError ? error.kind : null
 }
@@ -163,7 +168,8 @@ export function useConsultation(options: UseConsultationOptions = {}) {
   async function ask(question: string) {
     const target = chat.value.target
     if (stopped || target === null || chat.value.phase === 'asking') return
-    if (!isValidQuestion(question)) {
+    const requestQuestion = consultationQuestionForRequest(question)
+    if (!isValidQuestion(requestQuestion)) {
       chat.value = { ...chat.value, phase: 'failed', pending: null, error: new ConsultationApiError('invalid'), notice: null }
       return
     }
@@ -175,7 +181,7 @@ export function useConsultation(options: UseConsultationOptions = {}) {
     chat.value = { ...chat.value, phase: 'asking', pending: question, error: null, notice: null }
     try {
       const result = await api.consult(
-        { selector: target.selector, question, business_version: target.businessVersion },
+        { selector: target.selector, question: requestQuestion, business_version: target.businessVersion },
         { signal: ctl.signal },
       )
       if (stopped || seq !== askSeq || startedIn !== sessionEpoch() || chat.value.target !== target) return
@@ -184,6 +190,7 @@ export function useConsultation(options: UseConsultationOptions = {}) {
       }
       const turns = [...chat.value.turns, { id: ++turnId, question, result }].slice(-MAX_TURNS)
       chat.value = { ...chat.value, turns, phase: 'idle', pending: null, error: null }
+      return true
     } catch (error) {
       if (stopped || seq !== askSeq || chat.value.target !== target) return
       const kind = kindOf(error)

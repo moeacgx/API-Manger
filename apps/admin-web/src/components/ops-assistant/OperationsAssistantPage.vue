@@ -11,13 +11,12 @@ import {
 } from '@lucide/vue'
 import { isValidQuestion, MAX_QUESTION_CHARS, type ConsultationApi } from '@/api/consultation'
 import type { TargetChoice } from '@/api/consultation-contract'
-import type { Turn } from '@/composables/useConsultation'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
-import { useConsultation } from '@/composables/useConsultation'
+import { consultationQuestionForRequest, useConsultation } from '@/composables/useConsultation'
 import AssistantEvidence from './AssistantEvidence.vue'
 import AssistantHistory from './AssistantHistory.vue'
 import AssistantTargetPicker from './AssistantTargetPicker.vue'
@@ -36,11 +35,6 @@ const c = useConsultation({ api: props.api, autoLoad: props.autoLoad })
 const { targets, chat } = c
 
 const question = ref('')
-// Shift+Enter 的换行只在发出的提问副本里折成空格；草稿与显示仍用用户输入的原文。
-// 折叠后照常走严格的字符/字节/控制字符校验，其他控制字符继续被拒绝。
-const asked = ref(new Map<number, string>())
-const lastSent = ref('')
-const foldNewlines = (value: string) => value.replace(/\r\n|\r|\n/g, ' ')
 const pickerOpen = ref(false)
 const needTarget = ref(false)
 const messages = ref<HTMLElement | null>(null)
@@ -50,7 +44,6 @@ watch(
   () => chat.value.target,
   (_next, previous) => {
     if (previous !== null) question.value = ''
-    asked.value = new Map()
     needTarget.value = false
   },
 )
@@ -62,7 +55,6 @@ onDeactivated(() => {
   needTarget.value = false
   c.deactivate()
   question.value = ''
-  asked.value = new Map()
 })
 onActivated(() => {
   if (!deactivatedOnce) return
@@ -72,7 +64,7 @@ onActivated(() => {
 
 const asking = computed(() => chat.value.phase === 'asking')
 const failed = computed(() => chat.value.phase === 'failed')
-const valid = computed(() => isValidQuestion(foldNewlines(question.value)))
+const valid = computed(() => isValidQuestion(consultationQuestionForRequest(question.value)))
 const invalidHint = computed(() => question.value.length > 0 && !valid.value)
 const failure = computed(() => describeConsultationError(chat.value.error))
 const turns = computed(() => chat.value.turns)
@@ -83,21 +75,6 @@ function soleTarget(): TargetChoice | null {
   const state = targets.value
   if (state.phase !== 'ready' || state.next !== null || state.items.length !== 1) return null
   return state.items[0] ?? null
-}
-
-const pendingShown = computed(() => {
-  const pending = chat.value.pending
-  return pending !== null && foldNewlines(lastSent.value) === pending ? lastSent.value : pending
-})
-const shownQuestion = (turn: Turn) => asked.value.get(turn.id) ?? turn.question
-
-/** 记下最新回合对应的原文（用于显示）；只在提问副本与折叠后的原文一致时记录。 */
-function remember(original: string) {
-  const latest = chat.value.turns.at(-1)
-  if (latest === undefined || asked.value.has(latest.id) || latest.question !== foldNewlines(original)) return
-  const next = new Map(asked.value)
-  next.set(latest.id, original)
-  asked.value = next
 }
 
 function askForTarget() {
@@ -116,11 +93,8 @@ async function submit() {
     if (chat.value.target === null) return askForTarget()
   }
   const sent = question.value
-  lastSent.value = sent
-  await c.ask(foldNewlines(sent))
-  remember(sent)
   // 只清掉刚发出的那份草稿；等待期间用户新写的内容保留。
-  if (chat.value.phase === 'idle' && chat.value.target !== null && question.value === sent) question.value = ''
+  if (await c.ask(sent) && question.value === sent) question.value = ''
 }
 
 function onEnter(event: KeyboardEvent) {
@@ -140,8 +114,8 @@ function onSelect(target: TargetChoice) {
 function retry() {
   const pending = chat.value.pending
   if (pending === null || asking.value) return
-  void c.ask(pending).then(() => {
-    if (foldNewlines(lastSent.value) === pending) remember(lastSent.value)
+  void c.ask(pending).then((answered) => {
+    if (answered && question.value === pending) question.value = ''
   })
 }
 
@@ -208,7 +182,7 @@ watch(
           data-testid="assistant-turn"
         >
           <p class="ml-auto w-fit max-w-[85%] rounded-2xl bg-muted px-4 py-2 text-sm break-words whitespace-pre-wrap" data-testid="assistant-question-bubble">
-            {{ shownQuestion(turn) }}
+            {{ turn.question }}
           </p>
           <div class="min-w-0 space-y-2">
             <p class="text-sm leading-relaxed" data-testid="assistant-explanation">{{ turn.result.explanation }}</p>
@@ -236,7 +210,7 @@ watch(
 
       <div v-if="asking" class="min-w-0 scroll-mt-28 space-y-3" data-tail data-testid="assistant-pending">
         <p v-if="chat.pending" class="ml-auto w-fit max-w-[85%] rounded-2xl bg-muted px-4 py-2 text-sm break-words whitespace-pre-wrap">
-          {{ pendingShown }}
+          {{ chat.pending }}
         </p>
         <p role="status" class="flex items-center gap-2 text-sm text-muted-foreground" data-testid="assistant-asking">
           <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />

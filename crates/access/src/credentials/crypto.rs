@@ -180,6 +180,69 @@ impl KeyRing {
         let text = std::str::from_utf8(&plaintext).map_err(|_| Reason::CryptoFailed)?;
         Ok(Secret::new(text.to_owned()))
     }
+
+    pub fn seal_site_connection(
+        &self,
+        context: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, Reason> {
+        if plaintext.is_empty() || plaintext.len() > 8192 {
+            return Err(Reason::CryptoFailed);
+        }
+        let key = self.keys.get(&self.active).ok_or(Reason::CryptoFailed)?;
+        let cipher =
+            ChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| Reason::CryptoFailed)?;
+        let mut nonce = [0; 12];
+        OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| Reason::CryptoFailed)?;
+        let encrypted = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &site_connection_aad(self.active, context),
+                },
+            )
+            .map_err(|_| Reason::CryptoFailed)?;
+        let mut envelope = self.active.to_be_bytes().to_vec();
+        envelope.extend(nonce);
+        envelope.extend(encrypted);
+        Ok(envelope)
+    }
+
+    pub fn open_site_connection(
+        &self,
+        context: &[u8],
+        envelope: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, Reason> {
+        if !(33..=8224).contains(&envelope.len()) {
+            return Err(Reason::CryptoFailed);
+        }
+        let version =
+            i32::from_be_bytes(envelope[..4].try_into().map_err(|_| Reason::CryptoFailed)?);
+        let key = self.keys.get(&version).ok_or(Reason::CryptoFailed)?;
+        let cipher =
+            ChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| Reason::CryptoFailed)?;
+        cipher
+            .decrypt(
+                Nonce::from_slice(&envelope[4..16]),
+                Payload {
+                    msg: &envelope[16..],
+                    aad: &site_connection_aad(version, context),
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| Reason::CryptoFailed)
+    }
+}
+
+fn site_connection_aad(version: i32, context: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(33 + context.len()));
+    bytes.extend_from_slice(b"api-manger/site-connection/v1");
+    bytes.extend_from_slice(&version.to_be_bytes());
+    bytes.extend_from_slice(context);
+    bytes
 }
 fn version(raw: &str) -> Result<i32, Reason> {
     raw.parse::<i32>()

@@ -79,6 +79,7 @@ dependencies = [
  "api-manger-access",
  "api-manger-catalog",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "image",
  "reqwest",
@@ -89,6 +90,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -263,6 +265,7 @@ dependencies = [
  "api-manger-traffic",
  "api-manger-traffic-store",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "rpassword",
@@ -274,6 +277,7 @@ dependencies = [
  "tokio",
  "tower",
  "url",
+ "zeroize",
 ]
 
 [[package]]

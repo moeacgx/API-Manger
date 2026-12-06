@@ -144,6 +144,10 @@ fn unavailable(path: &str, method: &Method) -> Response {
         json!({"error":{"code":"finance_unavailable","message":"财务数据暂不可用"}})
     } else if path.starts_with("/api/v1/traffic/") {
         json!({"error":{"code":"traffic_history_unavailable"}})
+    } else if path.starts_with("/api/v1/catalog/sites/")
+        && (path.ends_with("/api-connection") || path.ends_with("/api-connection/test"))
+    {
+        json!({"error":{"code":"connection_unavailable","message":"站点 API 连接暂不可用"}})
     } else if path.starts_with("/api/v1/ops/knowledge/") {
         json!({"error":{"code":"knowledge_unavailable","message":"知识操作未完成，请核对会话、权限、登记或版本"}})
     } else if path.starts_with("/api/v1/ops/agent/") {

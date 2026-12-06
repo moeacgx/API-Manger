@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CatalogApiError, type CatalogMetadata, type MetadataApi } from '@/api/catalog'
+import type { SiteConnection, SiteConnectionApi } from '@/api/site-api-connection'
 import { Dialog } from '@/components/ui/dialog'
 import type { MetadataTarget } from '@/composables/useCatalogMetadata'
 import MetadataEditorDialog from './MetadataEditorDialog.vue'
@@ -41,16 +42,65 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
+interface OpenDialogOptions {
+  /** 'default' 保留组件打开的默认页签；'profile' 让旧资料编辑用例直接停在站点资料。 */
+  tab?: 'default' | 'profile'
+}
+
 async function openDialog(
   api: MetadataApi,
   target: MetadataTarget = { kind: 'site', id: 's1', name: '星云样例站' },
+  connectionApi: SiteConnectionApi = makeConnectionApi(),
+  options: OpenDialogOptions = {},
 ) {
   const wrapper = mount(MetadataEditorDialog, {
-    props: { open: true, target, api },
+    props: { open: true, target, api, connectionApi },
     attachTo: document.body,
   })
   await flushPromises()
+  // 站点默认停在「API 连接」；旧资料编辑用例先切到「站点资料」，
+  // 与默认页签相关的用例显式传 { tab: 'default' }。
+  if ((options.tab ?? 'profile') === 'profile' && target.kind === 'site') {
+    await selectTab('站点资料')
+  }
   return wrapper
+}
+
+function connectionFixture(overrides: Partial<SiteConnection> = {}): SiteConnection {
+  return {
+    site_id: 's1',
+    version: 2,
+    platform: 'sub2api',
+    availability: 'available',
+    methods: [{ kind: 'account', account_field: 'username' }],
+    connection: null,
+    ...overrides,
+  }
+}
+
+function makeConnectionApi(overrides: Partial<SiteConnectionApi> = {}): SiteConnectionApi {
+  return {
+    fetchConnection: vi.fn(async (siteId) => connectionFixture({ site_id: siteId })),
+    testConnection: vi.fn(),
+    saveConnection: vi.fn(),
+    ...overrides,
+  }
+}
+
+function tab(label: string): HTMLButtonElement {
+  const found = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((element) =>
+    (element.textContent ?? '').includes(label),
+  )
+  if (!found) throw new Error(`找不到页签 ${label}`)
+  return found
+}
+
+// Reka 的页签在 mousedown 时切换，真实点击也会先发 mousedown。
+async function selectTab(label: string) {
+  const element = tab(label)
+  element.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true }))
+  element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  await flushPromises()
 }
 
 function text(): string {
@@ -76,6 +126,17 @@ async function typeName(value: string) {
   input.value = value
   input.dispatchEvent(new Event('input'))
   await flushPromises()
+}
+
+async function setInput(id: string, value: string) {
+  const input = document.getElementById(id) as HTMLInputElement
+  input.value = value
+  input.dispatchEvent(new Event('input'))
+  await flushPromises()
+}
+
+function inputValue(id: string): string {
+  return (document.getElementById(id) as HTMLInputElement).value
 }
 
 function chooseFile(file: File) {
@@ -381,5 +442,117 @@ describe('资料编辑对话框：保存期间关闭门禁', () => {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     await flushPromises()
     expect(wrapper.emitted('update:open')?.[0]).toEqual([false])
+  })
+})
+
+describe('站点编辑：API 连接页签', () => {
+  it('站点编辑默认停在「API 连接」并读取当前连接', async () => {
+    const connectionApi = makeConnectionApi()
+    await openDialog(makeApi(), undefined, connectionApi, { tab: 'default' })
+
+    expect(tab('API 连接').getAttribute('aria-selected')).toBe('true')
+    expect(tab('站点资料').getAttribute('aria-selected')).toBe('false')
+    expect(connectionApi.fetchConnection).toHaveBeenCalledWith('s1', expect.anything())
+    expect(text()).toContain('上游连接')
+    expect(text()).toContain('尚未保存连接')
+    // 资料面板保留在 DOM 里但在未选中时隐藏，目录页的既有“编辑器已打开”判断不受影响。
+    const profilePanel = document.getElementById('metadata-name')?.closest('[role="tabpanel"]')
+    expect(profilePanel?.getAttribute('data-state')).toBe('inactive')
+  })
+
+  it('站点资料可切换并保留原保存流程，切回 API 连接会重新读取', async () => {
+    const api = makeApi()
+    const connectionApi = makeConnectionApi()
+    await openDialog(api, undefined, connectionApi, { tab: 'default' })
+
+    await selectTab('站点资料')
+    expect(tab('站点资料').getAttribute('aria-selected')).toBe('true')
+    expect(document.getElementById('metadata-name')).not.toBeNull()
+    expect(
+      document.getElementById('metadata-name')?.closest('[role="tabpanel"]')?.getAttribute('data-state'),
+    ).toBe('active')
+
+    await typeName('新的站点名')
+    submitButton().click()
+    await flushPromises()
+
+    expect(api.saveMetadata).toHaveBeenCalledWith(
+      'site',
+      's1',
+      { expected_version: 3, display_name: '新的站点名' },
+      expect.anything(),
+    )
+
+    await selectTab('API 连接')
+    expect(connectionApi.fetchConnection).toHaveBeenCalledTimes(2)
+  })
+
+  it('分组与模型线路没有 API 连接页签，也不请求连接', async () => {
+    const targets: MetadataTarget[] = [
+      { kind: 'group', id: 'g1', name: '样例分组' },
+      { kind: 'line', id: 'l1', name: '样例线路' },
+    ]
+    for (const target of targets) {
+      document.body.innerHTML = ''
+      const connectionApi = makeConnectionApi()
+      await openDialog(makeApi(), target, connectionApi)
+      expect(document.querySelector('[role="tab"]')).toBeNull()
+      expect(text()).not.toContain('API 连接')
+      expect(connectionApi.fetchConnection).not.toHaveBeenCalled()
+      expect(document.getElementById('metadata-name')).not.toBeNull()
+    }
+  })
+
+  it('关闭后重开仍默认「API 连接」，不残留上一次的连接草稿', async () => {
+    const connectionApi = makeConnectionApi()
+    const wrapper = await openDialog(makeApi(), undefined, connectionApi, { tab: 'default' })
+
+    await setInput('site-connection-address', 'https://draft.example.org')
+    await setInput('site-connection-account', 'admin')
+    await setInput('site-connection-secret', 'draft-value')
+
+    // 先切到站点资料再关闭：重开不能记住这个选择。
+    await selectTab('站点资料')
+    wrapper.setProps({ open: false })
+    await flushPromises()
+    wrapper.setProps({ open: true })
+    await flushPromises()
+
+    expect(tab('API 连接').getAttribute('aria-selected')).toBe('true')
+    expect(connectionApi.fetchConnection).toHaveBeenCalledTimes(2)
+    expect(inputValue('site-connection-address')).toBe('')
+    expect(inputValue('site-connection-secret')).toBe('')
+  })
+
+  it('换站点后仍默认「API 连接」，并清空上一个站点的连接草稿', async () => {
+    const connectionApi = makeConnectionApi()
+    const wrapper = await openDialog(
+      makeApi(),
+      { kind: 'site', id: 's1', name: '站点 A' },
+      connectionApi,
+      { tab: 'default' },
+    )
+
+    await setInput('site-connection-address', 'https://draft.example.org')
+    await setInput('site-connection-secret', 'draft-value')
+
+    await wrapper.setProps({ target: { kind: 'site', id: 's2', name: '站点 B' } })
+    await flushPromises()
+
+    expect(tab('API 连接').getAttribute('aria-selected')).toBe('true')
+    expect(connectionApi.fetchConnection).toHaveBeenLastCalledWith('s2', expect.anything())
+    expect(inputValue('site-connection-address')).toBe('')
+    expect(inputValue('site-connection-secret')).toBe('')
+  })
+
+  it('从站点切到分组时回到唯一资料表单，不显示页签', async () => {
+    const wrapper = await openDialog(makeApi(), undefined, makeConnectionApi(), { tab: 'default' })
+
+    await wrapper.setProps({ target: { kind: 'group', id: 'g1', name: '样例分组' } })
+    await flushPromises()
+
+    expect(document.querySelector('[role="tab"]')).toBeNull()
+    expect(text()).toContain('编辑分组资料')
+    expect(document.getElementById('metadata-name')).not.toBeNull()
   })
 })

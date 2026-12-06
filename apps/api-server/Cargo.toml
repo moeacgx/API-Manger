@@ -43,6 +43,8 @@ serde_json.workspace = true
 chrono.workspace = true
 rust_decimal.workspace = true
 url.workspace = true
+base64 = "=0.22.1"
+zeroize = "1"
 rpassword = "=7.4.0"
 
 [dev-dependencies]

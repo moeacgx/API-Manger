@@ -531,6 +531,10 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     ] {
         let mut enabled = spec(target);
         enabled["enabled"] = json!(true);
+        // 跨实例权限夹具不能争抢同一线路，否则正式执行会被目标冲突门禁排除。
+        if target == "upstream-b" {
+            enabled["tag_keys"] = json!(["other_fixture"]);
+        }
         assert_eq!(
             call(
                 &app,
@@ -647,6 +651,10 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
     let manual_sentinel = manual_receipt["items"][0]["job"]["id"].as_str().unwrap();
     // 经正式规则执行队列和确定性模拟 Worker 产生审批任务；手动任务保持原样。
     let worker = Intake::new(pool.clone());
+    // claim 的参数只是优先级；先持有手动任务，避免执行队列耗尽后回退领取它。
+    let manual_claim = worker.claim(ClaimKind::Job).await.unwrap().unwrap();
+    assert_eq!(manual_claim.kind, ClaimKind::Job);
+    assert_eq!(manual_claim.job_id, manual_sentinel);
     for _ in 0..16 {
         let Some(claim) = worker.claim(ClaimKind::Execution).await.unwrap() else {
             break;
@@ -668,6 +676,11 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         };
         assert!(worker.step(&claim).await.unwrap());
     }
+    worker.release(&manual_claim).await.unwrap();
+    let execution = worker.execution(exec).await.unwrap();
+    assert_eq!(execution.status, "completed");
+    assert_eq!(execution.created, 1, "{execution:?}");
+    assert_eq!(execution.excluded, 0, "{execution:?}");
     let manual_id: String = sqlx::query_scalar(
         "SELECT id FROM intake_jobs WHERE source='rule' AND rule_id=$1 ORDER BY created_at DESC LIMIT 1",
     )
@@ -873,7 +886,8 @@ async fn cookie_routes_enforce_roles_scopes_revocation_and_atomic_audit() {
         Value::Null,
     )
     .await;
-    assert_eq!(jobs["total"], 1);
+    // 同实例可见正式执行产生的任务和 scoped-a；另一实例的 scoped-b 仍不可见。
+    assert_eq!(jobs["total"], 2);
     assert_eq!(jobs["items"][0]["id"], "scoped-a");
     assert_eq!(
         call(

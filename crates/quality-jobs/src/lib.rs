@@ -1,5 +1,6 @@
 //! 正式逐模型计划、持久预算和证据；不持有下游同步权。
 pub mod artifacts;
+pub mod comparison;
 pub mod credentials;
 pub mod domain;
 pub mod postgres;

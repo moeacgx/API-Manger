@@ -19,6 +19,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "support/comparison.rs"]
+mod comparison;
+
 static NEXT_TEST_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
 /// ASCII 小写、定长字段；PID 隔开进程，原子序号隔开同进程并发测试。

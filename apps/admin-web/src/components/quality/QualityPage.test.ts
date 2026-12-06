@@ -11,6 +11,8 @@ import type {
   PublicTargetSnapshot,
 } from '@/api/quality'
 import { QualityApiError } from '@/api/quality'
+import type { ComparisonApi } from '@/api/quality-comparison'
+import { buildResponse, cedarScenario } from '@/api/quality-comparison-fixtures'
 import QualityPage from '@/components/quality/QualityPage.vue'
 
 // DOM 回归：同组一过一不过、缺证据不显示资格、版本冲突保留草稿、
@@ -548,10 +550,9 @@ describe('模型测试页：证据', () => {
     expect(table.exists()).toBe(true)
     expect(table.text()).toContain('协议夹具 · 非实测')
     expect(wrapper.find('[data-testid="evidence-list"]').exists()).toBe(true)
-    // 所选类型的近 7 天柱图随页出现；口径收进帮助入口，不在首屏占行。
-    const chart = wrapper.find('[data-testid="kind-chart"]')
-    expect(chart.text()).toContain('可用性 · 近 7 天每日')
-    expect(chart.text()).not.toContain('仅当前已加载的分页证据')
+    // 混合各渠道的每日总柱图已被「渠道质量对比」取代：页内不再有按日柱图。
+    expect(wrapper.find('[data-testid="channel-comparison"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="kind-chart"]').exists()).toBe(false)
 
     wrapper.unmount()
     document.body.innerHTML = ''
@@ -769,17 +770,12 @@ describe('模型测试页：公开白名单回执', () => {
     expect(visibleRows).toHaveLength(1)
     expect(visibleRows[0]!.text()).not.toContain('无可展示证据')
 
-    // 图表只统计可见行：12-01 这天 1 轮、1 次样本；隐藏行单独说明。
-    const dayButton = wrapper.find('[data-testid="kind-chart"] [data-day="2026-12-01"]')
-    expect(dayButton.text()).toContain('1 轮 · 1 次')
+    // 统计只含可见行；隐藏行单独说明。
     expect(wrapper.find('[data-testid="hidden-evidence-note"]').text()).toContain('1 条记录无可展示证据')
     expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 1 / 完成 1')
-    // 折叠明细仍按来源分开，保留正式实测标签。
-    expect(wrapper.find('[data-testid="kind-detail"]').text()).toContain('正式授权实测')
 
     const otherTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().startsWith('其他记录'))!
     await otherTab.trigger('click')
-    expect(wrapper.find('[data-testid="kind-chart"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="kind-summary"]').exists()).toBe(false)
     const hiddenRows = wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr')
     expect(hiddenRows).toHaveLength(1)
@@ -817,7 +813,6 @@ describe('模型测试页：公开白名单回执', () => {
     await settle()
     expect(api.fetchEvidence.mock.calls[1]![1]).toMatchObject({ after: 2 })
     expect(wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr')).toHaveLength(2)
-    expect(wrapper.find('[data-testid="kind-chart"] [data-day="2026-12-01"]').text()).toContain('2 轮 · 2 次')
 
     wrapper.unmount()
     document.body.innerHTML = ''
@@ -1049,7 +1044,7 @@ describe('模型测试页：默认结果优先', () => {
   })
 })
 
-describe('模型测试页：每日柱图与下钻', () => {
+describe('模型测试页：测项统计与渠道对比', () => {
   function failedAvailability(id: number, recordedAt: string): VisibleEvidenceItem {
     const item = evidenceItem({ id, round: id, outcome: 'failed', recorded_at: recordedAt })
     item.evidence = {
@@ -1067,50 +1062,25 @@ describe('模型测试页：每日柱图与下钻', () => {
     return item
   }
 
-  it('近 7 天按本地日期分桶，点击一天下钻运行记录与通过率，再点取消；没有记录的天留空', async () => {
+  it('不再有混合各渠道的每日总柱图；当前筛选的通过率仍只统计已加载记录', async () => {
     const day1 = evidenceItem({ id: 1, recorded_at: '2026-12-01T10:00:00Z' })
     const day2 = failedAvailability(2, '2026-12-02T10:00:00Z')
-    // 早于 7 天窗口：不画进图，但仍在列表里。
     const older = evidenceItem({ id: 3, round: 3, recorded_at: '2026-11-01T10:00:00Z' })
     const api = makeApi({
       fetchEvidence: vi.fn().mockResolvedValue({ items: [older, day1, day2], next_after: null, limit: 50 }),
     })
     const wrapper = await mountPage(api)
 
-    const bars = wrapper.findAll('[data-testid="kind-chart"] [data-day]')
-    expect(bars).toHaveLength(7)
-    expect(bars[0]!.attributes('data-day')).toBe('2026-11-27')
-    expect(bars[6]!.attributes('data-day')).toBe('2026-12-03')
-    const byDay = (key: string) => wrapper.find(`[data-testid="kind-chart"] [data-day="${key}"]`)
-    expect(byDay('2026-12-01').text()).toContain('100%')
-    expect(byDay('2026-12-02').text()).toContain('0%')
-    // 当天没有记录：显示 —，不补 0%。
-    expect(byDay('2026-12-03').text()).toContain('—')
-    expect(byDay('2026-12-03').text()).not.toContain('0%')
-    expect(wrapper.find('[data-testid="kind-chart"]').text()).toContain('另有 1 条更早')
-
-    const rowCount = () => wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr').length
-    expect(rowCount()).toBe(3)
+    expect(wrapper.find('[data-testid="kind-chart"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="round-evidence"] [data-day]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="evidence-table"]').findAll('tbody tr')).toHaveLength(3)
     expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 2 / 完成 3')
-
-    await byDay('2026-12-02').trigger('click')
-    expect(byDay('2026-12-02').attributes('aria-pressed')).toBe('true')
-    expect(rowCount()).toBe(1)
-    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 0 / 完成 1')
-    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('已按 12-02 下钻')
-
-    await byDay('2026-12-02').trigger('click')
-    expect(rowCount()).toBe(3)
-
-    // 没有记录的一天：空态说明，不当作零样本。
-    await byDay('2026-12-03').trigger('click')
-    expect(wrapper.find('[data-state="kind-empty"]').text()).toContain('不等于该测项通过或零样本')
 
     wrapper.unmount()
     document.body.innerHTML = ''
   })
 
-  it('切换测试类型会取消下钻，且不同类型的图各自独立', async () => {
+  it('不同测试类型的统计各自独立，切换页签不会串数', async () => {
     const availability = evidenceItem({ id: 1, recorded_at: '2026-12-01T10:00:00Z' })
     const cache = evidenceItem({ id: 2, round: 2, outcome: 'failed', recorded_at: '2026-12-01T11:00:00Z' })
     cache.evidence = {
@@ -1123,18 +1093,184 @@ describe('模型测试页：每日柱图与下钻', () => {
     })
     const wrapper = await mountPage(api)
 
-    await wrapper.find('[data-testid="kind-chart"] [data-day="2026-12-01"]').trigger('click')
-    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('已按 12-01 下钻')
-
+    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 1 / 完成 1')
     await wrapper
       .findAll('[role="tab"]')
       .find((tab) => tab.text().startsWith('缓存稳定性'))!
       .trigger('click')
-    const chart = wrapper.find('[data-testid="kind-chart"]')
-    expect(chart.text()).toContain('缓存稳定性 · 近 7 天每日')
-    expect(chart.find('[data-day="2026-12-01"]').text()).toContain('0%')
-    expect(chart.find('[data-day="2026-12-01"]').attributes('aria-pressed')).toBe('false')
+    expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 0 / 完成 1')
     expect(wrapper.find('[data-testid="kind-summary"]').text()).not.toContain('下钻')
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('模型测试页：渠道质量对比联动', () => {
+  it('对比里的逐轮证据复用既有证据抽屉；渠道入口只带精确站点 ID 转发给页面', async () => {
+    const fetchChannelComparison = vi.fn<ComparisonApi['fetchChannelComparison']>(async (_key, base, drill) =>
+      buildResponse(cedarScenario(), base, drill),
+    )
+    const api = makeApi({
+      fetchEvidence: vi.fn().mockResolvedValue({ items: [evidenceItem({ id: 1 })], next_after: null, limit: 50 }),
+    })
+    const wrapper = mount(QualityPage, {
+      props: {
+        api: asApi(api),
+        role: 'administrator',
+        comparisonApi: { fetchChannelComparison },
+        comparisonNow: () => new Date('2026-12-06T06:00:00Z'),
+      },
+      attachTo: document.body,
+    })
+    await settle()
+
+    // 方案版本来自当前方案；口径来自已加载的证据。
+    const base = fetchChannelComparison.mock.calls[0]![1]
+    expect(base.planVersion).toBe(2)
+    expect(base.checkKind).toBe('availability')
+    expect(base.source).toBe('authorized_trial')
+
+    await wrapper.find('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
+    await settle()
+    await wrapper.find('[data-testid="group-rounds"] summary').trigger('click')
+    await wrapper.find('[data-testid="round-row"] button').trigger('click')
+    await settle()
+    expect(dialogText()).toContain('只读证据摘要')
+    expect(dialogText()).toContain('正式授权实测')
+    buttonByText('关闭证据详情')?.click()
+    await settle()
+
+    await wrapper.find('[data-testid="drill-group"] [data-testid="open-channel-edit"]').trigger('click')
+    expect(wrapper.emitted('open-channel')).toEqual([[{ siteId: 'cedar', intent: 'edit' }]])
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+})
+
+describe('模型测试页：撤权前发起的历史分页不能解锁旧证据', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>((r) => {
+      resolve = r
+    })
+    return { promise, resolve }
+  }
+
+  type Page = { items: VisibleEvidenceItem[]; next_after: number | null; limit: number }
+  const page = (ids: number[]): Page => ({
+    items: ids.map((id) => evidenceItem({ id, round: id })),
+    next_after: ids[ids.length - 1]!,
+    limit: 2,
+  })
+
+  async function setup() {
+    const control = { revoked: false }
+    const fetchChannelComparison = vi.fn<ComparisonApi['fetchChannelComparison']>(async (_key, base, drill) => {
+      if (control.revoked) throw new QualityApiError('forbidden', 403)
+      return buildResponse(cedarScenario(), base, { ...drill, limit: 5 })
+    })
+    const pendingMore = deferred<Page>()
+    const fetchEvidence = vi
+      .fn()
+      .mockResolvedValueOnce(page([1, 2]))
+      .mockImplementationOnce(() => pendingMore.promise)
+      .mockResolvedValue(page([5, 6]))
+    const api = makeApi({ fetchEvidence })
+    const wrapper = mount(QualityPage, {
+      props: {
+        api: asApi(api),
+        role: 'administrator',
+        comparisonApi: { fetchChannelComparison },
+        comparisonNow: () => new Date('2026-12-06T06:00:00Z'),
+      },
+      attachTo: document.body,
+    })
+    await settle()
+
+    const details = () =>
+      wrapper.findAll('[data-testid="evidence-table"] button').filter((button) => button.text() === '详情')
+    const pageButton = (text: string) =>
+      wrapper.findAll('button').find((button) => button.text().trim() === text)
+
+    // 打开对比下钻与一条已缓存的逐轮证据，再让旧历史分页悬空。
+    await wrapper.find('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
+    await settle()
+    await details()[0]!.trigger('click')
+    await settle()
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+    await pageButton('加载更晚的证据')!.trigger('click')
+    await settle()
+    expect(fetchEvidence).toHaveBeenCalledTimes(2)
+
+    // 撤权：对比读取 403，抽屉立即关闭。
+    control.revoked = true
+    await wrapper.get('[data-testid="load-more-evidence"]').trigger('click')
+    await settle()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(wrapper.find('[data-testid="evidence-revoked-note"]').exists()).toBe(true)
+    return { wrapper, details, pageButton, pendingMore, fetchEvidence, control }
+  }
+
+  it('撤权前发起的 loadMore 在撤权后返回 200 新数组：仍不能打开旧证据', async () => {
+    const { wrapper, details, pendingMore } = await setup()
+
+    pendingMore.resolve(page([3, 4]))
+    await settle()
+
+    // 旧请求已合入新数组、phase=ready、无错误——但请求代次早于撤权，门禁不能解开。
+    expect(wrapper.findAll('[data-testid="evidence-table"] tbody tr').length).toBeGreaterThan(2)
+    expect(wrapper.find('[data-testid="evidence-revoked-note"]').exists()).toBe(true)
+    for (const button of details()) {
+      expect(button.attributes('disabled')).toBeDefined()
+      await button.trigger('click')
+    }
+    const narrow = wrapper
+      .findAll('[data-testid="evidence-list"] button')
+      .filter((button) => button.text() === '查看证据')
+    for (const button of narrow) await button.trigger('click')
+    await settle()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('撤权后明确发起并成功的完整历史刷新才解除阻断', async () => {
+    const { wrapper, details, pageButton, pendingMore, fetchEvidence, control } = await setup()
+
+    // 旧分页先于刷新返回：仍阻断。
+    pendingMore.resolve(page([3, 4]))
+    await settle()
+    expect(wrapper.find('[data-testid="evidence-revoked-note"]').exists()).toBe(true)
+
+    // 授权恢复后，用户明确刷新整份历史，成功返回后才解锁（对比读取仍 403 时会再次撤权）。
+    control.revoked = false
+    await pageButton('刷新')!.trigger('click')
+    await settle()
+    expect(fetchEvidence).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('[data-testid="evidence-revoked-note"]').exists()).toBe(false)
+    await details()[0]!.trigger('click')
+    await settle()
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it('撤权后刷新仍在途时旧分页返回：被新读取取代，不解锁；刷新成功后才解锁', async () => {
+    const { wrapper, details, pageButton, pendingMore, control } = await setup()
+
+    control.revoked = false
+    await pageButton('刷新')!.trigger('click')
+    pendingMore.resolve(page([3, 4]))
+    await settle()
+    // 此刻只有刷新的结果可能解锁；刷新成功返回后才允许重开。
+    expect(wrapper.find('[data-testid="evidence-revoked-note"]').exists()).toBe(false)
+    await details()[0]!.trigger('click')
+    await settle()
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
 
     wrapper.unmount()
     document.body.innerHTML = ''

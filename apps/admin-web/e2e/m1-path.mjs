@@ -1,7 +1,6 @@
 // 仅在隔离 CI 内运行：真实页面、同源代理与 Rust 服务，不拦截网络或伪造回执。
 import { chromium, expect } from '@playwright/test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 
 const origin = 'http://127.0.0.1:4173'
 const token = process.env.API_MANGER_M1_SESSION
@@ -64,12 +63,7 @@ async function enqueue() {
 
 try {
   const site = await api('catalog/sites', { name: '隔离验收站', entry_url: 'https://m1-fixture.example.test' })
-  assert.match(site.id, /^[0-9a-f-]{36}$/i)
-  execFileSync('psql', [
-    process.env.DATABASE_URL,
-    '-v', 'ON_ERROR_STOP=1',
-    '-c', `UPDATE catalog_sites SET authorization_state='authorized',version=version+1 WHERE id='${site.id}' AND NOT review_required`,
-  ], { stdio: 'ignore' })
+  await api(`catalog/sites/${site.id}/authorization`, { state: 'authorized' }, 'PUT')
   await api('catalog/tags', { key: 'm1_fixture', name: '隔离验收标签', category_key: 'codex' })
   const group = await api(`catalog/sites/${site.id}/groups`, {
     upstream_key: 'same-group', name: '同一上游分组', description: '仅模拟数据', listed: true,

@@ -66,7 +66,7 @@ jobs:
           pnpm exec playwright install --with-deps chromium
       - name: 编译 Rust 与真实 Vue
         run: |
-          cargo build --workspace --locked
+          cargo build --workspace --locked --features api-server/m1-path-fixture
           pnpm --dir apps/admin-web build
       - name: 显式迁移隔离库
         run: timeout --signal=TERM --kill-after=5s 55s target/debug/api-server --migrate

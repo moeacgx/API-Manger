@@ -508,3 +508,67 @@ root 或运行用户且 group/other 不可写，包括 sticky `/tmp` 也不豁�
 真实文件句柄纯回归已保留；本机为 Windows，未执行 Linux 测试。
 没有运行真实 PostgreSQL、正式 Worker、TLS 供应商或独立服务方许可实测；安装接线
 不能代替这些验收，也不能把已有模拟试测结果当作真实授权成功。
+# 渠道质量对比读取合同（channel-comparison-v1）
+
+`GET /api/v1/quality/plans/{key}/channel-comparison` 为只读有界汇总，不触发试测、线上请求或账单读取。
+使用正式 Cookie，沿用历史证据的安装权限及精确计划版本全部实例的 Read 授权。
+每次请求（含空页、未知渠道和异源筛选）均在同一事务中重验当前权限；撤权后返回 403。
+成功响应带 `Cache-Control: no-store`，不复用历史排行缓存。
+
+必填 query：`plan_version`（正整数）、`model`（精确 expected_model）、`check_kind`、`source`、
+`from`、`until`（RFC3339，左闭右开，最长 31 天）、`timezone`、`executor_version`、
+`check_version`、`sample_bank_version`、`mapping_version`。测项沿用现有七种枚举；来源仅
+`simulation`、`protocol_fixture`、`authorized_trial`。时区只支持 `UTC`、
+`Asia/Shanghai`、`Asia/Singapore`，后两者为 UTC+08:00；分桶依据 `recorded_at`，不是请求起始时间。
+版本必须精确匹配，不选择“最新”或混合题库；客户端可从既有证据读取版本。
+
+可选 query：`channel_id`（精确 catalog site ID）、`unknown_channel=true`、`date`（该时区
+YYYY-MM-DD）、`after`（非负证据 ID，默认 0）、`limit`（1..100，默认 50）。未知渠道选择
+不能与 `channel_id` 并用；日期必须与窗口相交。渠道或日期选择只影响下钻，分页只影响
+`evidence.items`，绝不改变排行、趋势或分组汇总分母。未选择渠道或日期时下钻数组为空。
+
+顶层响应字段：
+
+- `contract_version`：固定 `channel-comparison-v1`。
+- `scope`：上述全部必填 query，加 `plan_key`、`time_basis: "recorded_at"`。
+- `coverage`：`complete`、`candidate_rounds`、`included_rounds`、`maximum_rounds: 1000`、
+  `observed_at` 和 `excluded`。排除原因互斥，依次为 `invalid_identity`、`other_model`、
+  `other_source`、`invalid_evidence`（轮结构无效）、`other_version`、`missing_check` 或
+  `invalid_evidence`（测项/样本不完整）。异源及异版不会混入分母。
+- `thresholds`：`completed_rounds: 10`、`timed_success_samples: 20`。
+- `channels[]`：`channel_id`、`channel_name`、`summary`、`daily[]`；每日项为 `date`、`summary`。
+  日期补齐，目录无法精确确认的证据归属为 null；不按名称或模型名猜渠道或分组。
+- `ranking`：`pass_rate`、`p95_latency_ms`、`attempted_samples` 三个稳定渠道 ID 数组。
+  通过率低的在前，延迟及样本量高的在前，同值按 ID；未知归属、低样本或缺测不参加对应排行。
+- `selection`：`channel_id`、`unknown_channel`、`date`。
+- `groups[]`：`channel_id`、`group_id`、`group_name`、`summary`，涵盖本次选择的全部可比证据。
+- `evidence`：`items`、`total`、`returned`、`limit`、`has_more`、`next_after`。证据按 ID 升序；
+  最后一页游标为 null。每项有 `id`、`job_id`、`line_id`、`round`、`channel_id`、`group_id`、
+  `recorded_at`、`date`、完整稳定 `binding`、所选测项 `outcome`/`reason`、`summary` 和原
+  白名单轮 `evidence`。可复用既有证据抽屉，不含内部凭据、授权快照或响应正文。
+
+每个 `summary` 的可复算指标：
+
+```json
+{
+  "rounds": 0, "passed": 0, "failed": 0, "completed": 0,
+  "insufficient_evidence": 0, "not_configured": 0, "not_applicable": 0, "budget_exhausted": 0,
+  "attempted_samples": null, "timed_success_samples": 0, "p95_latency_ms": null,
+  "pass_rate": null, "pass_rate_state": "no_data", "latency_state": "no_data", "attempts_state": "no_data"
+}
+```
+
+`completed=passed+failed`，`pass_rate=passed/completed`（0..1）；其它四种结果单列。
+尝试量只统计所选测项 `request_attempted=true`，必须与其持久 attempted 计数一致，缺失、重复
+样本或超限数组整轮排除。无轮时为 null，有轮但没有尝试为真实 0。
+P95 只合并实际尝试、样本 passed、HTTP 2xx、有效请求起止及非负 latency_ms 的原始样本，
+使用 nearest-rank `ceil(0.95*N)`；不平均各组分位数，不用轮耗时填延迟，无计时保持 null。
+状态为 `ready`、`low_sample`、`no_data`，完成轮不足 10 或计时样本不足 20 标低样本。
+
+每次最多处理 1000 个候选轮（精确计划版本和时间窗口内、筛选来源/模型之前）、32 个渠道、
+7 测项/轮、32 样本/测项。数据库先取最多 1001 轮探测超限，超限返回 422 `invalid_input`，
+要求缩小窗口，不能把截断页声称为完整排行。单份证据最多 256 KiB、快照最多 16 KiB，超大或
+不能证明登记/计划关联的证据保守排除；SQL 沿用 5 秒语句超时和 2 秒锁超时。
+参数错误 422（query 解码失败由框架返回 400）、计划版本不存在 404、会话失效 401、撤权 403、
+存储失败 503。`coverage.complete` 仅指本次候选已全部处理；它不代表全历史覆盖或跨请求冻结。
+翻页会重新鉴权和计算，新插入证据可能改变总数，前端必须使用每次返回的覆盖说明。

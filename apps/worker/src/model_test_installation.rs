@@ -291,7 +291,7 @@ fn load_fingerprint(
         return Err(INVALID);
     }
     let workspace_handle =
-        api_manger_runtime::protected_file::open_private_external_directory(workspace_path)
+        api_manger_runtime::protected_file::open_private_external_directory(&workspace_path)
             .map_err(|_| INVALID)?;
     let workspace =
         ReferenceWorkspace::from_opened_private(workspace_handle).map_err(|_| INVALID)?;

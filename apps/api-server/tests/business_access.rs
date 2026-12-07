@@ -328,36 +328,63 @@ async fn business_access_body(pool: &PgPool, case: Option<approval_lock_leases::
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let site_id = site["id"].as_str().unwrap();
+    let (status, collected_site) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/catalog/sites/{site_id}/collect"),
+        Some(&admin_cookie),
+        origin,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        call(
-            &app,
-            "POST",
-            &format!("/api/v1/catalog/sites/{site_id}/collect"),
-            Some(&admin_cookie),
-            origin,
-            Value::Null
-        )
-        .await
-        .0,
-        StatusCode::OK
+        collected_site["version"],
+        site["version"].as_i64().unwrap() + 1
     );
-    for path in [
-        "/api/v1/catalog/snapshots",
-        &format!("/api/v1/catalog/sites/{site_id}/authorization"),
-        &format!("/api/v1/catalog/sites/{site_id}/groups"),
+    assert_eq!(collected_site["authorization_state"], "unconfigured");
+    let before = fingerprint(&pool).await;
+    let (group_cookie, group_status) = if cfg!(feature = "m1-path-fixture") {
+        (&reader, StatusCode::FORBIDDEN)
+    } else {
+        (&admin_cookie, StatusCode::NOT_FOUND)
+    };
+    for (method, path, cookie, body, expected) in [
+        (
+            "POST",
+            "/api/v1/catalog/snapshots".to_owned(),
+            &admin_cookie,
+            json!({}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "PUT",
+            format!("/api/v1/catalog/sites/{site_id}/authorization"),
+            &admin_cookie,
+            json!({"state":"authorized"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "POST",
+            format!("/api/v1/catalog/sites/{site_id}/groups"),
+            group_cookie,
+            json!({"upstream_key":"fixture","name":"夹具分组","description":"","listed":false}),
+            group_status,
+        ),
     ] {
-        let method = if path.ends_with("authorization") {
-            "PUT"
-        } else {
-            "POST"
-        };
         assert_eq!(
-            call(&app, method, path, Some(&admin_cookie), origin, json!({}))
+            call(&app, method, &path, Some(cookie), origin, body)
                 .await
                 .0,
-            StatusCode::NOT_FOUND
+            expected,
+            "{method} {path}"
         );
     }
+    assert_eq!(before, fingerprint(&pool).await);
+    let persisted_site = Catalog::new(pool.clone()).site(site_id).await.unwrap();
+    assert_eq!(collected_site["version"], persisted_site.version);
+    assert_eq!(persisted_site.authorization_state, "unconfigured");
+    assert_eq!(persisted_site.group_count, 0);
     let (status, a) = call(
         &app,
         "POST",

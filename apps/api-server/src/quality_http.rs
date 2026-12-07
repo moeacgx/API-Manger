@@ -31,6 +31,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/quality/plans/{key}", get(plan).put(save))
         .route("/api/v1/quality/plans/{key}/executions", post(enqueue))
         .route("/api/v1/quality/plans/{key}/evidence", get(history))
+        .route(
+            "/api/v1/quality/plans/{key}/channel-comparison",
+            get(channel_comparison),
+        )
         .route("/api/v1/quality/executions/{id}", get(operation))
         .route("/api/v1/quality/jobs/{id}", get(job))
         .route("/api/v1/quality/jobs/{id}/cancel", post(cancel))
@@ -91,6 +95,16 @@ async fn operation(
 ) -> Result<impl IntoResponse, QualityHttpError> {
     Ok(Json(s.quality.operation(&id).await?))
 }
+async fn channel_comparison(
+    Extension(s): Extension<AppState>,
+    Path(key): Path<String>,
+    Query(input): Query<api_manger_quality_jobs::comparison::ComparisonQuery>,
+) -> Result<impl IntoResponse, QualityHttpError> {
+    Ok((
+        [("cache-control", "no-store")],
+        Json(s.quality.channel_comparison(&key, input).await?),
+    ))
+}
 async fn job(
     Extension(s): Extension<AppState>,
     Path(id): Path<String>,
@@ -130,6 +144,7 @@ mod tests {
             "/api/v1/quality/jobs/id",
             "/api/v1/quality/jobs/id/candidate",
             "/api/v1/quality/plans/key/evidence",
+            "/api/v1/quality/plans/key/channel-comparison",
             "/api/v1/quality/jobs/id/artifacts",
             "/api/v1/quality/jobs/id/artifacts/qa-test",
         ] {

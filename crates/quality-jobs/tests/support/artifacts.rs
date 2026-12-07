@@ -289,16 +289,18 @@ fn policy(retention: i64) -> ArtifactPolicy {
 #[tokio::test]
 async fn generated_html_png_are_opaque_scoped_and_never_qualify() {
     let f = Fixture::new().await;
-    f.line("art").await;
+    let line = format!("artifact_generated_{}", f.schema);
+    f.line(&line).await;
     let operation = f
         .enqueue(
             "art",
-            art_plan("art", &[CheckKind::HtmlDrawing, CheckKind::ImageGeneration]),
+            art_plan(&line, &[CheckKind::HtmlDrawing, CheckKind::ImageGeneration]),
         )
         .await;
     let id = job_id(&operation, 0);
     let jobs = f.worker.clone().with_artifact_storage(policy(3600));
     let claim = jobs.claim().await.unwrap().unwrap();
+    assert_eq!(claim.id, id);
     let (port, count, server) = art_server().await;
     jobs.execute(&claim, &QualityExecutor::new(1).unwrap(), &port)
         .await
@@ -385,11 +387,15 @@ async fn generated_html_png_are_opaque_scoped_and_never_qualify() {
 #[tokio::test]
 async fn default_storage_is_off_and_instance_budget_stops_before_next_send() {
     let f = Fixture::new().await;
-    f.line("art").await;
-    let spec = art_plan("art", &[CheckKind::HtmlDrawing, CheckKind::ImageGeneration]);
-    f.enqueue("off", spec.clone()).await;
+    // 线路 advisory lock 跨 schema；两条线路都带夹具标识，仍归属同一实例。
+    let line = format!("artifact_budget_{}", f.schema);
+    let other_line = format!("artifact_budget_other_{}", f.schema);
+    f.line(&line).await;
+    let spec = art_plan(&line, &[CheckKind::HtmlDrawing, CheckKind::ImageGeneration]);
+    let off = f.enqueue("off", spec.clone()).await;
     let (port, count, server) = art_server().await;
     let claim = f.worker.claim().await.unwrap().unwrap();
+    assert_eq!(claim.id, job_id(&off, 0));
     f.worker
         .execute(&claim, &QualityExecutor::new(1).unwrap(), &port)
         .await
@@ -399,13 +405,14 @@ async fn default_storage_is_off_and_instance_budget_stops_before_next_send() {
         .worker
         .clone()
         .with_artifact_storage(ArtifactPolicy::bounded(65536, 65536, 65536, 3600).unwrap());
-    let operation = f.enqueue("limited", spec.clone()).await;
+    let operation = f.enqueue("limited", spec).await;
+    let id = job_id(&operation, 0);
     let claim = jobs.claim().await.unwrap().unwrap();
+    assert_eq!(claim.id, id);
     jobs.execute(&claim, &QualityExecutor::new(1).unwrap(), &port)
         .await
         .unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
-    let id = job_id(&operation, 0);
     assert_eq!(
         f.admin.job(&id).await.unwrap()["status"],
         "budget_exhausted"
@@ -414,10 +421,12 @@ async fn default_storage_is_off_and_instance_budget_stops_before_next_send() {
         .await
         .unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
-    f.line("other").await;
-    f.enqueue("other", art_plan("other", &[CheckKind::HtmlDrawing]))
+    f.line(&other_line).await;
+    let other = f
+        .enqueue("other", art_plan(&other_line, &[CheckKind::HtmlDrawing]))
         .await;
     let claim = jobs.claim().await.unwrap().unwrap();
+    assert_eq!(claim.id, job_id(&other, 0));
     jobs.execute(&claim, &QualityExecutor::new(1).unwrap(), &port)
         .await
         .unwrap();

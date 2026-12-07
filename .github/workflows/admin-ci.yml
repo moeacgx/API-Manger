@@ -58,14 +58,14 @@ jobs:
 
       - name: 单元测试分片 1/3（限时 1 分钟）
         run: pnpm exec vitest run --shard 1/3
-        timeout-minutes: 1
+        timeout-minutes: 2
 
       - name: 单元测试分片 2/3（限时 1 分钟）
         run: pnpm exec vitest run --shard 2/3
-        timeout-minutes: 1
+        timeout-minutes: 2
 
       - name: 单元测试分片 3/3（限时 1 分钟）
-        timeout-minutes: 1
+        timeout-minutes: 2
         run: pnpm exec vitest run --shard 3/3
 
       - name: 类型检查

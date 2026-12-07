@@ -19,6 +19,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "support/comparison.rs"]
+mod comparison;
+
 static NEXT_TEST_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
 /// ASCII 小写、定长字段；PID 隔开进程，原子序号隔开同进程并发测试。
@@ -1425,7 +1428,7 @@ async fn schedule_audits_exact_new_operation_owner_and_version_even_with_blocked
     for expected_version in [0, 1] {
         f.admin
             .save(
-                "audit-periodic",
+                "audit_periodic",
                 SavePlan {
                     expected_version,
                     spec: spec.clone(),
@@ -1437,13 +1440,13 @@ async fn schedule_audits_exact_new_operation_owner_and_version_even_with_blocked
     // 原计划 owner 与当前保存者不同；调度审计必须采用原 owner。
     let owner: i64 = sqlx::query_scalar("INSERT INTO access_users(login,password_hash,role) SELECT 'original-owner',password_hash,role FROM access_users WHERE id=$1 RETURNING id")
         .bind(f.actor).fetch_one(&f.pool).await.unwrap();
-    sqlx::query("UPDATE quality_plans SET owner_id=$1 WHERE key='audit-periodic'")
+    sqlx::query("UPDATE quality_plans SET owner_id=$1 WHERE key='audit_periodic'")
         .bind(owner)
         .execute(&f.pool)
         .await
         .unwrap();
     f.worker.schedule().await.unwrap();
-    let operations: Vec<(String, i64, i64, bool)> = sqlx::query_as("SELECT id,plan_version,actor_id,periodic FROM quality_operations WHERE plan_key='audit-periodic'")
+    let operations: Vec<(String, i64, i64, bool)> = sqlx::query_as("SELECT id,plan_version,actor_id,periodic FROM quality_operations WHERE plan_key='audit_periodic'")
         .fetch_all(&f.pool).await.unwrap();
     assert_eq!(operations.len(), 1);
     let (id, version, actor, periodic) = &operations[0];
@@ -1456,7 +1459,7 @@ async fn schedule_audits_exact_new_operation_owner_and_version_even_with_blocked
     .unwrap();
     assert_eq!(
         audits,
-        vec![(owner, "audit-periodic".into(), 2, id.clone())]
+        vec![(owner, "audit_periodic".into(), 2, id.clone())]
     );
     let states: Vec<String> = sqlx::query_scalar(
         "SELECT status FROM quality_jobs WHERE operation_id=$1 ORDER BY line_id",
@@ -1470,7 +1473,7 @@ async fn schedule_audits_exact_new_operation_owner_and_version_even_with_blocked
         .bind(id).fetch_one(&f.pool).await.unwrap();
     assert!(advanced);
     // 明确排除到期候选，不依赖两次调用恰好落在同一时钟桶。
-    sqlx::query("UPDATE quality_plans SET next_due_at='infinity' WHERE key='audit-periodic'")
+    sqlx::query("UPDATE quality_plans SET next_due_at='infinity' WHERE key='audit_periodic'")
         .execute(&f.pool)
         .await
         .unwrap();
@@ -1525,12 +1528,12 @@ async fn schedule_audit_write_and_commit_failures_roll_back_jobs_operations_and_
 #[tokio::test]
 async fn periodic_audit_change_preserves_manual_replay_and_cancel_audits() {
     let f = Fixture::new().await;
-    f.line("manual-audit").await;
-    let first = f.enqueue("manual-audit", one(&["manual-audit"])).await;
+    f.line("manual_audit").await;
+    let first = f.enqueue("manual_audit", one(&["manual_audit"])).await;
     let replay = f
         .admin
         .enqueue(
-            "manual-audit",
+            "manual_audit",
             Enqueue {
                 expected_version: 1,
                 operation_key: "manual-1".into(),

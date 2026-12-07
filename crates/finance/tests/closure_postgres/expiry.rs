@@ -108,7 +108,6 @@ pub(super) async fn insert_wait_and_expired_replay(pool: &PgPool, identity: &Req
                 calls: calls.clone(),
             })),
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "提交前复核不重跑验签");
         let before = fingerprint(pool).await;
         let (result, ()) = tokio::join!(writer.seal(identity, "one", &receipt), async {
             tokio::time::timeout(Duration::from_millis(1500), async {
@@ -131,6 +130,7 @@ pub(super) async fn insert_wait_and_expired_replay(pool: &PgPool, identity: &Req
             .expect("INSERT确定性等待必须在原有2秒lock_timeout内释放");
             blocker.rollback().await.unwrap();
         });
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "提交前复核不重跑验签");
         if expire {
             assert_eq!(result, Err(closure::Error::Invalid));
             // 同一连接池仅1条连接，等ROLLBACK处理后再核对事务外状态。
@@ -170,12 +170,12 @@ pub(super) async fn insert_wait_and_expired_replay(pool: &PgPool, identity: &Req
             calls: calls.clone(),
         })),
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "到期重放在前置判定即拒绝");
     assert_eq!(
         writer.seal(identity, "one", &receipt).await,
         Err(closure::Error::Invalid),
         "已存在的同内容封窗过期后不得伪报重放成功"
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "到期重放在前置判定即拒绝");
     sqlx::query("SELECT 1").execute(&writer_pool).await.unwrap();
     assert_eq!(before, fingerprint(pool).await);
     writer_pool.close().await;

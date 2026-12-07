@@ -11,6 +11,10 @@ import type {
   VisibleEvidenceItem,
 } from '@/api/quality'
 import type { fetchSites } from '@/api/catalog'
+import { QualityApiError } from '@/api/quality'
+import type { ComparisonApi } from '@/api/quality-comparison'
+import { buildResponse, cedarScenario, loadedItem } from '@/api/quality-comparison-fixtures'
+import EvidenceDrawer from '@/components/quality/EvidenceDrawer.vue'
 import EvidencePanel from '@/components/quality/EvidencePanel.vue'
 import type { EvidenceState } from '@/composables/useQuality'
 import {
@@ -147,17 +151,21 @@ function hiddenItem(): EvidenceItem {
 function evidenceState(
   items: EvidenceItem[],
   filters: EvidenceState['filters'] = { from: null, until: null, source: null },
+  hasMore = false,
 ): EvidenceState {
   return {
     phase: 'ready',
     key: 'p1',
     items,
     nextAfter: null,
-    hasMore: false,
+    hasMore,
     limit: 50,
     filters,
     error: null,
     loadingMore: false,
+    requestSeq: 1,
+    appliedSeq: 1,
+    appliedFull: true,
   }
 }
 
@@ -194,6 +202,8 @@ async function mountPanel(options: {
   canEditChannel?: boolean
   storage?: PreferenceStorage
   fetcher?: ReturnType<typeof vi.fn>
+  hasMore?: boolean
+  comparisonApi?: ComparisonApi
 } = {}) {
   const fetcher = options.fetcher ?? vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, limit: 20 })
   const wrapper = mount(EvidencePanel, {
@@ -204,8 +214,12 @@ async function mountPanel(options: {
           item({ id: 2, lineId: 'l2', groupId: 'g2', catalog: catalog('s2', 'g2') }),
         ],
         options.filters,
+        options.hasMore,
       ),
       lineNames: { l1: 'GPT g1', l2: 'GPT g2' },
+      planVersion: 2,
+      comparisonApi: options.comparisonApi,
+      comparisonNow: () => new Date('2026-12-06T06:00:00Z'),
       preferenceOwner: options.owner === undefined ? '42' : options.owner,
       canEditChannel: options.canEditChannel ?? false,
       storage: options.storage,
@@ -371,5 +385,183 @@ describe('证据面板：渠道筛选与渠道操作', () => {
 
     const readonly = await mountPanel({ canEditChannel: false })
     expect(readonly.wrapper.find('[data-testid="open-channel-edit"]').exists()).toBe(false)
+  })
+})
+
+describe('证据面板：渠道对比撤权与口径发现范围', () => {
+  function revocableApi(limit = 5) {
+    const state = { revoked: false }
+    const fetchChannelComparison = vi.fn<ComparisonApi['fetchChannelComparison']>(async (_key, base, drill) => {
+      if (state.revoked) throw new QualityApiError('forbidden', 403)
+      return buildResponse(cedarScenario(), base, { ...drill, limit })
+    })
+    return { state, api: { fetchChannelComparison } satisfies ComparisonApi }
+  }
+
+  async function openComparisonRound(wrapper: Awaited<ReturnType<typeof mountPanel>>['wrapper']) {
+    await wrapper.get('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
+    await settle()
+    await wrapper.get('[data-testid="round-row"] button').trigger('click')
+    await settle()
+  }
+
+  it('逐轮证据抽屉已打开时，加载更多触发对比 403：父层 selected 与抽屉文本一并消失', async () => {
+    const { state, api } = revocableApi()
+    const { wrapper } = await mountPanel({ items: [loadedItem(1), loadedItem(2)], comparisonApi: api })
+    await openComparisonRound(wrapper)
+    const drawer = wrapper.getComponent(EvidenceDrawer)
+    expect(drawer.props('item')).not.toBeNull()
+    expect(document.body.textContent).toContain('第 1 轮证据')
+    expect(document.body.textContent).toContain('p1 · v2')
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+
+    state.revoked = true
+    await wrapper.get('[data-testid="load-more-evidence"]').trigger('click')
+    await settle()
+
+    expect(wrapper.get('[data-testid="comparison-revoked"]').text()).toContain('读取授权已撤销或不足')
+    expect(drawer.props('item')).toBeNull()
+    expect(document.body.textContent).not.toContain('第 1 轮证据')
+    expect(document.body.textContent).not.toContain('p1 · v2')
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('原有的逐轮证据抽屉同样随撤权关闭，不留下任何逐轮内容', async () => {
+    const { state, api } = revocableApi()
+    const { wrapper } = await mountPanel({ items: [loadedItem(1), loadedItem(2)], comparisonApi: api })
+    await wrapper.get('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
+    await settle()
+    const detail = wrapper.findAll('[data-testid="evidence-table"] button').find((button) => button.text() === '详情')!
+    await detail.trigger('click')
+    await settle()
+    expect(wrapper.getComponent(EvidenceDrawer).props('item')).not.toBeNull()
+
+    state.revoked = true
+    await wrapper.get('[data-testid="load-more-evidence"]').trigger('click')
+    await settle()
+    expect(wrapper.getComponent(EvidenceDrawer).props('item')).toBeNull()
+    expect(document.body.textContent).not.toContain('第 1 轮证据')
+  })
+
+  describe.each([
+    ['401', 'unauthorized', 401],
+    ['403', 'forbidden', 403],
+  ] as const)('对比读取 %s 撤权后阻断已缓存历史详情重开', (_label, kind, status) => {
+    function revokedApi() {
+      const state = { revoked: false }
+      const fetchChannelComparison = vi.fn<ComparisonApi['fetchChannelComparison']>(async (_key, base, drill) => {
+        if (state.revoked) throw new QualityApiError(kind, status)
+        return buildResponse(cedarScenario(), base, { ...drill, limit: 5 })
+      })
+      return { state, api: { fetchChannelComparison } satisfies ComparisonApi }
+    }
+
+    async function revokeWithDrawerOpen() {
+      const { state, api } = revokedApi()
+      const items = [loadedItem(1), loadedItem(2)]
+      const { wrapper } = await mountPanel({ items, comparisonApi: api })
+      await wrapper.get('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
+      await settle()
+      const detailButtons = () =>
+        wrapper.findAll('[data-testid="evidence-table"] button').filter((button) => button.text() === '详情')
+      await detailButtons()[0]!.trigger('click')
+      await settle()
+      expect(wrapper.getComponent(EvidenceDrawer).props('item')).not.toBeNull()
+
+      state.revoked = true
+      await wrapper.get('[data-testid="load-more-evidence"]').trigger('click')
+      await settle()
+      expect(wrapper.getComponent(EvidenceDrawer).props('item')).toBeNull()
+      return { wrapper, items, detailButtons, state }
+    }
+
+    it('再次点击表格里已缓存的「详情」不会重新出现旧逐轮证据', async () => {
+      const { wrapper, detailButtons } = await revokeWithDrawerOpen()
+      for (const button of detailButtons()) await button.trigger('click')
+      await settle()
+      expect(wrapper.getComponent(EvidenceDrawer).props('item')).toBeNull()
+      expect(document.body.textContent).not.toContain('第 1 轮证据')
+      expect(document.body.textContent).not.toContain('第 2 轮证据')
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
+    })
+
+    it('窄容器里的「查看证据」同样被阻断', async () => {
+      const { wrapper } = await revokeWithDrawerOpen()
+      const cards = wrapper
+        .findAll('[data-testid="evidence-list"] button')
+        .filter((button) => button.text() === '查看证据')
+      expect(cards.length).toBeGreaterThan(0)
+      for (const button of cards) await button.trigger('click')
+      await settle()
+      expect(wrapper.getComponent(EvidenceDrawer).props('item')).toBeNull()
+      expect(document.body.textContent).not.toContain('第 1 轮证据')
+    })
+
+    it('阻断按请求代次持续：新引用、读取中、失败、撤权前请求与撤权后分页都不解除，撤权后的完整刷新成功才恢复', async () => {
+      const { wrapper, items, detailButtons, state } = await revokeWithDrawerOpen()
+      // 撤权时的请求序号是 1。
+      const base = wrapper.props('state')
+      const stillBlocked = async (state: EvidenceState) => {
+        await wrapper.setProps({ state })
+        await settle()
+        for (const button of detailButtons()) await button.trigger('click')
+        await settle()
+        expect(wrapper.getComponent(EvidenceDrawer).props('item')).toBeNull()
+        expect(document.querySelector('[role="dialog"]')).toBeNull()
+      }
+
+      // 同一份旧列表重渲染（含读取失败后保留旧数据）。
+      await stillBlocked({ ...base, phase: 'error', error: new QualityApiError(kind, status) })
+      await stillBlocked({ ...base, items })
+      // 撤权前发出的 loadMore 在撤权后返回：新数组、ready、无错误，但代次不晚于撤权。
+      await stillBlocked({ ...base, items: [loadedItem(1), loadedItem(2), loadedItem(3)], appliedSeq: 1, appliedFull: false })
+      // 撤权前发出的完整刷新同理。
+      await stillBlocked({ ...base, items: [loadedItem(1), loadedItem(2)], appliedSeq: 1, appliedFull: true })
+      // 撤权后才发起、但只是分页追加：不是完整历史刷新。
+      await stillBlocked({ ...base, items: [loadedItem(1), loadedItem(2), loadedItem(4)], requestSeq: 2, appliedSeq: 2, appliedFull: false })
+      // 撤权后的完整刷新尚在读取中。
+      await stillBlocked({ ...base, phase: 'loading', items: [], requestSeq: 3, appliedSeq: 0, appliedFull: false })
+
+      // 授权恢复后，撤权后发起并成功完成的完整历史刷新：恢复（对比读取仍被撤权时会再次阻断）。
+      state.revoked = false
+      await wrapper.setProps({
+        state: { ...base, phase: 'ready', error: null, items: [loadedItem(1), loadedItem(2)], requestSeq: 4, appliedSeq: 4, appliedFull: true },
+      })
+      await settle()
+      await detailButtons()[0]!.trigger('click')
+      await settle()
+      expect(wrapper.getComponent(EvidenceDrawer).props('item')).not.toBeNull()
+      expect(document.body.textContent).toContain('第 1 轮证据')
+    })
+  })
+
+  it('已加载列表为空：比较入口仍在，写明无可比历史，并给出现有的清除筛选与加载更多', async () => {
+    const { wrapper } = await mountPanel({
+      items: [],
+      filters: { from: null, until: null, source: 'simulation' },
+      hasMore: true,
+    })
+    const entry = wrapper.get('[data-testid="comparison-no-scope"]')
+    expect(wrapper.find('[data-testid="channel-comparison"]').exists()).toBe(true)
+    expect(entry.text()).toContain('暂无可比历史')
+    expect(entry.text()).toContain('不是全部历史')
+    expect(entry.text()).toContain('还有未加载的证据')
+
+    // 清除筛选沿用“当前没有证据”卡片里的现有按钮（另有筛选条一个），比较入口不再重复一个。
+    expect(entry.findAll('button').some((button) => button.text() === '清除筛选')).toBe(false)
+    const clears = wrapper.findAll('button').filter((button) => button.text() === '清除筛选')
+    expect(clears).toHaveLength(2)
+    await clears[1]!.trigger('click')
+    expect(wrapper.emitted('clear')).toHaveLength(1)
+    const more = entry.findAll('button').find((button) => button.text() === '加载更多证据')!
+    await more.trigger('click')
+    expect(wrapper.emitted('load-more')).toHaveLength(1)
+  })
+
+  it('有证据时常驻说明口径只来自已加载的证据', async () => {
+    const { wrapper } = await mountPanel({ items: [loadedItem(1)], comparisonApi: revocableApi().api, hasMore: true })
+    const note = wrapper.get('[data-testid="scope-discovery-note"]')
+    expect(note.text()).toContain('只从已加载的 1 条')
+    expect(note.text()).toContain('还有未加载的证据')
   })
 })

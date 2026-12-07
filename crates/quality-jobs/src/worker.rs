@@ -447,6 +447,8 @@ impl QualityJobs {
                 if sent { "unknown" } else { "blocked" },
                 if sent {
                     "request_outcome_unknown"
+                } else if matches!(&result, Err(Reason::CheckNotConfigured)) {
+                    "not_configured"
                 } else {
                     "authorization_denied"
                 },

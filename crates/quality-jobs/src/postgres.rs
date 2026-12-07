@@ -7,6 +7,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use std::sync::{Arc, Mutex};
 
 mod candidate_evidence;
+mod comparison;
 mod history;
 
 #[derive(Clone)]

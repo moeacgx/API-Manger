@@ -9,6 +9,8 @@ import {
   type VisibleEvidenceItem,
 } from '@/api/quality'
 import type { fetchSites } from '@/api/catalog'
+import type { ComparisonApi } from '@/api/quality-comparison'
+import type { ComparisonDrawerItem } from '@/lib/quality-comparison'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -36,8 +38,8 @@ import {
   type CardPreferences,
   type PreferenceStorage,
 } from '@/lib/quality-card'
+import ChannelComparisonPanel from './ChannelComparisonPanel.vue'
 import EvidenceDrawer from './EvidenceDrawer.vue'
-import EvidenceTrend from './EvidenceTrend.vue'
 import QualityCardSettingsDialog from './QualityCardSettingsDialog.vue'
 import QualityChannelFilter from './QualityChannelFilter.vue'
 import QualityModelCards from './QualityModelCards.vue'
@@ -45,7 +47,9 @@ import QualityModelCards from './QualityModelCards.vue'
 // 证据：真正分页的只读端点。
 // 时间窗左闭右开；分页按记录顺序由早到晚，加载更多得到的是更晚的记录。
 // 当前查询只是页面数据，趋势不声称覆盖完整历史。
-// 每个测试类型一个独立页签：图表、通过率与运行记录只取该测项自己的结果；
+// 渠道质量对比（ChannelComparisonPanel）读取服务端有界汇总，按渠道、日期下钻到分组与逐轮证据；
+// 它取代了原先把各渠道混在一起的每日总柱图。
+// 每个测试类型一个独立页签：通过率与运行记录只取该测项自己的结果；
 // 通过率分母是完成样本（通过 + 未通过），未测、证据不足、不适用与预算耗尽单列，
 // 绝不跨测试类型合并，也没有「全部」合并视图。
 
@@ -56,6 +60,12 @@ const props = defineProps<{
   preferenceOwner?: string | null
   /** 管理员才显示“编辑渠道”。 */
   canEditChannel?: boolean
+  /** 当前方案版本：渠道对比按精确方案版本读取。 */
+  planVersion?: number | null
+  /** 仅测试注入：渠道对比读取。 */
+  comparisonApi?: ComparisonApi
+  /** 仅测试注入：渠道对比窗口的“现在”。 */
+  comparisonNow?: () => Date
   /** 仅测试注入：同源目录渠道读取。 */
   listSites?: typeof fetchSites
   /** 仅测试注入：偏好存储；不传时使用 window.localStorage。 */
@@ -81,15 +91,11 @@ const SOURCE_OPTIONS: { value: Source | null; label: string }[] = [
 /** 页签：某个测试类型，或「其他记录」（没有可展示测项的行，不属于任何类型）。 */
 type Tab = CheckKind | 'other'
 
-const DAY_COUNT = 7
-
 const fromLocal = ref('')
 const untilLocal = ref('')
 const sourceDraft = ref<Source | null>(null)
-const selected = ref<EvidenceItem | null>(null)
+const selected = ref<EvidenceItem | ComparisonDrawerItem | null>(null)
 const chosenTab = ref<Tab | null>(null)
-/** 图表下钻的本地日期（YYYY-MM-DD）；只收窄当前页签。 */
-const dayFilter = ref<string | null>(null)
 
 /** 模型卡片偏好：只保存白名单键，按账号字符串隔离。 */
 const preferences = ref<CardPreferences>(readCardPreferences(props.storage, props.preferenceOwner ?? null))
@@ -186,7 +192,6 @@ watch(
     sourceDraft.value = null
     selected.value = null
     chosenTab.value = null
-    dayFilter.value = null
     siteDraft.value = null
     appliedSiteLocal.value = null
   },
@@ -274,13 +279,8 @@ const activeKind = computed<CheckKind | null>(() =>
   activeTab.value && activeTab.value !== 'other' ? activeTab.value : null,
 )
 
-watch(activeTab, () => {
-  dayFilter.value = null
-})
-
 function selectTab(tab: Tab) {
   chosenTab.value = tab
-  dayFilter.value = null
 }
 
 function checkOfKind(item: EvidenceItem, kind: CheckKind) {
@@ -298,71 +298,13 @@ function kindCount(kind: CheckKind): number {
   return itemsOfKind(kind).length
 }
 
-/** 本地日期键：与图表分桶一致。 */
-function dayKey(ms: number): string {
-  const date = new Date(ms)
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-}
-
 const kindItems = computed(() => (activeKind.value ? itemsOfKind(activeKind.value) : []))
 
-interface DayPoint {
-  key: string
-  label: string
-  runs: number
-  samples: number
-  passed: number
-  done: number
-  rate: number | null
-}
-
-/** 近 7 天（含今天）每日统计：只取所选测项，没有完成样本的天不造比率。 */
-const dayPoints = computed<DayPoint[]>(() => {
-  const kind = activeKind.value
-  if (!kind) return []
-  const today = new Date()
-  const days = new Map<string, DayPoint>()
-  for (let back = DAY_COUNT - 1; back >= 0; back -= 1) {
-    const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - back)
-    const key = dayKey(date.getTime())
-    days.set(key, { key, label: key.slice(5), runs: 0, samples: 0, passed: 0, done: 0, rate: null })
-  }
-  for (const item of kindItems.value) {
-    const ms = Date.parse(item.recorded_at)
-    if (Number.isNaN(ms)) continue
-    const point = days.get(dayKey(ms))
-    const check = checkOfKind(item, kind)
-    if (!point || !check) continue
-    point.runs += 1
-    point.samples += check.statistics.attempted
-    if (check.outcome === 'passed') {
-      point.passed += 1
-      point.done += 1
-    } else if (check.outcome === 'failed') {
-      point.done += 1
-    }
-  }
-  return [...days.values()].map((point) => ({
-    ...point,
-    rate: point.done > 0 ? point.passed / point.done : null,
-  }))
-})
-
-const outsideWindow = computed(
-  () => kindItems.value.length - dayPoints.value.reduce((sum, point) => sum + point.runs, 0),
-)
-
-/** 当前页签 + 图表下钻后的运行记录。 */
+/** 当前页签的运行记录。 */
 const rows = computed<EvidenceItem[]>(() => {
   if (activeTab.value === 'other') return otherItems.value
   if (!activeKind.value) return []
-  const day = dayFilter.value
-  if (!day) return kindItems.value
-  return kindItems.value.filter((item) => {
-    const ms = Date.parse(item.recorded_at)
-    return !Number.isNaN(ms) && dayKey(ms) === day
-  })
+  return kindItems.value
 })
 
 interface KindSummary {
@@ -500,6 +442,40 @@ function retry() {
   else emit('refresh')
 }
 
+/**
+ * 撤权后的持续阻断：记录撤权那一刻证据读取的单调请求序号（state.requestSeq）。
+ * 此前缓存的逐轮证据（列表里的「详情」与对比下钻）在这之后一律不能再打开。
+ * 判据是请求代次，不是数组引用：撤权前就已发出的读取（含分页 load-more）
+ * 即使在撤权后才返回 200，其序号也不大于撤权序号，不会解锁。
+ */
+const revokedAtSeq = ref<number | null>(null)
+const evidenceBlocked = computed(() => revokedAtSeq.value !== null)
+const drawerItem = computed(() => (evidenceBlocked.value ? null : selected.value))
+
+/** 逐轮证据由对比读取派生：对比读取被撤权（401/403）时，立即清空选中项并关闭常驻抽屉，且持续阻断重开。 */
+function revokeDerivedEvidence() {
+  selected.value = null
+  revokedAtSeq.value = props.state.requestSeq
+}
+
+/** 所有详情入口（运行记录表、窄容器卡片、对比下钻）都经过这里。 */
+function openEvidence(item: EvidenceItem | ComparisonDrawerItem) {
+  if (evidenceBlocked.value) return
+  selected.value = item
+}
+
+// 只有撤权之后才发起、并成功完成的完整历史读取（reset，非旧分页请求）才解除；
+// 读取中、失败、旧列表重渲染、撤权前发出的请求或撤权后的分页追加都不算。
+watch(
+  () =>
+    [props.state.phase, props.state.error, props.state.appliedSeq, props.state.appliedFull] as const,
+  ([phase, error, appliedSeq, appliedFull]) => {
+    const from = revokedAtSeq.value
+    if (from === null) return
+    if (phase === 'ready' && !error && appliedFull && appliedSeq > from) revokedAtSeq.value = null
+  },
+)
+
 function errorCopy() {
   return describeQualityError(props.state.error)
 }
@@ -587,24 +563,40 @@ function errorCopy() {
       </div>
     </Alert>
 
-    <div
-      v-else-if="state.items.length === 0"
-      class="rounded-lg border border-dashed bg-card p-6 text-center"
-    >
-      <FileText class="mx-auto size-6 text-muted-foreground" aria-hidden="true" />
-      <p class="mt-2 font-medium">当前没有证据</p>
-      <p class="mx-auto mt-1 max-w-prose text-sm text-muted-foreground">
-        <template v-if="filtersActive">
-          当前筛选没有命中证据；清除筛选后再看。
-        </template>
-        <template v-else>
-          执行被阻止时不会产生轮次；夹具或模拟来源会在证据上明确标注，不会显示为正式实测。
-        </template>
-      </p>
-      <Button v-if="filtersActive" variant="outline" class="mt-4" @click="clearFilters">
-        清除筛选
-      </Button>
-    </div>
+    <template v-else-if="state.items.length === 0">
+      <div class="rounded-lg border border-dashed bg-card p-6 text-center">
+        <FileText class="mx-auto size-6 text-muted-foreground" aria-hidden="true" />
+        <p class="mt-2 font-medium">当前没有证据</p>
+        <p class="mx-auto mt-1 max-w-prose text-sm text-muted-foreground">
+          <template v-if="filtersActive">
+            当前筛选没有命中证据；清除筛选后再看。
+          </template>
+          <template v-else>
+            执行被阻止时不会产生轮次；夹具或模拟来源会在证据上明确标注，不会显示为正式实测。
+          </template>
+        </p>
+        <Button v-if="filtersActive" variant="outline" class="mt-4" @click="clearFilters">
+          清除筛选
+        </Button>
+      </div>
+
+      <!-- 已加载为空：渠道对比入口仍在，明确说明没有可比历史、范围只来自已加载证据，不假装没有数据或覆盖全历史；
+         清除筛选沿用上面的现有按钮，这里只补充“加载更多”。 -->
+      <ChannelComparisonPanel
+        :plan-key="state.key"
+        :plan-version="planVersion ?? null"
+        :items="state.items"
+        :can-edit-channel="canEditChannel"
+        :has-more="state.hasMore"
+        :loading-more="state.loadingMore"
+        :can-clear-filters="false"
+        :api="comparisonApi"
+        :now="comparisonNow"
+        @revoke="revokeDerivedEvidence"
+        @load-more="emit('load-more')"
+        @clear-filters="clearFilters"
+      />
+    </template>
 
     <template v-else>
       <Alert v-if="state.error" variant="destructive">
@@ -619,6 +611,24 @@ function errorCopy() {
           </AlertDescription>
         </div>
       </Alert>
+
+      <!-- 渠道质量对比：服务端有界汇总，排行 → 日期 → 精确分组与逐轮证据；取代原先混合各渠道的每日总柱图。 -->
+      <ChannelComparisonPanel
+        :plan-key="state.key"
+        :plan-version="planVersion ?? null"
+        :items="state.items"
+        :can-edit-channel="canEditChannel"
+        :has-more="state.hasMore"
+        :loading-more="state.loadingMore"
+        :can-clear-filters="filtersActive"
+        :api="comparisonApi"
+        :now="comparisonNow"
+        @open-channel="emit('open-channel', $event)"
+        @open-evidence="openEvidence($event)"
+        @revoke="revokeDerivedEvidence"
+        @load-more="emit('load-more')"
+        @clear-filters="clearFilters"
+      />
 
       <!-- 默认视图：按渠道/分组/模型/来源拆开的模型卡片。 -->
       <section aria-labelledby="model-cards-heading" class="space-y-2" data-testid="model-cards">
@@ -682,7 +692,7 @@ function errorCopy() {
         data-testid="hidden-evidence-note"
       >
         本页有 {{ hiddenCount }} 条记录无可展示证据（服务端未返回来源、快照与证据，例如当前账号对该历史版本不再有范围）。
-        它们在「其他记录」页签里，不计入任何测试类型的图表与统计。
+        它们在「其他记录」页签里，不计入任何测试类型的统计。
       </p>
 
       <!-- 次级视图：原有的测项趋势、逐轮证据与样本明细按需展开。 -->
@@ -693,7 +703,7 @@ function errorCopy() {
         <summary
           class="cursor-pointer px-3 py-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
-          每次运行与逐轮证据（含测项趋势、样本明细）
+          每次运行与逐轮证据（含样本明细）
         </summary>
 
         <div class="space-y-3 border-t px-3 py-3">
@@ -731,21 +741,8 @@ function errorCopy() {
             </button>
           </div>
 
-          <!-- 所选类型：近 7 天可点击柱图 + 当前筛选通过率。 -->
-          <div
-            v-if="activeKind && summary"
-            class="grid gap-3 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]"
-          >
-        <EvidenceTrend
-          :kind="activeKind"
-          :points="dayPoints"
-          :items="kindItems"
-          :selected-day="dayFilter"
-          :has-more="state.hasMore"
-          :outside-window="outsideWindow"
-          @select-day="dayFilter = $event"
-        />
-
+          <!-- 所选类型：当前筛选的通过率（只含已加载记录）。渠道间的对比与每日趋势见上方「渠道质量对比」。 -->
+          <div v-if="activeKind && summary" class="grid gap-3">
         <section
           aria-labelledby="kind-summary-heading"
           data-testid="kind-summary"
@@ -787,10 +784,6 @@ function errorCopy() {
           <p v-if="summary.fixture + summary.simulation > 0" class="mt-1.5 text-[11px] text-warning">
             含非正式实测：协议夹具 {{ summary.fixture }} · 模拟 {{ summary.simulation }}；可用「来源」筛选只看正式实测。
           </p>
-          <div v-if="dayFilter" class="mt-2 flex items-center gap-2 text-[11px]">
-            <span>已按 {{ dayFilter.slice(5) }} 下钻</span>
-            <Button variant="ghost" size="sm" @click="dayFilter = null">取消</Button>
-          </div>
         </section>
       </div>
 
@@ -799,7 +792,7 @@ function errorCopy() {
         class="rounded-lg border border-dashed bg-card px-3 py-2 text-[11px] text-muted-foreground"
         data-state="other-note"
       >
-        这些记录没有可展示的测项结果，不属于任何测试类型，也不进入图表和通过率。
+        这些记录没有可展示的测项结果，不属于任何测试类型，也不进入渠道对比和通过率。
       </p>
 
       <!-- 运行记录：每次运行一行；详情按需打开。 -->
@@ -821,16 +814,20 @@ function errorCopy() {
         </div>
 
         <p
+          v-if="evidenceBlocked"
+          role="status"
+          class="border-b bg-warning-soft/40 px-3 py-1.5 text-[11px] text-warning"
+          data-testid="evidence-revoked-note"
+        >
+          读取授权已撤销或会话已失效，此前读取的逐轮证据详情已关闭；刷新并成功读取新的历史后才能再次打开。
+        </p>
+
+        <p
           v-if="rows.length === 0"
           class="px-3 py-6 text-center text-sm text-muted-foreground"
           data-state="kind-empty"
         >
-          <template v-if="dayFilter">
-            {{ dayFilter.slice(5) }} 这天没有「{{ kindLabel }}」记录；取消下钻或加载更多后重试，这不等于该测项通过或零样本。
-          </template>
-          <template v-else>
-            已加载证据里没有「{{ kindLabel }}」记录；加载更多后重试，这不等于该测项通过或零样本。
-          </template>
+          已加载证据里没有「{{ kindLabel }}」记录；加载更多后重试，这不等于该测项通过或零样本。
         </p>
 
         <div v-else class="overflow-x-auto">
@@ -885,7 +882,7 @@ function errorCopy() {
                 <td v-if="activeKind" class="px-2 py-1.5 text-xs font-medium tabular-nums">{{ rowMetric(item) }}</td>
                 <td class="px-2 py-1.5 text-xs tabular-nums">{{ rowRequests(item) }}</td>
                 <td class="px-2 py-1.5">
-                  <Button variant="ghost" size="sm" @click="selected = item">详情</Button>
+                  <Button variant="ghost" size="sm" :disabled="evidenceBlocked" @click="openEvidence(item)">详情</Button>
                 </td>
               </tr>
             </tbody>
@@ -923,7 +920,7 @@ function errorCopy() {
                   样本 {{ rowChecksPassed(item) }} · 请求 {{ rowRequests(item) }}
                 </span>
               </div>
-              <Button variant="outline" size="sm" class="mt-2" @click="selected = item">
+              <Button variant="outline" size="sm" class="mt-2" :disabled="evidenceBlocked" @click="openEvidence(item)">
                 查看证据
               </Button>
             </li>
@@ -959,8 +956,8 @@ function errorCopy() {
     />
 
     <EvidenceDrawer
-      :item="selected"
-      :line-name="selected ? lineNames[selected.line_id] ?? null : null"
+      :item="drawerItem"
+      :line-name="drawerItem ? lineNames[drawerItem.line_id] ?? null : null"
       @close="selected = null"
     />
   </section>

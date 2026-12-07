@@ -3,6 +3,7 @@ import { computed, onDeactivated, ref } from 'vue'
 import { ArrowLeft, FlaskConical, Info, ListChecks, LoaderCircle, ShieldOff, TriangleAlert, X } from '@lucide/vue'
 import type { fetchLines } from '@/api/catalog'
 import type { ArtifactFile, PlanSpec, QualityApi, QualityJob } from '@/api/quality'
+import type { ComparisonApi } from '@/api/quality-comparison'
 import { isValidSiteId, QualityApiError } from '@/api/quality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -31,6 +32,9 @@ const props = withDefaults(
     autoLoad?: boolean
     /** 仅测试注入：替换浏览器保存动作。 */
     saveFile?: (file: ArtifactFile) => void
+    /** 仅测试注入：渠道质量对比读取与窗口时钟；生产使用同源客户端。 */
+    comparisonApi?: ComparisonApi
+    comparisonNow?: () => Date
     /** 当前会话用户 ID：只用于证据列表偏好分区，不参与任何请求。 */
     userId?: number | string | null
     /** 当前会话角色：只决定是否出现“编辑渠道”入口，授权仍由目录页与服务端裁决。 */
@@ -319,6 +323,9 @@ onDeactivated(() => {
         :line-names="mergedNames"
         :preference-owner="preferenceOwner"
         :can-edit-channel="canEditChannel"
+        :plan-version="plan.version"
+        :comparison-api="comparisonApi"
+        :comparison-now="comparisonNow"
         @open-channel="onOpenChannel($event)"
         @apply="applyEvidenceFilters($event)"
         @clear="clearEvidenceFilters()"

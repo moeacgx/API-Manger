@@ -1,0 +1,61 @@
+name: admin-ci
+
+on:
+  pull_request:
+    paths:
+      - "apps/admin-web/**"
+      - ".github/workflows/admin-ci.yml"
+  push:
+    branches: [main, 'feat/integration-m1-candidate']
+    paths:
+      - "apps/admin-web/**"
+      - "crates/intake/**"
+      - "Cargo.toml"
+      - ".github/workflows/m1-path-ci.yml"
+      - ".github/workflows/admin-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: admin-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  admin-web:
+    name: 管理端：测试、类型检查与构建
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/admin-web
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 pnpm（版本取自 package.json 的 packageManager）
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          package_json_file: apps/admin-web/package.json
+
+      - name: 安装 Node.js（主版本取自 .nvmrc）
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: apps/admin-web/.nvmrc
+          cache: pnpm
+          cache-dependency-path: apps/admin-web/pnpm-lock.yaml
+
+      - name: 按锁文件安装依赖（锁文件与 package.json 不一致时直接失败）
+        run: pnpm install --frozen-lockfile
+
+      - name: 单元测试（限时 1 分钟）
+        run: pnpm test
+        timeout-minutes: 1
+
+      - name: 类型检查
+        run: pnpm typecheck
+
+      - name: 构建
+        run: pnpm build

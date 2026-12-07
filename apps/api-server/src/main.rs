@@ -1,0 +1,132 @@
+use std::{
+    io::{IsTerminal, Write},
+    process::ExitCode,
+};
+
+use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool, http_addr};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), &'static str> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mode = match args.as_slice() {
+        [] => "serve",
+        [arg] if arg == "--migrate" => "migrate",
+        [arg] if arg == "--init-admin" => "initialize",
+        _ => return Err("用法：api-server [--migrate | --init-admin]；密码不得放入参数"),
+    };
+    if mode == "initialize" {
+        return initialize().await;
+    }
+    let config = DatabaseConfig::from_env()?;
+    if mode == "migrate" {
+        let pool = config.pool();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            sqlx::migrate!("../../migrations")
+                .run(&pool)
+                .await
+                .map_err(|_| ())?;
+            api_manger_catalog::Catalog::new(pool.clone())
+                .backfill_quote_rank_keys()
+                .await
+                .map_err(|_| ())?;
+            Ok::<(), ()>(())
+        })
+        .await;
+        close_pool(&pool).await?;
+        return match result {
+            Ok(Ok(())) => {
+                println!("数据库迁移完成");
+                Ok(())
+            }
+            _ => Err("数据库迁移失败或超时，请检查专用数据库配置与迁移状态"),
+        };
+    }
+    let addr = http_addr()?;
+    let auth = api_server::auth::AuthConfig::from_env(addr)?;
+    let shutdown = Shutdown::install()?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|_| "HTTP 监听失败，请检查地址和端口")?;
+    let pool = config.pool();
+    if api_server::activate_discovery_fetch_config(&pool)
+        .await
+        .is_err()
+    {
+        close_pool(&pool).await?;
+        return Err("公开来源授权配置无法安全激活");
+    }
+    println!("管理 API 已监听 {addr}");
+    let mut app = api_server::router_with_auth(pool.clone(), auth);
+    if let Some(root) = std::env::var_os("ADMIN_WEB_ROOT") {
+        app = api_server::static_assets::mount(app, std::path::Path::new(&root))?;
+    }
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown.wait())
+        .await;
+    close_pool(&pool).await?;
+    result.map_err(|_| "HTTP 服务异常退出")
+}
+
+async fn initialize() -> Result<(), &'static str> {
+    use api_manger_access::{Access, Error, Secret, postgres::PostgresStore};
+    // 只接受本机交互终端；拒绝管道、参数和远程数据库初始化路径。
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Err("初始化必须在本机交互终端执行，不能通过管道提供密码");
+    }
+    let raw = Secret::new(std::env::var("DATABASE_URL").map_err(|_| "必须设置 DATABASE_URL")?);
+    let url = url::Url::parse(&raw).map_err(|_| "初始化数据库配置无效")?;
+    let local = match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    // SQLx URL 额外参数可覆盖主机，初始化命令一律不接受查询串。
+    if !local || url.query().is_some() {
+        return Err("初始化仅允许不含查询参数的本机回环 PostgreSQL URL");
+    }
+    let config = DatabaseConfig::parse(&raw)?;
+    eprint!("管理员登录名（小写字母、数字、点、横线、下划线，1–64 字节）：");
+    std::io::stderr().flush().map_err(|_| "终端不可写")?;
+    let mut login = String::new();
+    std::io::stdin()
+        .read_line(&mut login)
+        .map_err(|_| "无法读取登录名")?;
+    let password = Secret::new(
+        rpassword::prompt_password("管理员密码（12–1024 字节，不回显）：")
+            .map_err(|_| "无法安全读取密码")?,
+    );
+    let confirmation = Secret::new(
+        rpassword::prompt_password("再次输入密码（不回显）：").map_err(|_| "无法安全读取密码")?,
+    );
+    if password != confirmation {
+        return Err("两次密码不一致");
+    }
+    let pool = config.pool();
+    let access = Access::new(PostgresStore::new(pool.clone()));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        access.initialize(login.trim(), password),
+    )
+    .await;
+    close_pool(&pool).await?;
+    match result {
+        Ok(Ok(_)) => {
+            println!("首个管理员初始化完成");
+            Ok(())
+        }
+        Ok(Err(Error::AlreadyInitialized)) => Err("安装已初始化，禁止再次创建首个管理员"),
+        Ok(Err(Error::InvalidInput)) => Err("登录名或密码不符合规则"),
+        _ => Err("初始化失败或超时，请检查显式迁移状态；重试前核对初始化标记"),
+    }
+}

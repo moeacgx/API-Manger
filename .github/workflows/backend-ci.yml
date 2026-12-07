@@ -1,0 +1,78 @@
+name: Backend CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, 'Worktree/**', 'feat/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: api_manger_dev
+          POSTGRES_PASSWORD: local_dev_only
+          POSTGRES_DB: api_manger_dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U api_manger_dev -d api_manger_dev"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://api_manger_dev:local_dev_only@127.0.0.1:5432/api_manger_dev
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装锁定的 Rust 工具链
+        run: rustup show active-toolchain
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+      - name: 静态检查
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: 编译测试（与执行超时分开）
+        run: cargo test --workspace --all-features --locked --no-run
+      - name: 构建
+        run: cargo build --workspace --locked
+      - name: 执行迁移并验证可重复运行
+        run: |
+          timeout 40s target/debug/api-server --migrate
+          timeout 40s target/debug/api-server --migrate
+      - name: 默认工作区测试（最多 60 秒）
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test --locked --workspace
+      - name: 单元与真实 PostgreSQL 集成测试（最多 60 秒）
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test --workspace --all-features --locked
+      - name: 验证两个运行角色正常退出
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/debug/api-server &
+          api_pid=$!
+          target/debug/worker &
+          worker_pid=$!
+          trap 'kill "$api_pid" "$worker_pid" 2>/dev/null || true; wait || true' EXIT
+          for attempt in {1..20}; do
+            if curl --silent --fail --max-time 4 http://127.0.0.1:8080/api/v1/health/ready > /dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          test "$(curl --silent --fail --max-time 4 http://127.0.0.1:8080/api/v1/health/live)" = '{"status":"live"}'
+          test "$(curl --silent --fail --max-time 4 http://127.0.0.1:8080/api/v1/health/ready)" = '{"status":"ready"}'
+          kill -TERM "$api_pid" "$worker_pid"
+          timeout 10s tail --pid="$api_pid" --pid="$worker_pid" -f /dev/null
+          wait "$api_pid"
+          wait "$worker_pid"
+          trap - EXIT

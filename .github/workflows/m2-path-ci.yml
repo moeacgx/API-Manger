@@ -1,0 +1,95 @@
+name: M2 fixed candidate isolated path
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: 固定正式组合候选提交SHA
+        required: true
+        type: string
+  pull_request:
+    paths: ['.github/workflows/m2-path-ci.yml']
+permissions:
+  contents: read
+jobs:
+  isolated-path:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/integration-m2-candidate' && inputs.candidate_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: m2_fixture
+          POSTGRES_PASSWORD: m2-ci-isolated-fixture-only
+          POSTGRES_DB: m2_fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U m2_fixture -d m2_fixture"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://m2_fixture:m2-ci-isolated-fixture-only@127.0.0.1:5432/m2_fixture
+      M2_ISOLATED_FIXTURE: '1'
+      HTTP_ADDR: 127.0.0.1:8080
+      AUTH_ORIGIN: http://127.0.0.1:8080
+      AUTH_INSECURE_LOOPBACK: '1'
+      ADMIN_WEB_ROOT: apps/admin-web/dist
+    steps:
+      - name: 验证工作流绑定候选SHA
+        run: test "${{ inputs.candidate_sha }}" = "${GITHUB_SHA}" && test "${GITHUB_REF}" = "refs/heads/feat/integration-m2-candidate"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          package_json_file: apps/admin-web/package.json
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: apps/admin-web/.nvmrc
+          cache: pnpm
+          cache-dependency-path: apps/admin-web/pnpm-lock.yaml
+      - name: 编译同一提交的两栈与隔离种子
+        run: |
+          pnpm --dir apps/admin-web install --frozen-lockfile
+          pnpm --dir apps/admin-web build
+          pnpm --dir apps/admin-web exec playwright install --with-deps chromium
+          cargo build --workspace --locked
+          cargo build -p api-server --bin m2-seed --features isolated-fixture --locked
+      - name: 生成一次性密码并屏蔽
+        shell: bash
+        run: |
+          secret=$(openssl rand -hex 32)
+          echo "::add-mask::$secret"
+          echo "M2_FIXTURE_PASSWORD=$secret" >> "$GITHUB_ENV"
+      - name: 空库迁移、重复迁移与内部种子（最多60秒）
+        run: |
+          timeout 20s target/debug/api-server --migrate
+          timeout 20s target/debug/api-server --migrate
+          timeout 15s target/debug/m2-seed seed
+      - name: 固定候选单次真实网页路径（最多60秒）
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp/m2-path
+          api_pid='' worker_pid=''
+          cleanup() {
+            trap - EXIT
+            if [ -n "$worker_pid" ]; then kill -CONT "$worker_pid" 2>/dev/null || true; fi
+            for pid in "$worker_pid" "$api_pid"; do
+              if [ -n "$pid" ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                timeout 6s tail --pid="$pid" -f /dev/null || kill -KILL "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+              fi
+            done
+            rm -f .tmp/m2-path/api.log .tmp/m2-path/worker.log
+            unset M2_FIXTURE_PASSWORD
+          }
+          trap cleanup EXIT
+          target/debug/api-server > .tmp/m2-path/api.log 2>&1 & api_pid=$!
+          target/debug/worker > .tmp/m2-path/worker.log 2>&1 & worker_pid=$!
+          export M2_WORKER_PID="$worker_pid"
+          for attempt in {1..20}; do
+            if curl --silent --fail --max-time 1 http://127.0.0.1:8080/api/v1/health/ready > /dev/null; then break; fi
+            sleep 0.2
+          done
+          timeout --signal=TERM --kill-after=5s 55s node apps/admin-web/e2e/m2-path.mjs

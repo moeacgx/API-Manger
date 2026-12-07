@@ -1,0 +1,22 @@
+[package]
+name = "api-manger-access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+postgres-integration = []
+
+[dependencies]
+chacha20poly1305 = "=0.10.1"
+argon2 = "=0.5.3"
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+sha2 = "=0.10.9"
+zeroize = "=1.8.2"
+serde.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,261 @@
+use api_manger_access::{Access, Error, Secret, postgres::PostgresStore};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use std::net::SocketAddr;
+
+#[derive(Clone)]
+pub struct AuthConfig {
+    origin: String,
+    insecure_loopback: bool,
+}
+impl AuthConfig {
+    pub fn parse(
+        origin: &str,
+        insecure_loopback: bool,
+        bind: SocketAddr,
+    ) -> Result<Self, &'static str> {
+        let invalid = "AUTH_ORIGIN 必须是精确的 HTTPS origin；HTTP 例外必须显式开启且 origin 和监听地址均为回环";
+        let url = url::Url::parse(origin).map_err(|_| invalid)?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path() != "/"
+            || url.origin().ascii_serialization() != origin
+        {
+            return Err(invalid);
+        }
+        let loopback = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain("localhost")) => true,
+            _ => false,
+        };
+        if insecure_loopback {
+            if url.scheme() != "http"
+                || !loopback
+                || !bind.ip().is_loopback()
+                || url.port_or_known_default() != Some(bind.port())
+            {
+                return Err(invalid);
+            }
+        } else if url.scheme() != "https" {
+            return Err(invalid);
+        }
+        Ok(Self {
+            origin: origin.to_owned(),
+            insecure_loopback,
+        })
+    }
+
+    pub fn from_env(bind: SocketAddr) -> Result<Self, &'static str> {
+        let origin = match std::env::var("AUTH_ORIGIN") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => "https://localhost".into(),
+            Err(_) => return Err("AUTH_ORIGIN 编码无效"),
+        };
+        let insecure = match std::env::var("AUTH_INSECURE_LOOPBACK") {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok(v) if v == "1" => true,
+            _ => return Err("AUTH_INSECURE_LOOPBACK 只能显式设为 1，正式环境请移除此变量"),
+        };
+        Self::parse(&origin, insecure, bind)
+    }
+
+    fn cookie_name(&self) -> &'static str {
+        if self.insecure_loopback {
+            "api_manger_local_session"
+        } else {
+            "__Host-api_manger_session"
+        }
+    }
+    fn cookie(&self, token: &str, clear: bool) -> String {
+        format!(
+            "{}={}; Path=/; {}HttpOnly; SameSite=Strict; Max-Age={}",
+            self.cookie_name(),
+            token,
+            if self.insecure_loopback {
+                ""
+            } else {
+                "Secure; "
+            },
+            if clear { 0 } else { 43200 }
+        )
+    }
+
+    pub(crate) fn check_origin(&self, headers: &HeaderMap) -> Result<(), HttpError> {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let exact = origins.next().and_then(|v| v.to_str().ok()) == Some(self.origin.as_str())
+            && origins.next().is_none();
+        let same_site = headers
+            .get("sec-fetch-site")
+            .is_none_or(|v| v == "same-origin" || v == "none");
+        if exact && same_site {
+            Ok(())
+        } else {
+            Err(HttpError(Error::Forbidden))
+        }
+    }
+    pub(crate) fn session(&self, headers: &HeaderMap) -> Result<Secret, HttpError> {
+        let mut values = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .filter(|(name, _)| *name == self.cookie_name())
+            .map(|(_, value)| value);
+        let value = values.next().ok_or(HttpError(Error::Unauthenticated))?;
+        if values.next().is_some() {
+            return Err(HttpError(Error::Unauthenticated));
+        }
+        Ok(Secret::new(value.into()))
+    }
+}
+
+#[derive(Clone)]
+struct AuthState {
+    access: Access<PostgresStore>,
+    config: AuthConfig,
+}
+pub fn router(pool: PgPool, config: AuthConfig) -> Router {
+    Router::new()
+        .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/session", get(current))
+        .route("/api/v1/auth/logout", post(logout))
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state(AuthState {
+            access: Access::new(PostgresStore::new(pool)),
+            config,
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Login {
+    login: String,
+    password: Secret,
+}
+#[derive(Serialize)]
+struct Status {
+    status: &'static str,
+}
+pub(crate) struct HttpError(pub(crate) Error);
+impl From<Error> for HttpError {
+    fn from(value: Error) -> Self {
+        Self(value)
+    }
+}
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        let (code, message) = match self.0 {
+            Error::InvalidInput => (StatusCode::BAD_REQUEST, "invalid_request"),
+            Error::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
+            Error::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            Error::AlreadyInitialized => (StatusCode::CONFLICT, "already_initialized"),
+            Error::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "try_later"),
+            Error::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        };
+        let mut response = (code, Json(Status { status: message })).into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if code == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        }
+        response
+    }
+}
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn login(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    body: Result<Json<Login>, JsonRejection>,
+) -> Result<Response, HttpError> {
+    state.config.check_origin(&headers)?;
+    let Json(input) = body.map_err(|_| HttpError(Error::InvalidInput))?;
+    // 忽略既有 cookie；新身份完全由本次密码验证决定，永不复用客户端会话 ID。
+    let token = state.access.login(&input.login, input.password).await?;
+    let mut response = Json(Status {
+        status: "authenticated",
+    })
+    .into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&state.config.cookie(token.as_str(), false))
+            .map_err(|_| HttpError(Error::Unavailable))?,
+    );
+    Ok(no_store(response))
+}
+async fn current(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> Result<Response, HttpError> {
+    let token = state.config.session(&headers)?;
+    Ok(no_store(
+        Json(state.access.current(&token).await?).into_response(),
+    ))
+}
+async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Result<Response, HttpError> {
+    state.config.check_origin(&headers)?;
+    let token = state.config.session(&headers)?;
+    state.access.logout(&token).await?;
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&state.config.cookie("", true))
+            .map_err(|_| HttpError(Error::Unavailable))?,
+    );
+    Ok(no_store(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn http_exception_is_explicit_and_loopback_only() {
+        let bind = "127.0.0.1:8080".parse().unwrap();
+        assert!(AuthConfig::parse("http://localhost:8080", false, bind).is_err());
+        assert!(AuthConfig::parse("http://example.com:8080", true, bind).is_err());
+        assert!(
+            AuthConfig::parse(
+                "http://localhost:8080",
+                true,
+                "0.0.0.0:8080".parse().unwrap()
+            )
+            .is_err()
+        );
+        assert!(AuthConfig::parse("http://localhost:9999", true, bind).is_err());
+        assert!(AuthConfig::parse("https://localhost/", false, bind).is_err());
+        let local = AuthConfig::parse("http://localhost:8080", true, bind).unwrap();
+        assert!(
+            local
+                .cookie("test", false)
+                .contains("HttpOnly; SameSite=Strict")
+        );
+        assert!(!local.cookie("test", false).contains("Secure"));
+        assert_eq!(local.cookie_name(), "api_manger_local_session");
+        let secure = AuthConfig::parse("https://localhost", false, bind).unwrap();
+        assert!(
+            secure
+                .cookie("test", false)
+                .contains("Secure; HttpOnly; SameSite=Strict")
+        );
+        assert!(secure.cookie("", true).contains("Max-Age=0"));
+    }
+}

@@ -857,7 +857,10 @@ async fn exercise(pool: PgPool) {
     provider_regressions(&pool, &app, &admin, &one, admin_id).await;
 }
 
+const INSTALLED_MODEL_KEY: &str = "codex-real-id";
+
 // 后端在进程内返回真实结构，不代表模型或网络已执行。
+#[derive(Default)]
 struct InstalledTestBackend {
     calls: std::sync::atomic::AtomicUsize,
     entered: tokio::sync::Notify,
@@ -873,7 +876,8 @@ impl api_manger_catalog::taxonomy::provider::InferenceBackend for InstalledTestB
     ) -> api_manger_catalog::taxonomy::provider::BackendFuture<'_> {
         Box::pin(async move {
             let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.wait.load(std::sync::atomic::Ordering::SeqCst) {
+            let waiting = self.wait.load(std::sync::atomic::Ordering::SeqCst);
+            if waiting {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
@@ -881,15 +885,59 @@ impl api_manger_catalog::taxonomy::provider::InferenceBackend for InstalledTestB
                 return Err(api_manger_catalog::taxonomy::provider::BackendFailure);
             }
             let r: Value = serde_json::from_slice(&request).unwrap();
-            let decisions=r["instructions"].as_array().unwrap().iter().map(|i|{
-                let key=i["key"].as_str().unwrap();
-                let (verdict,reason)=if key=="codex"||key=="codex_plus"{if n.is_multiple_of(2){("match","supported")}else{("no_match","excluded")}}else if key=="claude"{("no_match","excluded")}else{("insufficient","missing")};
-                json!({"kind":i["kind"],"key":i["key"],"rule_version":i["rule_version"],"verdict":verdict,"confidence":if verdict=="insufficient"{0}else{90},"reason_code":reason,"evidence_keys":if verdict=="insufficient"{vec![]}else{vec!["e0"]}})
-            }).collect::<Vec<_>>();
+            let model_evidence = r["data"]["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["value"]["kind"] == "model" && e["value"]["key"] == INSTALLED_MODEL_KEY)
+                .and_then(|e| e["key"].as_str())
+                .expect("推理请求必须包含目录模型的公开证据");
+            // 并发重放需收到不同建议，普通成功调用固定返回匹配。
+            let codex_matches = !waiting || n.is_multiple_of(2);
+            let decisions = r["instructions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    let (verdict, reason, confidence, evidence) = match i["key"].as_str().unwrap() {
+                        "codex" | "codex_plus" if codex_matches =>
+                            ("match", "supported", 90, vec![model_evidence]),
+                        "codex" | "codex_plus" | "claude" =>
+                            ("no_match", "excluded", 90, vec![model_evidence]),
+                        _ => ("insufficient", "missing", 0, vec![]),
+                    };
+                    json!({"kind":i["kind"],"key":i["key"],"rule_version":i["rule_version"],"verdict":verdict,"confidence":confidence,"reason_code":reason,"evidence_keys":evidence})
+                })
+                .collect::<Vec<_>>();
             Ok(serde_json::to_vec(&json!({"schema":r["schema"],"context_digest":r["context_digest"],"group_version":r["group_version"],"policy_version":r["policy_version"],"decisions":decisions})).unwrap())
         })
     }
 }
+
+#[tokio::test]
+async fn installed_backend_matches_public_model_after_failed_attempt() {
+    use api_manger_catalog::taxonomy::provider::{InferenceBackend, RESPONSE_LIMIT};
+    use std::sync::atomic::Ordering;
+
+    let backend = InstalledTestBackend::default();
+    let packet = serde_json::to_vec(&json!({
+        "instructions": [{"kind": "category", "key": "codex", "rule_version": 1}],
+        "data": {"evidence": [
+            {"key": "e0", "value": {"kind": "group_name", "text": "公开分组"}},
+            {"key": "e1", "value": {"kind": "model", "key": INSTALLED_MODEL_KEY, "name": "Codex"}}
+        ]}
+    }))
+    .unwrap();
+    backend.fail.store(true, Ordering::SeqCst);
+    assert!(backend.infer(packet.clone(), RESPONSE_LIMIT).await.is_err());
+    backend.fail.store(false, Ordering::SeqCst);
+    let response = backend.infer(packet, RESPONSE_LIMIT).await.unwrap();
+    let response: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(response["decisions"][0]["verdict"], "match");
+    assert_eq!(response["decisions"][0]["evidence_keys"], json!(["e1"]));
+}
+
 async fn provider_regressions(
     pool: &PgPool,
     app: &Router,
@@ -897,17 +945,8 @@ async fn provider_regressions(
     reader: &str,
     admin_id: i64,
 ) {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-    let backend = Arc::new(InstalledTestBackend {
-        calls: AtomicUsize::new(0),
-        entered: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-        wait: AtomicBool::new(false),
-        fail: AtomicBool::new(false),
-    });
+    use std::sync::{Arc, atomic::Ordering};
+    let backend = Arc::new(InstalledTestBackend::default());
     let installed = api_server::install_taxonomy_inference(
         app.clone(),
         api_manger_catalog::taxonomy::provider::StructuredAdapter::install(
@@ -928,7 +967,8 @@ async fn provider_regressions(
         .insert_group(&site.id, "public", "公开分组", "公开说明", true)
         .await
         .unwrap();
-    c.insert_line(&group, "gpt-real-id", "GPT", true)
+    let model = c
+        .insert_line(&group, INSTALLED_MODEL_KEY, "Codex", true)
         .await
         .unwrap();
     c.classify(
@@ -1080,12 +1120,16 @@ async fn provider_regressions(
     );
     assert_eq!(first["provider"], "installed_contract_model_v1");
     assert_eq!(first["measured"], false);
+    let model_evidence = json!([format!("model:{model}")]);
     assert!(
         first["response"]["decisions"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["verdict"] == "match")
+            .any(|d| d["kind"] == "category"
+                && d["key"] == "codex"
+                && d["verdict"] == "match"
+                && d["evidence_keys"] == model_evidence)
     );
     sqlx::query(last_seen_sql)
         .bind(admin_id)

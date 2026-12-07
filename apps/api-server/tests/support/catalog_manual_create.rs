@@ -581,6 +581,11 @@ async fn wait_for_parent_lock(pool: &PgPool, blocker: i32) {
 #[tokio::test]
 async fn manual_create_rechecks_parent_scope_and_version_after_lock_wait() {
     let f = Fixture::new().await;
+    // 只在本用例腾出目标站点的键，让迁移事务只改变待测分组的归属。
+    sqlx::query("UPDATE catalog_groups SET upstream_key='target-group' WHERE id='group_b'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
     f.age_sessions().await;
     // 线路创建先读旧归属；父组锁释放后必须复核，不能写入已转移的组。
     let mut tx = f.pool.begin().await.unwrap();

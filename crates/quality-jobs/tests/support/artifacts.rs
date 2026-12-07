@@ -289,16 +289,18 @@ fn policy(retention: i64) -> ArtifactPolicy {
 #[tokio::test]
 async fn generated_html_png_are_opaque_scoped_and_never_qualify() {
     let f = Fixture::new().await;
-    f.line("art").await;
+    let line = format!("artifact_generated_{}", f.schema);
+    f.line(&line).await;
     let operation = f
         .enqueue(
             "art",
-            art_plan("art", &[CheckKind::HtmlDrawing, CheckKind::ImageGeneration]),
+            art_plan(&line, &[CheckKind::HtmlDrawing, CheckKind::ImageGeneration]),
         )
         .await;
     let id = job_id(&operation, 0);
     let jobs = f.worker.clone().with_artifact_storage(policy(3600));
     let claim = jobs.claim().await.unwrap().unwrap();
+    assert_eq!(claim.id, id);
     let (port, count, server) = art_server().await;
     jobs.execute(&claim, &QualityExecutor::new(1).unwrap(), &port)
         .await

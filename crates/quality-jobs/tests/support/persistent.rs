@@ -240,7 +240,15 @@ async fn formal_finish_rechecks_current_authority_and_keeps_committed_intent_unk
         let (jobs, authority) = if invalidation == "missing_permit" {
             (f.worker.clone(), None)
         } else {
-            let (jobs, authority) = issue(&f, &claim, reference).await;
+            let (jobs, authority) = if invalidation == "expired" {
+                let expires = sqlx::query_scalar("SELECT clock_timestamp()+interval '5 seconds'")
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+                issue_expiring_at(&f, &claim, reference, expires).await
+            } else {
+                issue(&f, &claim, reference).await
+            };
             jobs.background_trial(&claim, &vault)
                 .reserve_sample(&claim.snapshot.binding, "Availability-1")
                 .await
@@ -248,16 +256,44 @@ async fn formal_finish_rechecks_current_authority_and_keeps_committed_intent_unk
             (jobs, Some(authority))
         };
         if invalidation == "revoked" {
+            let authority = authority.unwrap();
             TrustedInstallation::new(independent_pool(&f).await)
-                .revoke(authority.unwrap())
+                .revoke(authority)
                 .await
                 .unwrap();
+            let revoked: bool = sqlx::query_scalar(
+                "SELECT revoked_at IS NOT NULL FROM quality_model_test_authorities WHERE id=$1",
+            )
+            .bind(authority.value())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert!(revoked);
         } else if invalidation == "expired" {
-            sqlx::query("UPDATE quality_model_test_authorities SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
-                .bind(authority.unwrap().value())
-                .execute(&f.pool)
+            let authority = authority.unwrap();
+            let (expires, live): (chrono::DateTime<Utc>, bool) = sqlx::query_as(
+                "SELECT expires_at,revoked_at IS NULL AND expires_at>clock_timestamp() FROM quality_model_test_authorities WHERE id=$1",
+            )
+            .bind(authority.value())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert!(live, "提交意图后、等待到期前，授权必须仍有效");
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                sqlx::query("SELECT pg_sleep_until($1)")
+                    .bind(expires)
+                    .execute(&f.pool),
+            )
+            .await
+            .expect("等待授权跨过数据库期限超时")
+            .unwrap();
+            let expired: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
+                .bind(expires)
+                .fetch_one(&f.pool)
                 .await
                 .unwrap();
+            assert!(expired, "结算前必须实际跨过数据库授权期限");
         } else if invalidation == "plan_changed" {
             sqlx::query(
                 "INSERT INTO quality_plan_versions(plan_key,version,spec) SELECT plan_key,version+1,spec FROM quality_plan_versions WHERE plan_key=$1 AND version=$2",
@@ -595,6 +631,14 @@ async fn independent_pool(f: &Fixture) -> PgPool {
         .unwrap()
 }
 async fn issue(f: &Fixture, c: &Claim, r: Reference) -> (QualityJobs, AuthorityId) {
+    issue_expiring_at(f, c, r, Utc::now() + chrono::Duration::minutes(5)).await
+}
+async fn issue_expiring_at(
+    f: &Fixture,
+    c: &Claim,
+    r: Reference,
+    expires: chrono::DateTime<Utc>,
+) -> (QualityJobs, AuthorityId) {
     let endpoint = if c.snapshot.source == Source::AuthorizedTrial {
         RegisteredEndpoint::trusted(
             r.scope,
@@ -608,13 +652,7 @@ async fn issue(f: &Fixture, c: &Claim, r: Reference) -> (QualityJobs, AuthorityI
         endpoint(c, r)
     };
     TrustedInstallation::new(f.pool.clone())
-        .issue(
-            c,
-            r,
-            endpoint,
-            Utc::now() + chrono::Duration::minutes(5),
-            c.periodic,
-        )
+        .issue(c, r, endpoint, expires, c.periodic)
         .await
         .unwrap()
 }

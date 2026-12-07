@@ -635,7 +635,19 @@ async fn exercise(pool: PgPool) {
     );
     let (status, v) = call(&app, "GET", &preview_path, Some(&one), None, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(call(&app,"POST",&analyses_path,Some(&admin),origin,Some(json!({"expected_group_version":2,"expected_policy_version":v["preview"]["data"]["policy"]["version"]}))).await.0,StatusCode::OK);
+    assert_eq!(
+        call_with_key(
+            &app,
+            &analyses_path,
+            &admin,
+            origin.unwrap(),
+            json!({"expected_group_version":2,"expected_policy_version":v["preview"]["data"]["policy"]["version"]}),
+            "classification-version-two",
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     let (_, detail) = call(
         &app,
         "GET",

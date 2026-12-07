@@ -299,8 +299,7 @@ async fn human_commands_recheck_registration_actions_use_and_rollback_after_fina
 }
 
 struct ConsultationClock {
-    deadline: chrono::DateTime<chrono::Utc>,
-    wait: bool,
+    expire_after_reads: Option<chrono::DateTime<chrono::Utc>>,
     base_reads: Arc<AtomicUsize>,
     history_reads: Arc<AtomicUsize>,
     expected_base_reads: usize,
@@ -316,22 +315,8 @@ impl StoreClock for ConsultationClock {
             self.history_reads.load(Ordering::SeqCst),
             self.expected_history_reads
         );
-        if self.wait {
-            tokio::time::timeout(std::time::Duration::from_secs(4), async {
-                loop {
-                    let reached: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
-                        .bind(self.deadline)
-                        .fetch_one(&mut *conn)
-                        .await
-                        .unwrap();
-                    if reached {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("咨询来源读取之后观测数据库时钟达到期限");
+        if let Some(deadline) = self.expire_after_reads {
+            reach_consultation_deadline(conn, deadline).await;
         }
         let now: i64 =
             sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
@@ -345,9 +330,33 @@ struct ConsultationEvidence {
     base_reads: Arc<AtomicUsize>,
     history_reads: Arc<AtomicUsize>,
     final_checks: Arc<AtomicUsize>,
-    final_deadline: chrono::DateTime<chrono::Utc>,
-    wait_before_final: bool,
+    expire_at_final: Option<chrono::DateTime<chrono::Utc>>,
 }
+
+async fn reach_consultation_deadline(
+    conn: &mut PgConnection,
+    deadline: chrono::DateTime<chrono::Utc>,
+) {
+    let still_valid: bool = sqlx::query_scalar("SELECT pg_catalog.clock_timestamp() < $1")
+        .bind(deadline)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert!(still_valid, "触发过期前，真实数据库时钟必须仍早于期限");
+    // 只推进本事务的 SQL 时钟，不改写被锁定的授权或不可变的目标版本。
+    sqlx::query("SELECT set_config('fixture.consultation_now', $1::timestamptz::text, true), set_config('search_path', format('%I, pg_catalog', current_schema()), true)")
+        .bind(deadline)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let reached: bool = sqlx::query_scalar("SELECT clock_timestamp() = $1")
+        .bind(deadline)
+        .fetch_one(conn)
+        .await
+        .unwrap();
+    assert!(reached, "事务内的查询必须在准确的期限点执行");
+}
+
 impl VerifiedEvidence for ConsultationEvidence {
     async fn lock_consultation(
         &self,
@@ -386,22 +395,8 @@ impl VerifiedEvidence for ConsultationEvidence {
     ) -> Result<bool, KnowledgeError> {
         self.final_checks.fetch_add(1, Ordering::SeqCst);
         assert!(self.base_reads.load(Ordering::SeqCst) >= 1);
-        if self.wait_before_final {
-            tokio::time::timeout(std::time::Duration::from_secs(4), async {
-                loop {
-                    let reached: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
-                        .bind(self.final_deadline)
-                        .fetch_one(&mut *conn)
-                        .await
-                        .unwrap();
-                    if reached {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("最终登记与 Read 通过后，来源证明前等待数据库 activation 期限");
+        if let Some(deadline) = self.expire_at_final {
+            reach_consultation_deadline(conn, deadline).await;
         }
         CatalogQuality
             .recheck_consultation(conn, target, access)
@@ -420,31 +415,26 @@ impl VerifiedEvidence for ConsultationEvidence {
 #[tokio::test]
 async fn consultation_rechecks_base_disclosure_activation_and_quality_expiry_at_commit_gate() {
     run_contract(false, false, false, true).await;
-    for with_operations in [false, true] {
-        run_contract_case(
-            false,
-            false,
-            false,
-            true,
-            Some((with_operations, "target-expiry")),
-        )
-        .await;
-    }
 }
 
 async fn consultation_final_disclosure_contract(
     pool: &PgPool,
     user: &(i64, String),
-    original_expiry: chrono::DateTime<chrono::Utc>,
+    target_expiry: chrono::DateTime<chrono::Utc>,
 ) {
+    // 平时隐式优先使用 pg_catalog；进入过期探针才在本事务中将隔离 schema 排到前面。
+    sqlx::query("CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$ SELECT current_setting('fixture.consultation_now')::timestamptz $$")
+        .execute(pool)
+        .await
+        .unwrap();
     for with_operations in [false, true] {
-        for scenario in ["active", "disclose", "activation"] {
+        for scenario in ["active", "disclose", "activation", "target-expiry"] {
             consultation_final_disclosure_case(
                 pool,
                 user,
                 with_operations,
                 scenario,
-                original_expiry,
+                target_expiry,
             )
             .await;
         }
@@ -456,21 +446,18 @@ async fn consultation_final_disclosure_case(
     user: &(i64, String),
     with_operations: bool,
     scenario: &str,
-    original_expiry: chrono::DateTime<chrono::Utc>,
+    target_expiry: chrono::DateTime<chrono::Utc>,
 ) {
     let identity = RequestIdentity::from_cookie(&user.1).unwrap();
     let digest = format!("{:x}", Sha256::digest(&user.1));
     sqlx::query("DELETE FROM ops_knowledge_quality_operation_grants WHERE selector=$1::text::uuid AND actor_id=$2")
                 .bind(SELECTOR).bind(user.0).execute(pool).await.unwrap();
-    let deadline: chrono::DateTime<chrono::Utc> = if scenario == "target-expiry" {
-        original_expiry
+    let deadline = if scenario == "target-expiry" {
+        target_expiry
     } else {
-        sqlx::query_scalar("SELECT clock_timestamp()+interval '2 seconds'")
-            .fetch_one(pool)
-            .await
-            .unwrap()
+        target_expiry - chrono::Duration::minutes(5)
     };
-    let later = deadline + chrono::Duration::hours(1);
+    let later = target_expiry + chrono::Duration::hours(1);
     let disclosed_until = if scenario == "disclose" {
         deadline
     } else {
@@ -493,12 +480,11 @@ async fn consultation_final_disclosure_case(
             base_reads: base_reads.clone(),
             history_reads: history_reads.clone(),
             final_checks: final_checks.clone(),
-            final_deadline: deadline,
-            wait_before_final: scenario == "activation",
+            expire_at_final: (scenario == "activation").then_some(deadline),
         },
         ConsultationClock {
-            deadline,
-            wait: !matches!(scenario, "active" | "activation"),
+            expire_after_reads: matches!(scenario, "disclose" | "target-expiry")
+                .then_some(deadline),
             base_reads: base_reads.clone(),
             history_reads: history_reads.clone(),
             expected_base_reads: if with_operations { 2 } else { 1 },
@@ -1088,22 +1074,6 @@ async fn run_contract(
     command_only: bool,
     consultation_only: bool,
 ) {
-    run_contract_case(
-        disclosure_only,
-        read_only,
-        command_only,
-        consultation_only,
-        None,
-    )
-    .await;
-}
-async fn run_contract_case(
-    disclosure_only: bool,
-    read_only: bool,
-    command_only: bool,
-    consultation_only: bool,
-    consultation_case: Option<(bool, &'static str)>,
-) {
     assert!(
         cfg!(target_os = "linux") && std::env::var_os("CI").is_some(),
         "仅后续 Linux 隔离运行"
@@ -1151,7 +1121,6 @@ async fn run_contract_case(
             read_only,
             command_only,
             consultation_only,
-            consultation_case,
         )
         .await
     });
@@ -1176,7 +1145,6 @@ async fn contract(
     read_only: bool,
     command_only: bool,
     consultation_only: bool,
-    consultation_case: Option<(bool, &'static str)>,
 ) {
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
@@ -1243,12 +1211,7 @@ async fn contract(
     .unwrap();
     sqlx::query("INSERT INTO access_credential_grants(actor_id,instance_id,target_id,purpose) VALUES($1,$2,$3,'model_test')").bind(users[0].0).bind(instance).bind(ct).execute(pool).await.unwrap();
     let now = chrono::Utc::now().timestamp();
-    let target_expiry =
-        if consultation_case.is_some_and(|(_, scenario)| scenario == "target-expiry") {
-            now + 10
-        } else {
-            now + 3600
-        };
+    let target_expiry = now + if consultation_only { 600 } else { 3600 };
     let binding = json!({"line_id":"line","group_id":"group","request_model":"vendor/model.v1","expected_model":"canonical/model.v1","mapping_version":"v1"});
     let snapshot = json!({"binding":binding,"site_id":"site","site_version":1,"line_version":1,"classification_version":1,"authorization_version":1,"quote_id":"quote","registration_version":1,"instance_id":instance,"upstream_target_id":ct,"credential_id":credential,"credential_version":1,"source":"authorized_trial","authorized":true,"periodic_allowed":false,"validator_configured":true,"credential_ready":true,"request_token_ceiling":4096,"request_cost_micros_cny":1,"billing_version":"synthetic-v1","expires_at":chrono::DateTime::from_timestamp(target_expiry,0).unwrap()});
     let spec = json!({"name":"synthetic-quality","enabled":true,"selections":[{"line_id":"line","group_id":"group","checks":[{"kind":"availability","required":true,"samples":20,"minimum_samples":20}]}],"rounds":1,"interval_seconds":1,"minimum_observation_seconds":0,"sample_observation_ms":0,"periodic_seconds":null,"maximum_concurrency":1,"round_requests":20,"round_timeout_seconds":5,"request_timeout_seconds":1,"line_budget":{"requests":100,"tokens":10000,"cost_micros_cny":100},"plan_budget":{"requests":100,"tokens":10000,"cost_micros_cny":100},"cache_policy":null});
@@ -1308,25 +1271,13 @@ async fn contract(
     );
     let app = trusted_catalog_quality(pool.clone()).install(api_server::router(pool.clone()));
     if consultation_only {
-        if let Some((with_operations, scenario)) = consultation_case {
-            let original_expiry = serde_json::from_value(snapshot["expires_at"].clone()).unwrap();
-            consultation_final_disclosure_case(
-                pool,
-                &users[0],
-                with_operations,
-                scenario,
-                original_expiry,
-            )
-            .await;
-        } else {
-            consultation_history_final_fence_contract(pool, &users[0]).await;
-            consultation_final_disclosure_contract(
-                pool,
-                &users[0],
-                serde_json::from_value(snapshot["expires_at"].clone()).unwrap(),
-            )
-            .await;
-        }
+        consultation_history_final_fence_contract(pool, &users[0]).await;
+        consultation_final_disclosure_contract(
+            pool,
+            &users[0],
+            serde_json::from_value(snapshot["expires_at"].clone()).unwrap(),
+        )
+        .await;
         return;
     }
     if command_only {

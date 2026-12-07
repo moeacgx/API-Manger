@@ -73,7 +73,8 @@ async fn configure(pool: &PgPool, case: Case) {
     if case.expires_intent() {
         sqlx::query("CREATE FUNCTION short_intent_lease() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.claim_until := clock_timestamp()+interval '1500 milliseconds'; RETURN NEW; END $$")
             .execute(pool).await.unwrap();
-        sqlx::query("CREATE TRIGGER short_intent_lease BEFORE INSERT ON downstream_binding_intents FOR EACH ROW EXECUTE FUNCTION short_intent_lease()")
+        // 新意图在 INSERT 后持锁初始化租约，此时令牌保持不变。
+        sqlx::query("CREATE TRIGGER short_intent_lease BEFORE UPDATE OF claim_until ON downstream_binding_intents FOR EACH ROW WHEN (OLD.state='submitting' AND NEW.state='submitting' AND NEW.claim_mode='submit' AND NEW.claim_token=OLD.claim_token) EXECUTE FUNCTION short_intent_lease()")
             .execute(pool).await.unwrap();
     }
     if case.audit() {
@@ -174,7 +175,11 @@ impl GatedSimulation {
             if self.case.expires_task() || self.case.expires_intent() {
                 loop {
                     let (task_active, intent_active) = self.active().await;
-                    if (self.case.expires_task() && !task_active) || (self.case.expires_intent() && !intent_active) { break; }
+                    if self.case.expires_task() && !task_active { break; }
+                    if self.case.expires_intent() && !intent_active {
+                        assert!(task_active, "意图到期时工作片租约必须仍有效");
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 let still_waiting: bool = sqlx::query_scalar("SELECT $1=ANY(pg_blocking_pids($2))")

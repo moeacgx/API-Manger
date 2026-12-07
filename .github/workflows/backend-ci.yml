@@ -55,7 +55,7 @@ jobs:
             args: --workspace --locked -j2
           - id: api-core
             name: API 核心全特性 PostgreSQL 与文档
-            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --lib --bins --test access_postgres --test auth --test business_access --test discovery_application --test health --test instance_setup --test quality_application --test static_assets --test taxonomy_application
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --lib --bins --test access_postgres --test auth --test discovery_application --test health --test instance_setup --test quality_application --test static_assets --test taxonomy_application
             doc_args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2
           - id: operations-http
             name: 运营 HTTP 全特性 PostgreSQL
@@ -114,6 +114,9 @@ jobs:
           if [ -d target ]; then du -sh target; fi
       - name: 本组精确参数预编译（执行计时之外）
         run: cargo test $TEST_ARGS --no-run
+      - name: 业务访问预编译（执行计时之外）
+        if: matrix.id == 'api-core'
+        run: cargo test $API_DOC_ARGS --test business_access --no-run
       - name: 隔离迁移 API 精确参数预编译（执行计时之外）
         if: matrix.id == 'migration'
         run: cargo test $MIGRATION_API_ARGS --no-run
@@ -124,6 +127,7 @@ jobs:
           df -i . /tmp
           if [ -d target ]; then du -sh target; fi
       - name: API 与其余工作区数据库迁移
+        id: database-migrate
         if: matrix.id == 'api-core' || matrix.id == 'remaining' || matrix.id == 'migration'
         run: |
           cargo build -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --bin api-server
@@ -133,10 +137,16 @@ jobs:
         if: matrix.id != 'migration'
         run: |
           if [ "${{ matrix.id }}" = api-core ]; then
-            timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS -- --test-threads=1
+            timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS --no-fail-fast -- --test-threads=1
           else
             timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS
           fi
+      - name: 业务访问提交租约（55 秒加 5 秒退出宽限）
+        if: ${{ !cancelled() && matrix.id == 'api-core' && steps.database-migrate.outcome == 'success' }}
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $API_DOC_ARGS --test business_access -- approval_lock_leases::submit_ --test-threads=1 --nocapture
+      - name: 其余业务访问（55 秒加 5 秒退出宽限）
+        if: ${{ !cancelled() && matrix.id == 'api-core' && steps.database-migrate.outcome == 'success' }}
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $API_DOC_ARGS --test business_access -- --skip approval_lock_leases::submit_ --test-threads=1 --nocapture
       - name: 隔离迁移计划账本与文档（55 秒加 5 秒退出宽限）
         if: matrix.id == 'migration'
         env:
@@ -153,7 +163,7 @@ jobs:
       # core 预编译已构建同特性库与依赖；Cargo 不支持 --doc --no-run，
       # rustdoc 示例编译与执行共享下面的 55 秒上限。
       - name: API 全特性文档测试（55 秒加 5 秒退出宽限）
-        if: matrix.id == 'api-core'
+        if: ${{ !cancelled() && matrix.id == 'api-core' && steps.database-migrate.outcome == 'success' }}
         run: timeout --signal=TERM --kill-after=5s 55s cargo test $API_DOC_ARGS --doc
       - name: 默认工作区构建
         if: matrix.id == 'default'

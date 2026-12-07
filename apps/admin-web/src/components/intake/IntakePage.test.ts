@@ -890,6 +890,69 @@ describe('IntakePage：受理后跳转与确定拒绝', () => {
     document.body.innerHTML = ''
   })
 
+  it('受理后自动进入执行进度；重开同一规则显示已受理，发起新的复核换新键再次进入', async () => {
+    const second = { ...EXECUTION, id: 'e2' }
+    const enqueueRule = vi
+      .fn()
+      .mockResolvedValueOnce({ execution: EXECUTION, replayed: false })
+      .mockResolvedValueOnce({ execution: second, replayed: false })
+    const api = makeApi({
+      enqueueRule,
+      fetchExecutionItems: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 }),
+    })
+    const wrapper = mount(IntakePage, {
+      props: { api: asApi(api) },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    bodyButton('入队')!.click()
+    await flushPromises()
+    bodyButton('确认入队')!.click()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+    // 受理后产品自动切到试测队列：对话框关闭，临时的「查看执行进度」不应留在页面上。
+    expect(document.querySelector('[data-slot="tabs-trigger"][data-state="active"]')?.textContent).toContain('试测队列')
+    expect(document.activeElement?.id).toBe('execution-title')
+    expect(bodyButton('查看执行进度')).toBeUndefined()
+
+    // 同一规则版本重开：产品保留已受理回执，真实入口是显式换新键的「发起新的复核」。
+    const rulesTab = [...document.querySelectorAll<HTMLElement>('[role="tab"]')]
+      .find((el) => el.textContent?.includes('规则与预览'))!
+    rulesTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+    await flushPromises()
+    bodyButton('入队')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('已受理')
+    expect(bodyButton('确认入队')).toBeUndefined()
+    expect(bodyButton('查看执行进度')).toBeDefined()
+
+    // 负向对照：重开的已受理回执只读，点「查看执行进度」不得再次请求入队。
+    expect(enqueueRule).toHaveBeenCalledTimes(1)
+    bodyButton('查看执行进度')!.click()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+    expect(enqueueRule).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('[data-slot="tabs-trigger"][data-state="active"]')?.textContent).toContain('试测队列')
+    // 再回规则页重开，走显式换新键的「发起新的复核」。
+    rulesTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+    await flushPromises()
+    bodyButton('入队')!.click()
+    await flushPromises()
+    bodyButton('发起新的复核')!.click()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+    expect(enqueueRule).toHaveBeenCalledTimes(2)
+    const [firstKey, secondKey] = enqueueRule.mock.calls.map((call) => call[2])
+    expect(secondKey).not.toBe(firstKey)
+    expect(document.querySelector('[data-slot="tabs-trigger"][data-state="active"]')?.textContent).toContain('试测队列')
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
   it('403 的确定拒绝显示拒绝原因，不显示已受理，也不提供查询重放', async () => {
     const api = makeApi({
       enqueueRule: vi.fn().mockRejectedValue(new IntakeApiError('forbidden', 403)),

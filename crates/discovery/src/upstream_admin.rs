@@ -20,14 +20,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
 const TOKEN_PATH_PREFIX: &str = "/api/token/";
 
-fn is_native_pat(candidate: &str) -> bool {
+pub(crate) fn is_native_pat(candidate: &str) -> bool {
     if !matches!(candidate.len(), 28 | 32) {
         return false;
     }
-    let Ok(decoded) = STANDARD.decode(candidate) else {
+    let Ok(decoded) = STANDARD.decode(candidate).map(zeroize::Zeroizing::new) else {
         return false;
     };
-    (21..=24).contains(&decoded.len()) && STANDARD.encode(decoded) == candidate
+    (21..=24).contains(&decoded.len())
+        && zeroize::Zeroizing::new(STANDARD.encode(decoded.as_slice())).as_str() == candidate
 }
 
 type IoFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, WireFailure>> + Send + 'a>>;

@@ -30,6 +30,7 @@ mod operations_home;
 mod ops_agent_http;
 mod quality_http;
 mod setup_http;
+pub mod site_api_connection;
 pub mod static_assets;
 mod taxonomy_http;
 pub mod traffic_history;
@@ -459,6 +460,7 @@ fn router_configured(
         .merge(admin)
         .merge(metadata_http::routes(state.clone()))
         .with_state(state)
+        .merge(site_api_connection::routes(pool.clone(), config.clone()))
         .merge(traffic_history::router(
             pool.clone(),
             config.clone(),

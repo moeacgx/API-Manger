@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { ImageUp, LoaderCircle, RefreshCw, Save, TriangleAlert, X } from '@lucide/vue'
 import type { CatalogMetadata } from '@/api/catalog'
+import type { SiteConnectionApi } from '@/api/site-api-connection'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -13,6 +14,8 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import SiteApiConnectionPanel from './SiteApiConnectionPanel.vue'
 import {
   useCatalogMetadata,
   type IconDraftMode,
@@ -37,6 +40,8 @@ const props = defineProps<{
   target: MetadataTarget | null
   /** 组件测试注入；生产里使用同源客户端。 */
   api?: UseCatalogMetadataOptions['api']
+  /** 「API 连接」页签的注入点；生产里使用同源客户端。 */
+  connectionApi?: SiteConnectionApi
 }>()
 
 const emit = defineEmits<{
@@ -75,6 +80,14 @@ const {
 
 const kind = computed(() => props.target?.kind ?? 'site')
 
+// 站点编辑打开时默认停在「API 连接」，与已确认的预览一致；
+// 分组与模型线路没有页签，始终显示唯一的资料表单。
+function defaultTabFor(targetKind: CatalogMetadata['kind']): 'profile' | 'api' {
+  return targetKind === 'site' ? 'api' : 'profile'
+}
+
+const activeTab = ref<'profile' | 'api'>(defaultTabFor(kind.value))
+
 const title = computed(() => {
   switch (kind.value) {
     case 'site':
@@ -89,7 +102,7 @@ const title = computed(() => {
 const description = computed(() => {
   switch (kind.value) {
     case 'site':
-      return '只修改展示名称和站点图标。入口身份复核、收录、授权、上架与试测各自独立，这里不会触发它们。'
+      return '站点资料页签只修改展示名称和图标；API 连接页签管理这个站点自己的上游连接。入口身份复核、收录、授权、上架与试测各自独立。'
     case 'group':
       return '只修改分组展示名称。所属站点、确认标签与上架状态各自管理。'
     case 'line':
@@ -147,10 +160,15 @@ watch(
   () => props.open,
   (open) => {
     if (open && props.target) {
+      activeTab.value = defaultTabFor(props.target.kind)
       void loadTarget(props.target)
       return
     }
-    if (!open) reset()
+    if (!open) {
+      reset()
+      // 关闭即回到该对象下次打开时的默认页签，不留下上一次的选中状态。
+      activeTab.value = defaultTabFor(props.target?.kind ?? 'site')
+    }
   },
   { immediate: true },
 )
@@ -160,6 +178,7 @@ watch(
   (next, previous) => {
     if (!props.open || !next) return
     if (previous && previous.kind === next.kind && previous.id === next.id) return
+    activeTab.value = defaultTabFor(next.kind)
     void loadTarget(next)
   },
 )
@@ -168,7 +187,10 @@ function onUpdateOpen(value: boolean) {
   // 保存进行中拒绝一切关闭入口：reset() 会 abort 请求、清空草稿与提交快照，
   // 而浏览器取消并不能证明服务端事务没有提交，迟到的回执也就无法再刷新界面。
   if (!value && saving.value) return
-  if (!value) reset()
+  if (!value) {
+    reset()
+    activeTab.value = defaultTabFor(props.target?.kind ?? 'site')
+  }
   emit('update:open', value)
 }
 
@@ -217,7 +239,7 @@ function onIconMode(mode: IconDraftMode) {
       @pointer-down-outside="onOutsideInteraction"
       @interact-outside="onOutsideInteraction"
     >
-      <form class="space-y-4 p-4 sm:p-5" @submit.prevent="onSave">
+      <div class="space-y-4 p-4 sm:p-5">
         <div class="flex items-start justify-between gap-3">
           <div class="min-w-0">
             <DialogTitle class="break-words">{{ title }}</DialogTitle>
@@ -256,6 +278,17 @@ function onIconMode(mode: IconDraftMode) {
         </Alert>
 
         <template v-else-if="record">
+          <Tabs v-model="activeTab" class="space-y-4">
+            <TabsList v-if="kind === 'site'" aria-label="站点编辑类别">
+              <TabsTrigger value="profile">站点资料</TabsTrigger>
+              <TabsTrigger value="api">API 连接</TabsTrigger>
+            </TabsList>
+            <TabsContent
+              value="profile"
+              force-mount
+              class="space-y-4 data-[state=inactive]:hidden"
+            >
+          <form class="space-y-4" @submit.prevent="onSave">
           <div class="space-y-1.5">
             <Label for="metadata-name">{{ nameLabel }}</Label>
             <Input
@@ -522,8 +555,14 @@ function onIconMode(mode: IconDraftMode) {
               {{ saving ? '保存中' : '保存资料' }}
             </Button>
           </div>
+          </form>
+            </TabsContent>
+            <TabsContent v-if="kind === 'site'" value="api" class="space-y-4">
+              <SiteApiConnectionPanel :site-id="record.id" :api="connectionApi" />
+            </TabsContent>
+          </Tabs>
         </template>
-      </form>
+      </div>
     </DialogContent>
   </Dialog>
 </template>

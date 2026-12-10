@@ -183,6 +183,16 @@ async fn all_business_families_are_closed_before_commit_without_running_original
         ),
         (
             Method::GET,
+            "/api/v1/catalog/sites/exact-a/api-connection",
+            json!({"error":{"code":"connection_unavailable","message":"站点 API 连接暂不可用"}}),
+        ),
+        (
+            Method::POST,
+            "/api/v1/catalog/sites/exact-a/api-connection/test",
+            json!({"error":{"code":"connection_unavailable","message":"站点 API 连接暂不可用"}}),
+        ),
+        (
+            Method::GET,
             "/api/v1/catalog/taxonomy",
             json!({"status":"unavailable"}),
         ),

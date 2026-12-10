@@ -154,6 +154,9 @@ struct Session {
     cookie: Secret,
 }
 
+#[cfg(all(test, feature = "postgres-integration"))]
+type VerificationFixture = fn(&Draft, Protocol) -> Result<(), Verification>;
+
 #[derive(Clone)]
 struct Service {
     pool: PgPool,
@@ -161,7 +164,7 @@ struct Service {
     keys: Option<Arc<KeyRing>>,
     attempts: Arc<tokio::sync::Semaphore>,
     #[cfg(all(test, feature = "postgres-integration"))]
-    fixture: Option<fn(&Draft, Protocol) -> Result<(), Verification>>,
+    fixture: Option<VerificationFixture>,
 }
 
 pub(super) fn routes(pool: PgPool, auth: auth::AuthConfig) -> Router {

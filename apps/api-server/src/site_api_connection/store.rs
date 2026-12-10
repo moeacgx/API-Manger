@@ -2,6 +2,17 @@ use super::*;
 
 const MAX_INSTALLATION_DAYS: i64 = 31;
 
+type AvailableGrantRow = (
+    String,
+    MethodKind,
+    i64,
+    Platform,
+    DateTime<Utc>,
+    Option<i64>,
+    Option<i64>,
+);
+type GrantStatusRow = (i64, Platform, DateTime<Utc>, Option<i64>, Option<i64>, bool);
+
 pub struct InstallGrant {
     pub site_id: String,
     pub api_base_url: String,
@@ -120,7 +131,7 @@ pub(super) async fn view(
     let mut methods = Vec::<Capability>::new();
     let mut platform = None;
     if enabled {
-        let rows: Vec<(String, MethodKind, i64, Platform, DateTime<Utc>, Option<i64>, Option<i64>)> = sqlx::query_as("SELECT api_base_url,method,generation,platform,expires_at,expected_user_id,proof_token_id FROM catalog_site_api_grants WHERE site_id=$1 AND enabled AND expires_at>date_trunc('second', clock_timestamp())+interval '1 second' ORDER BY method,api_base_url")
+        let rows: Vec<AvailableGrantRow> = sqlx::query_as("SELECT api_base_url,method,generation,platform,expires_at,expected_user_id,proof_token_id FROM catalog_site_api_grants WHERE site_id=$1 AND enabled AND expires_at>date_trunc('second', clock_timestamp())+interval '1 second' ORDER BY method,api_base_url")
             .bind(&site_id).fetch_all(&mut **tx).await?;
         for (
             address,
@@ -200,7 +211,7 @@ async fn check_inner(
             .bind(site_id)
             .fetch_optional(&mut **tx)
             .await?;
-    let present: Option<(i64,Platform,DateTime<Utc>,Option<i64>,Option<i64>,bool)> = sqlx::query_as("SELECT generation,platform,expires_at,expected_user_id,proof_token_id,enabled AND expires_at>date_trunc('second', clock_timestamp())+interval '1 second' FROM catalog_site_api_grants WHERE site_id=$1 AND api_base_url=$2 AND method=$3 FOR SHARE")
+    let present: Option<GrantStatusRow> = sqlx::query_as("SELECT generation,platform,expires_at,expected_user_id,proof_token_id,enabled AND expires_at>date_trunc('second', clock_timestamp())+interval '1 second' FROM catalog_site_api_grants WHERE site_id=$1 AND api_base_url=$2 AND method=$3 FOR SHARE")
         .bind(site_id).bind(base.as_str()).bind(draft.method).fetch_optional(&mut **tx).await?;
     let grant = match present {
         Some((generation, platform, expires_at, expected_user_id, proof_token_id, true)) => Grant {

@@ -33,6 +33,7 @@ async fn bounded_comparison_rechecks_permissions_even_for_empty_page_and_wrong_c
             evidence["checks"][0]["samples"][0]["output_performance"] = json!({
                 "version":1,"mode":"text_stream","output_token_source":"completion_tokens",
                 "output_tokens":4,"request_duration_ms":50,"first_text_ms":0,"last_text_ms":40,
+                "first_preview_ms":null,"final_image_ms":null,
                 "post_first_output_tokens":2,"unexpected_response":"never-expose"
             });
         }

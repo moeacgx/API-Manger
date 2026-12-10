@@ -411,12 +411,12 @@ fn opened_reference_files_are_verified_and_sdk_uses_the_same_handles_after_path_
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     fs::set_permissions(
-        &fixture.path.join("unified_bank.json"),
+        fixture.path.join("unified_bank.json"),
         fs::Permissions::from_mode(0o600),
     )
     .unwrap();
     fs::set_permissions(
-        &fixture.path.join("shared_detector.bin"),
+        fixture.path.join("shared_detector.bin"),
         fs::Permissions::from_mode(0o600),
     )
     .unwrap();
@@ -437,7 +437,7 @@ fn opened_reference_files_are_verified_and_sdk_uses_the_same_handles_after_path_
         detector_file,
     )
     .unwrap();
-    assert_eq!(detector.detector.built_at(), "fixture-v1");
+    assert_eq!(detector.detector.built_at(), "synthetic-v1");
     assert_eq!(fs::read_dir(&fixture.workspace_path).unwrap().count(), 0);
 
     let invalid = ReferenceRegistration {

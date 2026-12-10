@@ -42,9 +42,12 @@ jobs:
       - name: 生成并屏蔽本次隔离令牌
         shell: bash
         run: |
-          fixture_token=$(openssl rand -hex 24)
-          echo "::add-mask::$fixture_token"
-          echo "API_MANGER_ADMIN_TOKEN=$fixture_token" >> "$GITHUB_ENV"
+          session_token=$(openssl rand -hex 32)
+          session_digest=$(printf '%s' "$session_token" | sha256sum | cut -d' ' -f1)
+          echo "::add-mask::$session_token"
+          echo "API_MANGER_M1_SESSION=$session_token" >> "$GITHUB_ENV"
+          echo "AUTH_ORIGIN=http://127.0.0.1:8080" >> "$GITHUB_ENV"
+          echo "AUTH_INSECURE_LOOPBACK=1" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -63,10 +66,15 @@ jobs:
           pnpm exec playwright install --with-deps chromium
       - name: 编译 Rust 与真实 Vue
         run: |
-          cargo build --workspace --locked
+          cargo build --workspace --locked --features api-server/m1-path-fixture
           pnpm --dir apps/admin-web build
       - name: 显式迁移隔离库
         run: timeout --signal=TERM --kill-after=5s 55s target/debug/api-server --migrate
+      - name: 写入仅供本次隔离验收的 Cookie 会话
+        shell: bash
+        run: |
+          session_digest=$(printf '%s' "$API_MANGER_M1_SESSION" | sha256sum | cut -d' ' -f1)
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO access_users(login,password_hash,role) VALUES ('m1_ci_session','isolated-ci-session','administrator'); INSERT INTO access_sessions(token_digest,actor_id,session_version) SELECT '$session_digest',id,session_version FROM access_users WHERE login='m1_ci_session'; INSERT INTO access_initialization(singleton) VALUES (true); WITH created AS (INSERT INTO access_instances(display_name) VALUES ('M1 隔离验收实例') RETURNING id), target AS (INSERT INTO access_instance_targets(stable_key,instance_id) SELECT 'fixture-only',id FROM created RETURNING instance_id) INSERT INTO access_grants(actor_id,instance_id,permission) SELECT u.id,target.instance_id,p.permission FROM access_users u CROSS JOIN target CROSS JOIN (VALUES ('read'),('configure')) AS p(permission) WHERE u.login='m1_ci_session';"
       - name: 同应用真实路径（最多 60 秒，不保存 trace 或令牌）
         shell: bash
         run: |
@@ -96,4 +104,5 @@ jobs:
             if curl --silent --fail --max-time 1 http://127.0.0.1:4173/api/v1/health/ready > /dev/null; then break; fi
             sleep 0.2
           done
+          curl --silent --show-error --fail --max-time 1 http://127.0.0.1:4173/api/v1/health/ready > /dev/null
           timeout --signal=TERM --kill-after=5s 55s node apps/admin-web/e2e/m1-path.mjs

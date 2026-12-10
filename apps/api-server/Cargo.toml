@@ -20,6 +20,7 @@ isolated-fixture = ["postgres-integration"]
 isolated-loss-fixture = ["isolated-fixture", "api-manger-finance/isolated-loss-fixture"]
 postgres-integration = ["api-manger-catalog/postgres-integration", "api-manger-intake/postgres-integration", "api-manger-access/postgres-integration", "api-manger-finance/postgres-integration"]
 migration-control-test = ["api-manger-migration-apply/isolated-fixture"]
+m1-path-fixture = []
 
 [dependencies]
 api-manger-ops-assistant.workspace = true

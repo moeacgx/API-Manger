@@ -10,7 +10,7 @@ export default defineConfig(({ mode }) => {
   const root = fileURLToPath(new URL('.', import.meta.url))
   const env = loadEnv(mode, root, 'ADMIN_')
   const target = resolveProxyTarget(env.ADMIN_API_PROXY_TARGET)
-  const proxy = { '/api': { target } }
+  const proxy = { '/api': { target, headers: { origin: target } } }
 
   return {
     plugins: [vue(), tailwindcss()],

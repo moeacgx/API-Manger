@@ -109,6 +109,12 @@ export interface EvidenceState {
   filters: EvidenceFilters
   error: unknown
   loadingMore: boolean
+  /** 最近一次发起证据读取的单调请求序号（跨 reset/换方案也只增不减）。 */
+  requestSeq: number
+  /** 当前 items 来自哪一次读取的请求序号；尚无已应用的读取时为 0。 */
+  appliedSeq: number
+  /** 当前 items 是否来自一次完整历史读取（reset），而非旧列表上的分页追加。 */
+  appliedFull: boolean
 }
 
 export interface CandidateState {
@@ -189,7 +195,7 @@ function idleOperation(key: string | null = null): OperationState {
   }
 }
 
-function idleEvidence(key: string | null, limit: number): EvidenceState {
+function idleEvidence(key: string | null, limit: number, requestSeq = 0): EvidenceState {
   return {
     phase: 'idle',
     key,
@@ -200,6 +206,9 @@ function idleEvidence(key: string | null, limit: number): EvidenceState {
     filters: { ...DEFAULT_FILTERS },
     error: null,
     loadingMore: false,
+    requestSeq,
+    appliedSeq: 0,
+    appliedFull: false,
   }
 }
 
@@ -786,7 +795,7 @@ export function useQuality(options: UseQualityOptions = {}) {
     evidenceController?.abort()
     evidenceController = null
     evidenceSeq += 1
-    evidence.value = idleEvidence(key, limit)
+    evidence.value = idleEvidence(key, limit, evidenceSeq)
   }
 
   async function loadEvidence(reset = false) {
@@ -819,8 +828,11 @@ export function useQuality(options: UseQualityOptions = {}) {
           hasMore: false,
           error: null,
           loadingMore: false,
+          requestSeq: seq,
+          appliedSeq: 0,
+          appliedFull: false,
         }
-      : { ...state, loadingMore: true, error: null }
+      : { ...state, loadingMore: true, error: null, requestSeq: seq }
 
     try {
       const page = await api.fetchEvidence(key, query, { signal: controller.signal })
@@ -843,6 +855,8 @@ export function useQuality(options: UseQualityOptions = {}) {
         hasMore: page.items.length >= page.limit,
         error: null,
         loadingMore: false,
+        appliedSeq: seq,
+        appliedFull: reset,
       }
     } catch (error) {
       if (stopped || seq !== evidenceSeq || isCancelled(error)) return

@@ -15,6 +15,7 @@ use axum::{
 use rust_decimal::Decimal;
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tower::ServiceExt;
 
 #[path = "finance/final_session.rs"]
@@ -159,15 +160,38 @@ fn synthetic_batch() -> Batch {
             .collect(),
     }
 }
+static NEXT_TEST_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+fn test_schema_name(process_id: u32, sequence: u64) -> String {
+    format!("finance_http_{process_id:x}_{sequence:x}")
+}
+
+#[test]
+fn finance_schema_names_are_distinct_without_clock_resolution() {
+    let first = test_schema_name(u32::MAX, u64::MAX - 1);
+    let same_process = test_schema_name(u32::MAX, u64::MAX);
+    let other_process = test_schema_name(u32::MAX - 1, u64::MAX - 1);
+    assert_ne!(first, same_process);
+    assert_ne!(first, other_process);
+    for name in [first, same_process, other_process] {
+        assert!(name.len() <= 63);
+        assert!(
+            name.bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        );
+    }
+}
+
 async fn isolated_pool() -> (PgPool, String, PgPool) {
     let admin = DatabaseConfig::from_env()
         .expect("CI 提供隔离的合成 PostgreSQL")
         .pool();
-    let stamp = chrono::Utc::now()
-        .timestamp_nanos_opt()
-        .unwrap()
-        .unsigned_abs();
-    let schema = format!("finance_http_{stamp}");
+    let sequence = NEXT_TEST_SCHEMA
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .expect("测试 schema 序号耗尽");
+    let schema = test_schema_name(std::process::id(), sequence);
     sqlx::query(&format!("CREATE SCHEMA {schema}"))
         .execute(&admin)
         .await

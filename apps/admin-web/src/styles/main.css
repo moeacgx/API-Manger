@@ -30,6 +30,16 @@
   --danger: #a63a2b;
   --danger-soft: #fdeae8;
   --sidebar: #ffffff;
+  /* 图表系列色：分类色只用来区分渠道，没有好坏含义；与形状标记、文字标签一起使用，不单靠颜色。
+     浅色底下均不低于 3:1（图形对比度）。 */
+  --chart-1: #3f6fbd;
+  --chart-2: #7d57b8;
+  --chart-3: #1f7f74;
+  --chart-4: #a56d22;
+  --chart-5: #b84a79;
+  --chart-6: #56688a;
+  --chart-7: #5f8326;
+  --chart-8: #ad4c44;
   --radius: 0.5rem;
 }
 
@@ -60,6 +70,14 @@
     --danger: #f87171;
     --danger-soft: #3a1614;
     --sidebar: #11191f;
+    --chart-1: #7ba3e8;
+    --chart-2: #b393e6;
+    --chart-3: #4fc3b5;
+    --chart-4: #e0a45a;
+    --chart-5: #ee8fb2;
+    --chart-6: #93a4c2;
+    --chart-7: #9bc45b;
+    --chart-8: #ee8f86;
   }
 }
 

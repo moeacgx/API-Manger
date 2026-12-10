@@ -50,9 +50,9 @@ struct AppState {
     finance: api_manger_finance::home::HomeReader<finance_http::FinancePorts>,
     finance_enabled: bool,
     auth: auth::AuthConfig,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "m1-path-fixture"))]
     admin_token: Option<Arc<str>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "m1-path-fixture"))]
     allow_authorization_fixture: bool,
 }
 
@@ -170,7 +170,7 @@ fn router_with_configuration(
         fetcher,
         credential_writes,
         finance_enabled,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "m1-path-fixture"))]
         None,
     )
 }
@@ -193,7 +193,7 @@ pub fn router_with_migration_control(
         Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).expect("空采集配置")),
         None,
         false,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "m1-path-fixture"))]
         None,
     )
     .merge(migration))
@@ -212,7 +212,7 @@ pub fn router_with_sources(
         Arc::new(api_manger_discovery::fetch::Fetcher::new(Vec::new()).expect("空采集配置")),
         None,
         std::env::var("API_MANGER_FINANCE_READ_ENABLED").as_deref() == Ok("true"),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "m1-path-fixture"))]
         None,
     )
 }
@@ -231,7 +231,7 @@ pub fn router_with_fixture_fetcher(
         Arc::new(fetcher),
         None,
         false,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "m1-path-fixture"))]
         None,
     )
 }
@@ -373,7 +373,7 @@ fn router_configured(
     fetcher: Arc<api_manger_discovery::fetch::Fetcher>,
     credential_writes: Option<setup_http::Writes>,
     finance_enabled: bool,
-    #[cfg(test)] admin_token: Option<Arc<str>>,
+    #[cfg(any(test, feature = "m1-path-fixture"))] admin_token: Option<Arc<str>>,
 ) -> Router {
     let state = AppState {
         catalog: Catalog::new(pool.clone()),
@@ -389,10 +389,10 @@ fn router_configured(
         finance_enabled,
         pool: pool.clone(),
         auth: config.clone(),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "m1-path-fixture"))]
         admin_token,
-        #[cfg(test)]
-        allow_authorization_fixture: cfg!(test)
+        #[cfg(any(test, feature = "m1-path-fixture"))]
+        allow_authorization_fixture: (cfg!(test) || cfg!(feature = "m1-path-fixture"))
             && std::env::var("API_MANGER_ENABLE_AUTH_FIXTURE").as_deref() == Ok("true"),
     };
     let discovery = Router::new()
@@ -437,7 +437,7 @@ fn router_configured(
         .merge(intake_http::routes())
         .merge(taxonomy_http::routes())
         .merge(quality_http::routes());
-    #[cfg(test)]
+    #[cfg(any(test, feature = "m1-path-fixture"))]
     let admin = admin
         .route(
             "/api/v1/catalog/sites/{id}/authorization",
@@ -756,7 +756,7 @@ async fn require_admin(
     next: Next,
 ) -> Response {
     // 静态令牌仅编入单元测试；正式路由永远先要求 Cookie，不做失败降级。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "m1-path-fixture"))]
     if let Some(expected) = &state.admin_token {
         if headers
             .get(axum::http::header::AUTHORIZATION)
@@ -893,11 +893,11 @@ async fn collect_site(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg(test)]
+#[cfg(any(test, feature = "m1-path-fixture"))]
 struct Authorization {
     state: String,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "m1-path-fixture"))]
 async fn set_authorization(
     Extension(state): Extension<AppState>,
     Path(id): Path<String>,
@@ -912,14 +912,14 @@ async fn set_authorization(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg(test)]
+#[cfg(any(test, feature = "m1-path-fixture"))]
 struct NewGroup {
     upstream_key: String,
     name: String,
     description: String,
     listed: bool,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "m1-path-fixture"))]
 async fn create_group(
     Extension(state): Extension<AppState>,
     Path(site_id): Path<String>,
@@ -1013,7 +1013,7 @@ async fn classify(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg(test)]
+#[cfg(any(test, feature = "m1-path-fixture"))]
 struct Suggestion {
     tag_key: String,
     verdict: String,
@@ -1021,7 +1021,7 @@ struct Suggestion {
     reason: String,
     evidence: String,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "m1-path-fixture"))]
 async fn suggest(
     Extension(state): Extension<AppState>,
     Path(id): Path<String>,
@@ -1079,13 +1079,13 @@ async fn add_quote(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg(test)]
+#[cfg(any(test, feature = "m1-path-fixture"))]
 struct NewLine {
     model_key: String,
     model_name: String,
     listed: bool,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "m1-path-fixture"))]
 async fn insert_line(
     Extension(state): Extension<AppState>,
     Path(group_id): Path<String>,

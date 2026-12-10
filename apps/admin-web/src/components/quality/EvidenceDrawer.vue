@@ -4,6 +4,7 @@ import { ExternalLink, EyeOff, ImageOff, X } from '@lucide/vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { isVisibleEvidence } from '@/api/quality'
 import type { CheckEvidence, EvidenceItem } from '@/api/quality'
+import type { ComparisonDrawerItem } from '@/lib/quality-comparison'
 import {
   formatFingerprintProbability,
   formatFingerprintScore,
@@ -35,7 +36,8 @@ import {
 // 作品端只识别受限引用与媒体类型；这里不执行 HTML，也不加载任意外链。
 
 const props = defineProps<{
-  item: EvidenceItem | null
+  /** 证据列表条目，或渠道对比的逐轮条目（后者不带授权快照，因此没有指纹附录）。 */
+  item: EvidenceItem | ComparisonDrawerItem | null
   lineName?: string | null
 }>()
 
@@ -56,7 +58,8 @@ const artifactChecks = computed<CheckEvidence[]>(() =>
 // 指纹附录只在与当前可见证据完全一致时出现；校验失败返回空列表，测项状态照常显示。
 function fingerprintList(check: CheckEvidence): FingerprintView[] {
   const current = props.item
-  if (!current || !isVisibleEvidence(current)) return []
+  // 渠道对比的条目没有授权快照，不满足指纹附录的校验前提：只显示测项状态。
+  if (!current || current.snapshot === null || !isVisibleEvidence(current)) return []
   const view = readFingerprint(current, check)
   return view ? [view] : []
 }

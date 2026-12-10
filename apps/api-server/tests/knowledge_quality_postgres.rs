@@ -299,8 +299,7 @@ async fn human_commands_recheck_registration_actions_use_and_rollback_after_fina
 }
 
 struct ConsultationClock {
-    deadline: chrono::DateTime<chrono::Utc>,
-    wait: bool,
+    expire_after_reads: Option<chrono::DateTime<chrono::Utc>>,
     base_reads: Arc<AtomicUsize>,
     history_reads: Arc<AtomicUsize>,
     expected_base_reads: usize,
@@ -316,22 +315,8 @@ impl StoreClock for ConsultationClock {
             self.history_reads.load(Ordering::SeqCst),
             self.expected_history_reads
         );
-        if self.wait {
-            tokio::time::timeout(std::time::Duration::from_secs(4), async {
-                loop {
-                    let reached: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
-                        .bind(self.deadline)
-                        .fetch_one(&mut *conn)
-                        .await
-                        .unwrap();
-                    if reached {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("咨询来源读取之后观测数据库时钟达到期限");
+        if let Some(deadline) = self.expire_after_reads {
+            reach_consultation_deadline(conn, deadline).await;
         }
         let now: i64 =
             sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
@@ -345,9 +330,33 @@ struct ConsultationEvidence {
     base_reads: Arc<AtomicUsize>,
     history_reads: Arc<AtomicUsize>,
     final_checks: Arc<AtomicUsize>,
-    final_deadline: chrono::DateTime<chrono::Utc>,
-    wait_before_final: bool,
+    expire_at_final: Option<chrono::DateTime<chrono::Utc>>,
 }
+
+async fn reach_consultation_deadline(
+    conn: &mut PgConnection,
+    deadline: chrono::DateTime<chrono::Utc>,
+) {
+    let still_valid: bool = sqlx::query_scalar("SELECT pg_catalog.clock_timestamp() < $1")
+        .bind(deadline)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert!(still_valid, "触发过期前，真实数据库时钟必须仍早于期限");
+    // 只推进本事务的 SQL 时钟，不改写被锁定的授权或不可变的目标版本。
+    sqlx::query("SELECT set_config('fixture.consultation_now', $1::timestamptz::text, true), set_config('search_path', format('%I, pg_catalog', current_schema()), true)")
+        .bind(deadline)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let reached: bool = sqlx::query_scalar("SELECT clock_timestamp() = $1")
+        .bind(deadline)
+        .fetch_one(conn)
+        .await
+        .unwrap();
+    assert!(reached, "事务内的查询必须在准确的期限点执行");
+}
+
 impl VerifiedEvidence for ConsultationEvidence {
     async fn lock_consultation(
         &self,
@@ -386,22 +395,8 @@ impl VerifiedEvidence for ConsultationEvidence {
     ) -> Result<bool, KnowledgeError> {
         self.final_checks.fetch_add(1, Ordering::SeqCst);
         assert!(self.base_reads.load(Ordering::SeqCst) >= 1);
-        if self.wait_before_final {
-            tokio::time::timeout(std::time::Duration::from_secs(4), async {
-                loop {
-                    let reached: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
-                        .bind(self.final_deadline)
-                        .fetch_one(&mut *conn)
-                        .await
-                        .unwrap();
-                    if reached {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("最终登记与 Read 通过后，来源证明前等待数据库 activation 期限");
+        if let Some(deadline) = self.expire_at_final {
+            reach_consultation_deadline(conn, deadline).await;
         }
         CatalogQuality
             .recheck_consultation(conn, target, access)
@@ -422,136 +417,125 @@ async fn consultation_rechecks_base_disclosure_activation_and_quality_expiry_at_
     run_contract(false, false, false, true).await;
 }
 
-async fn consultation_final_disclosure_contract(pool: &PgPool, user: &(i64, String)) {
-    let identity = RequestIdentity::from_cookie(&user.1).unwrap();
-    let digest = format!("{:x}", Sha256::digest(&user.1));
-    let original_snapshot: Value = sqlx::query_scalar(
-        "SELECT snapshot FROM quality_target_versions WHERE line_id='line' AND version=1",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let original_expiry: chrono::DateTime<chrono::Utc> =
-        serde_json::from_value(original_snapshot["expires_at"].clone()).unwrap();
+async fn consultation_final_disclosure_contract(
+    pool: &PgPool,
+    user: &(i64, String),
+    target_expiry: chrono::DateTime<chrono::Utc>,
+) {
+    // 平时隐式优先使用 pg_catalog；进入过期探针才在本事务中将隔离 schema 排到前面。
+    sqlx::query("CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$ SELECT current_setting('fixture.consultation_now')::timestamptz $$")
+        .execute(pool)
+        .await
+        .unwrap();
     for with_operations in [false, true] {
         for scenario in ["active", "disclose", "activation", "target-expiry"] {
-            // 附属操作历史 grant 缺失，确保 valid_until_us 为空，验证基础证据独立门禁。
-            sqlx::query("DELETE FROM ops_knowledge_quality_operation_grants WHERE selector=$1::text::uuid AND actor_id=$2")
+            consultation_final_disclosure_case(
+                pool,
+                user,
+                with_operations,
+                scenario,
+                target_expiry,
+            )
+            .await;
+        }
+    }
+}
+
+async fn consultation_final_disclosure_case(
+    pool: &PgPool,
+    user: &(i64, String),
+    with_operations: bool,
+    scenario: &str,
+    target_expiry: chrono::DateTime<chrono::Utc>,
+) {
+    let identity = RequestIdentity::from_cookie(&user.1).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&user.1));
+    sqlx::query("DELETE FROM ops_knowledge_quality_operation_grants WHERE selector=$1::text::uuid AND actor_id=$2")
                 .bind(SELECTOR).bind(user.0).execute(pool).await.unwrap();
-            let deadline: chrono::DateTime<chrono::Utc> =
-                sqlx::query_scalar("SELECT clock_timestamp()+interval '2 seconds'")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            let later = deadline + chrono::Duration::hours(1);
-            let disclosed_until = if scenario == "disclose" {
-                deadline
-            } else {
-                later
-            };
-            sqlx::query("UPDATE ops_knowledge_quality_grants SET enabled=true,expires_at=$1 WHERE selector=$2::text::uuid AND actor_id=$3 AND purpose='disclose'")
+    let deadline = if scenario == "target-expiry" {
+        target_expiry
+    } else {
+        target_expiry - chrono::Duration::minutes(5)
+    };
+    let later = target_expiry + chrono::Duration::hours(1);
+    let disclosed_until = if scenario == "disclose" {
+        deadline
+    } else {
+        later
+    };
+    sqlx::query("UPDATE ops_knowledge_quality_grants SET enabled=true,expires_at=$1 WHERE selector=$2::text::uuid AND actor_id=$3 AND purpose='disclose'")
                 .bind(disclosed_until).bind(SELECTOR).bind(user.0).execute(pool).await.unwrap();
-            sqlx::query("UPDATE ops_knowledge_catalog_activation SET enabled=true,expires_at=$1 WHERE selector=$2::text::uuid")
+    sqlx::query("UPDATE ops_knowledge_catalog_activation SET enabled=true,expires_at=$1 WHERE selector=$2::text::uuid")
                 .bind(if scenario == "activation" { deadline } else { later }).bind(SELECTOR)
                 .execute(pool).await.unwrap();
-            let target_expiry = if scenario == "target-expiry" {
-                deadline
-            } else {
-                later
-            };
-            let frozen = if scenario == "target-expiry" {
-                let mut value = original_snapshot.clone();
-                value["expires_at"] = serde_json::to_value(target_expiry).unwrap();
-                value
-            } else {
-                original_snapshot.clone()
-            };
-            sqlx::query("UPDATE quality_target_versions SET expires_at=$1,snapshot=$2 WHERE line_id='line' AND version=1")
-                .bind(target_expiry).bind(&frozen).execute(pool).await.unwrap();
-            sqlx::query("UPDATE quality_jobs SET snapshot=$1 WHERE id='job'")
-                .bind(&frozen)
-                .execute(pool)
-                .await
-                .unwrap();
-            sqlx::query("UPDATE access_sessions SET created_at=clock_timestamp(),last_seen_at=clock_timestamp()-interval '3 minutes' WHERE token_digest=$1")
+    sqlx::query("UPDATE access_sessions SET created_at=clock_timestamp(),last_seen_at=clock_timestamp()-interval '3 minutes' WHERE token_digest=$1")
                 .bind(&digest).execute(pool).await.unwrap();
-            let before = disclosure_state(pool).await;
-            let base_reads = Arc::new(AtomicUsize::new(0));
-            let history_reads = Arc::new(AtomicUsize::new(0));
-            let final_checks = Arc::new(AtomicUsize::new(0));
-            let store = KnowledgeStore::with_trusted_ports(
-                pool.clone(),
-                ConsultationEvidence {
-                    base_reads: base_reads.clone(),
-                    history_reads: history_reads.clone(),
-                    final_checks: final_checks.clone(),
-                    final_deadline: deadline,
-                    wait_before_final: scenario == "activation",
-                },
-                ConsultationClock {
-                    deadline,
-                    wait: !matches!(scenario, "active" | "activation"),
-                    base_reads: base_reads.clone(),
-                    history_reads: history_reads.clone(),
-                    expected_base_reads: if with_operations { 2 } else { 1 },
-                    expected_history_reads: if with_operations { 2 } else { 0 },
-                },
-            );
-            let result = if with_operations {
-                store
-                    .consultation_with_operations(
-                        &identity,
-                        &CatalogQuality,
-                        &Id::new(SELECTOR).unwrap(),
-                        None,
-                    )
-                    .await
-                    .map(|(snapshot, history, now)| {
-                        assert_eq!(history.valid_until_us, None);
-                        assert_eq!(
-                            history.status,
-                            api_manger_ops_assistant::store::OperationHistoryStatus::NotAuthorized
-                        );
-                        (snapshot, now)
-                    })
-            } else {
-                store
-                    .consultation(&identity, &CatalogQuality, &Id::new(SELECTOR).unwrap())
-                    .await
-            };
-            assert_eq!(
-                base_reads.load(Ordering::SeqCst),
-                if with_operations { 2 } else { 1 }
-            );
-            assert_eq!(
-                history_reads.load(Ordering::SeqCst),
-                if with_operations { 2 } else { 0 }
-            );
-            assert_eq!(final_checks.load(Ordering::SeqCst), 1);
-            if scenario == "active" {
-                let (snapshot, _) = result.expect("有效基础披露许可");
-                assert_eq!(snapshot.snapshot.target, target(1));
-            } else {
+    let before = disclosure_state(pool).await;
+    let base_reads = Arc::new(AtomicUsize::new(0));
+    let history_reads = Arc::new(AtomicUsize::new(0));
+    let final_checks = Arc::new(AtomicUsize::new(0));
+    let store = KnowledgeStore::with_trusted_ports(
+        pool.clone(),
+        ConsultationEvidence {
+            base_reads: base_reads.clone(),
+            history_reads: history_reads.clone(),
+            final_checks: final_checks.clone(),
+            expire_at_final: (scenario == "activation").then_some(deadline),
+        },
+        ConsultationClock {
+            expire_after_reads: matches!(scenario, "disclose" | "target-expiry")
+                .then_some(deadline),
+            base_reads: base_reads.clone(),
+            history_reads: history_reads.clone(),
+            expected_base_reads: if with_operations { 2 } else { 1 },
+            expected_history_reads: if with_operations { 2 } else { 0 },
+        },
+    );
+    let result = if with_operations {
+        store
+            .consultation_with_operations(
+                &identity,
+                &CatalogQuality,
+                &Id::new(SELECTOR).unwrap(),
+                None,
+            )
+            .await
+            .map(|(snapshot, history, now)| {
+                assert_eq!(history.valid_until_us, None);
                 assert_eq!(
-                    result.unwrap_err(),
-                    KnowledgeError::Forbidden,
-                    "{with_operations}/{scenario}"
+                    history.status,
+                    api_manger_ops_assistant::store::OperationHistoryStatus::NotAuthorized
                 );
-                assert_eq!(
-                    disclosure_state(pool).await,
-                    before,
-                    "拒绝咨询不刷新活动、不写审计或业务数据"
-                );
-            }
-            // 恢复冻结基准，使下一场景仍逐字节绑定原登记的质量版本。
-            sqlx::query("UPDATE quality_target_versions SET expires_at=$1,snapshot=$2 WHERE line_id='line' AND version=1")
-                .bind(original_expiry).bind(&original_snapshot).execute(pool).await.unwrap();
-            sqlx::query("UPDATE quality_jobs SET snapshot=$1 WHERE id='job'")
-                .bind(&original_snapshot)
-                .execute(pool)
-                .await
-                .unwrap();
-        }
+                (snapshot, now)
+            })
+    } else {
+        store
+            .consultation(&identity, &CatalogQuality, &Id::new(SELECTOR).unwrap())
+            .await
+    };
+    assert_eq!(
+        base_reads.load(Ordering::SeqCst),
+        if with_operations { 2 } else { 1 }
+    );
+    assert_eq!(
+        history_reads.load(Ordering::SeqCst),
+        if with_operations { 2 } else { 0 }
+    );
+    assert_eq!(final_checks.load(Ordering::SeqCst), 1);
+    if scenario == "active" {
+        let (snapshot, _) = result.expect("有效基础披露许可");
+        assert_eq!(snapshot.snapshot.target, target(1));
+    } else {
+        assert_eq!(
+            result.unwrap_err(),
+            KnowledgeError::Forbidden,
+            "{with_operations}/{scenario}"
+        );
+        assert_eq!(
+            disclosure_state(pool).await,
+            before,
+            "拒绝咨询不刷新活动、不写审计或业务数据"
+        );
     }
 }
 
@@ -1227,15 +1211,16 @@ async fn contract(
     .unwrap();
     sqlx::query("INSERT INTO access_credential_grants(actor_id,instance_id,target_id,purpose) VALUES($1,$2,$3,'model_test')").bind(users[0].0).bind(instance).bind(ct).execute(pool).await.unwrap();
     let now = chrono::Utc::now().timestamp();
+    let target_expiry = now + if consultation_only { 600 } else { 3600 };
     let binding = json!({"line_id":"line","group_id":"group","request_model":"vendor/model.v1","expected_model":"canonical/model.v1","mapping_version":"v1"});
-    let snapshot = json!({"binding":binding,"site_id":"site","site_version":1,"line_version":1,"classification_version":1,"authorization_version":1,"quote_id":"quote","registration_version":1,"instance_id":instance,"upstream_target_id":ct,"credential_id":credential,"credential_version":1,"source":"authorized_trial","authorized":true,"periodic_allowed":false,"validator_configured":true,"credential_ready":true,"request_token_ceiling":4096,"request_cost_micros_cny":1,"billing_version":"synthetic-v1","expires_at":chrono::DateTime::from_timestamp(now+3600,0).unwrap()});
+    let snapshot = json!({"binding":binding,"site_id":"site","site_version":1,"line_version":1,"classification_version":1,"authorization_version":1,"quote_id":"quote","registration_version":1,"instance_id":instance,"upstream_target_id":ct,"credential_id":credential,"credential_version":1,"source":"authorized_trial","authorized":true,"periodic_allowed":false,"validator_configured":true,"credential_ready":true,"request_token_ceiling":4096,"request_cost_micros_cny":1,"billing_version":"synthetic-v1","expires_at":chrono::DateTime::from_timestamp(target_expiry,0).unwrap()});
     let spec = json!({"name":"synthetic-quality","enabled":true,"selections":[{"line_id":"line","group_id":"group","checks":[{"kind":"availability","required":true,"samples":20,"minimum_samples":20}]}],"rounds":1,"interval_seconds":1,"minimum_observation_seconds":0,"sample_observation_ms":0,"periodic_seconds":null,"maximum_concurrency":1,"round_requests":20,"round_timeout_seconds":5,"request_timeout_seconds":1,"line_budget":{"requests":100,"tokens":10000,"cost_micros_cny":100},"plan_budget":{"requests":100,"tokens":10000,"cost_micros_cny":100},"cache_policy":null});
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("INSERT INTO quality_targets(line_id,current_version) VALUES('line',1)")
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO quality_target_versions(line_id,version,instance_id,snapshot,expires_at) VALUES('line',1,$1,$2,to_timestamp($3))").bind(instance).bind(&snapshot).bind(now+3600).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO quality_target_versions(line_id,version,instance_id,snapshot,expires_at) VALUES('line',1,$1,$2,to_timestamp($3))").bind(instance).bind(&snapshot).bind(target_expiry).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO quality_plans(key,current_version,owner_id) VALUES('plan',1,$1)")
         .bind(users[0].0)
         .execute(&mut *tx)
@@ -1287,7 +1272,12 @@ async fn contract(
     let app = trusted_catalog_quality(pool.clone()).install(api_server::router(pool.clone()));
     if consultation_only {
         consultation_history_final_fence_contract(pool, &users[0]).await;
-        consultation_final_disclosure_contract(pool, &users[0]).await;
+        consultation_final_disclosure_contract(
+            pool,
+            &users[0],
+            serde_json::from_value(snapshot["expires_at"].clone()).unwrap(),
+        )
+        .await;
         return;
     }
     if command_only {

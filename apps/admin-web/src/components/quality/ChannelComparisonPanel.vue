@@ -35,6 +35,7 @@ import { isQualityRetryable } from '@/lib/quality-error'
 import { checkKindLabel, formatInt, sourceCopy } from '@/lib/quality-format'
 import ComparisonDrill from './ComparisonDrill.vue'
 import ComparisonRanking from './ComparisonRanking.vue'
+import ComparisonSpeed from './ComparisonSpeed.vue'
 import ComparisonTrend from './ComparisonTrend.vue'
 
 // 渠道质量对比：同一个模型、测项、证据来源与版本口径下，按稳定渠道 ID 比较。
@@ -455,6 +456,16 @@ function refresh() {
             :unknown-selected="selection.unknownChannel"
             :series-index="seriesIndex"
             @select-date="comparison.selectDate($event)"
+          />
+        </div>
+
+        <div v-if="data.coverage.included_rounds > 0" class="px-3">
+          <ComparisonSpeed
+            :channels="data.channels"
+            :selected-channel-id="selection.channelId"
+            :unknown-selected="selection.unknownChannel"
+            @select-channel="comparison.selectChannel($event)"
+            @select-unknown="comparison.selectUnknown()"
           />
         </div>
 

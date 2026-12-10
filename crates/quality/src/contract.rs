@@ -150,8 +150,42 @@ pub struct SampleEvidence {
     pub cached_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub score: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_performance: Option<OutputPerformance>,
     /// 只有受信存储端口确认保存后才出现；绝不包含 HTML 或图片正文。
     pub artifact: Option<RestrictedArtifactEvidence>,
+}
+
+pub const MAX_SAFE_OUTPUT_INTEGER: u64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    TextStream,
+    TextFinal,
+    ImageStream,
+    ImageFinal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputTokenSource {
+    CompletionTokens,
+    OutputTokens,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OutputPerformance {
+    pub version: u8,
+    pub mode: OutputMode,
+    pub output_tokens: Option<u64>,
+    pub output_token_source: Option<OutputTokenSource>,
+    pub request_duration_ms: Option<u64>,
+    pub first_text_ms: Option<u64>,
+    pub last_text_ms: Option<u64>,
+    pub post_first_output_tokens: Option<u64>,
+    pub first_preview_ms: Option<u64>,
+    pub final_image_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

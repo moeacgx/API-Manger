@@ -3,6 +3,7 @@ pub mod artifacts;
 pub mod comparison;
 pub mod credentials;
 pub mod domain;
+mod output_performance;
 pub mod postgres;
 mod presentation;
 pub mod worker;

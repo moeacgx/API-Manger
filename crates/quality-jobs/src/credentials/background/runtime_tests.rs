@@ -36,6 +36,59 @@ fn snapshot() -> TargetSnapshot {
         expires_at: Utc::now() + chrono::Duration::minutes(10),
     }
 }
+
+#[test]
+fn storage_encoding_and_public_projection_keep_the_same_sample_calculable() {
+    use api_manger_quality::{
+        Outcome, OutputMode, OutputPerformance, OutputTokenSource, SampleEvidence,
+    };
+    let mut sample = SampleEvidence {
+        sample_id: "fixture-sample".into(),
+        concurrency_wait_ms: 170,
+        started_at_ms: 100,
+        ended_at_ms: 400,
+        latency_ms: Some(130),
+        request_attempted: true,
+        request_started_at_ms: Some(270),
+        request_ended_at_ms: Some(400),
+        outcome: Outcome::Passed,
+        reason: Reason::Measured,
+        http_status: Some(200),
+        response_sha256: None,
+        cached_tokens: None,
+        prompt_tokens: None,
+        score: None,
+        artifact: None,
+        output_performance: Some(OutputPerformance {
+            version: 1,
+            mode: OutputMode::TextStream,
+            output_tokens: Some(20),
+            output_token_source: Some(OutputTokenSource::CompletionTokens),
+            request_duration_ms: Some(130),
+            first_text_ms: Some(20),
+            last_text_ms: Some(90),
+            post_first_output_tokens: Some(16),
+            first_preview_ms: None,
+            final_image_ms: None,
+        }),
+    };
+    let encoded = crate::postgres::encode(&sample).unwrap();
+    sample.output_performance = None;
+    let mut stored = serde_json::json!({"checks":[{"kind":"availability","samples":[
+        encoded.clone(), crate::postgres::encode(&sample).unwrap()
+    ]}]});
+    stored["checks"][0]["samples"][0]["output_performance"]["upstream_body"] =
+        "must-stay-private".into();
+    let public = crate::presentation::evidence(&stored, &snapshot());
+    let samples = &public["checks"][0]["samples"];
+    assert_eq!(samples[0]["sample_id"], encoded["sample_id"]);
+    assert_eq!(
+        samples[0]["output_performance"],
+        encoded["output_performance"]
+    );
+    assert!(samples[1].get("output_performance").is_none());
+    assert!(!public.to_string().contains("must-stay-private"));
+}
 pub(super) fn reference() -> Reference {
     Reference {
         id: 9,

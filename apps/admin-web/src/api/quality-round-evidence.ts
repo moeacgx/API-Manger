@@ -12,6 +12,9 @@ import type {
   EvidenceSample,
   ModelBinding,
   Outcome,
+  OutputPerformance,
+  OutputPerformanceMode,
+  OutputTokenSource,
   RoundEvidence,
   SampleStatistics,
   Source,
@@ -90,7 +93,80 @@ export function parseModelBinding(value: unknown): ModelBinding {
   }
 }
 
-function parseSample(value: unknown): EvidenceSample {
+const PERFORMANCE_MODES: readonly OutputPerformanceMode[] = [
+  'text_stream',
+  'text_final',
+  'image_stream',
+  'image_final',
+]
+const TOKEN_SOURCES: readonly OutputTokenSource[] = ['completion_tokens', 'output_tokens']
+
+function isCount(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+}
+
+/**
+ * 解码单个样本的测速（output_performance v1）。
+ * 结构或时序不自洽只影响这一个样本的测速，记为 'invalid'，不拒绝整份响应、
+ * 也不抹掉其他样本与既有质量指标（服务端汇总同样把它计入 excluded.invalid）。
+ */
+export function parseOutputPerformance(value: unknown, kind?: CheckKind): OutputPerformance | null | 'invalid' {
+  if (value === null) return null
+  if (typeof value !== 'object' || Array.isArray(value)) return 'invalid'
+  const raw = value as Dict
+  if (raw.version !== 1) return 'invalid'
+  if (typeof raw.mode !== 'string' || !(PERFORMANCE_MODES as readonly string[]).includes(raw.mode)) {
+    return 'invalid'
+  }
+  const source = raw.output_token_source
+  if (source !== null && (typeof source !== 'string' || !(TOKEN_SOURCES as readonly string[]).includes(source))) {
+    return 'invalid'
+  }
+  const counts = [
+    'output_tokens',
+    'request_duration_ms',
+    'first_text_ms',
+    'last_text_ms',
+    'post_first_output_tokens',
+    'first_preview_ms',
+    'final_image_ms',
+  ] as const
+  for (const key of counts) if (!isCount(raw[key])) return 'invalid'
+  const performance: OutputPerformance = {
+    version: 1,
+    mode: raw.mode as OutputPerformanceMode,
+    output_tokens: raw.output_tokens as number | null,
+    output_token_source: source as OutputTokenSource | null,
+    request_duration_ms: raw.request_duration_ms as number | null,
+    first_text_ms: raw.first_text_ms as number | null,
+    last_text_ms: raw.last_text_ms as number | null,
+    post_first_output_tokens: raw.post_first_output_tokens as number | null,
+    first_preview_ms: raw.first_preview_ms as number | null,
+    final_image_ms: raw.final_image_ms as number | null,
+  }
+  const p = performance
+  const image = p.mode === 'image_stream' || p.mode === 'image_final'
+  if (kind !== undefined && image !== (kind === 'image_generation')) return 'invalid'
+  if (p.mode !== 'text_stream' && (p.first_text_ms !== null || p.last_text_ms !== null || p.post_first_output_tokens !== null)) return 'invalid'
+  if (p.mode !== 'image_stream' && p.first_preview_ms !== null) return 'invalid'
+  if (!image && p.final_image_ms !== null) return 'invalid'
+  // 计数与来源同生同灭：没有用量就没有来源，反之亦然。
+  if ((p.output_tokens === null) !== (p.output_token_source === null)) return 'invalid'
+  if (p.post_first_output_tokens !== null && (p.output_tokens === null || p.first_text_ms === null || p.last_text_ms === null || p.post_first_output_tokens > p.output_tokens)) {
+    return 'invalid'
+  }
+  if (p.first_text_ms !== null && p.last_text_ms !== null && p.last_text_ms < p.first_text_ms) return 'invalid'
+  if (p.first_preview_ms !== null && p.final_image_ms !== null && p.final_image_ms < p.first_preview_ms) {
+    return 'invalid'
+  }
+  if (p.request_duration_ms === null) return 'invalid'
+  for (const at of [p.first_text_ms, p.last_text_ms, p.first_preview_ms, p.final_image_ms]) {
+    if (at !== null && at > p.request_duration_ms) return 'invalid'
+  }
+  return performance
+}
+
+function parseSample(value: unknown, kind: CheckKind): EvidenceSample {
   const raw = dict(value)
   const sample: EvidenceSample = {
     sample_id: text(raw.sample_id),
@@ -112,6 +188,10 @@ function parseSample(value: unknown): EvidenceSample {
     cached_tokens: nullableInteger(raw.cached_tokens),
     prompt_tokens: nullableInteger(raw.prompt_tokens),
     score: nullableInteger(raw.score, 100),
+  }
+  // 历史记录没有这个键：保持缺失，界面据此显示“历史记录”，而不是 0 或未测得。
+  if (Object.prototype.hasOwnProperty.call(raw, 'output_performance')) {
+    sample.output_performance = parseOutputPerformance(raw.output_performance, kind)
   }
   if (sample.ended_at_ms < sample.started_at_ms) bad()
   if (sample.http_status !== null && sample.http_status < 100) bad()
@@ -143,10 +223,11 @@ function parseStatistics(value: unknown, samples: readonly EvidenceSample[]): Sa
 function parseCheck(value: unknown): CheckEvidence {
   const raw = dict(value)
   if (!Array.isArray(raw.samples) || raw.samples.length > ROUND_EVIDENCE_MAX_SAMPLES) bad()
-  const samples = raw.samples.map(parseSample)
+  const kind = oneOf(raw.kind, EVIDENCE_CHECK_KINDS)
+  const samples = raw.samples.map((sample) => parseSample(sample, kind))
   if (new Set(samples.map((sample) => sample.sample_id)).size !== samples.length) bad()
   return {
-    kind: oneOf(raw.kind, EVIDENCE_CHECK_KINDS),
+    kind,
     check_version: text(raw.check_version),
     sample_bank_version: text(raw.sample_bank_version),
     required: flag(raw.required),

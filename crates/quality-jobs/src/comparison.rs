@@ -130,6 +130,7 @@ struct Metrics {
     pass_rate_state: MetricState,
     latency_state: MetricState,
     attempts_state: MetricState,
+    output_speed: output_speed::Summary,
 }
 
 struct RoundMetrics {
@@ -143,6 +144,7 @@ struct Accumulator {
     counts: [usize; 6],
     attempted: usize,
     latencies: Vec<u64>,
+    output_speed: output_speed::Accumulator,
 }
 
 impl Accumulator {
@@ -191,6 +193,7 @@ impl Accumulator {
             pass_rate_state: state(completed, 10),
             latency_state: state(latencies.len(), 20),
             attempts_state: state(rounds, 1),
+            output_speed: self.output_speed.summary(),
         }
     }
 }
@@ -208,6 +211,7 @@ pub(crate) struct Record {
     pub group_id: Option<String>,
     pub group_name: Option<String>,
     pub evidence: Value,
+    pub speed_checks: Vec<Vec<SampleSpeed>>,
 }
 
 #[derive(Default, Serialize)]
@@ -327,7 +331,8 @@ pub(crate) fn build(
         let kind = json!(query.check_kind);
         let selected: Vec<_> = checks
             .iter()
-            .filter(|check| check["kind"] == kind)
+            .enumerate()
+            .filter(|(_, check)| check["kind"] == kind)
             .collect();
         if selected.is_empty() {
             excluded.missing_check += 1;
@@ -337,7 +342,7 @@ pub(crate) fn build(
             excluded.invalid_evidence += 1;
             continue;
         }
-        let check = selected[0];
+        let (check_index, check) = selected[0];
         if check["check_version"] != query.check_version
             || check["sample_bank_version"] != query.sample_bank_version
         {
@@ -349,17 +354,26 @@ pub(crate) fn build(
             continue;
         };
         let date = query.day(record.recorded_at);
+        let speeds = record
+            .speed_checks
+            .get(check_index)
+            .map_or(&[][..], Vec::as_slice);
         included_rounds += 1;
         channel.summary.add(&metrics);
-        channel.daily.entry(date).or_default().add(&metrics);
+        channel.summary.output_speed.add(speeds);
+        let daily = channel.daily.entry(date).or_default();
+        daily.add(&metrics);
+        daily.output_speed.add(speeds);
         if query.selected(&record.channel_id, date) {
             let group = groups
                 .entry((record.channel_id.clone(), record.group_id.clone()))
                 .or_default();
             group.0.clone_from(&record.group_name);
             group.1.add(&metrics);
+            group.1.output_speed.add(speeds);
             let mut single = Accumulator::default();
             single.add(&metrics);
+            single.output_speed.add(speeds);
             evidence.push(json!({
                 "id":record.id,"job_id":record.job_id,"line_id":record.binding.line_id,
                 "round":record.round,"channel_id":record.channel_id,"group_id":record.group_id,
@@ -428,6 +442,9 @@ pub(crate) fn build(
         "groups":groups,"evidence":{"returned":page.len(),"items":page,"total":total,"limit":limit,"has_more":has_more,"next_after":next_after}
     }))
 }
+
+mod output_speed;
+pub(crate) use output_speed::{SampleSpeed, read_speed_checks};
 
 #[cfg(test)]
 mod tests;

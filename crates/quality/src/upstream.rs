@@ -2,13 +2,16 @@ use std::{future::Future, net::IpAddr, time::Duration};
 
 use reqwest::{Client, StatusCode, header};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{
-    ArtifactAdapters, CheckKind, EvidenceSource, ModelBinding, Reason,
+    ArtifactAdapters, CheckKind, EvidenceSource, ImageAdapter, ModelBinding, OutputMode,
+    OutputPerformance, Reason,
     artifacts::{StaticRaster, decode_raster},
     digest,
+    output_stream::{Events, StreamOutput, Usage, elapsed_ms, performance, upstream_error},
 };
 
 /// 由已授权注册表与后续目的限定密钥端口实现；不能直接暴露为浏览器 DTO。
@@ -49,6 +52,8 @@ pub struct AuthorizedTarget {
     pub(crate) image_capable: bool,
     pub(crate) source: EvidenceSource,
     pub(crate) adapters: ArtifactAdapters,
+    chat_stream_usage: Option<bool>,
+    chat_stream_logprobs: bool,
 }
 
 impl AuthorizedTarget {
@@ -63,6 +68,19 @@ impl AuthorizedTarget {
             return Err(Reason::InvalidConfiguration);
         }
         self.adapters = adapters;
+        Ok(self)
+    }
+
+    pub fn with_chat_streaming(
+        mut self,
+        request_usage: bool,
+        logprobs: bool,
+    ) -> Result<Self, Reason> {
+        if !self.text_capable {
+            return Err(Reason::InvalidConfiguration);
+        }
+        self.chat_stream_usage = Some(request_usage);
+        self.chat_stream_logprobs = logprobs;
         Ok(self)
     }
     /// 仅供运营预登记的受信端口调用，参数不来自前端请求。
@@ -140,6 +158,8 @@ impl AuthorizedTarget {
                 EvidenceSource::AuthorizedTrial
             },
             adapters: ArtifactAdapters::default(),
+            chat_stream_usage: None,
+            chat_stream_logprobs: false,
         })
     }
 }
@@ -159,6 +179,7 @@ pub(crate) struct Reply {
     pub prompt_tokens: Option<u64>,
     pub image: Option<StaticRaster>,
     pub incomplete: bool,
+    pub output_performance: Option<OutputPerformance>,
 }
 
 pub(crate) struct RequestFailure {
@@ -203,7 +224,8 @@ pub(crate) async fn request(
         .map_err(|_| failure(Reason::CredentialUnavailable, None))?;
     authorization.set_sensitive(true);
     let operation = async {
-        let payload = if kind == CheckKind::ImageGeneration {
+        let is_image = kind == CheckKind::ImageGeneration;
+        let mut payload = if is_image {
             json!({
                 "model": target.binding.request_model,
                 "prompt": prompt,
@@ -216,10 +238,26 @@ pub(crate) async fn request(
                 "model": target.binding.request_model,
                 "messages": [{"role":"user", "content":prompt}],
                 "temperature": 0,
-                "stream": false,
+                "stream": target.chat_stream_usage.is_some(),
                 "max_tokens": if kind == CheckKind::ModelAuthenticity { fingerprint_output_tokens.ok_or_else(|| failure(Reason::CheckNotConfigured,None))? } else if kind == CheckKind::HtmlDrawing { 2048 } else { 64 }
             })
         };
+        if is_image {
+            if matches!(
+                target.adapters.image,
+                Some(ImageAdapter::ImagesGenerateBase64PngStreamV1)
+            ) {
+                payload["stream"] = json!(true);
+                payload["partial_images"] = json!(1);
+            }
+        } else {
+            if target.chat_stream_usage == Some(true) {
+                payload["stream_options"] = json!({"include_usage": true});
+            }
+            if target.chat_stream_logprobs {
+                payload["logprobs"] = json!(true);
+            }
+        }
         let body = serde_json::to_vec(&payload).map_err(|_| failure(Reason::RequestError, None))?;
         let request = client
             .post(if kind == CheckKind::ImageGeneration {
@@ -237,6 +275,7 @@ pub(crate) async fn request(
         }
         // 到这里请求已完成本地校验与构建，接下来交给 HTTP 客户端发送。
         on_attempt();
+        let started = std::time::Instant::now();
         let mut response = client
             .execute(request)
             .await
@@ -263,29 +302,69 @@ pub(crate) async fn request(
         {
             return Err(failure(Reason::ResponseTooLarge, Some(status.as_u16())));
         }
+        let streaming = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+        if streaming && !payload["stream"].as_bool().unwrap_or(false) {
+            return Err(failure(Reason::UnsupportedProtocol, Some(status.as_u16())));
+        }
+        let mut stream = streaming.then(|| {
+            (
+                Events::default(),
+                StreamOutput::new(is_image, target.chat_stream_logprobs, deadline),
+            )
+        });
         let mut bytes = Zeroizing::new(Vec::new());
+        let mut received_bytes = 0;
+        let mut stream_digest = Sha256::new();
+        let mut done_ms = None;
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| failure(Reason::RequestError, Some(status.as_u16())))?
         {
-            if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            let arrived = elapsed_ms(started);
+            if chunk.len() > max_bytes.saturating_sub(received_bytes) {
                 return Err(failure(Reason::ResponseTooLarge, Some(status.as_u16())));
             }
-            bytes.extend_from_slice(&chunk);
+            received_bytes += chunk.len();
+            if let Some((events, output)) = &mut stream {
+                stream_digest.update(&chunk);
+                events
+                    .push(&chunk, arrived, output)
+                    .map_err(|reason| failure(reason, Some(status.as_u16())))?;
+                if output.done {
+                    done_ms = Some(arrived);
+                    break;
+                }
+            } else {
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        let duration_ms = done_ms.unwrap_or_else(|| elapsed_ms(started));
+        if let Some((events, output)) = stream {
+            if !output.done && events.pending() {
+                return Err(failure(Reason::IncompleteResponse, Some(status.as_u16())));
+            }
+            return output
+                .finish(
+                    kind,
+                    duration_ms,
+                    format!("{:x}", stream_digest.finalize()),
+                    status.as_u16(),
+                )
+                .map_err(|reason| failure(reason, Some(status.as_u16())));
         }
         let data: Value = serde_json::from_slice(&bytes)
             .map_err(|_| failure(Reason::UnsupportedProtocol, Some(status.as_u16())))?;
-        // 上游自报 model 字段从不参与身份映射或证据输出。
-        if !data["error"].is_null() {
-            let reason = match data["error"]["code"].as_str() {
-                Some("model_not_found") => Reason::ModelMissing,
-                Some("unsupported_model" | "unsupported_operation") => Reason::UnsupportedProtocol,
-                _ => Reason::UpstreamError,
-            };
+        if let Some(reason) = upstream_error(&data) {
             return Err(failure(reason, Some(status.as_u16())));
         }
-        if kind == CheckKind::ImageGeneration {
+        let usage = Usage::from_value(&data["usage"], is_image);
+        if is_image {
             let images = data["data"]
                 .as_array()
                 .filter(|images| images.len() == 1)
@@ -299,6 +378,8 @@ pub(crate) async fn request(
                 .ok_or_else(|| failure(Reason::IncompleteResponse, Some(status.as_u16())))?;
             let image = decode_raster(encoded, deadline)
                 .map_err(|reason| failure(reason, Some(status.as_u16())))?;
+            let mut performance = performance(OutputMode::ImageFinal, duration_ms, &usage);
+            performance.final_image_ms = Some(duration_ms);
             return Ok(Reply {
                 text: Zeroizing::new(String::new()),
                 digest: digest(&bytes),
@@ -307,6 +388,7 @@ pub(crate) async fn request(
                 prompt_tokens: None,
                 image: Some(image),
                 incomplete: false,
+                output_performance: Some(performance),
             });
         }
         let choices = data["choices"]
@@ -323,18 +405,16 @@ pub(crate) async fn request(
         if incomplete && kind != CheckKind::HtmlDrawing {
             return Err(failure(Reason::IncompleteResponse, Some(status.as_u16())));
         }
-        let prompt_tokens = data["usage"]["prompt_tokens"].as_u64();
-        let cached_tokens = data["usage"]["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .filter(|cached| prompt_tokens.is_some_and(|prompt| *cached <= prompt));
         Ok(Reply {
             text: Zeroizing::new(text.to_owned()),
             digest: digest(&bytes),
             status: status.as_u16(),
-            cached_tokens,
-            prompt_tokens,
+            cached_tokens: usage.cached_tokens,
+            prompt_tokens: usage.prompt_tokens,
             image: None,
             incomplete,
+            output_performance: (!incomplete)
+                .then(|| performance(OutputMode::TextFinal, duration_ms, &usage)),
         })
     };
     tokio::time::timeout_at(deadline.into(), operation)

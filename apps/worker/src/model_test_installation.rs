@@ -71,6 +71,16 @@ struct Registration {
     artifacts: ArtifactField,
     #[serde(default)]
     fingerprint: FingerprintField,
+    #[serde(default, deserialize_with = "registered_bool")]
+    chat_streaming: Option<bool>,
+    #[serde(default, deserialize_with = "registered_bool")]
+    chat_stream_usage: Option<bool>,
+    #[serde(default, deserialize_with = "registered_bool")]
+    chat_stream_logprobs: Option<bool>,
+}
+
+fn registered_bool<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
 }
 
 #[derive(Default)]
@@ -420,6 +430,11 @@ fn decode_document(bytes: &[u8]) -> Result<Document, &'static str> {
         || !(1..=8).contains(&document.maximum_concurrency)
         || document.registrations.is_empty()
         || document.registrations.len() > 64
+        || document.registrations.iter().any(|entry| {
+            (document.format == 1 && entry.chat_streaming.is_some())
+                || (entry.chat_streaming != Some(true)
+                    && (entry.chat_stream_usage.is_some() || entry.chat_stream_logprobs.is_some()))
+        })
         || (document.format == 3
             && !document
                 .registrations
@@ -541,6 +556,11 @@ fn parse_registrations(bytes: &[u8], now: DateTime<Utc>) -> Result<Approved, &'s
                     {
                         Some(ImageAdapter::ImagesGenerateBase64PngV1)
                     }
+                    AdapterField::Value(protocol)
+                        if protocol == "images_generate_base64_png_stream_v1" =>
+                    {
+                        Some(ImageAdapter::ImagesGenerateBase64PngStreamV1)
+                    }
                     AdapterField::Value(_) => return Err(INVALID),
                 };
                 let html_enabled = html.is_some();
@@ -580,6 +600,11 @@ fn parse_registrations(bytes: &[u8], now: DateTime<Utc>) -> Result<Approved, &'s
                     {
                         Some(ImageAdapter::ImagesGenerateBase64PngV1)
                     }
+                    AdapterField::Value(protocol)
+                        if protocol == "images_generate_base64_png_stream_v1" =>
+                    {
+                        Some(ImageAdapter::ImagesGenerateBase64PngStreamV1)
+                    }
                     AdapterField::Value(_) => return Err(INVALID),
                 };
                 if html.is_none() && image.is_none() {
@@ -600,6 +625,12 @@ fn parse_registrations(bytes: &[u8], now: DateTime<Utc>) -> Result<Approved, &'s
             }
             _ => return Err(INVALID),
         };
+        if r.chat_streaming == Some(true) {
+            endpoint = endpoint.register_chat_streaming(
+                r.chat_stream_usage.unwrap_or(true),
+                r.chat_stream_logprobs.unwrap_or(false),
+            );
+        }
         let fingerprint = match (document.format, r.fingerprint) {
             (1 | 2, FingerprintField::Missing) => None,
             (1 | 2, _) => return Err(INVALID),

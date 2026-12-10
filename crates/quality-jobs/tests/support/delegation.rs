@@ -453,6 +453,7 @@ async fn same_sample_replay_still_fences_unknown_and_does_not_spend_twice() {
 
 fn observed_sample(id: &str) -> api_manger_quality::SampleEvidence {
     api_manger_quality::SampleEvidence {
+        output_performance: None,
         sample_id: id.into(),
         concurrency_wait_ms: 0,
         started_at_ms: 1,

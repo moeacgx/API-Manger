@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-postgres-integration = []
+postgres-integration = ["api-manger-quality-jobs/postgres-integration"]
 
 [dependencies]
 api-manger-runtime.workspace = true

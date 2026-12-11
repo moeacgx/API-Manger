@@ -11,10 +11,14 @@ use axum::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions};
-use std::sync::{
-    Arc,
-    atomic::{AtomicI32, AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
+use tokio::sync::watch;
 use tower::ServiceExt;
 
 fn id(s: &str) -> Id {
@@ -72,7 +76,7 @@ struct ExpiringEnrollment {
 struct HistoryEnrollment {
     inner: ExpiringEnrollment,
     calls: Arc<AtomicUsize>,
-    pid: Arc<AtomicI32>,
+    pid: watch::Sender<Option<i32>>,
     remap: bool,
 }
 impl KnowledgeEnrollment for HistoryEnrollment {
@@ -90,9 +94,9 @@ impl KnowledgeEnrollment for HistoryEnrollment {
             .await
             .map_err(|_| Error::Unavailable)?;
         if call == 0 {
-            self.pid.store(pid, Ordering::SeqCst);
+            self.pid.send_replace(Some(pid));
         } else {
-            assert_eq!(self.pid.load(Ordering::SeqCst), pid);
+            assert_eq!(*self.pid.borrow(), Some(pid));
             if self.remap {
                 target.model = id("changed-model");
             }
@@ -720,42 +724,43 @@ async fn history_final_check_contract(pool: &PgPool, fixture: &Fixture, user: i6
                 .fetch_one(&mut *locker)
                 .await
                 .unwrap();
-            let until: chrono::DateTime<chrono::Utc> =
-                sqlx::query_scalar("SELECT clock_timestamp()+interval '1 second'")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            let long_until = until + chrono::Duration::hours(1);
-            sqlx::query(
-                "UPDATE ops_knowledge_grants SET expires_at=$2 WHERE actor_id=$1 AND action='read'",
-            )
-            .bind(user)
-            .bind(if expiry == "grant" { until } else { long_until })
-            .execute(pool)
-            .await
-            .unwrap();
-            sqlx::query(
-                "UPDATE access_sessions SET created_at=$2,last_seen_at=$3 WHERE token_digest=$1",
-            )
-            .bind(&digest)
-            .bind(original.0)
-            .bind(if expiry == "session" {
-                until - chrono::Duration::minutes(30)
-            } else {
-                original.1
-            })
-            .execute(pool)
-            .await
-            .unwrap();
-            let before = session_times(pool, &digest).await;
             let snapshot = domain_snapshot(pool).await;
+            let mut observer = pool.acquire().await.unwrap();
             let enrollment_calls = Arc::new(AtomicUsize::new(0));
-            let pid = Arc::new(AtomicI32::new(0));
+            let (pid, mut enrolled) = watch::channel(None);
             let disclosure_calls = Arc::new(AtomicUsize::new(0));
             let mut source = fixture.clone();
             if disclosure == "hidden" {
                 source.mode = 6;
             }
+            let key = if disclosure == "empty" {
+                "enrolled/history-check/history?after=2&through=2&limit=2"
+            } else {
+                "enrolled/history-check/history?through=2&limit=2"
+            };
+            // 快照和观测连接就绪后，用同一个数据库时钟设置期限，再立即驱动请求。
+            let (created_at, last_seen_at, until): (_, _, chrono::DateTime<chrono::Utc>) =
+                sqlx::query_as(
+                    "WITH deadline AS (SELECT clock_timestamp() + interval '2 seconds' AS until),
+                     grant_expiry AS (
+                         UPDATE ops_knowledge_grants
+                         SET expires_at = CASE WHEN $3 = 'grant' THEN until ELSE until + interval '1 hour' END
+                         FROM deadline WHERE actor_id = $1 AND action = 'read'
+                     )
+                     UPDATE access_sessions SET created_at = $4,
+                         last_seen_at = CASE WHEN $3 = 'session' THEN until - interval '30 minutes' ELSE $5 END
+                     FROM deadline WHERE token_digest = $2
+                     RETURNING created_at, last_seen_at, until",
+                )
+                .bind(user)
+                .bind(&digest)
+                .bind(expiry)
+                .bind(original.0)
+                .bind(original.1)
+                .fetch_one(&mut *observer)
+                .await
+                .unwrap();
+            let before: SessionTimes = (created_at, last_seen_at);
             let waiting_app = TrustedKnowledge::new(
                 pool.clone(),
                 HistoryEvidence {
@@ -768,7 +773,7 @@ async fn history_final_check_contract(pool: &PgPool, fixture: &Fixture, user: i6
                         until: if expiry == "enrollment" {
                             until
                         } else {
-                            long_until
+                            until + chrono::Duration::hours(1)
                         },
                     },
                     calls: enrollment_calls.clone(),
@@ -777,52 +782,72 @@ async fn history_final_check_contract(pool: &PgPool, fixture: &Fixture, user: i6
                 },
             )
             .install(api_server::router(pool.clone()));
-            let waiting_cookie = cookie.clone();
-            let key = if disclosure == "empty" {
-                "enrolled/history-check/history?after=2&through=2&limit=2"
-            } else {
-                "enrolled/history-check/history?through=2&limit=2"
-            };
-            let request =
-                tokio::spawn(
-                    async move { call(&waiting_app, &waiting_cookie, "GET", key, None).await },
-                );
-            // 精确观察本请求的 PID 被本事务阻塞，证明首次登记与 Read 已通过。
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                loop {
-                    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND $2=ANY(pg_blocking_pids(pid)))")
-                        .bind(pid.load(Ordering::SeqCst)).bind(blocker)
-                        .fetch_one(pool).await.unwrap();
-                    if blocked { break; }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }).await.expect("历史请求必须通过初始登记后等待知识头共享锁");
-            assert_eq!(enrollment_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(disclosure_calls.load(Ordering::SeqCst), 0);
-            if matches!(expiry, "enrollment" | "grant" | "session") {
-                // 等待可核验的数据库期限，不用固定 sleep 推测已到期。
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut request = std::pin::pin!(call(&waiting_app, &cookie, "GET", key, None));
+            let mut wait_state = None;
+            let wait_for_release = async {
+                // 首次登记报告请求连接，随后确认它确实被持有知识头锁的事务阻塞。
+                let observed = tokio::time::timeout(Duration::from_secs(2), async {
+                    let request_pid = (*enrolled.wait_for(Option::is_some).await.unwrap()).unwrap();
                     loop {
-                        let expired: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
-                            .bind(until)
-                            .fetch_one(pool)
-                            .await
-                            .unwrap();
-                        if expired {
+                        wait_state = sqlx::query_as::<_, (Option<String>, Vec<i32>)>(
+                            "SELECT wait_event, pg_blocking_pids(pid) FROM pg_stat_activity WHERE pid = $1",
+                        )
+                        .bind(request_pid)
+                        .fetch_optional(&mut *observer)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("{disclosure}/{expiry}: 查询请求 PID {request_pid} 的锁等待失败，阻塞事务 PID {blocker}，{error}")
+                        });
+                        if wait_state.as_ref().is_some_and(|(_, blocking)| blocking.contains(&blocker)) {
                             break;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                })
-                .await
-                .expect("数据库时钟必须到达本场景的固定有效期");
+                }).await;
+                assert!(
+                    observed.is_ok(),
+                    "{disclosure}/{expiry}: 2 秒内未观察到知识头共享锁等待，请求 PID {:?}，阻塞事务 PID {blocker}，最近等待状态 {wait_state:?}",
+                    *pid.borrow(),
+                );
+                assert_eq!(enrollment_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(disclosure_calls.load(Ordering::SeqCst), 0);
+                if matches!(expiry, "enrollment" | "grant" | "session") {
+                    // 继续驱动同一请求，确认数据库时间到期后才释放锁。
+                    let expiry_check = tokio::time::timeout(Duration::from_secs(2), async {
+                        loop {
+                            let expired: bool = sqlx::query_scalar("SELECT clock_timestamp()>=$1")
+                                .bind(until)
+                                .fetch_one(&mut *observer)
+                                .await
+                                .unwrap();
+                            if expired {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await;
+                    assert!(
+                        expiry_check.is_ok(),
+                        "{disclosure}/{expiry}: 数据库时钟未到达有效期 {until}，最近等待状态 {wait_state:?}",
+                    );
+                }
+            };
+            tokio::select! {
+                biased;
+                (status, response) = &mut request => {
+                    panic!(
+                        "{disclosure}/{expiry}: 释放知识头锁前请求已结束，HTTP {status}，错误码 {:?}，请求 PID {:?}，阻塞事务 PID {blocker}，最近等待状态 {wait_state:?}",
+                        response.pointer("/error/code"), *pid.borrow(),
+                    );
+                }
+                () = wait_for_release => {}
             }
             locker.rollback().await.unwrap();
-            let (status, response) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), request)
-                    .await
-                    .expect("释放知识头锁后请求必须结束")
-                    .unwrap();
+            let (status, response) = tokio::time::timeout(Duration::from_secs(5), request)
+                .await
+                .unwrap_or_else(|_| panic!("{disclosure}/{expiry}: 释放知识头锁后请求必须结束"));
+            drop(observer);
             assert_eq!(
                 disclosure_calls.load(Ordering::SeqCst),
                 if disclosure == "empty" { 0 } else { 2 }

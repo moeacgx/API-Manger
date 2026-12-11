@@ -91,11 +91,15 @@ impl QualityJobs {
             let raw: Value = row
                 .try_get::<Option<Value>, _>("evidence")?
                 .unwrap_or(Value::Null);
-            let evidence = if evidence_matches(&raw, &snapshot, key, query.plan_version, round) {
-                crate::presentation::evidence(&raw, &snapshot)
-            } else {
-                Value::Null
-            };
+            let (evidence, speed_checks) =
+                if evidence_matches(&raw, &snapshot, key, query.plan_version, round) {
+                    (
+                        crate::presentation::evidence(&raw, &snapshot),
+                        comparison::read_speed_checks(&raw),
+                    )
+                } else {
+                    (Value::Null, Vec::new())
+                };
             records.push(Some(Record {
                 id: row.try_get("id")?,
                 job_id: row.try_get("job_id")?,
@@ -108,6 +112,7 @@ impl QualityJobs {
                 group_id: row.try_get("group_id")?,
                 group_name: row.try_get("group_name")?,
                 evidence,
+                speed_checks,
             }));
         }
         let response = comparison::build(key, &query, records, observed_at)?;

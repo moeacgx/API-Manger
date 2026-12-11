@@ -23,6 +23,8 @@ import {
 } from '@/lib/quality-comparison'
 import { isQualityRetryable } from '@/lib/quality-error'
 import { checkKindLabel, describeReason, formatInt, outcomeCopy, sourceCopy } from '@/lib/quality-format'
+import { formatTokensPerSecond, MODE_LABELS, rateValue } from '@/lib/quality-speed'
+import OutputSpeedSummary from './OutputSpeedSummary.vue'
 
 // 下钻：所选渠道/日期下的精确分组与逐轮证据。
 // - 分组汇总来自服务端，覆盖本次选择下的全部可比证据；逐轮明细是分页的，
@@ -108,6 +110,17 @@ const loadedNote = computed(() => {
   const page = props.data.evidence
   return `已加载 ${formatInt(props.evidence.length)} / 共 ${formatInt(page.total)} 轮逐轮证据`
 })
+
+/** 逐轮行的测速摘要：只取该轮自身汇总里有有效样本的整次平均，按口径分列。 */
+function roundSpeedText(item: ComparisonEvidenceItem): string | null {
+  const speed = item.summary.output_speed
+  if (!speed) return null
+  const parts = speed.buckets.flatMap((bucket) => {
+    const value = rateValue(bucket.request)
+    return value === null ? [] : [`${MODE_LABELS[bucket.mode]} ${formatTokensPerSecond(value)}`]
+  })
+  return parts.length > 0 ? parts.join('，') : null
+}
 
 const errorCopy = computed(() => describeComparisonError(props.error))
 const moreErrorCopy = computed(() => describeComparisonError(props.moreError))
@@ -225,6 +238,9 @@ const moreErrorCopy = computed(() => describeComparisonError(props.moreError))
           <p v-if="setAsideNotes(group.summary).length > 0" class="mt-1 text-[11px] text-muted-foreground">
             另有 {{ setAsideNotes(group.summary).join('、') }}，不计入通过率分母。
           </p>
+          <div v-if="group.summary.output_speed !== undefined" class="mt-2" data-testid="group-speed">
+            <OutputSpeedSummary :speed="group.summary.output_speed" scope-label="该分组全范围" />
+          </div>
 
           <details v-if="itemsOf(group).length > 0" class="mt-2 border-t pt-1.5" data-testid="group-rounds">
             <summary class="cursor-pointer rounded text-xs text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
@@ -242,6 +258,9 @@ const moreErrorCopy = computed(() => describeComparisonError(props.moreError))
                 <span class="text-muted-foreground tabular-nums">
                   尝试 {{ item.summary.attempted_samples === null ? '—' : formatInt(item.summary.attempted_samples) }} 次
                   <template v-if="item.summary.timed_success_samples > 0"> · {{ item.summary.timed_success_samples }} 个计时成功样本</template>
+                </span>
+                <span v-if="roundSpeedText(item)" class="text-muted-foreground tabular-nums" data-testid="round-speed">
+                  {{ roundSpeedText(item) }}
                 </span>
                 <Button variant="ghost" size="sm" class="ml-auto min-h-8" @click="emit('open-evidence', item)">
                   查看证据

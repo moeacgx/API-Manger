@@ -10,7 +10,24 @@
 // - 分页只影响 evidence.items；每页响应里的排行、趋势与分组汇总都是服务端当次重新计算的结果。
 // - 403 表示读取授权已撤销或不足：调用方必须丢弃此前读取的汇总。
 
-import type { CheckKind, ModelBinding, Outcome, RoundEvidence, Source } from './quality'
+import type {
+  CheckKind,
+  ModelBinding,
+  Outcome,
+  OutputPerformanceMode,
+  OutputTokenSource,
+  RoundEvidence,
+  Source,
+} from './quality'
+import {
+  bucketKey,
+  SPEED_EXCLUSIONS,
+  type OutputSpeed,
+  type OutputSpeedBucket,
+  type OutputSpeedExcluded,
+  type SpeedMoment,
+  type SpeedRate,
+} from '@/lib/quality-speed'
 import { isValidSiteId, QUALITY_BASE, QualityApiError } from './quality'
 import { readErrorMessage, sendProtected, TransportError } from './http'
 import type { QualityErrorKind, QualityRequestOptions } from './quality'
@@ -49,6 +66,11 @@ export interface ComparisonMetrics {
   pass_rate_state: MetricState
   latency_state: MetricState
   attempts_state: MetricState
+  /**
+   * 输出测速（output_speed v1），服务端按完整授权范围聚合。键缺失 = 旧服务端未提供，
+   * 显示为未测得；只在同一 (mode, output_token_source) 桶内比较。
+   */
+  output_speed?: OutputSpeed | null
 }
 
 export interface ComparisonScope {
@@ -282,7 +304,63 @@ function parseMetrics(value: unknown, thresholds: ComparisonThresholds): Compari
   if (metrics.pass_rate_state !== stateFor(metrics.completed, thresholds.completed_rounds)) bad()
   if (metrics.latency_state !== stateFor(metrics.timed_success_samples, thresholds.timed_success_samples)) bad()
   if (metrics.attempts_state !== stateFor(metrics.rounds, 1)) bad()
+  // 旧服务端没有这个键：保持缺失，界面显示“未测得”，不当 0。
+  if (Object.prototype.hasOwnProperty.call(raw, 'output_speed')) {
+    metrics.output_speed = raw.output_speed === null ? null : parseOutputSpeed(raw.output_speed)
+  }
   return metrics
+}
+
+const SPEED_MODES: readonly OutputPerformanceMode[] = ['text_stream', 'text_final', 'image_stream', 'image_final']
+const SPEED_TOKEN_SOURCES: readonly OutputTokenSource[] = ['completion_tokens', 'output_tokens']
+
+function parseRate(value: unknown, allowed: boolean): SpeedRate {
+  const raw = dict(value)
+  const rate: SpeedRate = {
+    samples: count(raw.samples),
+    tokens: count(raw.tokens),
+    duration_ms: count(raw.duration_ms),
+  }
+  // 加权口径：零个有效样本就没有 token 与时长；有样本则总时长必须为正。
+  if (rate.samples === 0 && (rate.tokens !== 0 || rate.duration_ms !== 0)) bad()
+  if (rate.samples > 0 && rate.duration_ms === 0) bad()
+  if (!allowed && rate.samples !== 0) bad()
+  return rate
+}
+
+function parseMoment(value: unknown, allowed: boolean): SpeedMoment {
+  const raw = dict(value)
+  const moment: SpeedMoment = { samples: count(raw.samples), p95_ms: nullableCount(raw.p95_ms) }
+  if ((moment.samples === 0) !== (moment.p95_ms === null)) bad()
+  if (!allowed && moment.samples !== 0) bad()
+  return moment
+}
+
+function parseOutputSpeed(value: unknown): OutputSpeed {
+  const raw = dict(value)
+  if (raw.version !== 1) bad()
+  if (!Array.isArray(raw.buckets)) bad()
+  const buckets = raw.buckets.map((entry): OutputSpeedBucket => {
+    const item = dict(entry)
+    const mode = oneOf(item.mode, SPEED_MODES)
+    const source = item.output_token_source === null ? null : oneOf(item.output_token_source, SPEED_TOKEN_SOURCES)
+    const hasUsage = source !== null
+    return {
+      mode,
+      output_token_source: source,
+      // 来源为空时仍可有时刻，但不凭此推速度。
+      request: parseRate(item.request, hasUsage),
+      post_first: parseRate(item.post_first, hasUsage && mode === 'text_stream'),
+      first_text: parseMoment(item.first_text, mode === 'text_stream'),
+      first_preview: parseMoment(item.first_preview, mode === 'image_stream'),
+      final_image: parseMoment(item.final_image, mode === 'image_stream' || mode === 'image_final'),
+    }
+  })
+  if (new Set(buckets.map(bucketKey)).size !== buckets.length) bad()
+  const excludedRaw = dict(raw.excluded)
+  const excluded = {} as OutputSpeedExcluded
+  for (const key of SPEED_EXCLUSIONS) excluded[key] = count(excludedRaw[key])
+  return { version: 1, buckets, excluded }
 }
 
 function parseScope(value: unknown, key: string, base: ComparisonBase): ComparisonScope {

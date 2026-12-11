@@ -1023,6 +1023,7 @@ mod reconciliation_tests {
             cached_tokens: None,
             prompt_tokens: None,
             score: None,
+            output_performance: None,
             artifact: None,
         };
         assert!(!proved_outcome(&s));

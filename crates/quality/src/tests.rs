@@ -16,6 +16,9 @@ use crate::*;
 #[path = "artifact_tests.rs"]
 mod artifacts;
 
+#[path = "output_speed_tests.rs"]
+mod output_speed;
+
 #[derive(Clone)]
 struct Port {
     base: String,

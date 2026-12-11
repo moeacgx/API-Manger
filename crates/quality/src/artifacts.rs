@@ -28,6 +28,7 @@ pub enum HtmlAdapter {
 #[derive(Clone, Copy, Debug)]
 pub enum ImageAdapter {
     ImagesGenerateBase64PngV1,
+    ImagesGenerateBase64PngStreamV1,
 }
 
 /// 不提供渲染器。后续只能通过独立安全域、禁网、禁脚本的受信端口接线。

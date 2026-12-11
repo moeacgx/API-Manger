@@ -147,12 +147,19 @@ impl Delegation {
                 Some(ImageAdapter::ImagesGenerateBase64PngV1) => {
                     b"image:generate-base64-png-v1\0".as_slice()
                 }
+                Some(ImageAdapter::ImagesGenerateBase64PngStreamV1) => {
+                    b"image:generate-base64-png-stream-v1\0".as_slice()
+                }
             });
             for value in artifacts.policy.fingerprint() {
                 hash.update(value.to_be_bytes());
             }
         } else {
             hash.update(b"no-artifact-registration\0");
+        }
+        if let Some((request_usage, logprobs)) = self.endpoint.chat_streaming {
+            hash.update(b"chat-completions-stream-v1\0");
+            hash.update([u8::from(request_usage), u8::from(logprobs)]);
         }
         // 保持无指纹登记时旧摘要逐字节不变；有指纹时追加独立域和定长承诺。
         if let Some(fingerprint) = &self.endpoint.fingerprint {
@@ -220,6 +227,22 @@ pub(super) fn append_fingerprint_commitment(hash: &mut Sha256, commitment: Optio
 #[cfg(all(test, feature = "postgres-integration"))]
 mod tests {
     use super::*;
+    #[test]
+    fn streaming_and_both_chat_options_are_bound_to_endpoint_authority() {
+        let mut delegation = super::super::tests::delegation();
+        let legacy = delegation.endpoint_digest();
+        let mut digests = vec![legacy.clone()];
+        for usage in [false, true] {
+            for logprobs in [false, true] {
+                delegation.endpoint.chat_streaming = Some((usage, logprobs));
+                let digest = delegation.endpoint_digest();
+                assert!(!digests.contains(&digest));
+                digests.push(digest);
+            }
+        }
+        delegation.endpoint.chat_streaming = None;
+        assert_eq!(delegation.endpoint_digest(), legacy);
+    }
     #[test]
     fn durable_fingerprints_bind_endpoint_and_complete_claim_without_raw_data() {
         let mut d = super::super::tests::delegation();

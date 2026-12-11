@@ -396,13 +396,14 @@ seam，随后以 unknown 结清本次尝试，不解密、不解析主机、不�
 - `allow_periodic`：必须明确提供的布尔值；`expires_at`：以 `Z` 结尾的 RFC3339 UTC
   绝对截止时间，装配时已到期即拒绝，匹配及数据库发放时继续复核，永不滚动续期。
 
-Format 2 仍使用同一根结构和相同完整登记字段，仅允许逐条增加可选 `artifacts` 对象。
+Format 2 仍使用同一根结构和相同完整登记字段，逐条允许可选 `artifacts` 对象及聊天流式设置。
 整个文件至少要有一条显式作品登记；其它登记可以省略 `artifacts` 并保持纯文本。
 对象缺失表示该登记不启用作品，`null`、空对象、全空适配器或任意子字段为 `null`
 均拒绝。字段只允许：
 
 - `html`：可省略；唯一可选值 `chat_completions_v1`。
-- `image`：可省略；唯一可选值 `images_generate_base64_png_v1`。
+- `image`：可省略。`images_generate_base64_png_v1` 请求仅最终的内联 PNG。
+  `images_generate_base64_png_stream_v1` 请求内联 PNG 事件，发送 `stream: true` 和 `partial_images: 1`。
 - `policy`：必须完整且只允许四个正整数：`maximum_bytes`、`job_bytes`、
   `instance_bytes`、`retention_seconds`。直接交给既有 `ArtifactPolicy::bounded`，
   因而范围分别是 128 B–4 MiB、前项–64 MiB、前项–1 GiB 和 1–604800 秒。
@@ -413,6 +414,20 @@ Format 2 仍使用同一根结构和相同完整登记字段，仅允许逐条�
 绑定继续由原持久授权摘要/门禁负责。许可仍逐登记，不从 plan、Claim、HTTP、普通环境
 变量或另一个登记推导。作品存储和现有作品取用链可用；本配置不提供渲染器、自动评分、
 指纹登记、原生凭据验证或新用户界面。
+
+Format 2 和 Format 3 均允许每条登记选择以下聊天设置。普通聊天测项和使用
+`chat_completions_v1` 的 HTML 绘画共享同一条登记的设置。
+
+- `chat_streaming` 省略或为 `false` 时保持原聊天 JSON 请求。只有显式 `true` 才发送 `stream: true`。
+- 启用流式时，`chat_stream_usage` 默认为 `true`，发送 `stream_options.include_usage: true`。
+  上游不支持选项时可显式设为 `false`，此时仍可记录可见输出时刻。上游主动返回的可信用量仍可使用。
+- 启用流式时，`chat_stream_logprobs` 默认为 `false`。只有上游支持逐段可见 token 的字节证据时才设为 `true`。
+  逐段字节必须与正文精确匹配，并与明确的输出计数及可区分的推理用量对齐，才能报告首个可见事件之后的 token 数。
+  普通流即使没有这种逐段计数，仍能报告首字时刻，且有明确输出用量时能报告整次平均速度。
+
+这三个设置须为布尔值，`null` 与未知或重复字段均拒绝，两个附加设置只允许在聊天流式启用时出现。
+Format 1 保持原白名单。未启用的旧登记仍使用原请求参数和授权摘要。安装器与 Worker 用同一受信登记
+解析和装配路径，启用后的协议与选项进入该线路的持久授权摘要。每个样本只发送一次原测项请求。
 
 Format 3 在 format 2 的根结构、完整登记字段与逐登记作品许可上增加可选 `fingerprint`。
 全文件至少一条登记须显式提供完整指纹对象；未声明的登记不会继承其他登记或任务/环境
@@ -463,6 +478,8 @@ Format 2 登记示例（仅作格式说明，ID、主机和许可均为合成值
     },
     "registration_version": 3,
     "endpoint": "https://approved.invalid/v1",
+    "chat_streaming": true,
+    "chat_stream_usage": true,
     "actors": [11],
     "plan_key": "plan",
     "plan_version_min": 1,
@@ -471,7 +488,7 @@ Format 2 登记示例（仅作格式说明，ID、主机和许可均为合成值
     "expires_at": "2099-01-01T00:00:00Z",
     "artifacts": {
       "html": "chat_completions_v1",
-      "image": "images_generate_base64_png_v1",
+      "image": "images_generate_base64_png_stream_v1",
       "policy": {
         "maximum_bytes": 1024,
         "job_bytes": 4096,
@@ -481,6 +498,33 @@ Format 2 登记示例（仅作格式说明，ID、主机和许可均为合成值
     }
   }]
 }
+```
+
+下列是合成聊天流。HTML 测项用相同事件结构承载 HTML。角色、保活和末尾用量不计入首字或尾字。
+
+```text
+: heartbeat
+
+data: {"choices":[{"delta":{"role":"assistant"}}]}
+
+data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"completion_tokens":2}}
+
+data: [DONE]
+
+```
+
+合成原生图流使用 `image_generation.partial_image` 和 `image_generation.completed`。下例中
+`<PNG_BASE64>` 应替换为有效内联 PNG 的 Base64 字符串。第一张可解码预览和最终图各保留到达时刻。
+省略预览事件仅保留成图时刻。只支持 JSON 的线路可选 `images_generate_base64_png_v1`，使用
+`{"data":[{"b64_json":"<PNG_BASE64>"}]}` 的最终图。原生图只使用完成响应明确提供的输出 token。
+
+```text
+data: {"type":"image_generation.partial_image","b64_json":"<PNG_BASE64>"}
+
+data: {"type":"image_generation.completed","b64_json":"<PNG_BASE64>","usage":{"output_tokens":12}}
+
 ```
 
 没有可配置的来源或凭据用途：宿主始终构造 `AuthorizedTrial` 和 `ModelTest`。
@@ -564,6 +608,22 @@ YYYY-MM-DD）、`after`（非负证据 ID，默认 0）、`limit`（1..100，默
 P95 只合并实际尝试、样本 passed、HTTP 2xx、有效请求起止及非负 latency_ms 的原始样本，
 使用 nearest-rank `ceil(0.95*N)`；不平均各组分位数，不用轮耗时填延迟，无计时保持 null。
 状态为 `ready`、`low_sample`、`no_data`，完成轮不足 10 或计时样本不足 20 标低样本。
+
+渠道、每日、分组和每条明细的 `summary.output_speed` 使用版本 1。每个桶以 `mode` 和
+`output_token_source` 分开。 `request` 和 `post_first` 各给出合格样本的 `samples`、总 `tokens`
+和总 `duration_ms`。有效样本数大于零时，用总 token 除以总秒数得到加权速度。
+`first_text`、`first_preview` 和 `final_image` 基于各自有效的样本给出 `samples` 和最近秩
+`p95_ms`。没有有效时间时为 `null`，实测零毫秒保留。没有上游用量的桶也可以有计时数据。
+渠道、每日和分组先聚合完整可见范围，再分页返回明细。速度排名使用同模式、同来源的桶，
+要求整次平均有至少 2 个有效样本，并按未舍入的总 token 与总时长之比比较。只有 1 个样本时保留参考值和有效数。
+
+逐样本的 `output_performance` 记录从实际发送该次请求开始的单调时钟毫秒。
+`request_duration_ms` 包含响应读取，用于整次平均。流式文本中的 `first_text_ms` 和
+`last_text_ms` 界定可见文本区间，首字后速度用 `post_first_output_tokens` 除以该区间秒数。
+原生图片只记录 `first_preview_ms` 和 `final_image_ms` 中实际取得的时刻。
+整次平均的排除按样本记录唯一原因，依次为 `not_applicable`、`failed`、`historical`、
+`invalid`、`missing_usage`、`zero_duration`。旧证据可省略 `output_performance`，
+格式或时序无效时，读接口只返回 `invalid` 分类。测速数据缺失或无效均不改变既有质量指标。
 
 每次最多处理 1000 个候选轮（精确计划版本和时间窗口内、筛选来源/模型之前）、32 个渠道、
 7 测项/轮、32 样本/测项。数据库先取最多 1001 轮探测超限，超限返回 422 `invalid_input`，

@@ -44,7 +44,7 @@ async fn unregistered_artifact_adapter_is_explicitly_not_configured() {
 }
 
 #[derive(Default)]
-struct MemoryStore(Mutex<Vec<ArtifactSubmission>>);
+pub(super) struct MemoryStore(pub(super) Mutex<Vec<ArtifactSubmission>>);
 
 impl RestrictedArtifactStore for MemoryStore {
     fn enabled(&self) -> bool {
@@ -56,7 +56,7 @@ impl RestrictedArtifactStore for MemoryStore {
     }
 }
 
-fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+pub(super) fn png_bytes(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut bytes, width, height);
@@ -111,6 +111,14 @@ async fn html_and_png_share_paid_request_budget_and_preserve_opaque_evidence() {
         assert_eq!(check.reason, Reason::ManualReviewRequired);
         let sample = &check.samples[0];
         assert!(sample.score.is_none());
+        let speed = sample.output_performance.as_ref().unwrap();
+        assert!(speed.first_text_ms.is_none());
+        assert!(speed.first_preview_ms.is_none());
+        assert!(speed.output_tokens.is_none());
+        if check.kind == CheckKind::ImageGeneration {
+            assert_eq!(speed.mode, OutputMode::ImageFinal);
+            assert_eq!(speed.final_image_ms, speed.request_duration_ms);
+        }
         let evidence = sample.artifact.as_ref().unwrap();
         assert_eq!(evidence.source, EvidenceSource::ProtocolFixture);
         assert_eq!(evidence.binding, port.binding);

@@ -35,6 +35,153 @@ fn format_two() -> Value {
     value
 }
 
+#[test]
+fn chat_stream_options_follow_registration_version_and_reject_unknown_fields() {
+    let mut current = format_two();
+    let mut legacy = document();
+    assert!(parse(&legacy).is_ok());
+    assert!(parse(&current).is_ok());
+    legacy["registrations"][0]["chat_streaming"] = json!(false);
+    assert!(parse(&legacy).is_err());
+    current["registrations"][0]["chat_stream_usage"] = json!(false);
+    assert!(parse(&current).is_err());
+    current["registrations"][0]["chat_streaming"] = json!(true);
+    current["registrations"][0]["chat_stream_logprobs"] = json!(true);
+    current["registrations"][0]["artifacts"]["image"] =
+        json!("images_generate_base64_png_stream_v1");
+    assert!(parse(&current).is_ok());
+    current["registrations"][0]["chat_stream_usage"] = Value::Null;
+    assert!(parse(&current).is_err());
+    current["registrations"][0]["chat_stream_usage"] = json!(true);
+    current["registrations"][0]["chat_unknown"] = json!(true);
+    assert!(parse(&current).is_err());
+}
+
+#[cfg(feature = "postgres-integration")]
+#[tokio::test]
+async fn parsed_streaming_and_legacy_registrations_reach_real_http_once() {
+    use api_manger_quality::{
+        AuthorizedTarget, AuthorizedTargetPort, CheckKind, CheckSpec, ModelBinding, OutputMode,
+        QualityExecutor, QualityPlan, Reason, RoundLimits,
+    };
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    struct Port(ApprovedRegistration, String);
+    impl AuthorizedTargetPort for Port {
+        async fn authorize(&self, binding: &ModelBinding) -> Result<AuthorizedTarget, Reason> {
+            self.0.fixture_target(binding, &self.1)
+        }
+    }
+
+    for streaming in [false, true] {
+        let mut registration = if streaming { format_two() } else { document() };
+        if streaming {
+            registration["registrations"][0]["chat_streaming"] = json!(true);
+        }
+        let mut approved = parse(&registration).unwrap();
+        let binding = approved.bindings.pop().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let fixture = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let payload: Value = loop {
+                let mut buffer = [0; 1024];
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n")
+                    && let Ok(payload) = serde_json::from_slice(&request[end + 4..])
+                {
+                    break payload;
+                }
+            };
+            let (media, body) = if streaming {
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":2}}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                )
+            } else {
+                (
+                    "application/json",
+                    r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}],"usage":{"completion_tokens":2}}"#,
+                )
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            payload
+        });
+        let port = Port(approved.registrations.pop().unwrap(), base);
+        let mut unregistered = binding.clone();
+        unregistered.line_id = "unregistered".into();
+        assert!(port.authorize(&unregistered).await.is_err());
+        let round = QualityExecutor::new(1)
+            .unwrap()
+            .run_round(
+                &port,
+                binding,
+                QualityPlan {
+                    key: "plan".into(),
+                    version: "1".into(),
+                    round: 1,
+                    minimum_observation_ms: 0,
+                    checks: vec![CheckSpec {
+                        kind: CheckKind::Availability,
+                        version: "1".into(),
+                        sample_bank_version: "bank-v1".into(),
+                        required: true,
+                        configured: true,
+                        samples: 1,
+                        minimum_samples: 1,
+                    }],
+                    cache_policy: None,
+                },
+                RoundLimits {
+                    maximum_requests: 1,
+                    maximum_duration: Duration::from_secs(3),
+                    request_timeout: Duration::from_secs(2),
+                    maximum_response_bytes: 8192,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(round.requests_used, 1);
+        let speed = round.checks[0].samples[0]
+            .output_performance
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            speed.mode,
+            if streaming {
+                OutputMode::TextStream
+            } else {
+                OutputMode::TextFinal
+            }
+        );
+        assert_eq!(speed.output_tokens, Some(2));
+        assert_eq!(speed.first_text_ms.is_some(), streaming);
+        assert!(speed.post_first_output_tokens.is_none());
+        let payload = fixture.await.unwrap();
+        assert_eq!(payload["model"], "alias");
+        assert_eq!(payload["stream"], streaming);
+        assert_eq!(
+            payload["stream_options"]["include_usage"].as_bool(),
+            streaming.then_some(true)
+        );
+    }
+}
+
 fn format_three_fingerprint() -> Value {
     json!({
         "license_approved":true,

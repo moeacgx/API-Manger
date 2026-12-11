@@ -1,5 +1,8 @@
 //! 浏览器展示白名单。内部登记、授权、凭据和费用口径不作为 DTO 序列化。
 use crate::domain::TargetSnapshot;
+use crate::output_performance;
+use api_manger_quality::CheckKind;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) fn snapshot(snapshot: &TargetSnapshot) -> Value {
@@ -43,6 +46,7 @@ pub(crate) fn evidence(value: &Value, snapshot: &TargetSnapshot) -> Value {
             .flatten()
             .take(7)
             .map(|check| {
+                let kind = CheckKind::deserialize(&check["kind"]).ok();
                 let mut result = fields(
                     check,
                     &[
@@ -76,7 +80,7 @@ pub(crate) fn evidence(value: &Value, snapshot: &TargetSnapshot) -> Value {
                         .flatten()
                         .take(32)
                         .map(|sample| {
-                            fields(
+                            let mut projected = fields(
                                 sample,
                                 &[
                                     "sample_id",
@@ -94,7 +98,16 @@ pub(crate) fn evidence(value: &Value, snapshot: &TargetSnapshot) -> Value {
                                     "prompt_tokens",
                                     "score",
                                 ],
-                            )
+                            );
+                            match output_performance::normalize(kind, &sample["output_performance"])
+                            {
+                                Ok(Some(performance)) => {
+                                    projected["output_performance"] = json!(performance)
+                                }
+                                Ok(None) => {}
+                                Err(_) => projected["output_performance"] = json!("invalid"),
+                            }
+                            projected
                         })
                         .collect(),
                 );

@@ -265,6 +265,7 @@ impl QualityExecutor {
                                 cached_tokens: None,
                                 prompt_tokens: None,
                                 score: None,
+                                output_performance: None,
                                 artifact: None,
                             });
                             break;
@@ -334,6 +335,7 @@ impl QualityExecutor {
             cached_tokens: None,
             prompt_tokens: None,
             score: None,
+            output_performance: None,
             artifact: None,
         };
         let queue_started = Instant::now();
@@ -470,6 +472,7 @@ impl QualityExecutor {
                     sample.response_sha256 = Some(reply.digest);
                     sample.cached_tokens = reply.cached_tokens;
                     sample.prompt_tokens = reply.prompt_tokens;
+                    sample.output_performance = reply.output_performance;
                     if let Some(f) = &mut fingerprint
                         && let Err(reason) = f.accept(index as usize, &reply.text, reply.incomplete)
                     {
@@ -578,6 +581,9 @@ impl QualityExecutor {
         // 失败和未知保留时间戳，不伪造为零延迟样本。
         if sample.outcome != Outcome::Passed {
             sample.latency_ms = None;
+            if sample.reason != Reason::ManualReviewRequired {
+                sample.output_performance = None;
+            }
         }
         sample
     }

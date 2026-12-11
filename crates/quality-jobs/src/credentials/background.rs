@@ -35,6 +35,7 @@ pub struct RegisteredEndpoint {
     source: Source,
     base: String,
     artifacts: Option<RegisteredArtifacts>,
+    chat_streaming: Option<(bool, bool)>,
     fingerprint: Option<Arc<FingerprintRegistration>>,
 }
 #[derive(Clone)]
@@ -87,6 +88,7 @@ impl RegisteredEndpoint {
             source,
             base,
             artifacts: None,
+            chat_streaming: None,
             fingerprint: None,
         };
         if scope.instance_id <= 0
@@ -149,26 +151,20 @@ impl RegisteredEndpoint {
         if !source_allowed(self.source)
             || (adapters.html.is_none() && adapters.image.is_none())
             || !matches!(adapters.html, None | Some(HtmlAdapter::ChatCompletionsV1))
-            || !matches!(
-                adapters.image,
-                None | Some(ImageAdapter::ImagesGenerateBase64PngV1)
-            )
         {
             return Err(Error::Invalid);
         }
         self.artifacts = Some(RegisteredArtifacts { adapters, policy });
         Ok(self)
     }
+
+    pub fn register_chat_streaming(mut self, request_usage: bool, logprobs: bool) -> Self {
+        self.chat_streaming = Some((request_usage, logprobs));
+        self
+    }
+
     fn target(&self, key: String) -> Result<AuthorizedTarget, Reason> {
-        let adapters = self
-            .artifacts
-            .as_ref()
-            .map_or_else(ArtifactAdapters::default, |registered| registered.adapters);
-        let capabilities = Capabilities {
-            text: true,
-            html_drawing: adapters.html.is_some(),
-            image_generation: adapters.image.is_some(),
-        };
+        let capabilities = self.capabilities();
         let target = match self.source {
             Source::AuthorizedTrial => AuthorizedTarget::registered_https(
                 self.binding.clone(),
@@ -187,10 +183,34 @@ impl RegisteredEndpoint {
             Source::ProtocolFixture => Err(Reason::AuthorizationDenied),
             Source::Simulation => Err(Reason::AuthorizationDenied),
         }?;
-        if adapters.html.is_some() || adapters.image.is_some() {
-            target.with_artifact_adapters(adapters)
+        self.apply_adapters(target)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let adapters = self.adapters();
+        Capabilities {
+            text: true,
+            html_drawing: adapters.html.is_some(),
+            image_generation: adapters.image.is_some(),
+        }
+    }
+
+    fn adapters(&self) -> ArtifactAdapters {
+        self.artifacts
+            .as_ref()
+            .map_or_else(ArtifactAdapters::default, |registered| registered.adapters)
+    }
+
+    fn apply_adapters(&self, target: AuthorizedTarget) -> Result<AuthorizedTarget, Reason> {
+        let adapters = self.adapters();
+        let target = if adapters.html.is_some() || adapters.image.is_some() {
+            target.with_artifact_adapters(adapters)?
         } else {
-            Ok(target)
+            target
+        };
+        match self.chat_streaming {
+            Some((request_usage, logprobs)) => target.with_chat_streaming(request_usage, logprobs),
+            None => Ok(target),
         }
     }
     fn matches(&self, snapshot: &TargetSnapshot) -> bool {

@@ -1,4 +1,5 @@
 use super::*;
+use api_manger_quality::Reason;
 use serde_json::json;
 
 fn query() -> ComparisonQuery {
@@ -96,6 +97,7 @@ fn record(id: i64, channel: &str, group: &str, outcome: Outcome) -> Record {
             mapping_version: "1".into(),
         },
         source: Source::ProtocolFixture,
+        speed_checks: Vec::new(),
         channel_id: Some(channel.into()),
         channel_name: Some("相同显示名".into()),
         group_id: Some(group.into()),
@@ -108,6 +110,282 @@ fn record(id: i64, channel: &str, group: &str, outcome: Outcome) -> Record {
                 "request_ended_at_ms":100,"latency_ms":0}]
         }]}),
     }
+}
+
+#[test]
+fn output_speed_uses_full_weighted_scope_and_independent_timing_observations() {
+    let make = || {
+        (1..=10).map(|id| {
+            let mut row = record(id,"cedar","group",Outcome::Passed);
+            let sample = &mut row.evidence["checks"][0]["samples"][0];
+            let (duration, tokens, first, last, post) = match id {
+                1 => (100, Some(10), 0, 50, Some(8)),
+                2 => (400, Some(20), 100, 300, None),
+                3 => (90, None, 8, 18, None),
+                4 => (0, Some(0), 0, 0, None),
+                _ => (50, Some(2), 20, 10, None),
+            };
+            if id <= 4 || id == 8 {
+                sample["output_performance"] = json!({"version":1,"mode":"text_stream",
+                    "output_token_source":tokens.map(|_| "completion_tokens"), "output_tokens":tokens,
+                    "request_duration_ms":duration,"first_text_ms":first,"last_text_ms":last,
+                    "post_first_output_tokens":post,"first_preview_ms":null,"final_image_ms":null});
+            }
+            if id >= 9 {
+                let (mode, source) = if id == 9 {
+                    ("text_stream", "output_tokens")
+                } else {
+                    ("text_final", "completion_tokens")
+                };
+                sample["output_performance"] = json!({"version":1,"mode":mode,
+                    "output_token_source":source,"output_tokens":30,"request_duration_ms":10,
+                    "first_text_ms":null,"last_text_ms":null,"post_first_output_tokens":null,
+                    "first_preview_ms":null,"final_image_ms":null});
+            }
+            if id == 6 { sample["outcome"] = json!(Outcome::Failed); }
+            if id == 7 {
+                sample["request_attempted"] = json!(false);
+                row.evidence["checks"][0]["statistics"]["attempted"] = json!(0);
+            }
+            row.speed_checks = read_speed_checks(&row.evidence);
+            Some(row)
+        }).collect()
+    };
+    let mut q = query();
+    q.channel_id = Some("cedar".into());
+    q.date = Some("2026-12-02".parse().unwrap());
+    q.limit = Some(2);
+    let first = build("plan", &q, make(), q.until).unwrap();
+    q.after = Some(2);
+    let second = build("plan", &q, make(), q.until).unwrap();
+    let speed = &first["channels"][0]["summary"]["output_speed"];
+    assert_eq!(*speed, second["channels"][0]["summary"]["output_speed"]);
+    assert_eq!(
+        *speed,
+        first["channels"][0]["daily"][0]["summary"]["output_speed"]
+    );
+    assert_eq!(*speed, second["groups"][0]["summary"]["output_speed"]);
+    assert_eq!(
+        speed["excluded"],
+        json!({"historical":1,"missing_usage":1,"zero_duration":1,
+        "failed":1,"not_applicable":1,"invalid":1})
+    );
+    let buckets = speed["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 4);
+    let used = buckets
+        .iter()
+        .find(|b| b["mode"] == "text_stream" && b["output_token_source"] == "completion_tokens")
+        .unwrap();
+    assert_eq!(
+        used["request"],
+        json!({"samples":2,"tokens":30,"duration_ms":500})
+    );
+    assert_eq!(
+        used["post_first"],
+        json!({"samples":1,"tokens":8,"duration_ms":50})
+    );
+    assert_eq!(used["first_text"], json!({"samples":3,"p95_ms":100}));
+    for separate in buckets.iter().filter(|bucket| {
+        bucket["mode"] == "text_final" || bucket["output_token_source"] == "output_tokens"
+    }) {
+        assert_eq!(
+            separate["request"],
+            json!({"samples":1,"tokens":30,"duration_ms":10})
+        );
+        assert_eq!(separate["first_text"], json!({"samples":0,"p95_ms":null}));
+    }
+    let no_usage = &second["evidence"]["items"][0]["summary"]["output_speed"]["buckets"][0];
+    assert_eq!(no_usage["output_token_source"], Value::Null);
+    assert_eq!(no_usage["first_text"], json!({"samples":1,"p95_ms":8}));
+    let zero = &second["evidence"]["items"][1]["summary"]["output_speed"]["buckets"][0];
+    assert_eq!(zero["first_text"], json!({"samples":1,"p95_ms":0}));
+    assert_eq!(zero["request"]["samples"], 0);
+}
+
+#[test]
+fn output_speed_wire_projection_and_summary_agree_across_pages() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../apps/admin-web/src/components/quality/output-speed-wire.fixture.json"
+    ))
+    .unwrap();
+    let cases = fixture["cases"].as_array().unwrap();
+    let mut q = query();
+    q.check_kind = CheckKind::HtmlDrawing;
+    q.channel_id = Some("cedar".into());
+    q.limit = Some(6);
+    let make = || {
+        let mut rows: Vec<_> = cases.iter().enumerate().map(|(index, case)| {
+            let mut row = record(index as i64 + 1, "cedar", "group", Outcome::InsufficientEvidence);
+            let check = &mut row.evidence["checks"][0];
+            check["kind"] = fixture["kind"].clone();
+            let sample = &mut check["samples"][0];
+            sample["reason"] = json!(Reason::ManualReviewRequired);
+            if case["failed"] == true {
+                sample["outcome"] = json!(Outcome::Failed);
+                sample["http_status"] = Value::Null;
+            }
+            if let Some(patch) = case["patch"].as_object() {
+                let mut raw = fixture["base"].as_object().unwrap().clone();
+                raw.extend(patch.clone());
+                if let Some(key) = case["remove"].as_str() {
+                    raw.remove(key);
+                }
+                sample["output_performance"] = Value::Object(raw);
+            }
+            row.speed_checks = read_speed_checks(&row.evidence);
+            let snapshot = serde_json::from_value(json!({
+                "binding":row.binding,"source":row.source,"site_id":"fixture","site_version":1,
+                "line_version":1,"classification_version":1,"authorization_version":1,
+                "quote_id":"fixture","registration_version":1,"authorized":true,"periodic_allowed":true,
+                "validator_configured":true,"credential_ready":true,"request_token_ceiling":100,
+                "request_cost_micros_cny":0,"billing_version":"fixture","expires_at":row.recorded_at,
+            })).unwrap();
+            row.evidence = crate::presentation::evidence(&row.evidence, &snapshot);
+            Some(row)
+        }).collect();
+        rows.push(None);
+        let mut other = record(99, "cedar", "group", Outcome::Passed);
+        other.binding.expected_model = "another-model".into();
+        rows.push(Some(other));
+        rows
+    };
+    let first = build("plan", &q, make(), q.until).unwrap();
+    q.after = first["evidence"]["next_after"].as_i64();
+    assert_eq!(q.after, Some(6));
+    let second = build("plan", &q, make(), q.until).unwrap();
+    for (case, row) in cases.iter().zip(
+        [&first, &second]
+            .into_iter()
+            .flat_map(|page| page["evidence"]["items"].as_array().unwrap()),
+    ) {
+        let sample = &row["evidence"]["checks"][0]["samples"][0];
+        let mut patched = fixture["base"].as_object().unwrap().clone();
+        let expected = match case["projected"].as_str().unwrap() {
+            "invalid" => json!("invalid"),
+            "patched" => {
+                patched.extend(case["patch"].as_object().unwrap().clone());
+                Value::Object(patched)
+            }
+            "base" => fixture["base"].clone(),
+            "historical" => {
+                assert!(sample.get("output_performance").is_none());
+                Value::Null
+            }
+            variant => panic!("unknown fixture variant: {variant}"),
+        };
+        assert_eq!(sample["output_performance"], expected, "row {}", row["id"]);
+        let excluded = row["summary"]["output_speed"]["excluded"]
+            .as_object()
+            .unwrap();
+        for (name, count) in excluded {
+            assert_eq!(
+                *count,
+                json!(usize::from(case["exclusion"].as_str() == Some(name)))
+            );
+        }
+    }
+    for page in [&first, &second] {
+        assert_eq!(page["evidence"]["total"], cases.len());
+        assert_eq!(
+            page["channels"][0]["summary"]["output_speed"],
+            fixture["outputSpeed"]
+        );
+        assert_eq!(
+            page["channels"][0]["daily"][0]["summary"]["output_speed"],
+            fixture["outputSpeed"]
+        );
+        assert_eq!(
+            page["groups"][0]["summary"]["output_speed"],
+            fixture["outputSpeed"]
+        );
+    }
+}
+
+#[test]
+fn output_speed_cumulative_limits_match_round_display_fixture() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../apps/admin-web/src/components/quality/output-speed-wire.fixture.json"
+    ))
+    .unwrap();
+    let mut query = query();
+    query.check_kind = CheckKind::HtmlDrawing;
+    query.channel_id = Some("cedar".into());
+    for case in fixture["cumulativeCases"].as_array().unwrap() {
+        let mut row = record(1, "cedar", "group", Outcome::InsufficientEvidence);
+        let check = &mut row.evidence["checks"][0];
+        check["kind"] = fixture["kind"].clone();
+        let mut template = check["samples"][0].clone();
+        template["reason"] = json!(Reason::ManualReviewRequired);
+        let independent = json!({"output_token_source":"output_tokens"});
+        let samples: Vec<_> = case["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain([&independent])
+            .enumerate()
+            .map(|(index, patch)| {
+                let mut sample = template.clone();
+                sample["sample_id"] = json!(format!("cumulative-{index}"));
+                let mut raw = fixture["base"].as_object().unwrap().clone();
+                raw.extend(patch.as_object().unwrap().clone());
+                sample["output_performance"] = Value::Object(raw);
+                sample
+            })
+            .collect();
+        check["statistics"]["attempted"] = json!(samples.len());
+        check["samples"] = json!(samples);
+        row.speed_checks = read_speed_checks(&row.evidence);
+        for speed in &row.speed_checks[0] {
+            let mut single = output_speed::Accumulator::default();
+            single.add(std::slice::from_ref(speed));
+            let single = serde_json::to_value(single.summary()).unwrap();
+            assert_eq!(
+                single["buckets"][0]["request"]["samples"], 1,
+                "{}",
+                case["name"]
+            );
+        }
+        let response = build("plan", &query, vec![Some(row)], query.until).unwrap();
+        let channel = &response["channels"][0]["summary"]["output_speed"];
+        let round = &response["evidence"]["items"][0]["summary"]["output_speed"];
+        assert_eq!(channel, round, "{}", case["name"]);
+        let primary = &round["buckets"][0];
+        for field in ["request", "post_first", "first_text"] {
+            assert_eq!(primary[field], case[field], "{}: {field}", case["name"]);
+        }
+        assert_eq!(
+            round["excluded"]["invalid"], case["invalid"],
+            "{}",
+            case["name"]
+        );
+        let independent = &round["buckets"][1];
+        assert_eq!(independent["output_token_source"], "output_tokens");
+        assert_eq!(
+            independent["request"],
+            json!({"samples":1,"tokens":0,"duration_ms":2000})
+        );
+    }
+}
+
+#[test]
+fn final_image_summary_records_only_final_timing_without_usage() {
+    let mut query = query();
+    query.check_kind = CheckKind::ImageGeneration;
+    let mut row = record(1, "cedar", "group", Outcome::InsufficientEvidence);
+    let check = &mut row.evidence["checks"][0];
+    check["kind"] = json!(CheckKind::ImageGeneration);
+    check["samples"][0]["reason"] = json!(Reason::ManualReviewRequired);
+    check["samples"][0]["output_performance"] = json!({"version":1,"mode":"image_final",
+        "request_duration_ms":120,"final_image_ms":95,"first_preview_ms":null,
+        "first_text_ms":null,"last_text_ms":null,"post_first_output_tokens":null,
+        "output_tokens":null,"output_token_source":null});
+    row.speed_checks = read_speed_checks(&row.evidence);
+    let result = build("plan", &query, vec![Some(row)], query.until).unwrap();
+    let bucket = &result["channels"][0]["summary"]["output_speed"]["buckets"][0];
+    assert_eq!(bucket["mode"], "image_final");
+    assert_eq!(bucket["final_image"], json!({"samples":1,"p95_ms":95}));
+    assert_eq!(bucket["first_preview"], json!({"samples":0,"p95_ms":null}));
+    assert_eq!(bucket["first_text"], json!({"samples":0,"p95_ms":null}));
 }
 
 #[test]

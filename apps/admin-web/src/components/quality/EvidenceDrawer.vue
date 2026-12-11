@@ -3,7 +3,17 @@ import { computed } from 'vue'
 import { ExternalLink, EyeOff, ImageOff, X } from '@lucide/vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { isVisibleEvidence } from '@/api/quality'
-import type { CheckEvidence, EvidenceItem } from '@/api/quality'
+import type { CheckEvidence, EvidenceItem, EvidenceSample } from '@/api/quality'
+import OutputSpeedSummary from '@/components/quality/OutputSpeedSummary.vue'
+import {
+  formatTokensPerSecond,
+  MODE_LABELS,
+  sampleSpeed,
+  SPEED_EXCLUSION_LABELS,
+  summarizeSamples,
+  type DimensionState,
+  type OutputSpeed,
+} from '@/lib/quality-speed'
 import type { ComparisonDrawerItem } from '@/lib/quality-comparison'
 import {
   formatFingerprintProbability,
@@ -72,6 +82,43 @@ function sampleReason(check: CheckEvidence, index: number): string {
   const sample = check.samples[index]
   if (!sample) return '—'
   return describeReason(sample.reason).title
+}
+
+// 逐轮测速：只用本轮该测项的全部样本，不跨轮、不跨测项。
+// 全部样本都是历史记录（测速上线前）时不显示汇总，样本列仍标出“历史记录”。
+function roundSpeed(check: CheckEvidence): OutputSpeed | null {
+  if (!check.samples.some((sample) => sample.output_performance !== undefined)) return null
+  return summarizeSamples(check.samples, check.kind)
+}
+
+function dimensionText(label: string, state: DimensionState | null, format: (value: number) => string): string | null {
+  if (state === null) return null
+  return state.state === 'ok' ? `${label} ${format(state.value)}` : `${label}：${state.reason}`
+}
+
+/** 样本测速单元格：只列适用维度，缺失的写明原因。 */
+function sampleSpeedLines(sample: EvidenceSample, kind: CheckEvidence['kind']): string[] {
+  const view = sampleSpeed(sample, kind)
+  const p = view.performance
+  if (!p) return [view.exclusion ? SPEED_EXCLUSION_LABELS[view.exclusion] : '未测得']
+  const lines = [MODE_LABELS[p.mode]]
+  const average = dimensionText('平均', view.average, formatTokensPerSecond)
+  if (average) {
+    lines.push(
+      view.average?.state === 'ok'
+        ? `${average}（${formatInt(p.output_tokens)} token / ${formatMs(p.request_duration_ms)}）`
+        : average,
+    )
+  }
+  for (const line of [
+    dimensionText('首字后', view.postFirst, formatTokensPerSecond),
+    dimensionText('首字', view.firstText, formatMs),
+    dimensionText('首张预览', view.firstPreview, formatMs),
+    dimensionText('最终成图', view.finalImage, formatMs),
+  ]) {
+    if (line) lines.push(line)
+  }
+  return lines
 }
 
 function shortHash(value: string | null): string {
@@ -250,6 +297,11 @@ function shortHash(value: string | null): string {
                 </div>
               </dl>
 
+              <div v-if="roundSpeed(check)" class="space-y-1">
+                <h4 class="text-xs font-semibold">输出测速</h4>
+                <OutputSpeedSummary :speed="roundSpeed(check)" scope-label="本轮" />
+              </div>
+
               <section
                 v-for="fp in fingerprintList(check)"
                 :key="`fingerprint-${check.kind}`"
@@ -318,7 +370,7 @@ function shortHash(value: string | null): string {
                   查看样本明细（{{ check.samples.length }}）
                 </summary>
                 <div class="overflow-x-auto border-t">
-                  <table class="w-full min-w-[42rem] border-collapse text-xs">
+                  <table class="w-full min-w-[52rem] border-collapse text-xs">
                     <thead>
                       <tr class="bg-muted/60 text-left text-muted-foreground">
                         <th scope="col" class="px-2 py-1.5 font-medium">样本</th>
@@ -328,6 +380,7 @@ function shortHash(value: string | null): string {
                         <th scope="col" class="px-2 py-1.5 font-medium">HTTP</th>
                         <th scope="col" class="px-2 py-1.5 font-medium">延迟</th>
                         <th scope="col" class="px-2 py-1.5 font-medium">tokens（缓存/提示）</th>
+                        <th scope="col" class="px-2 py-1.5 font-medium">测速</th>
                         <th scope="col" class="px-2 py-1.5 font-medium">分数</th>
                         <th scope="col" class="px-2 py-1.5 font-medium">响应摘要</th>
                       </tr>
@@ -361,6 +414,11 @@ function shortHash(value: string | null): string {
                               ? '—'
                               : `${sample.cached_tokens ?? '—'} / ${sample.prompt_tokens ?? '—'}`
                           }}
+                        </td>
+                        <td class="px-2 py-1.5 tabular-nums" data-testid="sample-speed">
+                          <span v-for="(line, lineIndex) in sampleSpeedLines(sample, check.kind)" :key="lineIndex" class="block">
+                            {{ line }}
+                          </span>
                         </td>
                         <td class="px-2 py-1.5 tabular-nums">{{ sample.score ?? '—' }}</td>
                         <td class="px-2 py-1.5 font-mono">

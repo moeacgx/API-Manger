@@ -4,6 +4,7 @@ mod contract;
 mod egress;
 mod executor;
 mod fingerprint;
+mod output_stream;
 mod upstream;
 
 pub use artifacts::*;

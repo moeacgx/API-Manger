@@ -21,6 +21,24 @@ pub struct ApprovedRegistration {
     permission: SchedulePermission,
 }
 impl ApprovedRegistration {
+    #[cfg(feature = "postgres-integration")]
+    pub fn fixture_target(
+        &self,
+        binding: &ModelBinding,
+        base: &str,
+    ) -> Result<AuthorizedTarget, Reason> {
+        if binding != &self.endpoint.binding {
+            return Err(Reason::AuthorizationDenied);
+        }
+        self.endpoint
+            .apply_adapters(AuthorizedTarget::protocol_fixture(
+                binding.clone(),
+                base,
+                "registered-fixture".into(),
+                self.endpoint.capabilities(),
+            )?)
+    }
+
     pub fn new(
         endpoint: RegisteredEndpoint,
         reference: Reference,

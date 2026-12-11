@@ -200,6 +200,7 @@ fn claimed_success_evidence(
             outcome: Outcome::Passed,
             reason: Reason::Measured,
             samples: vec![SampleEvidence {
+                output_performance: None,
                 sample_id: "Availability-1".into(),
                 concurrency_wait_ms: 0,
                 started_at_ms: 10,

@@ -159,6 +159,28 @@ export interface Operation {
   items: QualityJob[]
 }
 
+/** 测速口径：文本/HTML 绘画走 text_*，原生图片走 image_*；stream 为流式，final 为只拿到最终结果。 */
+export type OutputPerformanceMode = 'text_stream' | 'text_final' | 'image_stream' | 'image_final'
+/** 输出 token 计数来自上游用量的哪个字段；没有用量为 null，不用网络块数代替。 */
+export type OutputTokenSource = 'completion_tokens' | 'output_tokens'
+
+/**
+ * 单个样本的测速（output_performance v1）。所有时刻都是从同一请求发出起算的相对毫秒；
+ * 数值是非负安全整数或 null（未测得），null 不等于 0。
+ */
+export interface OutputPerformance {
+  version: 1
+  mode: OutputPerformanceMode
+  output_tokens: number | null
+  output_token_source: OutputTokenSource | null
+  request_duration_ms: number | null
+  first_text_ms: number | null
+  last_text_ms: number | null
+  post_first_output_tokens: number | null
+  first_preview_ms: number | null
+  final_image_ms: number | null
+}
+
 export interface EvidenceSample {
   sample_id: string
   started_at_ms: number
@@ -176,6 +198,11 @@ export interface EvidenceSample {
   cached_tokens: number | null
   prompt_tokens: number | null
   score: number | null
+  /**
+   * 测速。键缺失 = 历史记录（测速上线前），null = 本样本未测得，'invalid' = 结构或时序不自洽；
+   * 三者都不当 0、不参与计算，也不影响本样本的其他字段。
+   */
+  output_performance?: OutputPerformance | null | 'invalid'
 }
 
 export interface SampleStatistics {

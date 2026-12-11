@@ -20,7 +20,7 @@ concurrency:
 jobs:
   application-path:
     # 候选 push 已覆盖同一 SHA；PR 门禁保留给其他分支，避免重复浏览器验收。
-    if: github.event_name == 'push' || (github.head_ref != 'feat/integration-m1-candidate' && github.head_ref != 'feat/integration-m2-candidate')
+    if: github.event_name == 'push' || (github.head_ref != 'feat/integration-m1-candidate' && github.head_ref != 'feat/integration-m2-candidate' && github.head_ref != 'feat/issue-21-install-package')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:

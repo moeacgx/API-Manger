@@ -1,0 +1,27 @@
+[package]
+name = "api-manger-finance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+postgres-integration = []
+isolated-loss-fixture = []
+
+[dependencies]
+api-manger-access.workspace = true
+sha2 = "0.10"
+ring = "=0.17.14"
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+api-manger-runtime.workspace = true
+chrono.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,163 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+/* 语义色板：组件只引用语义变量，不直接写十六进制。
+   浅色底接近演示外壳的纸色，主色取深松绿；正文与背景对比度均不低于 4.5:1；
+   状态同时用文字和图标表达，不只靠颜色。深色模式单独成组，暗底可读性不受影响。 */
+:root {
+  color-scheme: light;
+  --background: #f4f6f2;
+  --foreground: #12180f;
+  --card: #ffffff;
+  --card-foreground: #12180f;
+  --muted: #e9eee5;
+  --muted-foreground: #59634f;
+  --border: #dde3d8;
+  --input: #c2cbb9;
+  --ring: #14624a;
+  --primary: #14624a;
+  --primary-foreground: #ffffff;
+  --secondary: #edf1e9;
+  --secondary-foreground: #1b231a;
+  --accent: #e4efe8;
+  --accent-foreground: #0e4a37;
+  --destructive: #a63a2b;
+  --destructive-foreground: #ffffff;
+  --success: #166534;
+  --success-soft: #e3f3e8;
+  --warning: #8a500f;
+  --warning-soft: #fbf1df;
+  --danger: #a63a2b;
+  --danger-soft: #fdeae8;
+  --sidebar: #ffffff;
+  /* 图表系列色：分类色只用来区分渠道，没有好坏含义；与形状标记、文字标签一起使用，不单靠颜色。
+     浅色底下均不低于 3:1（图形对比度）。 */
+  --chart-1: #3f6fbd;
+  --chart-2: #7d57b8;
+  --chart-3: #1f7f74;
+  --chart-4: #a56d22;
+  --chart-5: #b84a79;
+  --chart-6: #56688a;
+  --chart-7: #5f8326;
+  --chart-8: #ad4c44;
+  --radius: 0.5rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --background: #0e151b;
+    --foreground: #e6edf3;
+    --card: #151e26;
+    --card-foreground: #e6edf3;
+    --muted: #1c2731;
+    --muted-foreground: #9fb0bf;
+    --border: #2a3844;
+    --input: #3a4b5a;
+    --ring: #2dd4bf;
+    --primary: #2dd4bf;
+    --primary-foreground: #04201d;
+    --secondary: #1c2731;
+    --secondary-foreground: #e6edf3;
+    --accent: #12332f;
+    --accent-foreground: #8ff0e1;
+    --destructive: #f87171;
+    --destructive-foreground: #2a0a08;
+    --success: #4ade80;
+    --success-soft: #11301d;
+    --warning: #fbbf24;
+    --warning-soft: #33260a;
+    --danger: #f87171;
+    --danger-soft: #3a1614;
+    --sidebar: #11191f;
+    --chart-1: #7ba3e8;
+    --chart-2: #b393e6;
+    --chart-3: #4fc3b5;
+    --chart-4: #e0a45a;
+    --chart-5: #ee8fb2;
+    --chart-6: #93a4c2;
+    --chart-7: #9bc45b;
+    --chart-8: #ee8f86;
+  }
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-sidebar: var(--sidebar);
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 2px);
+  --font-sans: Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, system-ui, sans-serif;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 键盘焦点始终可见：统一用 ring 色描边，不依赖浏览器默认样式。 */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+/* 减少动态效果：系统开启后，动画与过渡基本取消，状态变化立即生效。 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* 登录页的模型线路意象：只有一条线路带流动的虚线，减少动态效果时保持静止的实线。 */
+@media (prefers-reduced-motion: no-preference) {
+  .route-flow {
+    stroke-dasharray: 5 9;
+    animation: route-flow 2.8s linear infinite;
+  }
+}
+
+@keyframes route-flow {
+  to {
+    stroke-dashoffset: -28;
+  }
+}

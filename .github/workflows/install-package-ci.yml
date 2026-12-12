@@ -1,0 +1,152 @@
+name: Private Linux install package
+
+on:
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'docs/installation.md'
+      - 'docs/upgrade-recovery.md'
+      - '.github/workflows/install-package-ci.yml'
+  push:
+    branches: ['feat/integration-product-acceptance-candidate']
+    paths:
+      - 'packaging/**'
+      - 'docs/installation.md'
+      - 'docs/upgrade-recovery.md'
+      - '.github/workflows/install-package-ci.yml'
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: '已批准最终候选的完整40位SHA；必须与本次运行ref相同'
+        required: true
+        type: string
+      confirm_rehearsal:
+        description: '明确授权这一个候选的一次真实安装和恢复演练'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-package-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  guards:
+    name: 离线安装防护
+    if: github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      REQUESTED_SHA: ${{ inputs.candidate_sha }}
+      EVENT_NAME: ${{ github.event_name }}
+      CONFIRMED: ${{ inputs.confirm_rehearsal }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 精确候选和显式授权检查（无服务）
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+            test "$REQUESTED_SHA" = "$CANDIDATE_SHA"
+            test "$CONFIRMED" = true
+          fi
+      - name: 连接桥和诊断离线回归（不启动 PostgreSQL 或容器）
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B -m unittest discover -s packaging -p 'test_*.py' -v
+  package:
+    # PR 只执行上方无服务检查；显式触发且 SHA/授权已验证后才创建容器。
+    needs: guards
+    if: github.event.repository.private && github.event_name == 'workflow_dispatch' && inputs.confirm_rehearsal && inputs.candidate_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PACKAGE_PRIVATE_CI: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: 登记本次独占 PostgreSQL 容器
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: echo "PG_CONTAINER=$PG_CONTAINER" >> "$GITHUB_ENV"
+      - name: 检出确切候选头提交（不使用合成 merge SHA）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 检出确切旧包基线
+        uses: actions/checkout@v4
+        with:
+          ref: d5d988acdbe61204d88a4709f2a8a85f7a5de63c
+          path: .tmp/install-package/baseline-source
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 10.20.0
+          run_install: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.15.0
+      - name: 核对 SHA、冻结工具链并执行打包防护单测（不启动服务）
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          rustup show active-toolchain
+          timeout --signal=TERM --kill-after=5s 55s python3 -B -m unittest discover -s packaging -p 'test_*.py' -v
+      - name: 编译旧包与候选（编译独立于测试超时）
+        run: |
+          python3 -B packaging/build.py --source .tmp/install-package/baseline-source --output .tmp/install-package/artifacts --expected-sha d5d988acdbe61204d88a4709f2a8a85f7a5de63c
+          python3 -B packaging/build.py --source . --output .tmp/install-package/artifacts --expected-sha "$CANDIDATE_SHA"
+      - name: 预编译同候选隔离旧数据测试体（不进入标准包）
+        run: |
+          mkdir -p .tmp/install-package/legacy-harness
+          CARGO_TARGET_DIR="$PWD/.tmp/install-package/legacy-harness/target" cargo test --locked --offline -j2 -p api-server --features migration-control-test --test migration_control --no-run --message-format=json > .tmp/install-package/legacy-harness/build.jsonl
+          python3 -B packaging/legacy_roundtrip.py prepare
+      - name: 校验归档并解压到两个安装位置
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py setup
+      - name: 旧包空库、重复迁移、交互初始化、同源登录与备份
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py baseline
+      - name: 候选包独立空库、终端初始化、真实登录与目录写读
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py fresh
+      - name: 候选包升级、权限和真实目录读取
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py upgrade
+      - name: 旧包恢复到新位置、比对规则作用域和脱敏审计摘要
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py recovery
+      - name: 坏校验、错误配置、管道初始化与未迁移 schema 拒绝
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py negative
+      - name: 同候选旧数据预演、隔离应用、重放和回退
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py legacy-roundtrip
+      - name: 候选包规划器固定合成正反例（无数据库）
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py planner
+      - name: 清理隔离数据库、配置、口令、备份与安装目录
+        if: always()
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/ci_rehearsal.py cleanup
+      - name: 精确清理本次旧数据演练库、角色和专用测试体
+        if: always()
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B packaging/legacy_roundtrip.py cleanup
+      - name: 仅保留私有临时构建归档与固定字段证据
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-package-${{ env.CANDIDATE_SHA }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            .tmp/install-package/artifacts/*.tar.gz
+            .tmp/install-package/artifacts/*.tar.gz.sha256
+            .tmp/install-package/artifacts/installation-evidence.json

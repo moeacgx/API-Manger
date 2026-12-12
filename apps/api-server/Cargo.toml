@@ -1,0 +1,57 @@
+[package]
+name = "api-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "m2-seed"
+path = "src/bin/m2-seed.rs"
+required-features = ["isolated-fixture"]
+
+[[bin]]
+name = "m2-credential-api"
+path = "src/bin/m2-credential-api.rs"
+required-features = ["isolated-fixture"]
+
+[features]
+isolated-fixture = ["postgres-integration"]
+isolated-loss-fixture = ["isolated-fixture", "api-manger-finance/isolated-loss-fixture"]
+postgres-integration = ["api-manger-catalog/postgres-integration", "api-manger-intake/postgres-integration", "api-manger-access/postgres-integration", "api-manger-finance/postgres-integration"]
+migration-control-test = ["api-manger-migration-apply/isolated-fixture"]
+m1-path-fixture = []
+
+[dependencies]
+api-manger-ops-assistant.workspace = true
+api-manger-runtime.workspace = true
+api-manger-catalog.workspace = true
+api-manger-intake.workspace = true
+api-manger-access.workspace = true
+api-manger-downstream.workspace = true
+api-manger-discovery.workspace = true
+api-manger-traffic.workspace = true
+api-manger-traffic-store.workspace = true
+api-manger-quality-jobs.workspace = true
+api-manger-quality.workspace = true
+api-manger-finance.workspace = true
+api-manger-migration-apply = { workspace = true, optional = true }
+axum.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true
+url.workspace = true
+base64 = "=0.22.1"
+zeroize = "1"
+rpassword = "=7.4.0"
+
+[dev-dependencies]
+sha2.workspace = true
+tower = { version = "0.5", features = ["util"] }
+futures-util = "0.3"
+
+[lints]
+workspace = true

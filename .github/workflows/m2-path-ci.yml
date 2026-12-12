@@ -1,0 +1,357 @@
+name: M2 fixed candidate isolated path
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: 固定正式组合候选提交SHA
+        required: true
+        type: string
+  pull_request:
+    paths: ['.github/workflows/m2-path-ci.yml']
+permissions:
+  contents: read
+jobs:
+  isolated-path:
+    if: >-
+      github.event.repository.private && github.event_name == 'workflow_dispatch' &&
+      inputs.candidate_sha == github.sha &&
+      (github.ref == 'refs/heads/feat/integration-m2-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-operations-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-browser-ready-local')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: m2_fixture
+          POSTGRES_PASSWORD: m2-ci-isolated-fixture-only
+          POSTGRES_DB: m2_fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U m2_fixture -d m2_fixture"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://m2_fixture:m2-ci-isolated-fixture-only@127.0.0.1:5432/m2_fixture
+      API_MANGER_FINANCE_READ_ENABLED: 'true'
+      API_MANGER_TRAFFIC_HISTORY_ENABLED: 'true'
+      M2_ISOLATED_FIXTURE: '1'
+      HTTP_ADDR: 127.0.0.1:8080
+      AUTH_ORIGIN: http://127.0.0.1:8080
+      AUTH_INSECURE_LOOPBACK: '1'
+      ADMIN_WEB_ROOT: apps/admin-web/dist
+    steps:
+      - name: 验证工作流绑定候选SHA
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$CANDIDATE_SHA" = "$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            refs/heads/feat/integration-m2-candidate|refs/heads/feat/integration-product-operations-candidate|refs/heads/feat/integration-product-acceptance-candidate|refs/heads/feat/integration-product-acceptance-browser-ready-local) ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          package_json_file: apps/admin-web/package.json
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: apps/admin-web/.nvmrc
+          cache: pnpm
+          cache-dependency-path: apps/admin-web/pnpm-lock.yaml
+      - name: 编译同一提交的两栈与隔离种子
+        run: |
+          pnpm --dir apps/admin-web install --frozen-lockfile
+          pnpm --dir apps/admin-web build
+          pnpm --dir apps/admin-web exec playwright install --with-deps chromium
+          cargo build --workspace --locked
+          cargo build -p api-server --bin api-server --bin m2-seed --bin m2-credential-api --features isolated-loss-fixture --locked
+      - name: 生成一次性密码并屏蔽
+        shell: bash
+        run: |
+          secret=$(openssl rand -hex 32)
+          echo "::add-mask::$secret"
+          echo "M2_FIXTURE_PASSWORD=$secret" >> "$GITHUB_ENV"
+      - name: 空库迁移、重复迁移与内部种子（最多60秒）
+        run: |
+          timeout 20s target/debug/api-server --migrate
+          timeout 20s target/debug/api-server --migrate
+          timeout 15s target/debug/m2-seed seed
+      - name: 固定候选单次真实网页路径（最多60秒）
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp/m2-path
+          api_pid='' worker_pid=''
+          cleanup() {
+            trap - EXIT
+            if [ -n "$worker_pid" ]; then kill -CONT "$worker_pid" 2>/dev/null || true; fi
+            for pid in "$worker_pid" "$api_pid"; do
+              if [ -n "$pid" ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                timeout 6s tail --pid="$pid" -f /dev/null || kill -KILL "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+              fi
+            done
+            rm -f .tmp/m2-path/api.log .tmp/m2-path/worker.log
+            unset M2_FIXTURE_PASSWORD
+          }
+          trap cleanup EXIT
+          M2_FINANCE_LOSS_ISOLATED=1 target/debug/api-server > .tmp/m2-path/api.log 2>&1 & api_pid=$!
+          target/debug/worker > .tmp/m2-path/worker.log 2>&1 & worker_pid=$!
+          export M2_WORKER_PID="$worker_pid"
+          for attempt in {1..20}; do
+            if curl --silent --fail --max-time 1 http://127.0.0.1:8080/api/v1/health/ready > /dev/null; then break; fi
+            sleep 0.2
+          done
+          timeout --signal=TERM --kill-after=5s 55s node apps/admin-web/e2e/m2-path.mjs
+      - name: 固定候选凭据录入与轮换（浏览器55秒，退出宽限5秒）
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          unset M2_CREDENTIAL_CANDIDATE_V1 M2_CREDENTIAL_CANDIDATE_V2 M2_CREDENTIAL_KEY_HEX
+          credential_api_pid=''
+          stop_credential_api() {
+            local pid="$credential_api_pid" result=0
+            if [[ -z "$pid" ]]; then return 0; fi
+            credential_api_pid=''
+            kill -TERM "$pid" 2>/dev/null || result=1
+            if ! timeout --kill-after=1s 5s tail --pid="$pid" -f /dev/null; then
+              kill -KILL "$pid" 2>/dev/null || true
+              result=1
+            fi
+            wait "$pid" || result=1
+            return "$result"
+          }
+          cleanup() {
+            local result=$?
+            trap - EXIT
+            if ! stop_credential_api; then
+              echo '隔离凭据服务未正常退出' >&2
+              result=1
+            fi
+            unset M2_CREDENTIAL_CANDIDATE_V1 M2_CREDENTIAL_CANDIDATE_V2 M2_CREDENTIAL_KEY_HEX M2_FIXTURE_PASSWORD
+            exit "$result"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          M2_CREDENTIAL_CANDIDATE_V1=$(openssl rand -hex 32)
+          M2_CREDENTIAL_CANDIDATE_V2=$(openssl rand -hex 32)
+          M2_CREDENTIAL_KEY_HEX=$(openssl rand -hex 32)
+          for value in "$M2_CREDENTIAL_CANDIDATE_V1" "$M2_CREDENTIAL_CANDIDATE_V2" "$M2_CREDENTIAL_KEY_HEX"; do
+            printf '::add-mask::%s\n' "$value"
+          done
+          unset value
+          timeout --kill-after=1s 5s env -u M2_FIXTURE_PASSWORD target/debug/m2-seed restore
+          timeout --kill-after=1s 5s env -u M2_FIXTURE_PASSWORD target/debug/m2-seed credential-seed
+          (
+            unset M2_FIXTURE_PASSWORD
+            export M2_CREDENTIAL_CANDIDATE_V1 M2_CREDENTIAL_CANDIDATE_V2 M2_CREDENTIAL_KEY_HEX
+            exec target/debug/m2-credential-api
+          ) >/dev/null 2>&1 &
+          credential_api_pid=$!
+          credential_ready=0
+          for attempt in {1..20}; do
+            if ! kill -0 "$credential_api_pid" 2>/dev/null; then break; fi
+            if curl --noproxy '*' --silent --fail --max-time 1 http://127.0.0.1:18086/api/v1/health/ready >/dev/null &&
+               kill -0 "$credential_api_pid" 2>/dev/null; then
+              credential_ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [[ "$credential_ready" != 1 ]]; then
+            echo '隔离凭据服务未就绪' >&2
+            exit 1
+          fi
+          unset M2_CREDENTIAL_KEY_HEX
+          (
+            export M2_CREDENTIAL_CANDIDATE_V1 M2_CREDENTIAL_CANDIDATE_V2
+            exec timeout --signal=TERM --kill-after=5s 55s node apps/admin-web/e2e/m2-credential-path.mjs
+          )
+          if ! stop_credential_api; then
+            echo '隔离凭据服务未正常退出' >&2
+            exit 1
+          fi
+          echo '隔离凭据浏览器路径通过且服务正常退出'
+  finance-native-boundary:
+    if: >-
+      github.event.repository.private && github.event_name == 'workflow_dispatch' &&
+      inputs.candidate_sha == github.sha &&
+      (github.ref == 'refs/heads/feat/integration-m2-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-operations-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-browser-ready-local')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: m2_fixture
+          POSTGRES_PASSWORD: m2_native_boundary_only
+          POSTGRES_DB: m2_fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U m2_fixture -d m2_fixture"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://m2_fixture:m2_native_boundary_only@127.0.0.1:5432/m2_fixture
+      M2_ISOLATED_FIXTURE: '1'
+      HTTP_ADDR: 127.0.0.1:8080
+      AUTH_ORIGIN: http://127.0.0.1:8080
+      AUTH_INSECURE_LOOPBACK: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 独立原生财务边界（单次测试，55秒及5秒退出宽限）
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          M2_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          python3 .github/scripts/verify-finance-native-boundary.py
+
+  catalog-taxonomy-path:
+    if: >-
+      github.event.repository.private && github.event_name == 'workflow_dispatch' &&
+      inputs.candidate_sha == github.sha &&
+      (github.ref == 'refs/heads/feat/integration-m2-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-operations-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-candidate' ||
+       github.ref == 'refs/heads/feat/integration-product-acceptance-browser-ready-local')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: m2_fixture
+          POSTGRES_PASSWORD: m2_catalog_ci_fixture_only
+          POSTGRES_DB: m2_fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U m2_fixture -d m2_fixture"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://m2_fixture:m2_catalog_ci_fixture_only@127.0.0.1:5432/m2_fixture
+      M2_ISOLATED_FIXTURE: '1'
+      HTTP_ADDR: 127.0.0.1:8080
+      AUTH_ORIGIN: http://127.0.0.1:8080
+      AUTH_INSECURE_LOOPBACK: '1'
+      ADMIN_WEB_ROOT: apps/admin-web/dist
+      M2_CATALOG_TAXONOMY_ORIGIN: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 核对私有作业绑定的固定候选
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$CANDIDATE_SHA" == "$GITHUB_SHA" ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            refs/heads/feat/integration-m2-candidate|refs/heads/feat/integration-product-operations-candidate|refs/heads/feat/integration-product-acceptance-candidate|refs/heads/feat/integration-product-acceptance-browser-ready-local) ;;
+            *) exit 1 ;;
+          esac
+          test -f apps/admin-web/e2e/m2-catalog-taxonomy-path.mjs
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          package_json_file: apps/admin-web/package.json
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: apps/admin-web/.nvmrc
+          cache: pnpm
+          cache-dependency-path: apps/admin-web/pnpm-lock.yaml
+      - name: 构建正式 API、管理端和隔离种子
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/admin-web install --frozen-lockfile
+          pnpm --dir apps/admin-web build
+          pnpm --dir apps/admin-web exec playwright install --with-deps chromium
+          cargo build --locked -j2 -p api-server --features isolated-fixture --bin m2-seed
+          cargo build --locked -j2 -p api-server --bin api-server
+      - name: 独立空库迁移与重复迁移
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=2s 20s target/debug/api-server --migrate
+          timeout --kill-after=2s 20s target/debug/api-server --migrate
+      - name: 正式登录、标签预览与个人收藏（浏览器 55 秒）
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          unset M2_FIXTURE_PASSWORD
+          api_pid=''
+          cleanup() {
+            local result=$?
+            trap - EXIT
+            if [[ -n "$api_pid" ]]; then
+              kill -TERM "$api_pid" 2>/dev/null || result=1
+              if ! timeout --kill-after=1s 5s tail --pid="$api_pid" -f /dev/null; then
+                kill -KILL "$api_pid" 2>/dev/null || true
+                result=1
+              fi
+              wait "$api_pid" || result=1
+              if (( result != 0 )); then
+                echo '隔离目录作业或 API 回收失败' >&2
+              fi
+            fi
+            unset fixture_login_value M2_FIXTURE_PASSWORD
+            exit "$result"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          fixture_login_value=$(openssl rand -hex 32)
+          printf '::add-mask::%s\n' "${fixture_login_value}"
+          if ! M2_FIXTURE_PASSWORD="${fixture_login_value}" timeout --kill-after=2s 15s target/debug/m2-seed seed >/dev/null 2>&1; then
+            echo '隔离目录基础种子失败' >&2
+            exit 1
+          fi
+          if ! rank_result=$(timeout --kill-after=2s 27s target/debug/m2-seed catalog-rank-fixture 2>/dev/null) ||
+             [[ "$rank_result" != 'M2_CATALOG_RANK_CREATED' ]]; then
+            echo '隔离倍率种子失败' >&2
+            exit 1
+          fi
+          unset rank_result
+          target/debug/api-server >/dev/null 2>&1 & api_pid=$!
+          ready=0
+          for attempt in {1..20}; do
+            if ! kill -0 "$api_pid" 2>/dev/null; then break; fi
+            if curl --noproxy '*' --silent --fail --max-time 1 \
+              "$AUTH_ORIGIN/api/v1/health/ready" >/dev/null &&
+              kill -0 "$api_pid" 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [[ "$ready" != 1 ]]; then
+            echo '隔离目录 API 未就绪' >&2
+            exit 1
+          fi
+          M2_FIXTURE_PASSWORD="${fixture_login_value}" timeout --signal=TERM --kill-after=5s 55s \
+            node apps/admin-web/e2e/m2-catalog-taxonomy-path.mjs

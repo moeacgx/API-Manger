@@ -1,0 +1,102 @@
+{
+  "kind": "html_drawing",
+  "base": {
+    "version": 1,
+    "mode": "text_stream",
+    "output_tokens": 0,
+    "output_token_source": "completion_tokens",
+    "request_duration_ms": 2000,
+    "first_text_ms": 0,
+    "last_text_ms": 1000,
+    "post_first_output_tokens": 0,
+    "first_preview_ms": null,
+    "final_image_ms": null
+  },
+  "cases": [
+    { "patch": { "output_token_source": "private_source_marker" }, "projected": "invalid", "exclusion": "invalid" },
+    { "remove": "output_tokens", "patch": { "output_token_source": null, "post_first_output_tokens": null }, "projected": "invalid", "exclusion": "invalid" },
+    { "patch": { "output_tokens": -1 }, "projected": "invalid", "exclusion": "invalid" },
+    { "patch": { "mode": "image_stream" }, "projected": "invalid", "exclusion": "invalid" },
+    { "patch": { "mode": "private_mode_marker" }, "projected": "invalid", "exclusion": "invalid" },
+    { "patch": { "output_tokens": null, "output_token_source": null, "post_first_output_tokens": null }, "projected": "patched", "exclusion": "missing_usage" },
+    { "patch": { "private_debug": "private_body_marker" }, "projected": "base", "exclusion": null },
+    { "projected": "historical", "exclusion": "historical" },
+    { "patch": {}, "failed": true, "projected": "base", "exclusion": "failed" },
+    { "patch": { "last_text_ms": 100, "first_text_ms": 110 }, "projected": "invalid", "exclusion": "invalid" },
+    { "patch": { "output_tokens": 12, "request_duration_ms": 5000, "post_first_output_tokens": 7 }, "projected": "patched", "exclusion": null }
+  ],
+  "cumulativeCases": [
+    {
+      "name": "token 和时长恰好达到上限",
+      "patches": [
+        { "output_tokens": 9007199254740990, "request_duration_ms": 9007199254740990, "last_text_ms": 9007199254740990, "post_first_output_tokens": 9007199254740990 },
+        { "output_tokens": 1, "request_duration_ms": 1, "last_text_ms": 1, "post_first_output_tokens": 1 }
+      ],
+      "request": { "samples": 2, "tokens": 9007199254740991, "duration_ms": 9007199254740991 },
+      "post_first": { "samples": 2, "tokens": 9007199254740991, "duration_ms": 9007199254740991 },
+      "first_text": { "samples": 2, "p95_ms": 0 },
+      "invalid": 0
+    },
+    {
+      "name": "整次 token 超限，首字后实测零",
+      "patches": [
+        { "output_tokens": 9007199254740991 },
+        { "output_tokens": 1 }
+      ],
+      "request": { "samples": 0, "tokens": 0, "duration_ms": 0 },
+      "post_first": { "samples": 2, "tokens": 0, "duration_ms": 2000 },
+      "first_text": { "samples": 2, "p95_ms": 0 },
+      "invalid": 2
+    },
+    {
+      "name": "整次和首字后的 token 均超限",
+      "patches": [
+        { "output_tokens": 9007199254740991, "post_first_output_tokens": 9007199254740991 },
+        { "output_tokens": 1, "post_first_output_tokens": 1 },
+        {}
+      ],
+      "request": { "samples": 0, "tokens": 0, "duration_ms": 0 },
+      "post_first": { "samples": 0, "tokens": 0, "duration_ms": 0 },
+      "first_text": { "samples": 3, "p95_ms": 0 },
+      "invalid": 3
+    },
+    {
+      "name": "整次时长超限，首字后仍有正速率",
+      "patches": [
+        { "request_duration_ms": 9007199254740991, "first_text_ms": 100, "last_text_ms": 101, "output_tokens": 1, "post_first_output_tokens": 1 },
+        { "request_duration_ms": 1, "last_text_ms": 1 }
+      ],
+      "request": { "samples": 0, "tokens": 0, "duration_ms": 0 },
+      "post_first": { "samples": 2, "tokens": 1, "duration_ms": 2 },
+      "first_text": { "samples": 2, "p95_ms": 100 },
+      "invalid": 2
+    },
+    {
+      "name": "整次和首字后的时长均超限",
+      "patches": [
+        { "request_duration_ms": 9007199254740991, "last_text_ms": 9007199254740991 },
+        { "request_duration_ms": 1, "last_text_ms": 1 }
+      ],
+      "request": { "samples": 0, "tokens": 0, "duration_ms": 0 },
+      "post_first": { "samples": 0, "tokens": 0, "duration_ms": 0 },
+      "first_text": { "samples": 2, "p95_ms": 0 },
+      "invalid": 2
+    }
+  ],
+  "outputSpeed": {
+    "version": 1,
+    "buckets": [
+      { "mode": "text_stream", "output_token_source": null,
+        "request": { "samples": 0, "tokens": 0, "duration_ms": 0 },
+        "post_first": { "samples": 0, "tokens": 0, "duration_ms": 0 },
+        "first_text": { "samples": 1, "p95_ms": 0 },
+        "first_preview": { "samples": 0, "p95_ms": null }, "final_image": { "samples": 0, "p95_ms": null } },
+      { "mode": "text_stream", "output_token_source": "completion_tokens",
+        "request": { "samples": 2, "tokens": 12, "duration_ms": 7000 },
+        "post_first": { "samples": 2, "tokens": 7, "duration_ms": 2000 },
+        "first_text": { "samples": 2, "p95_ms": 0 },
+        "first_preview": { "samples": 0, "p95_ms": null }, "final_image": { "samples": 0, "p95_ms": null } }
+    ],
+    "excluded": { "historical": 1, "missing_usage": 1, "zero_duration": 0, "failed": 1, "not_applicable": 0, "invalid": 6 }
+  }
+}

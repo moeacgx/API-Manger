@@ -1,0 +1,223 @@
+name: Backend CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, 'Worktree/**', 'feat/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: Rust 格式与全特性静态检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装锁定的 Rust 工具链
+        run: rustup show active-toolchain
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+      - name: 静态检查前磁盘诊断
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+      - name: 静态检查
+        run: cargo clippy --workspace --all-targets --all-features --locked -j2 -- -D warnings
+      - name: 静态检查结束磁盘与产物诊断
+        if: always()
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - id: default
+            name: 默认工作区与迁移退出
+            args: --workspace --locked -j2
+          - id: api-core
+            name: API 核心全特性 PostgreSQL 与文档
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --lib --bins --test access_postgres --test auth --test discovery_application --test health --test instance_setup --test quality_application --test static_assets --test taxonomy_application
+            doc_args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2
+          - id: operations-http
+            name: 运营 HTTP 全特性 PostgreSQL
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test finance --test traffic_history --test operations_home --test installed_pat_route
+          - id: quality
+            name: 质量排程全特性 PostgreSQL 与文档
+            args: -p api-manger-quality-jobs --all-features --locked -j2
+          - id: traffic
+            name: 流量全特性 PostgreSQL 与文档
+            args: -p api-manger-traffic -p api-manger-traffic-store --all-features --locked -j2
+          - id: finance
+            name: 财务全特性 PostgreSQL 与文档
+            args: -p api-manger-finance --all-features --locked -j2
+          - id: knowledge-api
+            name: 知识 API 全特性 PostgreSQL
+            args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test knowledge_boundary --test knowledge_postgres --test knowledge_quality_postgres
+          - id: ops-assistant
+            name: 运营知识单元契约 PostgreSQL 与文档
+            args: -p api-manger-ops-assistant --all-features --locked -j2
+          - id: migration
+            name: 隔离迁移计划账本与 API
+            args: -p api-manger-migration-plan -p api-manger-migration-apply --all-features --locked -j2
+            migration_api_args: -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --test migration_control
+          - id: remaining
+            name: 其余工作区全特性 PostgreSQL 与文档
+            args: --workspace --exclude api-server --exclude api-manger-quality-jobs --exclude api-manger-traffic --exclude api-manger-traffic-store --exclude api-manger-finance --exclude api-manger-ops-assistant --exclude api-manger-migration-plan --exclude api-manger-migration-apply --all-features --locked -j2
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: api_manger_dev
+          POSTGRES_PASSWORD: local_dev_only
+          POSTGRES_DB: ${{ matrix.id == 'migration' && 'migration_ledger_fixture' || 'api_manger_dev' }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U api_manger_dev -d ${{ matrix.id == 'migration' && 'migration_ledger_fixture' || 'api_manger_dev' }}"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://api_manger_dev:local_dev_only@127.0.0.1:5432/${{ matrix.id == 'migration' && 'migration_ledger_fixture' || 'api_manger_dev' }}
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 2
+      TEST_ARGS: ${{ matrix.args }}
+      API_DOC_ARGS: ${{ matrix.doc_args }}
+      MIGRATION_API_ARGS: ${{ matrix.migration_api_args }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装锁定的 Rust 工具链
+        run: rustup show active-toolchain
+      - name: 编译前磁盘诊断
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+      - name: 本组精确参数预编译（执行计时之外）
+        run: cargo test $TEST_ARGS --no-run
+      - name: 业务访问预编译（执行计时之外）
+        if: matrix.id == 'api-core'
+        run: cargo test $API_DOC_ARGS --test business_access --no-run
+      - name: 隔离迁移 API 精确参数预编译（执行计时之外）
+        if: matrix.id == 'migration'
+        run: cargo test $MIGRATION_API_ARGS --no-run
+      - name: 编译后磁盘与产物诊断
+        if: always()
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+      - name: API 与其余工作区数据库迁移
+        id: database-migrate
+        if: matrix.id == 'api-core' || matrix.id == 'remaining' || matrix.id == 'migration'
+        run: |
+          cargo build -p api-server --all-features --features api-manger-discovery/postgres-integration --locked -j2 --bin api-server
+          timeout 40s target/debug/api-server --migrate
+          timeout 40s target/debug/api-server --migrate
+      - name: 本组单元、集成与文档测试（55 秒加 5 秒退出宽限）
+        if: matrix.id != 'migration'
+        run: |
+          if [ "${{ matrix.id }}" = api-core ]; then
+            timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS --no-fail-fast -- --test-threads=1
+          else
+            timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS
+          fi
+      - name: 业务访问提交租约（55 秒加 5 秒退出宽限）
+        if: ${{ !cancelled() && matrix.id == 'api-core' && steps.database-migrate.outcome == 'success' }}
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $API_DOC_ARGS --test business_access -- approval_lock_leases::submit_ --test-threads=1 --nocapture
+      - name: 其余业务访问（55 秒加 5 秒退出宽限）
+        if: ${{ !cancelled() && matrix.id == 'api-core' && steps.database-migrate.outcome == 'success' }}
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $API_DOC_ARGS --test business_access -- --skip approval_lock_leases::submit_ --test-threads=1 --nocapture
+      - name: 隔离迁移计划账本与文档（55 秒加 5 秒退出宽限）
+        if: matrix.id == 'migration'
+        env:
+          MIGRATION_LEDGER_ISOLATED: '1'
+          MIGRATION_CONTROL_ISOLATED: '1'
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $TEST_ARGS -- --test-threads=2
+      - name: 隔离迁移 API（55 秒加 5 秒退出宽限）
+        if: matrix.id == 'migration'
+        env:
+          MIGRATION_LEDGER_ISOLATED: '1'
+          MIGRATION_CONTROL_ISOLATED: '1'
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $MIGRATION_API_ARGS -- --test-threads=1
+      # API 显式选择目标后不自动运行 doctest，全特性文档在此仅执行一次。
+      # core 预编译已构建同特性库与依赖；Cargo 不支持 --doc --no-run，
+      # rustdoc 示例编译与执行共享下面的 55 秒上限。
+      - name: API 全特性文档测试（55 秒加 5 秒退出宽限）
+        if: ${{ !cancelled() && matrix.id == 'api-core' && steps.database-migrate.outcome == 'success' }}
+        run: timeout --signal=TERM --kill-after=5s 55s cargo test $API_DOC_ARGS --doc
+      - name: 默认工作区构建
+        if: matrix.id == 'default'
+        run: cargo build --workspace --locked -j2
+      - name: 执行迁移并验证可重复运行
+        if: matrix.id == 'default'
+        run: |
+          timeout 40s target/debug/api-server --migrate
+          timeout 40s target/debug/api-server --migrate
+      - name: 验证真实 API 冷启动与同进程数据库恢复
+        if: matrix.id == 'default'
+        shell: bash
+        run: timeout --signal=TERM --kill-after=5s 55s python3 -B .github/scripts/verify-cold-start.py
+      - name: 验证两个运行角色正常退出
+        if: matrix.id == 'default'
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/debug/api-server &
+          api_pid=$!
+          target/debug/worker &
+          worker_pid=$!
+          trap 'kill "$api_pid" "$worker_pid" 2>/dev/null || true; wait || true' EXIT
+          for attempt in {1..20}; do
+            if curl --silent --fail --max-time 4 http://127.0.0.1:8080/api/v1/health/ready > /dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          test "$(curl --silent --fail --max-time 4 http://127.0.0.1:8080/api/v1/health/live)" = '{"status":"live"}'
+          test "$(curl --silent --fail --max-time 4 http://127.0.0.1:8080/api/v1/health/ready)" = '{"status":"ready"}'
+          kill -TERM "$api_pid" "$worker_pid"
+          timeout 10s tail --pid="$api_pid" --pid="$worker_pid" -f /dev/null
+          wait "$api_pid"
+          wait "$worker_pid"
+          trap - EXIT
+      - name: 作业结束磁盘与产物诊断
+        if: always()
+        run: |
+          df -h . /tmp
+          df -i . /tmp
+          if [ -d target ]; then du -sh target; fi
+
+  backend:
+    name: backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [static, tests]
+    if: always()
+    steps:
+      - name: 所有静态与执行作业必须成功
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
+          TEST_RESULT: ${{ needs.tests.result }}
+        run: |
+          test "$STATIC_RESULT" = success
+          test "$TEST_RESULT" = success

@@ -18,6 +18,7 @@ import CatalogFilters from './CatalogFilters.vue'
 import CatalogPagination from './CatalogPagination.vue'
 import ModelDetailView from './ModelDetailView.vue'
 import ModelLinesTable from './ModelLinesTable.vue'
+import GroupRankingPanel from './GroupRankingPanel.vue'
 import SiteDetailDrawer from './SiteDetailDrawer.vue'
 import SiteList from './SiteList.vue'
 import TagManagerDialog from './TagManagerDialog.vue'
@@ -111,6 +112,7 @@ const {
 } = favorites
 
 const favoritesOpen = ref(false)
+const modelBrowseView = ref<'models' | 'groups'>('models')
 // 每次打开都重新读取，以服务端的收藏列表为准。
 watch(favoritesOpen, (open) => {
   if (open) void favorites.loadFirst()
@@ -477,6 +479,7 @@ function onSourceImported() {
 
       <div class="mt-4 space-y-4">
         <CatalogFilters
+          v-if="view.tab !== 'models' || modelBrowseView === 'models'"
           :tab="view.tab"
           :q="view.q"
           :category-key="view.categoryKey"
@@ -492,27 +495,34 @@ function onSourceImported() {
         />
 
         <TabsContent value="models" class="space-y-4">
-          <ModelLinesTable
-            :state="lines"
-            :tags="tags.items"
-            :has-filters="hasFilters"
-            :busy="mutating"
-            :model-key="null"
-            @open-site="openSite"
-            @open-model="focusModel"
-            @manual-intake="manualLine = $event"
-            @clear-filters="clearFilters"
-            @retry="reload"
-          />
-          <CatalogPagination
-            v-if="lines.phase === 'ready' && lines.items.length > 0"
-            :page="lines.page"
-            :limit="lines.limit"
-            :total="lines.total"
-            :count="lines.items.length"
-            :disabled="mutating"
-            @page="setPage"
-          />
+          <div class="flex flex-wrap gap-2" role="group" aria-label="模型目录展示方式">
+            <Button :variant="modelBrowseView === 'models' ? 'default' : 'outline'" :aria-pressed="modelBrowseView === 'models'" @click="modelBrowseView = 'models'">模型目录</Button>
+            <Button :variant="modelBrowseView === 'groups' ? 'default' : 'outline'" :aria-pressed="modelBrowseView === 'groups'" @click="modelBrowseView = 'groups'">站点分组排行</Button>
+          </div>
+          <GroupRankingPanel v-if="modelBrowseView === 'groups'" :categories="categories" @open-site="openSite" />
+          <template v-else>
+            <ModelLinesTable
+              :state="lines"
+              :tags="tags.items"
+              :has-filters="hasFilters"
+              :busy="mutating"
+              :model-key="null"
+              @open-site="openSite"
+              @open-model="focusModel"
+              @manual-intake="manualLine = $event"
+              @clear-filters="clearFilters"
+              @retry="reload"
+            />
+            <CatalogPagination
+              v-if="lines.phase === 'ready' && lines.items.length > 0"
+              :page="lines.page"
+              :limit="lines.limit"
+              :total="lines.total"
+              :count="lines.items.length"
+              :disabled="mutating"
+              @page="setPage"
+            />
+          </template>
         </TabsContent>
 
         <TabsContent value="collected" class="space-y-4">

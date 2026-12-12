@@ -68,6 +68,44 @@ pub struct LineSearch {
     pub sort: Option<String>,
 }
 
+/// Read-only group browse/ranking. A quote is comparable only for one explicit model key.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupRankSearch {
+    pub scope: Option<String>,
+    pub q: Option<String>,
+    pub category_key: Option<String>,
+    pub model_key: Option<String>,
+    pub page: Option<u32>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GroupRankRow {
+    pub site_id: String,
+    pub site_name: String,
+    pub entry_url: String,
+    pub collection_state: &'static str,
+    pub authorization_state: String,
+    pub group_id: String,
+    pub upstream_key: String,
+    pub group_name: String,
+    pub category_key: Option<String>,
+    pub line_count: i64,
+    pub listed_line_count: i64,
+    pub account_id: Option<String>,
+    pub vendor: Option<String>,
+    pub platform: Option<String>,
+    pub quote_state: &'static str,
+    pub quote_model_key: Option<String>,
+    pub quote_model_name: Option<String>,
+    pub nominal_multiplier: Option<String>,
+    pub effective_multiplier: Option<String>,
+    pub currency: Option<String>,
+    pub billing_unit: Option<String>,
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
 impl LineSearch {
     fn pagination(&self) -> Result<(i64, i64, i64), Error> {
         let page = i64::from(self.page.unwrap_or(1));
@@ -763,6 +801,84 @@ impl Catalog {
             page,
             limit,
         })
+    }
+
+    /// One row per persisted site/upstream-group identity. No account is inferred from site data.
+    pub async fn group_ranking(
+        &self,
+        search: &GroupRankSearch,
+    ) -> Result<Page<GroupRankRow>, Error> {
+        let page = i64::from(search.page.unwrap_or(1));
+        let limit = i64::from(search.limit.unwrap_or(25));
+        if page < 1
+            || !(1..=100).contains(&limit)
+            || search.q.as_ref().is_some_and(|q| q.len() > 200)
+            || search
+                .scope
+                .as_deref()
+                .is_some_and(|s| !matches!(s, "all" | "collected" | "uncollected"))
+            || search.category_key.as_ref().is_some_and(|v| v.len() > 64)
+            || search.model_key.as_ref().is_some_and(|v| v.len() > 200)
+        {
+            return Err(Error::Invalid);
+        }
+        let offset = (page - 1) * limit;
+        // Search terms stay on one real group: name, upstream stable key, site/entry and
+        // contained model names/keys are searched together, never across sibling groups.
+        let filter = r#" WHERE ($1::text IS NULL OR $1='all' OR ($1='collected' AND s.collected) OR ($1='uncollected' AND NOT s.collected))
+            AND ($2::text IS NULL OR g.category_key=$2)
+            AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM catalog_lines ml WHERE ml.group_id=g.id AND ml.model_key=$3))
+            AND ($4::text IS NULL OR NOT EXISTS(
+                SELECT 1 FROM regexp_split_to_table(lower($4),'[[:space:]]+') AS terms(term)
+                WHERE term<>''
+                  AND strpos(lower(s.name || ' ' || s.entry_url || ' ' || g.name || ' ' || g.upstream_key),term)=0
+                  AND NOT EXISTS(SELECT 1 FROM catalog_lines ml WHERE ml.group_id=g.id AND strpos(lower(ml.model_name || ' ' || ml.model_key),term)>0)
+            ))"#;
+        let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_groups g JOIN catalog_sites s ON s.id=g.site_id{filter}"))
+            .bind(search.scope.as_deref()).bind(&search.category_key).bind(&search.model_key).bind(&search.q)
+            .fetch_one(&self.pool).await?;
+        let now = catalog_now();
+        let rows = sqlx::query(&format!(
+            "SELECT s.id site_id,s.name site_name,s.entry_url,s.collected,s.authorization_state,g.id group_id,g.upstream_key,g.name group_name,g.category_key,(SELECT count(*) FROM catalog_lines l WHERE l.group_id=g.id) line_count,(SELECT count(*) FROM catalog_lines l WHERE l.group_id=g.id AND l.listed) listed_line_count,q.model_key quote_model_key,q.model_name quote_model_name,q.nominal_multiplier::text nominal_multiplier,q.rank_multiplier::text effective_multiplier,q.currency,q.billing_unit,q.checked_at FROM catalog_groups g JOIN catalog_sites s ON s.id=g.site_id LEFT JOIN LATERAL (SELECT l.model_key,l.model_name,cq.nominal_multiplier,cq.rank_multiplier,cq.currency,cq.billing_unit,cq.checked_at FROM catalog_lines l JOIN catalog_quotes cq ON cq.id=l.current_quote_id AND cq.line_id=l.id WHERE s.collected AND l.group_id=g.id AND l.model_key=$5 AND cq.rank_ready AND cq.rank_multiplier IS NOT NULL AND cq.checked_at IS NOT NULL AND cq.valid_until>$6 AND cq.currency='CNY' AND cq.billing_unit='token_reference' ORDER BY l.id COLLATE \"C\" LIMIT 1) q ON true{filter} ORDER BY s.name COLLATE \"C\",g.id COLLATE \"C\" LIMIT $7 OFFSET $8"
+        ))
+        .bind(search.scope.as_deref())
+        .bind(&search.category_key)
+        .bind(&search.model_key)
+        .bind(&search.q)
+        .bind(&search.model_key)
+        .bind(now)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let items = rows.iter().map(|row| {
+            let has_quote = row.try_get::<Option<String>, _>("effective_multiplier")?.is_some();
+            Ok(GroupRankRow {
+                site_id: row.try_get("site_id")?,
+                site_name: row.try_get("site_name")?,
+                entry_url: row.try_get("entry_url")?,
+                collection_state: if row.try_get::<bool, _>("collected")? { "collected" } else { "uncollected" },
+                authorization_state: row.try_get("authorization_state")?,
+                group_id: row.try_get("group_id")?,
+                upstream_key: row.try_get("upstream_key")?,
+                group_name: row.try_get("group_name")?,
+                category_key: row.try_get("category_key")?,
+                line_count: row.try_get("line_count")?,
+                listed_line_count: row.try_get("listed_line_count")?,
+                account_id: None,
+                vendor: None,
+                platform: None,
+                quote_state: if has_quote { "verified_unranked" } else if search.model_key.is_some() { "unknown" } else { "select_model" },
+                quote_model_key: row.try_get("quote_model_key")?,
+                quote_model_name: row.try_get("quote_model_name")?,
+                nominal_multiplier: row.try_get("nominal_multiplier")?,
+                effective_multiplier: row.try_get("effective_multiplier")?,
+                currency: row.try_get("currency")?,
+                billing_unit: row.try_get("billing_unit")?,
+                checked_at: row.try_get("checked_at")?,
+            })
+        }).collect::<Result<Vec<_>, sqlx::Error>>()?;
+        Ok(Page { items, total, page, limit })
     }
 
     pub async fn eligibility(&self, id: &str, max: Option<Decimal>) -> Result<Eligibility, Error> {

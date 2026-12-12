@@ -136,6 +136,41 @@ export interface LineQuery {
   limit?: number
 }
 
+export interface GroupRankRow {
+  site_id: string
+  site_name: string
+  entry_url: string
+  collection_state: CollectionState
+  authorization_state: AuthorizationState
+  group_id: string
+  upstream_key: string
+  group_name: string
+  category_key: string | null
+  line_count: number
+  listed_line_count: number
+  /** null until upstream-account identity is represented by the persistent schema. */
+  account_id: string | null
+  vendor: string | null
+  platform: string | null
+  quote_state: 'verified_unranked' | 'unknown' | 'select_model'
+  quote_model_key: string | null
+  quote_model_name: string | null
+  nominal_multiplier: string | null
+  effective_multiplier: string | null
+  currency: string | null
+  billing_unit: string | null
+  checked_at: string | null
+}
+
+export interface GroupRankQuery {
+  scope?: 'all' | CollectionState
+  q?: string
+  category_key?: string
+  model_key?: string
+  page?: number
+  limit?: number
+}
+
 export interface SiteQuery {
   q?: string
   page?: number
@@ -302,6 +337,21 @@ export function fetchLines(
     limit: query.limit ?? DEFAULT_LIMIT,
   })
   return request<PageResult<LineItem>>(`/lines${suffix}`, { ...options })
+}
+
+export function fetchGroupRanking(
+  query: GroupRankQuery,
+  options: CatalogRequestOptions = {},
+): Promise<PageResult<GroupRankRow>> {
+  const suffix = buildQuery({
+    scope: query.scope ?? 'all',
+    q: query.q,
+    category_key: query.category_key,
+    model_key: query.model_key,
+    page: query.page ?? 1,
+    limit: query.limit ?? DEFAULT_LIMIT,
+  })
+  return request<PageResult<GroupRankRow>>(`/groups/ranking${suffix}`, { ...options })
 }
 
 export function fetchSites(

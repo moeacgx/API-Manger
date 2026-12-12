@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use api_manger_catalog::{
-    Catalog, CreateSite, CreateTag, Error, LineSearch, SiteSearch, domain::QuoteInput,
+    Catalog, CreateSite, CreateTag, Error, GroupRankSearch, LineSearch, SiteSearch,
+    domain::QuoteInput,
 };
 use axum::{
     Extension, Json, Router,
@@ -417,6 +418,7 @@ fn router_configured(
     let admin = Router::new()
         .merge(discovery)
         .route("/api/v1/catalog/sites", get(sites).post(create_site))
+        .route("/api/v1/catalog/groups/ranking", get(group_ranking))
         .route("/api/v1/catalog/sites/{id}", get(site_detail))
         .route(
             "/api/v1/catalog/sites/{id}/sources",
@@ -868,6 +870,12 @@ async fn sites(
     Query(q): Query<SiteSearch>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.sites(&q).await?))
+}
+async fn group_ranking(
+    Extension(state): Extension<AppState>,
+    Query(q): Query<GroupRankSearch>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.group_ranking(&q).await?))
 }
 async fn site_detail(
     Extension(state): Extension<AppState>,

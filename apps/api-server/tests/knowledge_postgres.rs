@@ -18,7 +18,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{
+    sync::watch,
+    time::{Instant, error::Elapsed, timeout, timeout_at},
+};
 use tower::ServiceExt;
 
 fn id(s: &str) -> Id {
@@ -326,54 +329,124 @@ async fn enrolled_cookie_entry_index_scope_keyset_revocation_and_no_writes() {
 async fn enrolled_history_rechecks_registration_read_and_identity_after_exact_lock_wait() {
     run_contract(ContractCase::HistoryFinalCheck).await;
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ContractCase {
     History,
     EntryIndex,
     HistoryFinalCheck,
 }
+
+fn fixture_sql_result(result: Result<Result<(), sqlx::Error>, Elapsed>) -> Result<(), String> {
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .map_or_else(|| "SQLx 操作失败".into(), |code| format!("SQLSTATE {code}"))),
+        Err(_) => Err("等待超时，未确认完成".into()),
+    }
+}
+
 async fn run_contract(case: ContractCase) {
     assert!(
         cfg!(target_os = "linux") && std::env::var_os("CI").is_some(),
         "仅后续 Linux 隔离 CI 运行"
     );
-    let root = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&std::env::var("DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    // 三个知识目标共用 55 秒的 CI 执行窗口，按默认并行运行本文件的三个用例。
+    // 45 秒包含连接、建 schema 和测试主体，余下 7 秒分配给各清理阶段，给 CI 留约 3 秒余量。
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let database_url = std::env::var("DATABASE_URL").expect("缺少测试数据库配置");
+    let root = timeout_at(
+        deadline,
+        PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{case:?}: 连接测试数据库超过 45 秒"))
+    .unwrap_or_else(|_| panic!("{case:?}: 无法连接测试数据库"));
     let schema = format!(
         "knowledge_http_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap()
     );
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(&root)
-        .await
-        .unwrap();
-    let options = root
-        .connect_options()
-        .as_ref()
-        .clone()
-        .options([("search_path", schema.as_str())]);
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options)
-        .await
-        .unwrap();
-    let inner = pool.clone();
-    let mut handle = tokio::spawn(async move { contract(&inner, case).await });
-    let result = tokio::time::timeout(std::time::Duration::from_secs(50), &mut handle).await;
-    if result.is_err() {
-        handle.abort();
-        let _ = handle.await;
+    let created = fixture_sql_result(
+        timeout_at(deadline, async {
+            sqlx::query(&format!("CREATE SCHEMA {schema}"))
+                .execute(&root)
+                .await
+                .map(|_| ())
+        })
+        .await,
+    );
+    let mut diagnostics = Vec::new();
+    let mut late_panic = None;
+    let result = match created {
+        Ok(()) => {
+            let options = root
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", schema.as_str())]);
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect_lazy_with(options);
+            let inner = pool.clone();
+            let mut handle = tokio::spawn(async move { contract(&inner, case).await });
+            let result = timeout_at(deadline, &mut handle).await;
+            if result.is_err() {
+                handle.abort();
+                match timeout(Duration::from_secs(1), &mut handle).await {
+                    Ok(Ok(())) => diagnostics.push("测试任务在主体截止后退出".into()),
+                    Ok(Err(error)) if error.is_panic() => late_panic = Some(error.into_panic()),
+                    Ok(Err(_)) => {}
+                    Err(_) => diagnostics.push("等待任务中止超过 1 秒，未确认任务停止".into()),
+                }
+            }
+            // SQLx 在调用 close 时停止接收新连接，完成 Future 才表示关池等待结束。
+            if timeout(Duration::from_secs(2), pool.close()).await.is_err() {
+                diagnostics.push("关闭测试连接池超过 2 秒，未确认所有连接已关闭".into());
+            }
+            // 即使关池未完成，也尝试删除本次已确认创建的 schema。数据库另有语句时限。
+            let dropped = timeout(Duration::from_secs(3), async {
+                let mut tx = root.begin().await?;
+                sqlx::query("SET LOCAL statement_timeout = '2s'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await
+            })
+            .await;
+            if let Err(error) = fixture_sql_result(dropped) {
+                diagnostics.push(format!("删除专属 schema 失败或未确认：{error}"));
+            }
+            Some(result)
+        }
+        Err(error) => {
+            diagnostics.push(format!("创建专属 schema 未确认，未尝试删除：{error}"));
+            None
+        }
+    };
+    if timeout(Duration::from_secs(1), root.close()).await.is_err() {
+        diagnostics.push("关闭根连接池超过 1 秒，未确认所有连接已关闭".into());
     }
-    pool.close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&root)
-        .await
-        .unwrap();
-    root.close().await;
-    result.expect("执行不超过50秒").expect("合成事务回归");
+    for diagnostic in &diagnostics {
+        eprintln!("{case:?} [{schema}]: {diagnostic}");
+    }
+    match result {
+        Some(Ok(Err(error))) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Some(Ok(Err(_))) => panic!("{case:?}: 测试任务意外取消"),
+        Some(Err(_)) => {
+            if let Some(error) = late_panic {
+                eprintln!("{case:?}: 测试超过 45 秒截止时间，随后捕获到原始 panic");
+                std::panic::resume_unwind(error);
+            }
+            panic!("{case:?}: 测试超过 45 秒截止时间");
+        }
+        None => panic!("{case:?}: 未能建立测试 schema {schema}"),
+        Some(Ok(Ok(()))) => assert!(diagnostics.is_empty(), "{case:?}: 测试资源清理未完成"),
+    }
 }
 async fn contract(pool: &PgPool, case: ContractCase) {
     sqlx::migrate!("../../migrations").run(pool).await.unwrap();
@@ -843,7 +916,11 @@ async fn history_final_check_contract(pool: &PgPool, fixture: &Fixture, user: i6
                 }
                 () = wait_for_release => {}
             }
-            locker.rollback().await.unwrap();
+            // SQLx 在取消显式回滚时只安排后续回滚，必须等到成功返回才能继续断言。
+            fixture_sql_result(timeout(Duration::from_secs(2), locker.rollback()).await)
+                .unwrap_or_else(|error| {
+                    panic!("{disclosure}/{expiry}: 回滚知识头锁事务失败，阻塞事务 PID {blocker}，{error}")
+                });
             let (status, response) = tokio::time::timeout(Duration::from_secs(5), request)
                 .await
                 .unwrap_or_else(|_| panic!("{disclosure}/{expiry}: 释放知识头锁后请求必须结束"));

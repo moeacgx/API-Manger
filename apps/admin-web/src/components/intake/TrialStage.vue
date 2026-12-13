@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { RefreshCw, Play, Ban } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import DispatchCheckDialog from './DispatchCheckDialog.vue'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { Check, X } from '@lucide/vue'
 import { decideTrial, IntakeApiError } from '@/api/intake'
@@ -177,6 +178,7 @@ onMounted(() => void run(refresh))
         <p>规则 {{ item.rule_id }} v{{ item.rule_version }} · 折算 {{ item.price }}× · 报价 {{ item.quote_id }}</p>
         <p v-if="item.decision">{{ item.decision === 'approve' ? '批准记录（未下发）' : '驳回记录' }} · 用户 {{ item.reviewer }} · {{ formatTimestamp(item.decided_at) }} · {{ item.decision_reason || '无备注' }}</p>
         <p>观察 {{ item.seconds }} 秒 · {{ item.start ? formatTimestamp(item.start) : '尚未开始' }} 至 {{ item.end ? formatTimestamp(item.end) : '未定' }}</p></div>
+      <DispatchCheckDialog v-if="item.decision && item.can_decide" :job="item.job_id" />
       <Button v-if="item.can_decide && item.state === 'pending_review'" size="sm" :disabled="busy" @click="review=item; note=''; failure=''">审核模型</Button>
       <Button v-if="!['stopped','rejected','invalidated','failed','blocked'].includes(item.state)" variant="outline" size="sm" :disabled="busy" @click="run(async () => { await stopTrial(item.job_id); await refresh() })"><Ban aria-hidden="true" />停止流转</Button>
     </div>

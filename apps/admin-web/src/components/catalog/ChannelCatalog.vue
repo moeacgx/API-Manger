@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import ManualIntakeDialog from '@/components/intake/ManualIntakeDialog.vue'
+import DispatchCheckDialog from '@/components/intake/DispatchCheckDialog.vue'
 import { isValidSiteId } from '@/api/quality'
 import type { ChannelIntent } from '@/lib/app-pages'
 import { useCatalog, type CatalogTab } from '@/composables/useCatalog'
@@ -526,6 +527,7 @@ function onSourceImported() {
           稳定标签
         </Button>
         <ImportedChannelsDialog v-if="canManageTaxonomy" @open-site="openSite" />
+        <DispatchCheckDialog v-if="canManageTaxonomy && initialTab === 'collected'" />
         <Button v-if="canManageTaxonomy && initialTab === 'models'" variant="outline" data-action="discover" :aria-expanded="discovering" @click="discovering = !discovering">
           <Globe aria-hidden="true" />{{ discovering ? '返回目录' : '站点采集' }}
         </Button>

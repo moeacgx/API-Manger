@@ -618,6 +618,16 @@ export interface IntakeRequestOptions {
   fetchImpl?: typeof fetch
 }
 
+export interface DispatchCheck {
+  job: string; account: string; group: string; upstream: string; model: string; line: string
+  target: RuleTarget; price: string; state: 'invalid' | 'conflict' | 'unverified' | 'proposed'
+  reasons: string[]; rounds: number[] | null; decision: 'approve' | 'reject'; owner: 'unknown'; dispatchable: false
+}
+export function preflight(page: number, job?: string) {
+  return request<{items: DispatchCheck[]; total: number; trusted_readback: false}>(
+    `/preflight${buildQuery({page,job})}`, {})
+}
+
 export interface IntakeTrial {
   review_version: number; can_decide: boolean; rule_id: string; rule_version: number; line_id: string
   quote_id: string; price: string; vendor: string; tags: string[]

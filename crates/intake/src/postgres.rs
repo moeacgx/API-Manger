@@ -118,6 +118,12 @@ async fn register_plan(conn: &mut PgConnection, plan: &Plan) -> Result<(), Error
 }
 
 impl Intake {
+    pub async fn preflight_actor(&self, conn: &mut PgConnection) -> Result<i64, Error> {
+        let actor = self.identity.as_ref().ok_or(Error::Unauthenticated)?.installation(conn,false).await?;
+        if actor.role != api_manger_access::Role::Administrator { return Err(Error::Forbidden); }
+        Ok(actor.id)
+    }
+
     pub async fn trial_reviewer(&self, conn: &mut PgConnection, instance: i64) -> Result<i64, Error> {
         let identity = self.identity.as_ref().ok_or(Error::Unauthenticated)?;
         let actor = identity.installation(conn,true).await?;

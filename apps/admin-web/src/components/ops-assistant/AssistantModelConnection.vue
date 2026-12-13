@@ -107,7 +107,7 @@ watch(
         <p>模型连接服务未就绪；不影响此处的其他全局设置。</p>
         <p class="text-xs">部署须包含模型连接路由、迁移 242、API 地址白名单和服务身份可读的独立密钥文件。请确认当前 API 包与包外配置一致，修复后重新读取。</p>
         <p v-if="props.role !== 'administrator'" class="text-xs">请联系部署管理员核对配置；当前账号不能管理全局密钥。</p>
-        <Button v-if="editable" type="button" size="sm" variant="outline" class="mt-1 w-fit" :disabled="state.phase === 'loading'" @click="c.refresh()"><RefreshCw aria-hidden="true" />重试读取</Button>
+        <Button v-if="editable" type="button" size="sm" variant="outline" class="mt-1 w-fit" :disabled="busy.saving || busy.fetching" @click="c.refresh()"><RefreshCw aria-hidden="true" />重试读取</Button>
         <Button type="button" size="sm" variant="ghost" class="w-fit" @click="emit('dismiss-unavailable')">知道了</Button>
       </div>
     </Alert>

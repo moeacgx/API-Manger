@@ -137,7 +137,7 @@ onDeactivated(() => {
             :role="props.role"
             :api="props.agentApi"
             :model-connection-api="props.modelConnectionApi"
-            @default-model="generation.value++; defaultModel = $event"
+            @default-model="generation++; defaultModel = $event"
             @dismiss-unavailable="dismissUnavailable"
           />
           <AssistantActionPanel v-else :role="props.role" :api="props.agentApi" />

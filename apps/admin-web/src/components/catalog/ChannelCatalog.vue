@@ -414,7 +414,7 @@ watch(
       pendingRankedGroup.value = null
       return
     }
-    if (phase === 'ready' && detail.value.id === target.siteId) {
+    if (phase === 'ready' && 'id' in detail.value && detail.value.id === target.siteId) {
       void focusRankedGroup(target.siteId, target.groupId)
     }
   },

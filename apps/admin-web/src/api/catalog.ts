@@ -54,6 +54,8 @@ export interface SiteSummary {
   collection_state: CollectionState
   authorization_state: AuthorizationState
   group_count: number
+  account_count?: number
+  configured_count?: number
   /** 契约允许增量字段：站点详情里的原始字段会一并返回，界面按原样展示。 */
   [key: string]: unknown
 }

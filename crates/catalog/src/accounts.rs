@@ -25,15 +25,13 @@ impl Catalog {
             return Err(Error::Forbidden);
         }
         let lock = if write { "FOR NO KEY UPDATE" } else { "FOR SHARE" };
-        let collected = sqlx::query_scalar::<_, bool>(&format!(
-            "SELECT collected FROM catalog_sites WHERE id=$1 {lock}"
+        // The first account must be accessible before the first login is saved.
+        sqlx::query_scalar::<_, String>(&format!(
+            "SELECT id FROM catalog_sites WHERE id=$1 {lock}"
         ))
         .bind(site)
         .fetch_one(conn)
         .await?;
-        if !collected {
-            return Err(Error::Invalid);
-        }
         Ok(actor.id)
     }
 

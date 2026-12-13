@@ -201,7 +201,7 @@ const groups = computed<GroupBlock[]>(() => {
     >
       <p class="font-medium text-foreground">{{ modelKey === null ? '没有符合条件的模型线路' : '没有符合条件的分组' }}</p>
       <p class="mx-auto mt-1 max-w-prose text-sm text-muted-foreground">
-        {{ hasFilters ? '当前搜索或筛选没有命中记录。' : '目录里还没有模型线路；先收录站点后才会出现。' }}
+        {{ hasFilters ? '当前搜索或筛选没有命中记录。' : '目录里还没有模型线路。' }}
       </p>
       <Button v-if="hasFilters" variant="outline" class="mt-4" @click="emit('clear-filters')">
         清除筛选

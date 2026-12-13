@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onDeactivated, ref, shallowRef, watch } from 'vue'
-import { Layers, LayoutGrid, Pencil, Plus, Star, Users } from '@lucide/vue'
+import { Layers, LayoutGrid, Pencil, Star, Users } from '@lucide/vue'
 import type { CatalogMetadata, CollectionState, SiteSummary } from '@/api/catalog'
 import { isValidSiteId } from '@/api/quality'
 import { Button } from '@/components/ui/button'
-import type { CatalogController, ListState } from '@/composables/useCatalog'
+import type { ListState } from '@/composables/useCatalog'
 import type { FavoriteStatus } from '@/composables/useFavorites'
-import { authorizationStatus, siteEntryText } from '@/lib/catalog-format'
+import { collectionStatus, siteEntryText } from '@/lib/catalog-format'
 import CatalogPagination from './CatalogPagination.vue'
 import FavoriteButton from './FavoriteButton.vue'
 import SiteIcon from './SiteIcon.vue'
@@ -15,12 +15,10 @@ import SiteOperationsDialog from './SiteOperationsDialog.vue'
 
 const props = defineProps<{
   state: ListState<SiteSummary>
-  tab: CollectionState
+  tab: CollectionState | 'all'
   role?: string | null
   hasFilters: boolean
   busy: boolean
-  collect: CatalogController['collectSite']
-  collectingId: string | null
   favoriteStatus: (id: string) => FavoriteStatus
   favoritePending: ReadonlySet<string>
 }>()
@@ -30,6 +28,7 @@ const emit = defineEmits<{
   'add-site': []
   'clear-filters': []
   retry: []
+  'access-changed': [siteId: string]
   page: [page: number]
   saved: [metadata: CatalogMetadata]
   open: [id: string]
@@ -38,10 +37,8 @@ const emit = defineEmits<{
 
 type Panel = 'groups' | 'accounts' | 'edit'
 const compact = ref(false)
-const access = ref('')
 const starred = ref(false)
-const admin = computed(() => props.tab === 'collected' && props.role === 'administrator')
-const counts = ref(new Map<string, { total: number; configured: number }>())
+const admin = computed(() => props.role === 'administrator')
 const selected = shallowRef<{ site: SiteSummary; panel: Panel } | null>(null)
 const refreshing = ref(false)
 const library = ref<HTMLElement | null>(null)
@@ -50,7 +47,6 @@ let scrollY = 0
 
 // 服务端只支持按收录范围、关键词分页。额外筛选仅作用于本页，保留原分页总数。
 const visible = computed(() => props.state.items.filter(site =>
-  (!access.value || site.authorization_state === access.value) &&
   (!starred.value || props.favoriteStatus(site.id) === 'favorited'),
 ).map(site => ({
   ...site,
@@ -59,17 +55,15 @@ const visible = computed(() => props.state.items.filter(site =>
 })))
 const pendingFavorites = computed(() => props.state.items.some(site => props.favoriteStatus(site.id) === 'unknown'))
 function resetLocal() {
-  access.value = ''
   starred.value = false
 }
 function count(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '未知'
 }
 function open(site: SiteSummary, panel: Panel, event: MouseEvent) {
-  if (selected.value || props.collectingId || !isValidSiteId(site.id) || site.collection_state !== props.tab) return
+  if (selected.value || !isValidSiteId(site.id) || (props.tab !== 'all' && site.collection_state !== props.tab)) return
   trigger = event.currentTarget as HTMLElement
   scrollY = window.scrollY
-  counts.value.delete(site.id)
   selected.value = { site, panel }
 }
 function close(restore = true) {
@@ -93,6 +87,11 @@ function refresh(metadata?: CatalogMetadata) {
   if (metadata) emit('saved', metadata)
   else emit('retry')
 }
+function accessChanged() {
+  if (!selected.value) return
+  refreshing.value = true
+  emit('access-changed', selected.value.site.id)
+}
 watch(() => props.state, state => {
   if (state.phase !== 'loading') refreshing.value = false
 })
@@ -105,13 +104,7 @@ function showDetail(groupId?: string) {
 }
 watch(() => props.tab, resetLocal)
 watch([() => props.role, () => props.tab], () => {
-  counts.value.clear()
   close()
-})
-watch(() => props.state.items, items => {
-  for (const id of counts.value.keys()) {
-    if (!items.some(site => site.id === id)) counts.value.delete(id)
-  }
 })
 onDeactivated(() => close(false))
 </script>
@@ -134,27 +127,20 @@ onDeactivated(() => close(false))
       @add-site="emit('add-site')" @retry="emit('retry')" @clear-filters="emit('clear-filters')" />
     <template v-else>
       <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <select v-if="tab === 'collected'" v-model="access" aria-label="按本页接入状态筛选"
-          class="min-h-9 max-w-full rounded-md border bg-card px-2 text-foreground focus-visible:outline-ring">
-          <option value="">本页全部接入状态</option>
-          <option value="authorized">已授权</option><option value="expired">授权过期</option>
-          <option value="unconfigured">未配置接入</option>
-        </select>
         <Button size="sm" variant="outline" :aria-pressed="starred" class="text-xs aria-pressed:bg-accent aria-pressed:text-primary" @click="starred = !starred">
           <Star :class="starred ? 'fill-current' : ''" aria-hidden="true" />本页仅收藏
         </Button>
         <span v-if="starred && pendingFavorites">仅显示已确认的收藏，完整列表见「我的收藏」。</span>
-        <span v-if="admin">打开站点后显示可见账号数，已配置连接不代表在线。</span>
-        <span v-if="tab === 'uncollected'">卡片统计目录分组，公开参考另计。收录后仍需单独授权。</span>
-        <span class="ml-auto" role="status">共 {{ state.total }} 个站点 · 本页 {{ state.items.length }} 个<template v-if="access || starred"> · 显示 {{ visible.length }} 个</template></span>
+        <span>至少一个可见账号已保存登录信息即为已收录。</span>
+        <span class="ml-auto" role="status">共 {{ state.total }} 个站点 · 本页 {{ state.items.length }} 个<template v-if="starred"> · 显示 {{ visible.length }} 个</template></span>
       </div>
       <ul v-if="visible.length" aria-label="站点卡片" data-testid="site-list" class="tiles grid min-w-0" :class="{ compact }" :aria-busy="refreshing">
         <li v-for="site in visible" :key="site.id" class="relative flex min-w-0 flex-col rounded-xl border bg-card transition-shadow hover:border-primary/50 hover:shadow-sm focus-within:border-primary motion-reduce:transition-none">
-          <p v-if="!isValidSiteId(site.id) || site.collection_state !== tab" class="p-4 text-sm text-muted-foreground">{{ site.name }} · 站点标识或收录状态待核对</p>
+          <p v-if="!isValidSiteId(site.id) || !['collected', 'uncollected'].includes(site.collection_state) || (tab !== 'all' && site.collection_state !== tab)" class="p-4 text-sm text-muted-foreground">{{ site.name }} · 站点标识或收录状态待核对</p>
           <template v-else>
-          <button type="button" :disabled="!!collectingId" class="group flex min-w-0 flex-1 cursor-pointer flex-col justify-between rounded-t-xl text-left focus-visible:outline-2 focus-visible:outline-ring"
+          <button type="button" class="group flex min-w-0 flex-1 cursor-pointer flex-col justify-between rounded-t-xl text-left focus-visible:outline-2 focus-visible:outline-ring"
             :class="compact ? 'gap-2 p-3' : 'gap-3.5 p-4'" :data-site-id="site.id" aria-haspopup="dialog"
-            :aria-label="`查看 ${site.name} 的分组，${siteEntryText(site.entry_url, true)}，${authorizationStatus(site.authorization_state)?.text ?? '接入状态未知'}`" @click="open(site, 'groups', $event)">
+            :aria-label="`查看 ${site.name} 的分组，${siteEntryText(site.entry_url, true)}，${collectionStatus(site.collection_state).text}`" @click="open(site, 'groups', $event)">
             <span class="flex w-full min-w-0 items-center gap-2.5 pr-8">
               <SiteIcon :site-id="site.id" :name="site.name" :size-class="compact ? 'size-8' : 'size-10'" />
               <span class="min-w-0">
@@ -163,12 +149,11 @@ onDeactivated(() => close(false))
               </span>
             </span>
             <span class="flex w-full flex-wrap items-center justify-between gap-1 text-xs text-muted-foreground">
-              <span class="inline-flex items-center gap-1.5 font-medium" :class="{ 'text-primary': site.authorization_state === 'authorized', 'text-warning': site.authorization_state === 'expired' }">
-                <span class="size-1.5 rounded-full bg-current" />{{ admin && counts.has(site.id) ? '站点' : '' }}{{ authorizationStatus(site.authorization_state)?.text ?? '接入状态未知' }}
+              <span class="inline-flex items-center gap-1.5 font-medium" :class="{ 'text-primary': site.collection_state === 'collected' }">
+                <span class="size-1.5 rounded-full bg-current" />{{ collectionStatus(site.collection_state).text }}
               </span>
-              <span v-if="tab === 'uncollected'">公开参考</span>
-              <span v-else-if="admin && counts.has(site.id)">{{ counts.get(site.id)?.total ? `账号已配置 ${counts.get(site.id)?.configured}/${counts.get(site.id)?.total}` : '暂无账号' }}</span>
-              <span v-else>已收录</span>
+              <span v-if="admin && site.collection_state === 'collected'">已保存登录 {{ count(site.configured_count) }} 个账号</span>
+              <span v-else-if="admin">账号 {{ count(site.account_count) }}</span>
             </span>
           </button>
           <span class="absolute top-2 right-1.5">
@@ -177,20 +162,17 @@ onDeactivated(() => close(false))
               @add="emit('favorite-add', site.id)" @remove="emit('favorite-remove', site.id)" />
           </span>
           <div class="rail flex flex-wrap items-center border-t px-1" :class="compact ? 'py-0.5' : 'py-1'">
-            <Button variant="ghost" size="sm" :disabled="!!collectingId" aria-haspopup="dialog" :aria-label="`打开 ${site.name} 的分组，目录分组数 ${count(site.group_count)}`" @click="open(site, 'groups', $event)">
+            <Button variant="ghost" size="sm" aria-haspopup="dialog" :aria-label="`打开 ${site.name} 的分组，目录分组数 ${count(site.group_count)}`" @click="open(site, 'groups', $event)">
               <Layers aria-hidden="true" />分组 <b>{{ count(site.group_count) }}</b>
             </Button>
             <template v-if="admin">
-              <Button variant="ghost" size="sm" aria-haspopup="dialog" :aria-label="`${site.name} 账号与接入，账号数 ${count(counts.get(site.id)?.total)}`" @click="open(site, 'accounts', $event)">
-                <Users aria-hidden="true" />账号 <b>{{ count(counts.get(site.id)?.total) }}</b>
+              <Button variant="ghost" size="sm" aria-haspopup="dialog" :aria-label="`${site.name} ${site.collection_state === 'collected' ? '账号与接入' : '配置登录并收录'}，账号数 ${count(site.account_count)}`" @click="open(site, 'accounts', $event)">
+                <Users aria-hidden="true" />{{ site.collection_state === 'collected' ? '账号' : '收录' }} <b v-if="site.collection_state === 'collected'">{{ count(site.account_count) }}</b>
               </Button>
               <Button variant="ghost" size="sm" aria-haspopup="dialog" :aria-label="`编辑 ${site.name} 资料`" @click="open(site, 'edit', $event)">
                 <Pencil aria-hidden="true" />编辑
               </Button>
             </template>
-            <Button v-else-if="tab === 'uncollected'" variant="ghost" size="sm" :disabled="busy || !!collectingId" :aria-label="`收录 ${site.name}`" @click="collect(site.id)">
-              <Plus aria-hidden="true" />{{ collectingId === site.id ? '收录中…' : '收录' }}
-            </Button>
           </div>
           </template>
         </li>
@@ -203,8 +185,8 @@ onDeactivated(() => close(false))
       :page="state.page" :limit="state.limit" :total="state.total" :count="state.items.length" :disabled="busy || refreshing" @page="emit('page', $event)" />
 
     <SiteOperationsDialog v-if="selected" :key="selected.site.id" :site="selected.site" :initial-panel="selected.panel"
-      :admin="admin" :collect="collect" :refreshing="refreshing" @close="close()" @detail="showDetail" @saved="refresh" @group-created="refresh()"
-      @counts="(id, value) => { if (id === selected?.site.id) counts.set(id, value) }" />
+      :admin="admin" :refreshing="refreshing" @close="close()" @detail="showDetail" @saved="refresh" @group-created="refresh()"
+      @access-changed="accessChanged" />
   </section>
 </template>
 

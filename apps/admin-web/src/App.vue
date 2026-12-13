@@ -190,7 +190,7 @@ function navigate(target: AppPage) {
         :channel-intent="channelIntent"
         @open-quality="openQualityTarget"
         heading="站点与账号维护"
-        :description="personal ? '在站点资料的 API 连接中配置上游。' : '已收录与未收录站点、来源与配置。收录只是登记来源，授权接入与上架各自独立。'"
+        description="至少一个可见账号已保存登录信息的站点归入已收录。收藏、同步状态与上架不影响收录。"
         @detail-change="setCatalogDetail"
       />
       <SetupPage v-else-if="page === 'setup'" :role="session.user.role" :owner-id="personal ? session.user.id : undefined" />

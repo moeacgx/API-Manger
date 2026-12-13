@@ -92,7 +92,8 @@ onActivated(() => {
     void ops.refreshChoices()
     return
   }
-  if (home.value.scope !== null && home.value.phase === 'idle') void ops.reload()
+  // 离开首页时可能已保存账号登录信息，返回后重新读取当前收藏分组的报价范围。
+  if (home.value.scope !== null && (home.value.phase === 'idle' || home.value.phase === 'ready')) void ops.reload()
 })
 
 watch(

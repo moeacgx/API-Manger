@@ -33,7 +33,7 @@ options AS (
     FROM catalog_groups g
     LEFT JOIN catalog_account_groups ag ON ag.site_id=g.site_id AND ag.group_id=g.id
     LEFT JOIN catalog_upstream_accounts account ON account.site_id=ag.site_id AND account.id=ag.account_id
-    WHERE account.apw_batch IS NULL
+    WHERE account.apw_batch IS NULL AND (account.actor_id IS NULL OR account.actor_id=$11)
     UNION ALL
     SELECT 'apw:'||jsonb_build_array(a.source_instance,a.channel_id,a.group_data->>'id')::text,
       'account_group',coalesce(a.site_id,account.site_id),account.id,coalesce(account.display_name,a.channel_data->>'name'),
@@ -51,7 +51,7 @@ options AS (
 ), candidates AS MATERIALIZED (
     SELECT i.*,s.name AS site_name,s.entry_url,s.authorization_state,
       CASE WHEN s.id IS NULL THEN 'unknown' WHEN s.collected THEN 'collected' ELSE 'uncollected' END AS collection_state
-    FROM identities i LEFT JOIN catalog_sites s ON s.id=i.site_id
+    FROM identities i LEFT JOIN directory_sites s ON s.id=i.site_id
     WHERE ($12::text IS NULL OR i.site_id=$12) AND ($13::text IS NULL OR i.account_id=$13)
 ), work AS MATERIALIZED (
     -- Only scope/site/account restrictions commute with this early page.

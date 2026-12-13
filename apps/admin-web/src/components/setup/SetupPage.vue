@@ -91,7 +91,7 @@ onActivated(() => { active.value = true })
           <summary class="cursor-pointer rounded-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
             运营助手暂不启用 <span class="ml-2 font-normal text-primary">{{ expanded ? '收起' : '查看说明与连接设置' }}</span>
           </summary>
-          <p class="mt-3 text-sm text-muted-foreground">模型连接独立于助手和操作审批。保存连接不会启用助手。上游账号与接入许可请到「渠道管理 → 已收录站点 → 账号 / 接入」核对。</p>
+          <p class="mt-3 text-sm text-muted-foreground">模型连接独立于助手和操作审批。保存连接不会启用助手。上游账号与接入许可请到「渠道管理 → 全部站点 → 账号与接入」核对。</p>
           <AssistantModelConnection
             v-if="active && expanded && tab === 'model'" class="mt-4" :role="role"
             @dismiss-unavailable="expanded = false"
@@ -111,7 +111,7 @@ onActivated(() => { active.value = true })
       <h2 class="text-lg font-semibold">全局参数</h2>
       <PlanDefaultsSection />
       <AssistantModelConnection :role="role" />
-      <p class="text-sm text-muted-foreground">上游账号与接入许可请到「渠道管理 → 已收录站点 → 账号 / 接入」核对。</p>
+      <p class="text-sm text-muted-foreground">上游账号与接入许可请到「渠道管理 → 全部站点 → 账号与接入」核对。</p>
     </section>
     <AccessSettingsSection :api="api" />
   </section>

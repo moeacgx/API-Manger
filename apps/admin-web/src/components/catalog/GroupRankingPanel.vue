@@ -34,7 +34,6 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   'open-group': [target: { siteId: string; groupId: string }]
-  'collect-site': [siteId: string]
   'manage-accounts': [target: { siteId: string; siteName: string }]
 }>()
 
@@ -197,12 +196,8 @@ function quoteReason(state: GroupCatalogRow['quote_state']): string {
   return messages[state]
 }
 
-function collectSite(row: GroupCatalogRow) {
-  if (row.site_id) emit('collect-site', row.site_id)
-}
-
 function manageAccounts(row: GroupCatalogRow) {
-  if (row.site_id && row.site_name && row.collection_state === 'collected') {
+  if (props.canManageVendors && row.site_id && row.site_name) {
     emit('manage-accounts', { siteId: row.site_id, siteName: row.site_name })
   }
 }
@@ -529,10 +524,8 @@ onBeforeUnmount(suspend)
                 <span v-else class="grid size-8 shrink-0 place-items-center rounded-md border bg-muted text-xs" aria-hidden="true">?</span>
                 <span class="font-medium">{{ row.site_name ?? '未映射站点' }}</span>
               </div>
-              <span class="mt-1 block text-xs text-muted-foreground">{{ row.collection_state === 'unknown' ? '收录状态未知' : row.collection_state === 'collected' ? '已收录' : '未收录' }}</span>
-              <span class="block text-xs text-muted-foreground">当前接入 {{ row.authorization_state ?? '未知' }}</span>
-              <Button v-if="row.collection_state === 'uncollected' && row.site_id" size="sm" variant="outline" class="mt-2" @click="collectSite(row)">收录站点</Button>
-              <Button v-if="row.collection_state === 'collected' && row.site_id" size="sm" variant="outline" class="mt-2" @click="manageAccounts(row)">账号 / 接入</Button>
+              <span v-if="row.site_id" class="mt-1 block text-xs text-muted-foreground">{{ row.collection_state === 'collected' ? '已收录' : '未收录' }}</span>
+              <Button v-if="canManageVendors && row.site_id && row.site_name" size="sm" variant="outline" class="mt-2" @click="manageAccounts(row)">{{ row.collection_state === 'collected' ? '账号 / 接入' : '配置登录并收录' }}</Button>
             </td>
             <td class="p-3">
               <template v-if="row.account_id">
@@ -541,7 +534,7 @@ onBeforeUnmount(suspend)
                 <span v-if="row.account_parent_id" class="block text-xs text-muted-foreground">父渠道 #{{ row.account_parent_id }}</span>
                 <span class="block text-xs text-muted-foreground">来源余额比例 {{ row.account_balance_scale ?? '未知' }}（不代替核验报价）</span>
                 <span class="block text-xs text-muted-foreground">归档状态：渠道 {{ row.source_channel_enabled === null ? '未知' : row.source_channel_enabled ? '启用' : '停用' }} · 分组 {{ row.source_group_available === null ? '未知' : row.source_group_available ? '可用' : '不可用' }}</span>
-                <span class="block text-xs text-amber-800">独立账号凭据未配置；不会回落到站点级连接</span>
+                <span class="block text-xs text-muted-foreground">账号登录信息请在「账号与接入」中核对。</span>
               </template>
               <span v-else class="text-muted-foreground">无账号归属</span>
               <span class="mt-1 block text-xs">平台：{{ row.platform ?? '未知' }}</span>
@@ -638,7 +631,7 @@ onBeforeUnmount(suspend)
     <Dialog :open="reference !== null" @update:open="(open) => { if (!open) closeReference() }">
       <DialogContent class="max-h-[85dvh] overflow-y-auto">
         <DialogTitle>公开分组参考</DialogTitle>
-        <DialogDescription>公开快照仅作来源参考；查看或收录都不会创建账号、授权、试测或下游绑定。</DialogDescription>
+        <DialogDescription>公开快照仅作来源参考。保存登录信息后归入已收录，分组可用性和令牌权限需单独核对。</DialogDescription>
         <div v-if="reference" class="space-y-3 text-sm">
           <p class="font-medium">{{ reference.site_name }} · {{ reference.group_name }}</p>
           <p>上游稳定键：{{ reference.upstream_key }}</p>

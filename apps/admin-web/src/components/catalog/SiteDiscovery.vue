@@ -1,11 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Database, Globe, RefreshCw } from '@lucide/vue'
-import { siteEntryText } from '@/lib/catalog-format'
 import { Button } from '@/components/ui/button'
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import type { useSources } from '@/composables/useSources'
-import { useCatalog, type CatalogController } from '@/composables/useCatalog'
+import { useCatalog } from '@/composables/useCatalog'
 import CatalogPagination from './CatalogPagination.vue'
 import SiteList from './SiteList.vue'
 import SourceLink from './SourceLink.vue'
@@ -13,11 +11,10 @@ import SourcesPanel from './SourcesPanel.vue'
 
 const props = defineProps<{
   sources: ReturnType<typeof useSources>
-  collect: CatalogController['collectSite']
   busy: boolean
-  collectingId: string | null
+  reloadToken: number
 }>()
-const emit = defineEmits<{ open: [id: string]; imported: []; 'add-site': [] }>()
+const emit = defineEmits<{ open: [id: string]; imported: []; 'add-site': []; 'manage-accounts': [target: { siteId: string; siteName: string }] }>()
 const selection = ref('')
 const entries = computed(() => props.sources.capabilities.value.phase === 'ready'
   ? props.sources.capabilities.value.data?.sources ?? [] : [])
@@ -26,10 +23,7 @@ const sourceId = computed(() => current.value?.id)
 const { sites, view, setTab, setPage, reload } = useCatalog({
   initialTab: 'uncollected', autoLoad: false, discoverySource: () => sourceId.value,
 })
-const pendingId = ref<string | null>(null)
-const candidate = computed(() => sites.value.phase === 'ready' && view.value.tab === 'uncollected'
-  ? sites.value.items.find(site => site.id === pendingId.value) : undefined)
-watch(sourceId, () => { pendingId.value = null })
+watch(() => props.reloadToken, () => { if (sourceId.value) void reload() })
 void props.sources.loadCapabilities()
 
 function resetPage() {
@@ -41,13 +35,9 @@ watch(sourceId, resetPage, { immediate: true, flush: 'sync' })
 watch(() => sourceId.value && props.sources.attempts.value[sourceId.value]?.state, state => {
   if (state === 'succeeded') resetPage()
 })
-async function confirmSite() {
-  if (!candidate.value || props.busy || props.collectingId) return
-  const id = candidate.value.id
-  pendingId.value = null
-  const source = sourceId.value
-  const result = await props.collect(id)
-  if (result.ok && source === sourceId.value) resetPage()
+function configure(id: string) {
+  const site = sites.value.items.find(item => item.id === id)
+  if (site) emit('manage-accounts', { siteId: id, siteName: site.name })
 }
 </script>
 
@@ -74,28 +64,16 @@ async function confirmSite() {
     <SourcesPanel :sources="sources" :source-id="sourceId" @imported="resetPage(); emit('imported')" />
     <template v-if="sourceId">
       <div class="flex flex-wrap items-center gap-2">
-        <Button v-for="tab in (['uncollected', 'collected'] as const)" :key="tab" :data-results="tab"
+        <Button v-for="tab in (['all', 'collected', 'uncollected'] as const)" :key="tab" :data-results="tab"
           :variant="view.tab === tab ? 'default' : 'outline'" :aria-pressed="view.tab === tab" @click="setTab(tab)">
           <Globe v-if="tab === 'uncollected'" aria-hidden="true" /><Database v-else aria-hidden="true" />
-          {{ tab === 'uncollected' ? '新增候选（未收录）' : '已收录' }}
+          {{ tab === 'all' ? '全部' : tab === 'uncollected' ? '未收录' : '已收录' }}
         </Button>
         <Button variant="ghost" :disabled="sites.phase === 'loading'" @click="resetPage"><RefreshCw aria-hidden="true" />重读列表</Button>
       </div>
-      <SiteList :key="sourceId" :state="sites" :tab="view.tab === 'collected' ? 'collected' : 'uncollected'"
-        :has-filters="false" :busy="busy" :collecting-id="collectingId" role="administrator"
-        @open="emit('open', $event)" @collect="pendingId = $event" @add-site="emit('add-site')" @retry="reload" />
-      <Dialog :open="!!candidate" @update:open="open => { if (!open) pendingId = null }">
-        <DialogContent v-if="candidate">
-          <div class="space-y-4 break-all p-5">
-            <DialogTitle>确认收录 {{ candidate.name }}？</DialogTitle>
-            <DialogDescription>来源：{{ sourceId }} · 入口：{{ siteEntryText(candidate.entry_url) }}。仅登记站点，不授权、不试测、不写入下游。</DialogDescription>
-            <div class="flex justify-end gap-2">
-              <DialogClose as-child><Button variant="outline">取消</Button></DialogClose>
-              <Button :disabled="busy || !!collectingId" @click="confirmSite"><Database aria-hidden="true" />确认收录</Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <SiteList :key="sourceId" :state="sites" :tab="view.tab === 'models' ? 'all' : view.tab"
+        :has-filters="false" :busy="busy" role="administrator"
+        @open="emit('open', $event)" @collect="configure" @manage-accounts="configure" @add-site="emit('add-site')" @retry="reload" />
       <CatalogPagination v-if="sites.phase === 'ready' && sites.total" :page="sites.page" :limit="sites.limit"
         :total="sites.total" :count="sites.items.length" :disabled="busy" @page="setPage" />
     </template>

@@ -73,7 +73,8 @@ impl Catalog {
         sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
         sqlx::query("SET LOCAL statement_timeout='4s'").execute(&mut *tx).await?;
         let statement = format!(
-            "WITH viewer AS (SELECT $11::bigint AS actor_id,$12::text AS site_id), {}, {}",
+            "WITH viewer AS (SELECT $11::bigint AS actor_id,$12::text AS site_id), {}, {}, {}",
+            crate::postgres::SITE_COLLECTION,
             include_str!("archived_groups.sql"), include_str!("group_catalog.sql")
         );
         let result: Value = sqlx::query_scalar(&statement)

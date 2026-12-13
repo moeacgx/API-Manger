@@ -15,6 +15,7 @@ const emit = defineEmits<{
   'group-created': [accountId: string]
   'switch-account': [accountId: string]
   'reload-accounts': []
+  'access-changed': [siteId: string]
 }>()
 const accounts = ref<SiteAccounts | null>(null)
 const groupRows = ref<GroupCatalogRow[]>([])
@@ -66,6 +67,7 @@ function connectionSaved(record: SiteConnection) {
   if (!account || record.site_id !== props.siteId || record.account_id !== account.id) return
   account.configured = !!record.connection
   account.verified_at = record.connection?.verified_at ?? null
+  emit('access-changed', props.siteId)
 }
 defineExpose({ accounts, selectedId, selectAccount, busy, dirty, loading, error, reloadAccounts })
 
@@ -92,7 +94,12 @@ async function load(preferId?: string) {
     if (seq !== generation || current.signal.aborted) return
     if (data.site_id !== props.siteId || data.items.some(item => typeof item.id !== 'string' || !item.id.trim() || typeof item.configured !== 'boolean') ||
       new Set(data.items.map(item => item.id)).size !== data.items.length) throw new Error('账号归属异常')
+    const previous = accounts.value
     accounts.value = data
+    if (previous && (previous.items.length !== data.items.length ||
+      previous.items.filter(item => item.configured).length !== data.items.filter(item => item.configured).length)) {
+      emit('access-changed', props.siteId)
+    }
     const preferred = preferId ?? selectedId.value
     const nextId = data.items.some((item) => item.id === preferred)
       ? preferred
@@ -262,7 +269,7 @@ onBeforeUnmount(() => {
     <header class="flex flex-wrap items-start justify-between gap-2">
       <div>
         <h3 class="font-semibold">{{ siteName }} · 账号与渠道</h3>
-        <p class="text-sm text-muted-foreground">每个账号使用独立连接作用域。来源归属不等于授权。</p>
+        <p class="text-sm text-muted-foreground">选择或创建账号，然后保存登录信息。任一可见账号保存后，站点即归入已收录。</p>
       </div>
       <Button variant="outline" :disabled="loading || busy" @click="embedded ? emit('reload-accounts') : reloadAccounts()">{{ loading ? '读取中…' : '重新读取账号' }}</Button>
     </header>
@@ -282,7 +289,7 @@ onBeforeUnmount(() => {
           <select :value="selectedId" class="flex h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm" @change="onSelect">
             <option v-if="embedded || !selected" value="">新建账号…</option>
             <option v-for="account in accounts.items" :key="account.id" :value="account.id">
-              {{ account.display_name }}{{ account.channel_id ? ` · 来源渠道 ${account.channel_id}` : '' }} · {{ account.configured ? '已配置' : '未配置' }} · {{ account.id }}
+              {{ account.display_name }}{{ account.channel_id ? ` · 来源渠道 ${account.channel_id}` : '' }} · {{ account.configured ? '登录信息已保存' : '尚未保存登录信息' }} · {{ account.id }}
             </option>
           </select>
         </label>
@@ -302,7 +309,7 @@ onBeforeUnmount(() => {
           <li>来源：{{ selected.source ?? '人工创建' }}</li>
             <li>来源渠道：{{ selected.channel_id ?? '未设置' }}</li>
             <li>来源平台：{{ selected.platform ?? '未知' }}</li>
-          <li>本账号连接：{{ selected.configured ? `已保存 · ${formatTimestamp(selected.verified_at)}` : '未配置' }}</li>
+          <li>本账号登录信息：{{ selected.configured ? `已保存 · ${formatTimestamp(selected.verified_at)}` : '尚未保存' }}</li>
         </ul>
         <section v-if="selected" class="space-y-2 border-t pt-3" aria-label="所选账号分组">
           <template v-if="!embedded">

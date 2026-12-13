@@ -46,7 +46,7 @@ import GroupRawSources from './GroupRawSources.vue'
 
 const props = defineProps<{
   state: ListState<SiteSummary>
-  tab: Extract<CatalogTab, 'collected' | 'uncollected'>
+  tab: Exclude<CatalogTab, 'models'>
   hasFilters: boolean
   busy?: boolean
   collectingId?: string | null
@@ -127,6 +127,7 @@ async function loadDetail(id: string) {
     const detail = await catalogApi.fetchSite(id, { signal: controller.signal })
     // 站点已换、详情被收起或角色变了：这次结果作废，不写回右侧。
     if (seq !== detailSequence) return
+    if (detail.site?.id !== id) throw new CatalogApiError('invalid_response')
     pane.value = { phase: 'ready', id, detail }
   } catch (error) {
     if (seq !== detailSequence) return
@@ -218,7 +219,7 @@ function paneErrorCopy() {
       class="flex items-center gap-2 rounded-lg border bg-card p-4 text-sm text-muted-foreground"
     >
       <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-      {{ tab === 'collected' ? '正在载入已收录站点…' : '正在载入未收录站点…' }}
+      {{ tab === 'all' ? '正在载入全部站点…' : tab === 'collected' ? '正在载入已收录站点…' : '正在载入未收录站点…' }}
     </div>
 
     <Alert v-else-if="state.phase === 'error'" variant="destructive">
@@ -237,15 +238,15 @@ function paneErrorCopy() {
       class="rounded-lg border border-dashed bg-card p-8 text-center"
     >
       <p class="font-medium text-foreground">
-        {{ tab === 'collected' ? '还没有已收录站点' : '还没有发现未收录站点' }}
+        {{ tab === 'all' ? '暂无站点' : tab === 'collected' ? '还没有已收录站点' : '还没有发现未收录站点' }}
       </p>
       <p class="mx-auto mt-1 max-w-prose text-sm text-muted-foreground">
         {{
           hasFilters
             ? '当前搜索没有命中记录，可以换个关键词或清除筛选。'
             : tab === 'collected'
-              ? '添加站点后，它会出现在这里；收录不代表已授权接入。'
-              : '公开发现或手动录入的候选站点会出现在这里，收录前不会进入试测或下游。'
+              ? '请在未收录站点中选择账号并保存登录信息。'
+              : '公开发现或手动登记的站点可以在这里查看。'
         }}
       </p>
       <div class="mt-4 flex flex-wrap justify-center gap-2">
@@ -272,7 +273,7 @@ function paneErrorCopy() {
               <span class="font-normal tabular-nums text-muted-foreground">本页 {{ state.items.length }} / 共 {{ state.total }}</span>
             </h3>
             <span class="text-[11px] text-muted-foreground">
-              {{ tab === 'collected' ? '已收录' : '未收录' }}
+              {{ tab === 'all' ? '全部' : tab === 'collected' ? '已收录' : '未收录' }}
             </span>
           </div>
 
@@ -336,10 +337,10 @@ function paneErrorCopy() {
                     @remove="emit('favorite-remove', site.id)"
                   />
                   <Button variant="outline" size="sm" @click="emit('open', site.id)">打开分组</Button>
-                  <Button v-if="tab === 'collected' && canEditSite" variant="outline" size="sm" @click="emit('edit-site', site.id)">编辑资料</Button>
-                  <Button v-if="tab === 'collected' && canManageTaxonomy" variant="outline" size="sm" @click="emit('manage-accounts', site.id)">账号 / 接入</Button>
+                  <Button v-if="site.collection_state === 'collected' && canEditSite" variant="outline" size="sm" @click="emit('edit-site', site.id)">编辑资料</Button>
+                  <Button v-if="site.collection_state === 'collected' && canManageTaxonomy" variant="outline" size="sm" @click="emit('manage-accounts', site.id)">账号 / 接入</Button>
                   <Button
-                    v-if="tab === 'uncollected'"
+                    v-if="site.collection_state === 'uncollected' && canManageTaxonomy"
                     size="sm"
                     :disabled="busy || collectingId === site.id"
                     @click="emit('collect', site.id)"
@@ -350,7 +351,7 @@ function paneErrorCopy() {
                       aria-hidden="true"
                     />
                     <Plus v-else aria-hidden="true" />
-                    {{ collectingId === site.id ? '收录中' : '收录' }}
+                    配置登录并收录
                   </Button>
                 </div>
               </div>
@@ -360,7 +361,7 @@ function paneErrorCopy() {
           <p class="mt-2 px-1 text-[11px] text-muted-foreground">
             {{
               tab === 'uncollected'
-                ? '收录只保存基础资料与公开快照，不授权、不上架、不提交试测。'
+                ? '至少一个可见账号已保存登录信息即为已收录。'
                 : '选中站点后右侧才读取该站点详情。'
             }}
           </p>
@@ -417,7 +418,7 @@ function paneErrorCopy() {
                   打开分组
                 </Button>
                 <Button
-                  v-if="tab === 'uncollected'"
+                  v-if="selectedSummary.collection_state === 'uncollected' && canManageTaxonomy"
                   size="sm"
                   :disabled="busy || collectingId === selectedSummary.id"
                   @click="emit('collect', selectedSummary.id)"
@@ -428,12 +429,12 @@ function paneErrorCopy() {
                     aria-hidden="true"
                   />
                   <Plus v-else aria-hidden="true" />
-                  {{ collectingId === selectedSummary.id ? '收录中' : '收录' }}
+                  配置登录并收录
                 </Button>
               </div>
             </div>
             <p class="text-[11px] text-muted-foreground">
-              收录不授权，授权也不代表线路已上架；收藏只属于当前账号。
+              登录信息决定收录。收藏只属于当前用户，上架和授权需单独核对。
             </p>
           </div>
 

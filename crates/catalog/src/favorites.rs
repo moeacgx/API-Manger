@@ -6,7 +6,7 @@ impl Catalog {
         let identity = self.identity.as_ref().ok_or(Error::Unauthenticated)?;
         let mut tx = self.pool.begin().await?;
         let actor = identity.installation(&mut tx, false).await?;
-        let rows=sqlx::query("SELECT f.site_id,f.created_at,s.name,s.entry_url,s.collected FROM catalog_favorites f JOIN catalog_sites s ON s.id=f.site_id WHERE actor_id=$1 AND ($2::text IS NULL OR f.site_id COLLATE \"C\">$2 COLLATE \"C\") ORDER BY f.site_id COLLATE \"C\" LIMIT 51")
+        let rows=sqlx::query(&format!("WITH viewer AS (SELECT $1::bigint actor_id), {} SELECT f.site_id,f.created_at,s.name,s.entry_url,s.collected FROM catalog_favorites f JOIN directory_sites s ON s.id=f.site_id WHERE f.actor_id=$1 AND ($2::text IS NULL OR f.site_id COLLATE \"C\">$2 COLLATE \"C\") ORDER BY f.site_id COLLATE \"C\" LIMIT 51", crate::postgres::SITE_COLLECTION))
             .bind(actor.id).bind(after).fetch_all(&mut *tx).await?;
         let items=rows.iter().take(50).map(|r|Ok(json!({"site_id":r.try_get::<String,_>("site_id")?,"name":r.try_get::<String,_>("name")?,"entry_url":r.try_get::<String,_>("entry_url")?,"collected":r.try_get::<bool,_>("collected")?,"created_at":r.try_get::<chrono::DateTime<chrono::Utc>,_>("created_at")?}))).collect::<Result<Vec<Value>,sqlx::Error>>()?;
         let next = if rows.len() > 50 {

@@ -85,7 +85,6 @@ const {
   detail,
   notice,
   mutating,
-  collectingId,
   lastSavedGroupId,
   detailRefresh,
   classificationFailure,
@@ -106,7 +105,6 @@ const {
   closeDetail,
   showModel,
   backToSite,
-  collectSite,
   addSite,
   createTag,
   saveClassification,
@@ -134,6 +132,7 @@ const directoryView = ref<DirectoryView>(props.initialTab)
 const groupCatalogReloadToken = ref(0)
 const pendingRankedGroup = ref<{ siteId: string; groupId: string } | null>(null)
 const accountSite = ref<{ id: string; name: string } | null>(null)
+const accountManager = ref<InstanceType<typeof SiteAccountManager> | null>(null)
 const pendingSiteEditId = ref<string | null>(null)
 // Account archive projections must be read again after a role change.
 watch(() => props.role, () => {
@@ -141,6 +140,7 @@ watch(() => props.role, () => {
   accountSite.value = null
   pendingSiteEditId.value = null
   groupCatalogReloadToken.value++
+  if (directoryView.value !== 'groups' && !discovering.value) void reload()
 })
 // 每次打开都重新读取，以服务端的收藏列表为准。
 watch(favoritesOpen, (open) => {
@@ -392,13 +392,13 @@ const manualMaxMultiplier = computed(() => {
 
 function onTab(value: string | number) {
   if (typeof value !== 'string') return
-  if (props.management && value !== 'collected' && value !== 'uncollected') return
+  if (props.management && !['all', 'collected', 'uncollected'].includes(value)) return
   if (value === 'groups') {
     directoryView.value = 'groups'
     cancelList()
     return
   }
-  if (!['models', 'collected', 'uncollected'].includes(value)) return
+  if (!['models', 'all', 'collected', 'uncollected'].includes(value)) return
   const resumeList = directoryView.value === 'groups' && view.value.tab === value
   directoryView.value = value as CatalogTab
   if (resumeList) void reload()
@@ -465,12 +465,14 @@ watch(
   { flush: 'post' },
 )
 
-async function collectRankedSite(siteId: string) {
-  const result = await collectSite(siteId)
-  if (result.ok) groupCatalogReloadToken.value += 1
+function accessChanged(siteId: string) {
+  groupCatalogReloadToken.value++
+  if (directoryView.value !== 'groups') void reload()
+  if (detail.value.phase === 'ready' && detail.value.id === siteId) void refreshDetail(siteId)
 }
 
 function openAccountManager(siteId: string, name?: string | null) {
+  if (!canManageTaxonomy.value || !isValidSiteId(siteId)) return
   const site = sites.value.items.find((item) => item.id === siteId)
   accountSite.value = { id: siteId, name: name ?? site?.name ?? siteId }
 }
@@ -491,14 +493,20 @@ function returnToSite() {
 // 否则缓存中的详情页重新出现时，外壳会错误地补回通用页名。
 // 离开本页由 App 在页面切换时复位，不在这里发 false，避免与另一目录实例的激活顺序互相覆盖。
 watch(isModelDetail, (open) => emit('detail-change', open), { immediate: true })
-onActivated(() => emit('detail-change', isModelDetail.value))
+let resumed = false
+onActivated(() => {
+  emit('detail-change', isModelDetail.value)
+  if (resumed && discovering.value) groupCatalogReloadToken.value++
+  if (resumed && directoryView.value !== 'groups') void reload()
+  resumed = true
+})
 
 async function submitAddSite(input: CreateSiteInput) {
   addError.value = null
   const result = await addSite(input)
   if (result.ok) {
     addOpen.value = false
-    directoryView.value = 'collected'
+    directoryView.value = result.value.collection_state
     return
   }
   addError.value = describeCatalogError(result.error).detail
@@ -625,7 +633,7 @@ function onSourceImported() {
       />
     </template>
 
-    <SiteDiscovery v-else-if="discovering" :sources="sources" :collect="collectSite" :busy="mutating" :collecting-id="collectingId" @open="openSite" @imported="onSourceImported" @add-site="addOpen = true" />
+    <SiteDiscovery v-else-if="discovering" :sources="sources" :busy="mutating" :reload-token="groupCatalogReloadToken" @manage-accounts="openAccountManager($event.siteId, $event.siteName)" @open="openSite" @imported="onSourceImported" @add-site="addOpen = true" />
     <Tabs v-else :model-value="directoryView" @update:model-value="onTab">
       <TabsList :aria-label="management ? '渠道管理视图' : '渠道目录视图'">
         <TabsTrigger v-if="!management" value="models">
@@ -636,6 +644,7 @@ function onSourceImported() {
           <Tags aria-hidden="true" />
           站点分组排行
         </TabsTrigger>
+        <TabsTrigger value="all">全部站点</TabsTrigger>
         <TabsTrigger value="collected">
           <Database aria-hidden="true" />
           已收录站点
@@ -697,20 +706,18 @@ function onSourceImported() {
             :reload-token="groupCatalogReloadToken"
             :can-manage-vendors="canManageTaxonomy"
             @open-group="openRankedGroup"
-            @collect-site="collectRankedSite"
             @manage-accounts="openAccountManager($event.siteId, $event.siteName)"
           />
         </TabsContent>
 
-        <TabsContent v-if="management" :value="directoryView" class="space-y-4">
+        <TabsContent v-if="management || directoryView === 'all'" :value="directoryView" class="space-y-4">
           <SiteGrid
             :state="sites"
-            :tab="directoryView === 'collected' ? 'collected' : 'uncollected'"
+            :tab="directoryView === 'collected' || directoryView === 'uncollected' ? directoryView : 'all'"
             :role="role"
             :has-filters="view.q !== ''"
             :busy="mutating"
-            :collect="collectSite"
-            :collecting-id="collectingId"
+            @access-changed="accessChanged"
             :favorite-status="favoriteStatus"
             :favorite-pending="favoritePending"
             @favorite-add="addFavorite"
@@ -731,13 +738,12 @@ function onSourceImported() {
             tab="collected"
             :has-filters="view.q !== ''"
             :busy="mutating"
-            :collecting-id="collectingId"
             :role="role"
             :can-edit-site="role === 'administrator'"
             :favorite-status="favoriteStatus"
             :favorite-pending="favoritePending"
             @open="openSite"
-            @collect="collectSite"
+            @collect="openAccountManager($event)"
             @manage-accounts="openAccountManager($event)"
             @edit-site="editCollectedSite"
             @favorite-add="addFavorite"
@@ -763,12 +769,11 @@ function onSourceImported() {
             tab="uncollected"
             :has-filters="view.q !== ''"
             :busy="mutating"
-            :collecting-id="collectingId"
             :role="role"
             :favorite-status="favoriteStatus"
             :favorite-pending="favoritePending"
             @open="openSite"
-            @collect="collectSite"
+            @collect="openAccountManager($event)"
             @favorite-add="addFavorite"
             @favorite-remove="removeFavorite"
             @add-site="addOpen = true"
@@ -803,6 +808,7 @@ function onSourceImported() {
       :policy-version="taxonomy.policyVersion.value"
       :can-write-taxonomy="canManageTaxonomy"
       :can-edit-metadata="canEditMetadata"
+      @manage-accounts="openAccountManager($event.siteId, $event.siteName)"
       @favorite-add="addFavorite"
       @favorite-remove="removeFavorite"
       @edit-metadata="onEditMetadata"
@@ -819,11 +825,12 @@ function onSourceImported() {
       @retry="openSite"
     />
 
-    <Dialog :open="accountSite !== null" @update:open="(open) => { if (!open) accountSite = null }">
-      <DialogContent class="max-h-[90dvh] w-[min(96vw,64rem)] overflow-y-auto">
+    <Dialog :open="accountSite !== null" @update:open="(open) => { if (!open && !accountManager?.busy) accountSite = null }">
+      <DialogContent class="max-h-[90dvh] w-[min(96vw,64rem)] gap-3 overflow-y-auto p-4">
         <DialogTitle>站点账号与连接</DialogTitle>
         <DialogDescription>公共站点资料与每个账号的连接、渠道组及模型报价分别保存。</DialogDescription>
-        <SiteAccountManager v-if="accountSite" :site-id="accountSite.id" :site-name="accountSite.name" @open-group="accountSite = null; openRankedGroup($event)" />
+        <SiteAccountManager v-if="accountSite" ref="accountManager" :key="accountSite.id" :site-id="accountSite.id" :site-name="accountSite.name" @access-changed="accessChanged" @open-group="accountSite = null; openRankedGroup($event)" />
+        <Button variant="outline" :disabled="accountManager?.busy" @click="accountSite = null">关闭</Button>
       </DialogContent>
     </Dialog>
 

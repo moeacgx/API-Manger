@@ -6,9 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useAdminRole } from '@/composables/useAdminRole'
-import type { CatalogController } from '@/composables/useCatalog'
-import { describeCatalogError } from '@/lib/catalog-error'
-import { authorizationStatus, siteEntryText } from '@/lib/catalog-format'
+import { collectionStatus, siteEntryText } from '@/lib/catalog-format'
 import MetadataEditorDialog from './MetadataEditorDialog.vue'
 import SiteAccountManager from './SiteAccountManager.vue'
 import SiteGroupBrowser from './SiteGroupBrowser.vue'
@@ -19,17 +17,15 @@ const props = defineProps<{
   initialPanel: 'groups' | 'accounts' | 'edit'
   admin: boolean
   refreshing: boolean
-  collect: CatalogController['collectSite']
 }>()
 const emit = defineEmits<{
   close: []
   detail: [groupId?: string]
   saved: [metadata: CatalogMetadata]
-  counts: [siteId: string, value: { total: number; configured: number }]
+  'access-changed': []
   'group-created': []
 }>()
 const name = ref(props.site.name)
-const collected = props.site.collection_state === 'collected'
 const panel = ref(props.admin ? props.initialPanel : 'groups')
 const manager = ref<InstanceType<typeof SiteAccountManager> | null>(null)
 const editor = ref<InstanceType<typeof MetadataEditorDialog> | null>(null)
@@ -37,9 +33,8 @@ const content = ref<HTMLElement | null>(null)
 const accountId = ref('')
 const accounts = computed(() => manager.value?.accounts?.items)
 const role = useAdminRole({ autoLoad: false })
-const collecting = ref(false)
-const collectError = ref('')
-const busy = computed(() => props.refreshing || collecting.value || !!manager.value?.busy || !!editor.value?.saving)
+const scope = computed(() => accounts.value ? (accounts.value.some(item => item.configured) ? 'collected' : 'uncollected') : props.site.collection_state)
+const busy = computed(() => props.refreshing || !!manager.value?.busy || !!editor.value?.saving)
 const dirty = computed(() => !!manager.value?.dirty || !!editor.value?.dirty)
 const pending = shallowRef<{ action: () => void; accountOnly: boolean } | null>(null)
 const keepButton = ref<InstanceType<typeof Button> | null>(null)
@@ -52,8 +47,12 @@ watch(panel, value => {
 watch(() => manager.value?.selectedId, id => {
   if (panel.value === 'accounts' || accountId.value) accountId.value = id ?? ''
 })
-watch(() => accounts.value && ({ total: accounts.value.length, configured: accounts.value.filter(item => item.configured).length }), counts => {
-  if (counts) emit('counts', props.site.id, counts)
+watch(accounts, (items, previous) => {
+  if (items && !previous && (scope.value !== props.site.collection_state ||
+    (props.site.account_count != null && items.length !== props.site.account_count) ||
+    (props.site.configured_count != null && items.filter(item => item.configured).length !== props.site.configured_count))) {
+    emit('access-changed')
+  }
 })
 
 function request(action: () => void, accountOnly = false) {
@@ -110,19 +109,6 @@ function saved(metadata: CatalogMetadata) {
   name.value = metadata.display_name
   emit('saved', metadata)
 }
-async function collectSite() {
-  if (busy.value || collected) return
-  collecting.value = true
-  collectError.value = ''
-  try {
-    const result = await props.collect(props.site.id)
-    if (!result.ok) collectError.value = describeCatalogError(result.error).title
-    else if (result.value.id === props.site.id && result.value.collection_state === 'collected') emit('close')
-    else collectError.value = '收录结果待核对，请重新读取站点库。'
-  } finally {
-    collecting.value = false
-  }
-}
 </script>
 
 <template>
@@ -133,13 +119,13 @@ async function collectSite() {
         <SiteIcon :site-id="site.id" :name="name" />
         <div class="min-w-0 flex-1">
           <DialogTitle class="line-clamp-2" :title="name">{{ name }}</DialogTitle>
-          <DialogDescription class="truncate text-xs" :title="siteEntryText(site.entry_url)">{{ siteEntryText(site.entry_url, true) }} · {{ authorizationStatus(site.authorization_state)?.text ?? '接入状态未知' }}</DialogDescription>
+          <DialogDescription class="truncate text-xs" :title="siteEntryText(site.entry_url)">{{ siteEntryText(site.entry_url, true) }} · {{ collectionStatus(scope).text }}</DialogDescription>
         </div>
         <Button variant="ghost" size="sm" :disabled="busy" aria-label="关闭站点弹窗" @click="close"><X aria-hidden="true" /></Button>
       </header>
       <Tabs :model-value="panel" class="flex min-h-0 flex-col" :inert="!!pending || refreshing" @update:model-value="switchPanel">
         <TabsList aria-label="站点操作" class="shrink-0 rounded-none border-b bg-card px-2 py-0 [&_[role=tab]]:rounded-none [&_[role=tab]]:border-b-2 [&_[role=tab]]:border-transparent [&_[role=tab]]:px-2 [&_[aria-selected=true]]:border-primary [&_[aria-selected=true]]:text-primary [&_[aria-selected=true]]:shadow-none">
-          <TabsTrigger value="groups" :disabled="busy">{{ collected ? '分组' : '公开分组' }}</TabsTrigger>
+          <TabsTrigger value="groups" :disabled="busy">分组</TabsTrigger>
           <TabsTrigger v-if="admin" value="accounts" :disabled="busy">账号与接入</TabsTrigger>
           <TabsTrigger v-if="admin" value="edit" :disabled="busy">编辑资料</TabsTrigger>
         </TabsList>
@@ -157,7 +143,7 @@ async function collectSite() {
           <TabsContent v-if="admin" value="accounts" force-mount class="data-[state=inactive]:hidden">
             <SiteAccountManager ref="manager" embedded :active="panel === 'accounts'" :site-id="site.id" :site-name="name"
               @switch-account="switchAccount" @view-groups="jumpTo('groups')" @group-created="emit('group-created')"
-              @reload-accounts="request(() => manager?.reloadAccounts(), true)" />
+              @access-changed="emit('access-changed')" @reload-accounts="request(() => manager?.reloadAccounts(), true)" />
           </TabsContent>
           <TabsContent v-if="admin" value="edit" force-mount class="data-[state=inactive]:hidden">
             <MetadataEditorDialog v-if="role.canEdit.value" ref="editor" open embedded :target="{ kind: 'site', id: site.id, name }" @saved="saved" />
@@ -175,12 +161,10 @@ async function collectSite() {
           <Button variant="outline" size="sm" @click="resolve(true)">放弃更改</Button>
         </template>
         <template v-else>
-          <span v-if="collectError" role="alert" class="mr-auto text-destructive">{{ collectError }}</span>
-          <span v-else-if="busy || dirty" role="status" class="mr-auto text-muted-foreground">{{ refreshing ? '正在更新站点库…' : busy ? '正在提交…' : '有未保存的更改' }}</span>
+          <span v-if="busy || dirty" role="status" class="mr-auto text-muted-foreground">{{ refreshing ? '正在更新站点库…' : busy ? '正在提交…' : '有未保存的更改' }}</span>
           <Button v-if="panel === 'groups'" variant="ghost" size="sm" :disabled="busy" @click="request(() => emit('detail'))">完整详情</Button>
           <Button variant="outline" size="sm" :disabled="busy" @click="close">关闭</Button>
-          <Button v-if="!collected" size="sm" :disabled="busy" @click="collectSite">{{ collecting ? '收录中…' : '收录' }}</Button>
-          <Button v-else-if="admin && panel === 'groups'" size="sm" :disabled="busy" @click="jumpTo('accounts')">账号与接入</Button>
+          <Button v-if="admin && panel === 'groups'" size="sm" :disabled="busy" @click="jumpTo('accounts')">{{ scope === 'collected' ? '账号与接入' : '配置登录并收录' }}</Button>
         </template>
       </footer>
     </DialogContent>

@@ -516,9 +516,9 @@ async fn read(
     Query(scope): Query<AccountScopeQuery>,
 ) -> Result<Json<View>, Failure> {
     let mut tx = store::begin(&service.pool).await?;
-    administrator(&session.identity, &mut tx).await?;
+    let actor = administrator(&session.identity, &mut tx).await?;
     store::site(&mut tx, &site_id, false).await?;
-    if let Some(account_id)=scope.account_id.as_deref() { store::verify_account(&mut tx,&site_id,account_id).await?; }
+    if let Some(account_id)=scope.account_id.as_deref() { store::verify_visible_account(&mut tx,&site_id,account_id,actor.id).await?; }
     let response = store::view(&mut tx, site_id, scope.account_id, service.keys.is_some()).await?;
     tx.commit().await?;
     Ok(Json(response))
@@ -567,7 +567,7 @@ async fn test(
     let mut tx = store::begin(&service.pool).await?;
     let actor = administrator(&session.identity, &mut tx).await?;
     store::site(&mut tx, &site_id, false).await?;
-    if !account_scope.is_empty() { store::verify_account(&mut tx,&site_id,account_scope).await?; }
+    if !account_scope.is_empty() { store::verify_visible_account(&mut tx,&site_id,account_scope,actor.id).await?; }
     let current = store::check(&mut tx, &site_id, account_scope, &url, &draft).await?;
     if current != grant {
         return Err(Failure::Unavailable);
@@ -612,9 +612,9 @@ impl Service {
         expected: Option<Grant>,
     ) -> Result<Grant, Failure> {
         let mut tx = store::begin(&self.pool).await?;
-        administrator(&session.identity, &mut tx).await?;
+        let actor = administrator(&session.identity, &mut tx).await?;
         store::site(&mut tx, site_id, false).await?;
-        if !account_id.is_empty() { store::verify_account(&mut tx,site_id,account_id).await?; }
+        if !account_id.is_empty() { store::verify_visible_account(&mut tx,site_id,account_id,actor.id).await?; }
         if self.keys.is_none() {
             return Err(Failure::Unavailable);
         }
@@ -657,7 +657,7 @@ async fn save(
     let mut tx = store::begin(&service.pool).await?;
     let actor = administrator(&session.identity, &mut tx).await?;
     store::site(&mut tx, &site_id, true).await?;
-    if !account_scope.is_empty() { store::verify_account(&mut tx,&site_id,account_scope).await?; }
+    if !account_scope.is_empty() { store::verify_visible_account(&mut tx,&site_id,account_scope,actor.id).await?; }
     let keys = service.keys.as_ref().ok_or(Failure::Unavailable)?;
     let grant = store::check_for_save(&mut tx, &site_id, account_scope, &url, &draft).await?;
     let now = store::now(&mut tx).await?;

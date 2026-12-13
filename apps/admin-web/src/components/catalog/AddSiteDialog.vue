@@ -73,7 +73,7 @@ function submit() {
         <div>
           <DialogTitle>添加站点</DialogTitle>
           <DialogDescription>
-            添加后进入「已收录」。同一入口重复添加会返回原收录记录，不改已维护字段；收录本身不授权、不上架。
+            新站点进入「未收录」。在账号与接入中保存登录信息后归入「已收录」。重复入口沿用已有资料。
           </DialogDescription>
         </div>
 

@@ -20,7 +20,7 @@ const loading = ref(false)
 const error = ref('')
 const groups = shallowRef<GroupInfo[]>([])
 const directory = shallowRef<GroupCatalogResult | null>(null)
-const byDirectory = computed(() => !!props.accountId || props.site.collection_state === 'uncollected')
+const byDirectory = computed(() => !!props.accountId || props.site.group_count === 0)
 
 // 站点详情保留原始归档投影。按账号读取必须由目录服务按两个 ID 过滤，不能按组名拼接。
 watch([() => props.site.id, () => props.accountId, () => byDirectory.value ? page.value : 1,
@@ -36,18 +36,18 @@ watch([() => props.site.id, () => props.accountId, () => byDirectory.value ? pag
   try {
     if (byDirectory.value) {
       const result = await fetchGroupCatalog({ site_id: site.id, account_id: accountId || undefined,
-        scope: site.collection_state, page: page.value, limit, q: query.value || undefined }, { signal })
+        scope: 'all', page: page.value, limit, q: query.value || undefined }, { signal })
       if (signal.aborted) return
       if (result.page !== page.value || result.limit !== limit || !Number.isSafeInteger(result.total) || result.total < 0 ||
-        result.items.some(row => row.site_id !== site.id || row.collection_state !== site.collection_state ||
-          (accountId ? row.account_id !== accountId || row.record_kind !== 'account_group' : row.account_id != null || row.record_kind === 'account_group'))) {
+        result.items.some(row => row.site_id !== site.id ||
+          (accountId && (row.account_id !== accountId || row.record_kind !== 'account_group')))) {
         throw new CatalogApiError('invalid_response')
       }
       directory.value = result
     } else {
       const result = await catalogApi.fetchSite(site.id, { signal })
       if (signal.aborted) return
-      if (result.site.id !== site.id || result.site.collection_state !== site.collection_state || !Array.isArray(result.groups)) {
+      if (result.site.id !== site.id || !Array.isArray(result.groups)) {
         throw new CatalogApiError('invalid_response')
       }
       groups.value = result.groups
@@ -89,11 +89,11 @@ watch(draft, () => { if (!byDirectory.value) search() })
       {{ error }} <Button size="sm" variant="outline" @click="retry++">重试</Button>
     </div>
     <template v-else>
-      <p class="text-xs text-muted-foreground">原始倍率来自已有记录，与模型核验报价分开显示。缺少可比报价时折算倍率显示为 —。</p>
+      <p class="text-xs text-muted-foreground">已知分组来自目录或历史快照，当前账号可用组与令牌范围待核实。原始倍率独立于核验报价，缺少可比报价时显示 —。</p>
       <ul v-if="directory?.items.length" class="divide-y rounded-lg border">
         <li v-for="row in directory.items" :key="row.row_id" class="space-y-1 p-3">
           <div class="flex flex-wrap items-center justify-between gap-1">
-            <strong>{{ row.group_name }}</strong>
+            <strong>{{ row.group_name }}{{ row.record_kind === 'public_reference' ? ' · 公开参考' : '' }}</strong>
             <Button v-if="row.group_id" size="sm" variant="ghost" @click="emit('detail', row.group_id)">查看分组</Button>
           </div>
           <p class="text-xs">上游组 {{ row.upstream_key }} · 原始倍率 {{ formatMultiplier(row.raw_multiplier) ?? '未知' }} · 折算倍率 {{ row.quote_state === 'verified' ? formatMultiplier(row.effective_multiplier) ?? '—' : '—' }}</p>

@@ -15,7 +15,7 @@ import {
 } from '@/api/catalog'
 import { describeCatalogError } from '@/lib/catalog-error'
 
-export type CatalogTab = 'models' | 'collected' | 'uncollected'
+export type CatalogTab = 'models' | 'all' | 'collected' | 'uncollected'
 
 export interface CatalogView {
   tab: CatalogTab
@@ -99,8 +99,8 @@ function emptyList<T>(limit: number): ListState<T> {
   return { phase: 'idle', items: [], total: 0, page: 1, limit, error: null }
 }
 
-function targetState(tab: CatalogTab): 'collected' | 'uncollected' {
-  return tab === 'collected' ? 'collected' : 'uncollected'
+function targetState(tab: CatalogTab) {
+  return tab === 'collected' || tab === 'uncollected' ? tab : undefined
 }
 
 export function useCatalog(options: UseCatalogOptions = {}) {
@@ -343,6 +343,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     try {
       const result = await api.fetchSite(id, { signal: controller.signal })
       if (seq !== detailSequence) return
+      if (result.site?.id !== id) throw new CatalogApiError('invalid_response')
       detail.value = { phase: 'ready', id, detail: result }
     } catch (error) {
       if (seq !== detailSequence) return
@@ -371,6 +372,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     try {
       const result = await api.fetchSite(id, { signal: controller.signal })
       if (seq !== detailSequence) return
+      if (result.site?.id !== id) throw new CatalogApiError('invalid_response')
       detail.value = { phase: 'ready', id, detail: result }
       detailRefresh.value = { phase: 'idle' }
     } catch (error) {
@@ -469,7 +471,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     try {
       const result = await mutate(
         () => api.collectSite(id),
-        '已收录该站点；授权接入仍需单独配置。',
+        '已核对该站点的登录接入记录。',
       )
       if (result.ok) {
         await reload()
@@ -482,9 +484,9 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   }
 
   async function addSite(input: CreateSiteInput): Promise<ActionResult<SiteSummary>> {
-    const result = await mutate(() => api.createSite(input), '已添加站点；重复入口会复用原收录记录。')
+    const result = await mutate(() => api.createSite(input), '已登记站点。保存账号登录信息后归入已收录。')
     if (result.ok) {
-      view.value = { ...view.value, tab: 'collected', page: 1, modelKey: null }
+      view.value = { ...view.value, tab: result.value.collection_state, page: 1, modelKey: null }
       await reload()
       await loadDetail(result.value.id)
     }

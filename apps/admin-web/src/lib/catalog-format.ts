@@ -34,7 +34,7 @@ export function authorizationStatus(state: AuthorizationState): StatusCopy {
     case 'expired':
       return { text: '授权过期', tone: 'warning' }
     case 'unconfigured':
-      return { text: '未配置接入', tone: 'neutral' }
+      return { text: '尚未授权', tone: 'neutral' }
   }
 }
 

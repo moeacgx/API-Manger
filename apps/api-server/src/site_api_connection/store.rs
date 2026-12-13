@@ -155,6 +155,20 @@ pub async fn revoke_account_grant(
     tx.commit().await.map_err(|_| INVALID)
 }
 
+pub(super) async fn verify_visible_account(
+    tx: &mut Transaction<'_, Postgres>,
+    site_id: &str,
+    account_id: &str,
+    actor_id: i64,
+) -> Result<(), Failure> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT id FROM catalog_account_directory WHERE site_id=$1 AND id=$2 AND (actor_id IS NULL OR actor_id=$3)",
+    )
+    .bind(site_id).bind(account_id).bind(actor_id)
+    .fetch_optional(&mut **tx).await?.ok_or(Failure::NotFound)?;
+    Ok(())
+}
+
 pub(super) async fn verify_account(
     tx: &mut Transaction<'_, Postgres>,
     site_id: &str,

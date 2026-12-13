@@ -77,6 +77,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  'manage-accounts': [target: { siteId: string; siteName: string }]
   close: []
   'show-model': [key: string]
   'back-to-site': []
@@ -407,8 +408,11 @@ function errorCopy() {
             </StatusBadge>
           </div>
           <p class="-mt-3 text-xs text-muted-foreground">
-            收录不授权，授权也不代表线路已上架。
+            有可见账号已保存登录信息即为已收录。分组可用性与上架状态需另行核对。
           </p>
+          <Button v-if="canWriteTaxonomy" variant="outline" size="sm" @click="emit('manage-accounts', { siteId: site.id, siteName: site.name })">
+            {{ site.collection_state === 'collected' ? '账号与接入' : '配置登录并收录' }}
+          </Button>
 
           <div v-if="canReturnToSite">
             <Button variant="outline" size="sm" @click="emit('back-to-site')">

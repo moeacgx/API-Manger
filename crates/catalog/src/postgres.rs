@@ -26,6 +26,10 @@ pub struct Site {
     pub collection_state: &'static str,
     pub authorization_state: String,
     pub group_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_count: Option<i64>,
     pub review_required: bool,
     pub version: i64,
 }
@@ -205,7 +209,7 @@ pub struct SnapshotReceipt {
     pub review_required: bool,
 }
 
-const SITE_SELECT: &str = "SELECT s.*, (SELECT count(*) FROM catalog_groups g WHERE g.site_id=s.id) group_count FROM catalog_sites s";
+pub(crate) const SITE_COLLECTION: &str = include_str!("site_collection.sql");
 const LINE_SELECT: &str = "SELECT l.id,l.model_key,l.model_name,l.listed,g.id group_id,g.name group_name,g.listed group_listed,g.category_key,s.id site_id,s.name site_name,s.collected,s.authorization_state,s.review_required, ARRAY(SELECT tag_key FROM catalog_group_tags t WHERE t.group_id=g.id ORDER BY tag_key) confirmed_tag_keys,q.nominal_multiplier::text nominal,q.paid_cny::text paid,q.credited_usd::text credited,q.already_effective,q.currency,q.billing_unit,q.checked_at,q.valid_until,q.rank_multiplier::text rank_multiplier,q.rank_ready FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id LEFT JOIN catalog_quotes q ON q.id=l.current_quote_id";
 
 fn catalog_now() -> DateTime<Utc> {
@@ -215,7 +219,7 @@ fn catalog_now() -> DateTime<Utc> {
         .expect("有效 UTC 时间可转换为微秒精度")
 }
 
-fn site(row: &PgRow) -> Result<Site, Error> {
+fn site(row: &PgRow, admin: bool) -> Result<Site, Error> {
     Ok(Site {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -227,6 +231,8 @@ fn site(row: &PgRow) -> Result<Site, Error> {
         },
         authorization_state: row.try_get("authorization_state")?,
         group_count: row.try_get("group_count")?,
+        account_count: if admin { Some(row.try_get("account_count")?) } else { None },
+        configured_count: if admin { Some(row.try_get("configured_count")?) } else { None },
         review_required: row.try_get("review_required")?,
         version: row.try_get("version")?,
     })
@@ -346,13 +352,21 @@ impl Catalog {
         }
     }
 
+    async fn directory_viewer(&self) -> Result<(Option<i64>, bool), Error> {
+        let Some(identity) = &self.identity else { return Ok((None, false)) };
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
+        let actor = identity.installation(&mut tx, false).await?;
+        tx.commit().await?;
+        Ok((Some(actor.id), actor.role == api_manger_access::Role::Administrator))
+    }
+
     pub async fn site(&self, id: &str) -> Result<Site, Error> {
-        site(
-            &sqlx::query(&format!("{SITE_SELECT} WHERE s.id=$1"))
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await?,
-        )
+        let (actor, admin) = self.directory_viewer().await?;
+        let row = sqlx::query(&format!("WITH viewer AS (SELECT $2::bigint actor_id), {SITE_COLLECTION}
+            SELECT s.*, (SELECT count(*) FROM catalog_groups g WHERE g.site_id=s.id) group_count FROM directory_sites s WHERE s.id=$1"))
+            .bind(id).bind(actor).fetch_one(&self.pool).await?;
+        site(&row, admin)
     }
 
     pub async fn sites(&self, search: &SiteSearch) -> Result<Page<Site>, Error> {
@@ -360,29 +374,34 @@ impl Catalog {
         let collected = search
             .collection_state
             .map(|state| matches!(state, CollectionState::Collected));
-        // 总数和分页共用完整谓词，分组名命中也必须满足收录状态。
+        let (actor, admin) = self.directory_viewer().await?;
+        // 总数和分页共用同一快照，空页也保留完整筛选总数。
         let filter = " WHERE ($2::boolean IS NULL OR s.collected=$2)
             AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM catalog_sources c
                 WHERE c.site_id=s.id AND c.source='discovery:' || $3))
             AND ($1::text IS NULL OR strpos(lower(s.name || ' ' || s.entry_url),lower($1))>0 OR EXISTS(SELECT 1 FROM catalog_groups g WHERE g.site_id=s.id AND strpos(lower(g.name),lower($1))>0))";
-        let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_sites s{filter}"))
-            .bind(&search.q)
-            .bind(collected)
-            .bind(&search.discovery_source)
-            .fetch_one(&self.pool)
-            .await?;
         let rows = sqlx::query(&format!(
-            "{SITE_SELECT}{filter} ORDER BY s.name,s.id LIMIT $4 OFFSET $5"
+            "WITH viewer AS (SELECT $6::bigint actor_id), {SITE_COLLECTION},
+             matched AS MATERIALIZED (SELECT s.* FROM directory_sites s{filter}),
+             page_rows AS (SELECT m.*,(SELECT count(*) FROM catalog_groups g WHERE g.site_id=m.id) group_count
+                           FROM matched m ORDER BY m.name,m.id LIMIT $4 OFFSET $5)
+             SELECT totals.total,p.* FROM (SELECT count(*) total FROM matched) totals
+             LEFT JOIN page_rows p ON true ORDER BY p.name,p.id"
         ))
         .bind(&search.q)
         .bind(collected)
         .bind(&search.discovery_source)
         .bind(limit)
         .bind(offset)
+        .bind(actor)
         .fetch_all(&self.pool)
         .await?;
+        let total: i64 = rows.first().ok_or(Error::Unavailable)?.try_get("total")?;
+        let items = if total <= offset { vec![] } else {
+            rows.iter().map(|row| site(row, admin)).collect::<Result<_, _>>()?
+        };
         Ok(Page {
-            items: rows.iter().map(site).collect::<Result<_, _>>()?,
+            items,
             total,
             page,
             limit,
@@ -407,7 +426,7 @@ impl Catalog {
         let id = if let Some(id) = existing {
             id
         } else {
-            let id: String = sqlx::query_scalar("INSERT INTO catalog_sites(name,entry_url,collected) VALUES($1,$2,true) RETURNING id")
+            let id: String = sqlx::query_scalar("INSERT INTO catalog_sites(name,entry_url,collected) VALUES($1,$2,false) RETURNING id")
                 .bind(input.name).bind(&entry).fetch_one(&mut *tx).await?;
             sqlx::query("INSERT INTO catalog_identities(entry_url,site_id,confirmed_by) VALUES($1,$2,'entry')")
                 .bind(&entry).bind(&id).execute(&mut *tx).await?;
@@ -419,18 +438,10 @@ impl Catalog {
     }
 
     pub async fn collect_site(&self, id: &str) -> Result<Site, Error> {
-        let mut tx = self.write_transaction().await?;
-        let updated =
-            sqlx::query("UPDATE catalog_sites SET collected=true,version=version+1 WHERE id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        if updated.rows_affected() == 0 {
-            return Err(Error::NotFound);
-        }
-        self.audit_write(&mut tx, id, None).await?;
-        tx.commit().await?;
-        self.site(id).await
+        // Compatibility endpoint: a public record alone cannot collect a site.
+        let current = self.site(id).await?;
+        if current.collection_state != "collected" { return Err(Error::Conflict); }
+        Ok(current)
     }
 
     pub async fn add_alias(&self, id: &str, entry_url: &str) -> Result<(), Error> {
@@ -751,6 +762,9 @@ impl Catalog {
 
     pub async fn lines(&self, search: &LineSearch) -> Result<Page<Line>, Error> {
         let (page, limit, offset) = search.pagination()?;
+        let (actor, _) = self.directory_viewer().await?;
+        // Only the read projection changes. Intake uses its existing eligibility query.
+        let directory_lines = LINE_SELECT.replace("JOIN catalog_sites s", "JOIN directory_sites s");
         let now = catalog_now();
         let filter = " WHERE ($1::text IS NULL OR l.model_key=$1) AND ($2::text IS NULL OR g.category_key=$2) AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM catalog_group_tags t WHERE t.group_id=g.id AND t.tag_key=$3)) AND ($4::text IS NULL OR strpos(lower(l.model_name || ' ' || g.name || ' ' || s.name),lower($4))>0)";
         let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id{filter}"))
@@ -762,7 +776,7 @@ impl Catalog {
             " ORDER BY s.name COLLATE \"C\", g.name COLLATE \"C\", l.model_name COLLATE \"C\", l.id COLLATE \"C\""
         };
         let rows = if search.sort.as_deref() == Some("multiplier") {
-            sqlx::query(&format!("{LINE_SELECT}{filter}{order} LIMIT $6 OFFSET $7"))
+            sqlx::query(&format!("WITH viewer AS (SELECT $8::bigint actor_id), {SITE_COLLECTION} {directory_lines}{filter}{order} LIMIT $6 OFFSET $7"))
                 .bind(&search.model_key)
                 .bind(&search.category_key)
                 .bind(&search.tag_key)
@@ -770,16 +784,18 @@ impl Catalog {
                 .bind(now)
                 .bind(limit)
                 .bind(offset)
+                .bind(actor)
                 .fetch_all(&self.pool)
                 .await?
         } else {
-            sqlx::query(&format!("{LINE_SELECT}{filter}{order} LIMIT $5 OFFSET $6"))
+            sqlx::query(&format!("WITH viewer AS (SELECT $7::bigint actor_id), {SITE_COLLECTION} {directory_lines}{filter}{order} LIMIT $5 OFFSET $6"))
                 .bind(&search.model_key)
                 .bind(&search.category_key)
                 .bind(&search.tag_key)
                 .bind(&search.q)
                 .bind(limit)
                 .bind(offset)
+                .bind(actor)
                 .fetch_all(&self.pool)
                 .await?
         };
@@ -1016,9 +1032,10 @@ impl Catalog {
         let mut tags_by_group = bucket(sqlx::query(
             "SELECT t.group_id,t.tag_key FROM catalog_group_tags t JOIN catalog_groups g ON g.id=t.group_id WHERE g.site_id=$1 ORDER BY t.group_id,t.tag_key"
         ).bind(id).fetch_all(&self.pool).await?)?;
+        let detail_lines = LINE_SELECT.replace("s.collected,", "$2::boolean AS collected,");
         let mut lines_by_group = bucket(sqlx::query(&format!(
-            "{LINE_SELECT} WHERE s.id=$1 ORDER BY g.id,l.model_name,l.id"
-        )).bind(id).fetch_all(&self.pool).await?)?;
+            "{detail_lines} WHERE s.id=$1 ORDER BY g.id,l.model_name,l.id"
+        )).bind(id).bind(site.collection_state == "collected").fetch_all(&self.pool).await?)?;
         let mut suggestions_by_group = bucket(sqlx::query(
             "SELECT g.id AS group_id,s.* FROM catalog_groups g CROSS JOIN LATERAL (SELECT s.id AS suggestion_id,s.tag_key,s.verdict,s.confidence,s.reason,s.evidence,s.created_at,s.analysis_id,s.evidence_keys,s.rule_version,EXISTS(SELECT 1 FROM catalog_current_suggestions c WHERE c.id=s.id) current_for_trial FROM catalog_suggestions s WHERE s.group_id=g.id ORDER BY s.created_at DESC,s.id DESC LIMIT 100) s WHERE g.site_id=$1 ORDER BY g.id,s.created_at DESC,s.suggestion_id DESC"
         ).bind(id).fetch_all(&self.pool).await?)?;

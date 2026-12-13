@@ -89,6 +89,12 @@ const showDetailPane = computed(() => mobilePane.value && selectedId.value !== n
 const canManageTaxonomy = computed(() => props.role === 'administrator')
 
 function errorCopy() {
+  const error = props.state.error
+  if (error instanceof CatalogApiError && error.status === 503) {
+    if (error.code === 'site_startup_pending') return { title: '目录尚未就绪', detail: '服务正在检查来源登记，请稍后重试。持续出现时请检查 API 启动状态。' }
+    if (error.code === 'site_session_unavailable') return { title: '暂时无法核对登录会话', detail: '请重试。持续出现时请检查数据库连接池和会话锁等待。' }
+    return { title: '站点列表暂不可用', detail: '请重试。持续出现时请提供出错时间和 HTTP 503 状态，便于核对服务和网关。' }
+  }
   return describeCatalogError(props.state.error)
 }
 

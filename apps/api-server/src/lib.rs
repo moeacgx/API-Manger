@@ -835,6 +835,9 @@ async fn require_admin(
     }
     .await;
     if let Err(error) = result {
+        if error == api_manger_access::Error::Unavailable && request.uri().path() == "/api/v1/catalog/sites" {
+            return auth_error(StatusCode::SERVICE_UNAVAILABLE, "site_session_unavailable", "站点目录会话校验暂不可用");
+        }
         return auth::HttpError(error).into_response();
     }
     state.catalog = Catalog::authorized(state.pool.clone(), identity.clone());

@@ -144,6 +144,8 @@ fn unavailable(path: &str, method: &Method) -> Response {
         json!({"error":{"code":"finance_unavailable","message":"财务数据暂不可用"}})
     } else if path.starts_with("/api/v1/traffic/") {
         json!({"error":{"code":"traffic_history_unavailable"}})
+    } else if path == "/api/v1/catalog/sites" {
+        json!({"error":{"code":"site_startup_pending","message":"站点目录启动检查尚未完成"}})
     } else if path.starts_with("/api/v1/catalog/sites/")
         && (path.ends_with("/api-connection") || path.ends_with("/api-connection/test"))
     {

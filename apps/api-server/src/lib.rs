@@ -934,7 +934,7 @@ async fn account_group(
 
 async fn set_model_vendor(
     Extension(state): Extension<AppState>,
-    Json(input): Json<api_manger_catalog::ModelVendorRule>,
+    Json(input): Json<SaveModelVendorRule>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.save_model_vendor_rule(input).await?))
 }

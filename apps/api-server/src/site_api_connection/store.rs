@@ -90,7 +90,7 @@ async fn install(
 pub async fn revoke_grant(
     pool: &PgPool,
     site_id: &str,
-    account_id: Option<&str>,,
+    account_id: Option<String>,
     api_base_url: &str,
     method: MethodKind,
 ) -> Result<(), &'static str> {

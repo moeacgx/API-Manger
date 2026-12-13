@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -15,9 +15,10 @@ import {
   fetchVendors,
   saveModelVendorRule,
   saveGroupModelVendor,
-  type CatalogApiError,
+  CatalogApiError,
   type CreateVendorInput,
   type GroupCatalogQuery,
+  type GroupCatalogResult,
   type GroupCatalogRow,
   type GroupModelVendor,
   type TagItem,
@@ -73,9 +74,9 @@ const modelKey = ref('')
 const sort = ref<'group' | 'price'>('group')
 const page = ref(1)
 const pageSize = 25
-const rows = ref<GroupCatalogRow[]>([])
-const total = ref(0)
-const counts = ref({ all: 0, collected: 0, uncollected: 0, unknown: 0 })
+const result = shallowRef<GroupCatalogResult | null>(null)
+const rows = computed(() => result.value?.items ?? [])
+const counts = computed(() => result.value?.counts)
 const loading = ref(false)
 const error = ref<CatalogApiError | null>(null)
 const reference = ref<GroupCatalogRow | null>(null)
@@ -95,6 +96,8 @@ const newVendor = ref<CreateVendorInput>({ key: '', name: '', evidence_url: '' }
 const createVendorError = ref<string | null>(null)
 let generation = 0
 let controller: AbortController | null = null
+let vendorController: AbortController | null = null
+let active = false
 
 function requestQuery(): GroupCatalogQuery {
   return {
@@ -113,31 +116,48 @@ function requestQuery(): GroupCatalogQuery {
 }
 
 async function load() {
+  if (!active) return
   controller?.abort()
   const request = new AbortController()
   controller = request
   const current = ++generation
   loading.value = true
   error.value = null
+  result.value = null
+  reference.value = null
   try {
-    const result = await fetchGroupCatalog(requestQuery(), { signal: request.signal })
-    if (current !== generation) return
-    const lastPage = Math.max(1, Math.ceil(result.total / pageSize))
-    if (page.value > lastPage) {
-      page.value = lastPage
-      await load()
-      return
+    const query = requestQuery()
+    const read = async () => {
+      const data = await fetchGroupCatalog(query, { signal: request.signal })
+      if (!data || !Array.isArray(data.items) || !Number.isSafeInteger(data.total) || data.total < 0
+        || data.page !== query.page || data.limit !== pageSize || data.sort !== query.sort
+        || !data.counts || data.counts[scope.value] !== data.total
+        || ![data.counts.all, data.counts.collected, data.counts.uncollected, data.counts.unknown]
+          .every(value => Number.isSafeInteger(value) && value >= 0)
+        || data.counts.all !== data.counts.collected + data.counts.uncollected + data.counts.unknown
+        || data.items.length !== Math.min(pageSize, Math.max(0, data.total - (data.page - 1) * pageSize))) {
+        throw new CatalogApiError('invalid_response')
+      }
+      return data
     }
-    rows.value = result.items
-    total.value = result.total
-    counts.value = result.counts
+    let data = await read()
+    if (current !== generation) return
+    // One correction if a concurrent change removed the last page.
+    if (page.value > 1 && data.items.length === 0) {
+      query.page = page.value = Math.max(1, Math.ceil(data.total / pageSize))
+      data = await read()
+      if (current !== generation) return
+      if (page.value > 1 && data.items.length === 0) throw new CatalogApiError('invalid_response')
+    }
+    result.value = data
   } catch (cause) {
-    if (current !== generation || (cause as CatalogApiError).kind === 'cancelled') return
-    error.value = cause as CatalogApiError
-    rows.value = []
-    total.value = 0
+    if (current !== generation || request.signal.aborted) return
+    error.value = cause instanceof CatalogApiError ? cause : new CatalogApiError('failed')
   } finally {
-    if (current === generation) loading.value = false
+    if (current === generation) {
+      loading.value = false
+      controller = null
+    }
   }
 }
 
@@ -205,11 +225,16 @@ function closeReference() {
 }
 
 async function loadVendors() {
+  if (!active) return
+  vendorController?.abort()
+  const request = new AbortController()
+  vendorController = request
   vendorLoadError.value = false
   try {
-    vendorItems.value = (await fetchVendors()).items
+    const data = await fetchVendors({ signal: request.signal })
+    if (!request.signal.aborted) vendorItems.value = data.items
   } catch {
-    vendorLoadError.value = true
+    if (!request.signal.aborted) vendorLoadError.value = true
   }
 }
 
@@ -233,7 +258,9 @@ function editVendor(row: GroupCatalogRow, modelKey: string | null, modelName: st
 }
 
 let vendorRuleReadGeneration = 0
+let ruleController: AbortController | null = null
 watch(vendorScope, async (scope) => {
+  ruleController?.abort()
   const target = attributionTarget.value
   if (!target || !vendorDialogOpen.value) return
   const generation = ++vendorRuleReadGeneration
@@ -251,8 +278,10 @@ watch(vendorScope, async (scope) => {
     return
   }
   const identifier = scope === 'public_name' ? target.modelName : target.modelKey
+  const request = new AbortController()
+  ruleController = request
   try {
-    const rule = await fetchModelVendorRule(scope, identifier)
+    const rule = await fetchModelVendorRule(scope, identifier, { signal: request.signal })
     if (generation !== vendorRuleReadGeneration || attributionTarget.value !== target) return
     vendorRuleVersion.value = rule.version
     attributionState.value = rule.state
@@ -266,6 +295,8 @@ watch(vendorScope, async (scope) => {
 
 function closeVendorEditor() {
   if (vendorBusy.value) return
+  vendorRuleReadGeneration++
+  ruleController?.abort()
   vendorDialogOpen.value = false
   attributionTarget.value = null
   vendorError.value = null
@@ -336,14 +367,32 @@ async function submitVendor() {
   }
 }
 
-watch(() => [scope.value, sort.value], () => {
-  page.value = 1
+watch([scope, sort, () => props.reloadToken], ([nextScope, nextSort], [oldScope, oldSort]) => {
+  if (nextScope !== oldScope || nextSort !== oldSort) page.value = 1
   void load()
 })
-watch(() => props.reloadToken, () => void load())
-onMounted(() => void load())
-onMounted(() => void loadVendors())
-onBeforeUnmount(() => controller?.abort())
+function resume() {
+  if (active) return
+  active = true
+  void load()
+  void loadVendors()
+}
+function suspend() {
+  active = false
+  generation++
+  vendorRuleReadGeneration++
+  controller?.abort()
+  vendorController?.abort()
+  ruleController?.abort()
+  loading.value = false
+  result.value = null
+  reference.value = null
+  closeVendorEditor()
+}
+onMounted(resume)
+onActivated(resume)
+onDeactivated(suspend)
+onBeforeUnmount(suspend)
 </script>
 
 <template>
@@ -368,8 +417,8 @@ onBeforeUnmount(() => controller?.abort())
         :variant="scope === item.key ? 'default' : 'outline'"
         :aria-pressed="scope === item.key"
         @click="scope = item.key"
-      >{{ item.label }} · {{ counts[item.key] }}</Button>
-      <span v-if="counts.unknown" class="self-center text-xs text-muted-foreground">
+      >{{ item.label }} · {{ counts?.[item.key] ?? '—' }}</Button>
+      <span v-if="counts?.unknown" class="self-center text-xs text-muted-foreground">
         未映射站点 {{ counts.unknown }} 组（仅显示在全部范围）
       </span>
     </div>
@@ -437,11 +486,15 @@ onBeforeUnmount(() => controller?.abort())
     <p v-if="sort === 'price' && rows.some((row) => row.rank_state === 'vendor_unknown')" class="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950" role="status">
       当前分组数据没有明确厂商字段，不能把未知厂商合并参与低价排名；已核验报价仍按模型单独展示，公开参考价保持分列。
     </p>
-    <p v-if="error" class="rounded-md border border-destructive/40 p-3 text-sm text-destructive" role="alert">
-      分组目录读取失败。请检查登录状态或重试。
+    <div v-if="error" class="flex flex-wrap items-center gap-3 rounded-md border border-destructive/40 p-3 text-sm text-destructive" role="alert">
+      <span>{{ error.status === 401 ? '登录已失效，请重新登录。' : error.status === 403 ? '当前账号无权读取分组排行。' : error.kind === 'timeout' ? '分组排行读取超时，请重试。' : '分组排行读取失败，暂时无法显示分组和计数。' }}</span>
+      <Button type="button" size="sm" variant="outline" @click="load">重试</Button>
+    </div>
+    <p v-else-if="!result" role="status" class="rounded-md border p-6 text-center text-sm text-muted-foreground">
+      正在读取分组和范围计数…
     </p>
-    <p v-else-if="!loading && rows.length === 0" class="rounded-md border p-6 text-center text-sm text-muted-foreground">
-      {{ total === 0 ? '当前筛选没有分组。只有端点的来源不会生成分组。' : '没有符合筛选条件的分组。' }}
+    <p v-else-if="result.total === 0" class="rounded-md border p-6 text-center text-sm text-muted-foreground">
+      当前筛选没有分组。只有端点的来源不会生成分组。
     </p>
 
     <div v-else class="overflow-x-auto rounded-lg border">
@@ -575,10 +628,10 @@ onBeforeUnmount(() => controller?.abort())
     </div>
 
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-      <span>本页 {{ rows.length }} 组 / 当前范围 {{ total }} 组；筛选后计数在分页前计算。</span>
+      <span>本页 {{ result?.items.length ?? '—' }} 组 / 当前范围 {{ result?.total ?? '—' }} 组；筛选后计数在分页前计算。</span>
       <div class="flex gap-2">
-        <Button variant="outline" size="sm" :disabled="loading || page <= 1" @click="page -= 1; load()">上一页</Button>
-        <Button variant="outline" size="sm" :disabled="loading || page * pageSize >= total" @click="page += 1; load()">下一页</Button>
+        <Button variant="outline" size="sm" :disabled="!result || page <= 1" @click="page -= 1; load()">上一页</Button>
+        <Button variant="outline" size="sm" :disabled="!result || page * pageSize >= result.total" @click="page += 1; load()">下一页</Button>
       </div>
     </div>
 

@@ -50,14 +50,18 @@ impl Catalog {
             return Err(Error::Invalid);
         }
 
-        // One bounded catalog statement must not occupy a shared API pool slot
-        // indefinitely after an abandoned client request.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
-        sqlx::query("SET LOCAL statement_timeout='4s'").execute(&mut *tx).await?;
+        // installation() locks the session FOR UPDATE. Keep that lock out of the
+        // catalog snapshot, then recheck expiry/revocation before returning data.
+        let mut conn = self.pool.acquire().await?;
         let actor_id = if let Some(identity) = &self.identity {
-            Some(identity.installation(&mut tx, false).await?.id)
-        } else { None };
+            let mut auth = sqlx::Connection::begin(&mut *conn).await?;
+            sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *auth).await?;
+            let id = identity.installation(&mut auth, false).await?.id;
+            auth.commit().await?;
+            Some(id)
+        } else {
+            None
+        };
         let terms = query
             .q
             .as_deref()
@@ -65,6 +69,9 @@ impl Catalog {
             .split_whitespace()
             .map(str::to_lowercase)
             .collect::<Vec<_>>();
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL statement_timeout='4s'").execute(&mut *tx).await?;
         let result: Value = sqlx::query_scalar(include_str!("group_catalog.sql"))
             .bind(query.scope.as_deref().unwrap_or("all"))
             .bind(&terms)
@@ -83,7 +90,13 @@ impl Catalog {
             .bind(&query.classification_state)
             .fetch_one(&mut *tx)
             .await?;
+        if let Some(identity) = &self.identity {
+            if Some(identity.installation(&mut tx, false).await?.id) != actor_id {
+                return Err(Error::Unauthenticated);
+            }
+        }
         tx.commit().await?;
+        drop(conn);
         Ok(sanitize_citations(result))
     }
 }

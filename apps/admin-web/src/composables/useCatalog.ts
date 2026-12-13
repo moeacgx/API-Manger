@@ -542,12 +542,17 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     }
   }
 
+  function cancelList() {
+    listSequence++
+    listController?.abort()
+    listController = null
+  }
+
   function stop() {
     stopped = true
-    listController?.abort()
+    cancelList()
     tagController?.abort()
     detailController?.abort()
-    listSequence++
     tagSequence++
     detailSequence++
   }
@@ -575,6 +580,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     categories,
     activeTags,
     hasFilters,
+    cancelList,
     setTab,
     submitSearch,
     setCategory,

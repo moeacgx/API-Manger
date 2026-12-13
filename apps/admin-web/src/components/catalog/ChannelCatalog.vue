@@ -84,6 +84,7 @@ const {
   categories: existingCategories,
   activeTags,
   hasFilters,
+  cancelList,
   setTab,
   submitSearch,
   setCategory,
@@ -144,11 +145,16 @@ const categories = computed(() => taxonomy.overview.value.phase === 'ready'
 watch(directoryView, tab => {
   if (tab === 'groups' && canManageTaxonomy.value) void taxonomy.loadOverview()
 })
+// The initial overview only supplies the editor version. It must not cancel
+// the ranking and tags already loading on entry.
+let knownPolicyVersion: number | null = null
 watch(taxonomy.policyVersion, version => {
-  if (version !== null) {
+  if (version === null) return
+  if (knownPolicyVersion !== null && version !== knownPolicyVersion) {
     groupCatalogReloadToken.value++
     void retryTags()
   }
+  knownPolicyVersion = version
 })
 const taxonomyOpen = ref(false)
 watch(taxonomyOpen, (open) => {
@@ -372,12 +378,14 @@ function onTab(value: string | number) {
   if (typeof value !== 'string') return
   if (value === 'groups') {
     directoryView.value = 'groups'
-    if (view.value.tab !== 'models') setTab('models')
+    cancelList()
     return
   }
   if (!['models', 'collected', 'uncollected'].includes(value)) return
+  const resumeList = directoryView.value === 'groups' && view.value.tab === value
   directoryView.value = value as CatalogTab
-  setTab(value as CatalogTab)
+  if (resumeList) void reload()
+  else setTab(value as CatalogTab)
 }
 
 function openRankedGroup(target: { siteId: string; groupId: string }) {
@@ -654,6 +662,7 @@ function onSourceImported() {
 
         <TabsContent value="groups" class="space-y-4">
           <GroupRankingPanel
+            v-if="directoryView === 'groups'"
             :policy-version="taxonomy.policyVersion.value"
             :categories="categories"
             :tags="tags.items"

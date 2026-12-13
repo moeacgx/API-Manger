@@ -26,6 +26,7 @@ import SiteDiscovery from './SiteDiscovery.vue'
 import ImportedChannelsDialog from './ImportedChannelsDialog.vue'
 import SiteDetailDrawer from './SiteDetailDrawer.vue'
 import SiteList from './SiteList.vue'
+import SiteGrid from './SiteGrid.vue'
 import TagManagerDialog from './TagManagerDialog.vue'
 import FavoritesDialog from './FavoritesDialog.vue'
 import MetadataEditorDialog from './MetadataEditorDialog.vue'
@@ -701,7 +702,30 @@ function onSourceImported() {
           />
         </TabsContent>
 
-        <TabsContent value="collected" class="space-y-4">
+        <TabsContent v-if="management" :value="directoryView" class="space-y-4">
+          <SiteGrid
+            :state="sites"
+            :tab="directoryView === 'collected' ? 'collected' : 'uncollected'"
+            :role="role"
+            :has-filters="view.q !== ''"
+            :busy="mutating"
+            :collect="collectSite"
+            :collecting-id="collectingId"
+            :favorite-status="favoriteStatus"
+            :favorite-pending="favoritePending"
+            @favorite-add="addFavorite"
+            @favorite-remove="removeFavorite"
+            @open="openSite"
+            @open-group="openRankedGroup"
+            @saved="onMetadataSaved"
+            @add-site="addOpen = true"
+            @clear-filters="clearFilters"
+            @retry="reload"
+            @page="setPage"
+          />
+        </TabsContent>
+
+        <TabsContent v-if="!management" value="collected" class="space-y-4">
           <SiteList
             :state="sites"
             tab="collected"
@@ -733,7 +757,7 @@ function onSourceImported() {
           />
         </TabsContent>
 
-        <TabsContent value="uncollected" class="space-y-4">
+        <TabsContent v-if="!management" value="uncollected" class="space-y-4">
           <SiteList
             :state="sites"
             tab="uncollected"

@@ -10,6 +10,7 @@ const props = defineProps<{
   siteName: string
   status: FavoriteStatus
   pending?: boolean
+  iconOnly?: boolean
 }>()
 
 const emit = defineEmits<{ add: []; remove: [] }>()
@@ -39,7 +40,7 @@ function onClick() {
     variant="ghost"
     size="sm"
     :aria-label="label"
-    :aria-pressed="favorited"
+    :aria-pressed="iconOnly && status === 'unknown' ? undefined : favorited"
     :aria-busy="pending ? 'true' : undefined"
     :title="hint"
     :disabled="pending"
@@ -47,6 +48,6 @@ function onClick() {
   >
     <LoaderCircle v-if="pending" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
     <Star v-else :class="favorited ? 'fill-current' : ''" aria-hidden="true" />
-    {{ favorited ? '已收藏' : '收藏' }}
+    <span v-if="!iconOnly">{{ favorited ? '已收藏' : '收藏' }}</span>
   </Button>
 </template>

@@ -4,6 +4,7 @@ import { CheckCircle2, LoaderCircle, RefreshCw, Save, TriangleAlert } from '@luc
 import {
   isConnectionMethod,
   type ConnectionMethod,
+  type SiteConnection,
   type SiteConnectionApi,
 } from '@/api/site-api-connection'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -32,6 +33,20 @@ const props = defineProps<{
 }>()
 
 const state = useSiteApiConnection({ api: props.api, accountId: props.accountId })
+const emit = defineEmits<{ saved: [record: SiteConnection] }>()
+const dirty = computed(() => {
+  const record = state.record.value
+  if (!record) return false
+  const method = record.connection ? (state.methodUnavailable.value ? null : record.connection.method) : record.methods[0]?.kind ?? null
+  return !!state.draftSecret.value || !!state.draftAccount.value ||
+    state.draftAddress.value !== (record.connection?.api_base_url ?? '') || state.draftMethod.value !== method
+})
+defineExpose({ saving: state.saving, dirty })
+
+async function saveConnection() {
+  const result = await state.save()
+  if (result.ok && result.value) emit('saved', result.value)
+}
 
 watch(
   () => props.siteId,
@@ -272,7 +287,7 @@ function onMethodChange(event: Event) {
           type="button"
           :disabled="!state.canSave.value"
           :title="state.canSave.value ? undefined : state.saveBlocker.value ?? undefined"
-          @click="state.save()"
+          @click="saveConnection"
         >
           <LoaderCircle
             v-if="state.saving.value"

@@ -112,7 +112,10 @@ const {
 } = favorites
 
 const favoritesOpen = ref(false)
-const modelBrowseView = ref<'models' | 'groups'>('models')
+type DirectoryView = CatalogTab | 'groups'
+const directoryView = ref<DirectoryView>(props.initialTab)
+const groupCatalogReloadToken = ref(0)
+const pendingRankedGroup = ref<{ siteId: string; groupId: string } | null>(null)
 // 每次打开都重新读取，以服务端的收藏列表为准。
 watch(favoritesOpen, (open) => {
   if (open) void favorites.loadFirst()
@@ -173,6 +176,7 @@ function onEditMetadata(target: MetadataTarget) {
 function onMetadataSaved(metadata: CatalogMetadata) {
   if (metadata.kind === 'site') bumpSiteIcon(metadata.id)
   if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+  groupCatalogReloadToken.value += 1
   void reload()
 }
 
@@ -182,10 +186,16 @@ function onMetadataSaved(metadata: CatalogMetadata) {
 const pendingIntent = ref<ChannelIntent | null>(null)
 let handledNonce = 0
 let scrollTimer: ReturnType<typeof setTimeout> | null = null
+let rankedGroupScrollTimer: ReturnType<typeof setTimeout> | null = null
 
 function cancelScroll() {
   if (scrollTimer !== null) clearTimeout(scrollTimer)
   scrollTimer = null
+}
+
+function cancelRankedGroupScroll() {
+  if (rankedGroupScrollTimer !== null) clearTimeout(rankedGroupScrollTimer)
+  rankedGroupScrollTimer = null
 }
 
 /** 抽屉内容在弹层里渲染，可能晚一拍才出现：有限次重试，找不到就放弃，不影响抽屉本身。 */
@@ -253,9 +263,14 @@ watch(
 
 onDeactivated(() => {
   pendingIntent.value = null
+  pendingRankedGroup.value = null
   cancelScroll()
+  cancelRankedGroupScroll()
 })
-onBeforeUnmount(cancelScroll)
+onBeforeUnmount(() => {
+  cancelScroll()
+  cancelRankedGroupScroll()
+})
 
 /** 抽屉里“单独试测”复用页面已有的手动试测对话框。 */
 function onDrawerManualIntake(line: ModelLine) {
@@ -297,6 +312,7 @@ watch(canEditMetadata, (can) => {
  */
 function onManualCreated() {
   if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+  groupCatalogReloadToken.value += 1
   void reload()
 }
 
@@ -326,12 +342,65 @@ const manualMaxMultiplier = computed(() => {
 })
 
 function onTab(value: string | number) {
-  if (typeof value === 'string') setTab(value as CatalogTab)
+  if (typeof value !== 'string') return
+  if (value === 'groups') {
+    directoryView.value = 'groups'
+    if (view.value.tab !== 'models') setTab('models')
+    return
+  }
+  if (!['models', 'collected', 'uncollected'].includes(value)) return
+  directoryView.value = value as CatalogTab
+  setTab(value as CatalogTab)
+}
+
+function openRankedGroup(target: { siteId: string; groupId: string }) {
+  if (!isValidSiteId(target.siteId) || !target.groupId) return
+  pendingRankedGroup.value = target
+  openSite(target.siteId)
+}
+
+async function focusRankedGroup(siteId: string, groupId: string, attempt = 0) {
+  await nextTick()
+  const element = [...document.querySelectorAll<HTMLElement>('[data-catalog-group-id]')]
+    .find((candidate) => candidate.dataset.catalogGroupId === groupId)
+  if (detail.value.phase !== 'ready' || detail.value.id !== siteId) return
+  if (!element) {
+    if (attempt >= 5) {
+      pendingRankedGroup.value = null
+      return
+    }
+    rankedGroupScrollTimer = setTimeout(() => void focusRankedGroup(siteId, groupId, attempt + 1), 0)
+    return
+  }
+  element.scrollIntoView({ block: 'start' })
+  element.focus({ preventScroll: true })
+  pendingRankedGroup.value = null
+  cancelRankedGroupScroll()
+}
+
+watch(
+  () => detail.value.phase,
+  (phase) => {
+    const target = pendingRankedGroup.value
+    if (!target) return
+    if (phase === 'error' || phase === 'closed') {
+      pendingRankedGroup.value = null
+      return
+    }
+    if (phase === 'ready' && detail.value.id === target.siteId) {
+      void focusRankedGroup(target.siteId, target.groupId)
+    }
+  },
+)
+
+async function collectRankedSite(siteId: string) {
+  const result = await collectSite(siteId)
+  if (result.ok) groupCatalogReloadToken.value += 1
 }
 
 // 模型详情是独立层级：只在“模型”页签且带模型键时出现，退出后回到模型目录。
 const detailModelKey = computed(() => view.value.modelKey ?? '')
-const isModelDetail = computed(() => view.value.tab === 'models' && detailModelKey.value !== '')
+const isModelDetail = computed(() => directoryView.value === 'models' && view.value.tab === 'models' && detailModelKey.value !== '')
 
 // KeepAlive 下页面会被缓存：切回本页时要重新报告当前层级，
 // 否则缓存中的详情页重新出现时，外壳会错误地补回通用页名。
@@ -344,6 +413,7 @@ async function submitAddSite(input: CreateSiteInput) {
   const result = await addSite(input)
   if (result.ok) {
     addOpen.value = false
+    directoryView.value = 'collected'
     return
   }
   addError.value = describeCatalogError(result.error).detail
@@ -366,16 +436,18 @@ async function onSaveClassification(payload: {
   tagKeys: string[]
   expectedVersion: number
 }) {
-  await saveClassification(payload.groupId, {
+  const result = await saveClassification(payload.groupId, {
     category_key: payload.categoryKey,
     tag_keys: payload.tagKeys,
     expected_version: payload.expectedVersion,
   })
+  if (result.ok) groupCatalogReloadToken.value += 1
 }
 
 /** 结构化导入成功：重新读取当前站点详情与目录列表，避免继续展示旧证据。 */
 function onSourceImported() {
   if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+  groupCatalogReloadToken.value += 1
   void reload()
 }
 </script>
@@ -461,25 +533,29 @@ function onSourceImported() {
       />
     </template>
 
-    <Tabs v-else :model-value="view.tab" @update:model-value="onTab">
+    <Tabs v-else :model-value="directoryView" @update:model-value="onTab">
       <TabsList aria-label="渠道目录视图">
         <TabsTrigger value="models">
           <ListChecks aria-hidden="true" />
-          模型
+          模型目录
+        </TabsTrigger>
+        <TabsTrigger value="groups">
+          <Tags aria-hidden="true" />
+          站点分组排行
         </TabsTrigger>
         <TabsTrigger value="collected">
           <Database aria-hidden="true" />
-          已收录
+          已收录站点
         </TabsTrigger>
         <TabsTrigger value="uncollected">
           <Globe aria-hidden="true" />
-          未收录
+          未收录站点
         </TabsTrigger>
       </TabsList>
 
       <div class="mt-4 space-y-4">
         <CatalogFilters
-          v-if="view.tab !== 'models' || modelBrowseView === 'models'"
+          v-if="directoryView !== 'groups'"
           :tab="view.tab"
           :q="view.q"
           :category-key="view.categoryKey"
@@ -495,34 +571,37 @@ function onSourceImported() {
         />
 
         <TabsContent value="models" class="space-y-4">
-          <div class="flex flex-wrap gap-2" role="group" aria-label="模型目录展示方式">
-            <Button :variant="modelBrowseView === 'models' ? 'default' : 'outline'" :aria-pressed="modelBrowseView === 'models'" @click="modelBrowseView = 'models'">模型目录</Button>
-            <Button :variant="modelBrowseView === 'groups' ? 'default' : 'outline'" :aria-pressed="modelBrowseView === 'groups'" @click="modelBrowseView = 'groups'">站点分组排行</Button>
-          </div>
-          <GroupRankingPanel v-if="modelBrowseView === 'groups'" :categories="categories" @open-site="openSite" />
-          <template v-else>
-            <ModelLinesTable
-              :state="lines"
-              :tags="tags.items"
-              :has-filters="hasFilters"
-              :busy="mutating"
-              :model-key="null"
-              @open-site="openSite"
-              @open-model="focusModel"
-              @manual-intake="manualLine = $event"
-              @clear-filters="clearFilters"
-              @retry="reload"
-            />
-            <CatalogPagination
-              v-if="lines.phase === 'ready' && lines.items.length > 0"
-              :page="lines.page"
-              :limit="lines.limit"
-              :total="lines.total"
-              :count="lines.items.length"
-              :disabled="mutating"
-              @page="setPage"
-            />
-          </template>
+          <ModelLinesTable
+            :state="lines"
+            :tags="tags.items"
+            :has-filters="hasFilters"
+            :busy="mutating"
+            :model-key="null"
+            @open-site="openSite"
+            @open-model="focusModel"
+            @manual-intake="manualLine = $event"
+            @clear-filters="clearFilters"
+            @retry="reload"
+          />
+          <CatalogPagination
+            v-if="lines.phase === 'ready' && lines.items.length > 0"
+            :page="lines.page"
+            :limit="lines.limit"
+            :total="lines.total"
+            :count="lines.items.length"
+            :disabled="mutating"
+            @page="setPage"
+          />
+        </TabsContent>
+
+        <TabsContent value="groups" class="space-y-4">
+          <GroupRankingPanel
+            :categories="categories"
+            :tags="tags.items"
+            :reload-token="groupCatalogReloadToken"
+            @open-group="openRankedGroup"
+            @collect-site="collectRankedSite"
+          />
         </TabsContent>
 
         <TabsContent value="collected" class="space-y-4">

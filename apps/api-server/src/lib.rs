@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use api_manger_catalog::{
-    Catalog, CreateSite, CreateTag, Error, GroupRankSearch, LineSearch, SiteSearch,
+    Catalog, CreateSite, CreateTag, Error, GroupCatalogQuery, LineSearch, SiteSearch,
     domain::QuoteInput,
 };
 use axum::{
@@ -873,9 +873,9 @@ async fn sites(
 }
 async fn group_ranking(
     Extension(state): Extension<AppState>,
-    Query(q): Query<GroupRankSearch>,
+    Query(q): Query<GroupCatalogQuery>,
 ) -> Result<impl IntoResponse, HttpError> {
-    Ok(Json(state.catalog.group_ranking(&q).await?))
+    Ok(Json(state.catalog.group_catalog(&q).await?))
 }
 async fn site_detail(
     Extension(state): Extension<AppState>,

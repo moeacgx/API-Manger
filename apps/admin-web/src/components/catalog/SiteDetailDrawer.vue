@@ -489,7 +489,14 @@ function errorCopy() {
             </div>
 
             <ul v-if="groups.length" class="mt-2 space-y-3">
-              <li v-for="group in groups" :key="group.id" class="rounded-lg border bg-background p-3">
+              <li
+                v-for="group in groups"
+                :id="`catalog-group-${group.id}`"
+                :key="group.id"
+                :data-catalog-group-id="group.id"
+                tabindex="-1"
+                class="rounded-lg border bg-background p-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              >
                 <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
                   <div class="min-w-0">
                     <p class="text-sm font-medium break-words text-foreground">{{ group.name }}</p>

@@ -136,23 +136,56 @@ export interface LineQuery {
   limit?: number
 }
 
-export interface GroupRankRow {
-  site_id: string
-  site_name: string
-  entry_url: string
-  collection_state: CollectionState
-  authorization_state: AuthorizationState
-  group_id: string
+export interface GroupCatalogModel {
+  line_id: string | null
+  key: string | null
+  name: string
+  listed: boolean | null
+}
+
+export interface GroupCatalogSourceReference {
+  source: string
+  stable_id: string
+  snapshot_id: string
+  url: string | null
+  captured_at: string
+  review_required: boolean
+  raw_multiplier: string | null
+  source_revision?: string
+  channel_id?: string
+  group_id?: string
+}
+
+export interface GroupCatalogRow {
+  row_id: string
+  record_kind: 'catalog_group' | 'account_group' | 'public_reference'
+  site_id: string | null
+  site_name: string | null
+  entry_url: string | null
+  collection_state: CollectionState | 'unknown'
+  authorization_state: AuthorizationState | null
+  account_id: string | null
+  account_name: string | null
+  account_parent_id: string | null
+  account_balance_scale: string | null
+  source_channel_enabled: boolean | null
+  source_group_available: boolean | null
+  account_source: string | null
+  channel_id: string | null
+  vendor: string | null
+  platform: string | null
+  group_id: string | null
   upstream_key: string
   group_name: string
   category_key: string | null
+  tag_keys: string[]
+  models: GroupCatalogModel[]
+  model_keys: string[]
+  aliases: string[]
   line_count: number
   listed_line_count: number
-  /** null until upstream-account identity is represented by the persistent schema. */
-  account_id: string | null
-  vendor: string | null
-  platform: string | null
-  quote_state: 'verified_unranked' | 'unknown' | 'select_model'
+  raw_multiplier: string | null
+  quote_state: 'select_model' | 'model_not_linked' | 'unknown' | 'unverified' | 'stale' | 'incomparable' | 'verified' | 'public_reference'
   quote_model_key: string | null
   quote_model_name: string | null
   nominal_multiplier: string | null
@@ -160,15 +193,31 @@ export interface GroupRankRow {
   currency: string | null
   billing_unit: string | null
   checked_at: string | null
+  price_rank: number | null
+  rank_state: 'not_requested' | 'reference_only' | 'select_model' | 'purpose_unknown' | 'vendor_unknown' | 'quote_unknown' | 'ranked'
+  source_references: GroupCatalogSourceReference[]
 }
 
-export interface GroupRankQuery {
+export interface GroupCatalogQuery {
   scope?: 'all' | CollectionState
   q?: string
+  vendor?: string
+  platform?: string
   category_key?: string
+  tag_key?: string
   model_key?: string
+  sort?: 'group' | 'price'
   page?: number
   limit?: number
+}
+
+export interface GroupCatalogResult {
+  items: GroupCatalogRow[]
+  total: number
+  page: number
+  limit: number
+  sort: 'group' | 'price'
+  counts: { all: number; collected: number; uncollected: number; unknown: number }
 }
 
 export interface SiteQuery {
@@ -339,19 +388,23 @@ export function fetchLines(
   return request<PageResult<LineItem>>(`/lines${suffix}`, { ...options })
 }
 
-export function fetchGroupRanking(
-  query: GroupRankQuery,
+export function fetchGroupCatalog(
+  query: GroupCatalogQuery,
   options: CatalogRequestOptions = {},
-): Promise<PageResult<GroupRankRow>> {
+): Promise<GroupCatalogResult> {
   const suffix = buildQuery({
     scope: query.scope ?? 'all',
     q: query.q,
+    vendor: query.vendor,
+    platform: query.platform,
     category_key: query.category_key,
+    tag_key: query.tag_key,
     model_key: query.model_key,
+    sort: query.sort ?? 'group',
     page: query.page ?? 1,
     limit: query.limit ?? DEFAULT_LIMIT,
   })
-  return request<PageResult<GroupRankRow>>(`/groups/ranking${suffix}`, { ...options })
+  return request<GroupCatalogResult>(`/groups/ranking${suffix}`, { ...options })
 }
 
 export function fetchSites(

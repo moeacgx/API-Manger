@@ -2,6 +2,8 @@
 pub mod domain;
 mod manual_create;
 mod metadata;
+mod group_catalog;
+pub use group_catalog::*;
 pub use manual_create::*;
 #[cfg(feature = "isolated-migration")]
 pub mod migration;

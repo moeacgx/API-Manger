@@ -144,6 +144,7 @@ impl AuthConfig {
 struct AuthState {
     access: Access<PostgresStore>,
     config: AuthConfig,
+    pool: PgPool,
 }
 pub fn router(pool: PgPool, config: AuthConfig) -> Router {
     Router::new()
@@ -152,8 +153,9 @@ pub fn router(pool: PgPool, config: AuthConfig) -> Router {
         .route("/api/v1/auth/logout", post(logout))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(AuthState {
-            access: Access::new(PostgresStore::new(pool)),
+            access: Access::new(PostgresStore::new(pool.clone())),
             config,
+            pool,
         })
 }
 
@@ -229,9 +231,19 @@ async fn current(
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     let token = state.config.session(&headers)?;
-    Ok(no_store(
-        Json(state.access.current(&token).await?).into_response(),
-    ))
+    let actor = state.access.current(&token).await?;
+    let mut body = serde_json::json!(actor);
+    if let Some((instance_id, stable_key)) = sqlx::query_as::<_, (i64, String)>(
+        "SELECT instance_id, stable_key FROM access_personal_scope WHERE actor_id=$1",
+    )
+    .bind(actor.id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| HttpError(Error::Unavailable))?
+    {
+        body["personal"] = serde_json::json!({"instance_id":instance_id,"stable_key":stable_key});
+    }
+    Ok(no_store(Json(body).into_response()))
 }
 async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Result<Response, HttpError> {
     state.config.check_origin(&headers)?;

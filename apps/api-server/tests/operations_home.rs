@@ -308,7 +308,7 @@ async fn scenario(pool: PgPool) {
         rule_version: Some(1),
         rule_snapshot: Some(rule.clone()),
         candidate,
-        max_multiplier: rule.spec.max_multiplier,
+        max_multiplier: rule.spec.job_cap(),
         effective_multiplier: Some("0.2".into()),
         plan: rule.spec.plan.clone(),
         status: Status::PassedPendingConfirmation,

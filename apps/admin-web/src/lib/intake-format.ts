@@ -312,6 +312,12 @@ export function reasonLabel(code: string): string {
       return '标签未命中'
     case 'rule_disabled':
       return '规则已停用'
+    case 'suggestion_unconfirmed':
+      return '仅建议命中，需人工确认标签'
+    case 'multiplier_below_min':
+      return '折算倍率低于下限'
+    case 'account_unauthorized':
+      return '本账号缺少有效连接或许可'
     case 'target_conflict':
       return '目标冲突'
     case 'rule_version_changed':

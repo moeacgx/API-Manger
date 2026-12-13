@@ -60,7 +60,8 @@ export interface IntakeRule {
   match_mode: MatchMode
   /** 允许“有证据的 Agent 建议标签”先试测；从不授权同步。 */
   allow_suggested_tags: boolean
-  max_multiplier: string
+  min_multiplier?: string | null
+  max_multiplier: string | null
   plan: TestPlan
   target: RuleTarget
 }
@@ -71,7 +72,8 @@ export interface CreateRuleInput {
   tag_keys: string[]
   match_mode: MatchMode
   allow_suggested_tags: boolean
-  max_multiplier: string
+  min_multiplier?: string | null
+  max_multiplier: string | null
   plan: TestPlan
   target: RuleTarget
   enabled?: false
@@ -85,6 +87,16 @@ export interface UpdateRuleInput {
 
 /** 候选线路身份；后端还会带站点/分组名称、上架与授权状态、版本与标签。 */
 export interface Candidate {
+  quote?: {
+    nominal_multiplier: string | null
+    already_effective: boolean
+    paid_cny: string | null
+    credited_usd: string | null
+    currency: string | null
+    billing_unit: string | null
+    valid_until: string | null
+  }
+  confirmed_tags?: string[]
   line_id: string
   site_id: string
   group_id: string
@@ -97,6 +109,10 @@ export interface Candidate {
 }
 
 export interface PreviewItem {
+  account_id?: string | null
+  upstream_key?: string | null
+  targets?: RuleTarget[]
+  hidden_conflict?: boolean
   candidate: Candidate
   matched: boolean
   eligible: boolean

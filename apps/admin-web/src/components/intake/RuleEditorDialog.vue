@@ -30,7 +30,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:open': [open: boolean]
-  submit: [{ input: CreateRuleInput; expectedVersion: number | null }]
+  submit: [{ input: CreateRuleInput; expectedVersion: number | null; enabled: boolean }]
 }>()
 
 const DEFAULT_PLAN: TestPlan = {
@@ -51,6 +51,7 @@ const tagKeys = ref<string[]>([])
 const matchMode = ref<MatchMode>('any')
 const allowSuggested = ref(false)
 const maxMultiplier = ref('')
+const minMultiplier = ref('')
 const planKey = ref(DEFAULT_PLAN.key)
 const planVersion = ref(String(DEFAULT_PLAN.version))
 const rounds = ref(String(DEFAULT_PLAN.rounds))
@@ -72,6 +73,7 @@ watch(
     matchMode.value = rule?.match_mode ?? 'any'
     allowSuggested.value = rule?.allow_suggested_tags ?? false
     maxMultiplier.value = rule?.max_multiplier ?? ''
+    minMultiplier.value = rule?.min_multiplier ?? ''
     planKey.value = rule?.plan.key ?? DEFAULT_PLAN.key
     planVersion.value = String(rule?.plan.version ?? DEFAULT_PLAN.version)
     rounds.value = String(rule?.plan.rounds ?? DEFAULT_PLAN.rounds)
@@ -94,20 +96,27 @@ function toggleCheck(check: TestCheck) {
     : [...checks.value, check]
 }
 
-/** 倍率：精确十进制字符串，必须大于零。 */
-const DECIMAL = /^\d+(?:\.\d+)?$/
+const DECIMAL = /^\d{1,12}(?:\.\d{1,12})?$/
+function comparable(text: string) {
+  const [whole = '', fraction = ''] = text.split('.')
+  return whole.padStart(12, '0') + fraction.padEnd(12, '0')
+}
 
 function validate(): CreateRuleInput | null {
   const errors: Record<string, string> = {}
   if (!name.value.trim()) errors.name = '填写规则名称。'
   if (!instanceId.value.trim()) errors.instance = '填写目标实例 ID。'
+  if (!groupId.value.trim()) errors.group = '填写唯一的下游目标分组 ID。'
   if (tagKeys.value.length === 0) errors.tags = '至少选择一个标签；任一/全部按这里选择的标签匹配。'
   if (tagKeys.value.length > 32) errors.tags = '最多 32 个不重复的标签键。'
 
   const max = maxMultiplier.value.trim()
-  if (!max) errors.max = '填写倍率上限，例如 0.30。'
-  else if (!DECIMAL.test(max) || Number(max) <= 0) {
-    errors.max = '倍率上限必须是大于零的十进制数字，例如 0.30。'
+  const min = minMultiplier.value.trim()
+  if (min && !DECIMAL.test(min)) errors.min = '下限须为非负十进制数，整数和小数部分各最多 12 位。'
+  if (max && (!DECIMAL.test(max) || !/[1-9]/.test(max))) {
+    errors.max = '上限须为正十进制数，整数和小数部分各最多 12 位。'
+  } else if (min && max && !errors.min && comparable(min) > comparable(max)) {
+    errors.max = '上限不能低于下限。'
   }
 
   if (!planKey.value.trim()) errors.plan = '填写测试方案键。'
@@ -127,7 +136,8 @@ function validate(): CreateRuleInput | null {
     tag_keys: [...tagKeys.value],
     match_mode: matchMode.value,
     allow_suggested_tags: allowSuggested.value,
-    max_multiplier: max,
+    min_multiplier: min || null,
+    max_multiplier: max || null,
     plan: {
       key: planKey.value.trim(),
       version,
@@ -137,7 +147,7 @@ function validate(): CreateRuleInput | null {
     },
     target: {
       instance_id: instanceId.value.trim(),
-      group_id: groupId.value.trim() || null,
+      group_id: groupId.value.trim(),
     },
   }
 }
@@ -145,7 +155,7 @@ function validate(): CreateRuleInput | null {
 function submit() {
   const input = validate()
   if (!input) return
-  emit('submit', { input, expectedVersion: props.rule?.version ?? null })
+  emit('submit', { input, expectedVersion: props.rule?.version ?? null, enabled: editing.value && enabled.value })
 }
 
 const chipClass =
@@ -197,29 +207,36 @@ const chipClass =
           </div>
 
           <div class="grid gap-1.5">
-            <Label for="rule-group">目标分组（可选）</Label>
+            <Label for="rule-group">下游目标分组 ID</Label>
             <Input
               id="rule-group"
               v-model="groupId"
               autocomplete="off"
               spellcheck="false"
-              :placeholder="personal ? '留空表示全部目标分组' : '留空表示实例内全部目标分组'"
+              :aria-invalid="Boolean(fieldErrors.group)"
+              required
             />
+            <p v-if="fieldErrors.group" role="alert" class="text-xs text-danger">{{ fieldErrors.group }}</p>
           </div>
 
-          <div class="grid gap-1.5 sm:col-span-2">
-            <Label for="rule-max">倍率上限</Label>
+          <div class="grid gap-1.5">
+            <Label for="rule-min">折算倍率下限（含）</Label>
+            <Input id="rule-min" v-model="minMultiplier" inputmode="decimal" placeholder="不限" :aria-invalid="Boolean(fieldErrors.min)" />
+            <p v-if="fieldErrors.min" role="alert" class="text-xs text-danger">{{ fieldErrors.min }}</p>
+          </div>
+          <div class="grid gap-1.5">
+            <Label for="rule-max">折算倍率上限（含）</Label>
             <Input
               id="rule-max"
               v-model="maxMultiplier"
               inputmode="decimal"
               autocomplete="off"
-              placeholder="例如 0.30"
+              placeholder="不限"
               :aria-invalid="Boolean(fieldErrors.max)"
               aria-describedby="rule-max-help"
             />
             <p id="rule-max-help" class="text-xs text-muted-foreground">
-              精确十进制，必须大于零。超过上限、待核对、过期或无可比口径的模型都会被拦截。
+              留空不限，仍须有当前核验的人民币 Token 基准报价。
             </p>
             <p v-if="fieldErrors.max" class="text-xs text-danger">{{ fieldErrors.max }}</p>
           </div>

@@ -287,7 +287,7 @@ impl Intake {
                     &mut tx,
                     Some(rule),
                     preview.candidate,
-                    rule.spec.max_multiplier,
+                    rule.spec.job_cap(),
                     &rule.spec.plan,
                     &rules,
                     decision_time,

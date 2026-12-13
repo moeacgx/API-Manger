@@ -33,6 +33,12 @@ const ready = computed(() => (props.state.phase === 'ready' ? props.state.previe
 const rows = computed(() =>
   (ready.value?.items ?? []).map((item) => ({
     key: item.candidate.line_id,
+    account: item.account_id,
+    original: item.upstream_key,
+    tags: item.candidate.confirmed_tags ?? [],
+    quote: item.candidate.quote,
+    targets: item.targets ?? [],
+    hidden: item.hidden_conflict,
     modelName:
       (typeof item.candidate.model_name === 'string' && item.candidate.model_name.trim()) ||
       item.candidate.model_key,
@@ -107,7 +113,8 @@ function errorCopy() {
           </dl>
 
           <p v-if="ready.simulated" class="text-xs text-muted-foreground">
-            这些结论来自模拟执行器的确定性夹具；通过也只到「模拟测试达标 · 待管理员确认」。
+            当前目录快照的只读试算，未执行试测。规则或报价变化后请重新预览。
+            <Button variant="ghost" size="sm" @click="emit('retry', ready.rule_id)">重新试算</Button>
           </p>
           <p class="text-xs text-muted-foreground">
             规则的用途分类、筛选与折叠只影响浏览，不改变这里的匹配范围。
@@ -152,8 +159,18 @@ function errorCopy() {
                   <td class="px-3 py-2">
                     <p>{{ row.siteName }}</p>
                     <p class="text-xs text-muted-foreground">{{ row.groupName }}</p>
+                    <p class="break-all text-xs">{{ row.account ? `账号 ${row.account}` : '站点目录' }} · 原组 {{ row.original ?? '未知' }}</p>
+                    <p class="text-xs">已确认标签：{{ row.tags.join('、') || '无' }}</p>
                   </td>
-                  <td class="px-3 py-2 tabular-nums">{{ formatSnapshot(row.multiplier) }}</td>
+                  <td class="px-3 py-2 tabular-nums">
+                    <strong>{{ row.multiplier ? `${row.multiplier}×` : '折算未知' }}</strong>
+                    <template v-if="row.quote">
+                      <p class="text-xs">标称 {{ formatSnapshot(row.quote.nominal_multiplier) }}</p>
+                      <p class="text-xs">{{ row.quote.already_effective ? '已折算' : `实付 ¥${row.quote.paid_cny ?? '未知'} / 额度 $${row.quote.credited_usd ?? '未知'}` }}</p>
+                      <p class="text-xs">{{ row.quote.currency ?? '未知' }} / {{ row.quote.billing_unit ?? '基准未知' }}</p>
+                      <p v-if="row.quote.valid_until" class="text-xs">有效至 {{ row.quote.valid_until }}</p>
+                    </template>
+                  </td>
                   <td class="px-3 py-2">
                     <Badge v-if="row.eligible" variant="success">可入队</Badge>
                     <Badge v-else-if="row.matched" variant="warning">
@@ -172,6 +189,8 @@ function errorCopy() {
                         <span class="ml-1 text-muted-foreground">{{ code }}</span>
                       </li>
                     </ul>
+                    <p v-for="target in row.targets" :key="JSON.stringify(target)" class="break-all text-xs">目标：{{ target.instance_id }} / {{ target.group_id }}</p>
+                    <p v-if="row.hidden" class="text-xs text-warning">另有无权查看的冲突目标</p>
                     <p v-if="row.conflicts.length" class="mt-1 text-xs text-warning">
                       冲突规则：{{ row.conflicts.join('、') }}
                     </p>

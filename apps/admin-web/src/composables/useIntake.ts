@@ -624,6 +624,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
     mutating.value = true
     try {
       const value = await api.createRule(input)
+      closePreview()
       notice.value = {
         tone: 'success',
         text: '已创建规则，默认停用；预览和保存都不会隐式启用。',
@@ -646,6 +647,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
     mutating.value = true
     try {
       const value = await api.updateRule(id, { expected_version: expectedVersion, rule: input })
+      closePreview()
       notice.value = { tone: 'success', text: '已保存规则；版本号已更新。' }
       await loadRules()
       return { ok: true as const, value }
@@ -665,6 +667,7 @@ export function useIntake(options: UseIntakeOptions = {}) {
       tag_keys: rule.tag_keys,
       match_mode: rule.match_mode,
       allow_suggested_tags: rule.allow_suggested_tags,
+      min_multiplier: rule.min_multiplier ?? null,
       max_multiplier: rule.max_multiplier,
       plan: rule.plan,
       target: rule.target,

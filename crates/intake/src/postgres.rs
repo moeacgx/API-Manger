@@ -331,7 +331,7 @@ impl Intake {
     pub async fn preview(&self, id: &str, query: &Pagination) -> Result<Preview, Error> {
         let (page, limit, offset) = query.values()?;
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            let mut tx = self.transaction(self.identity.is_some()).await?;
+            let mut tx = self.transaction(false).await?;
             lock_rules(&mut tx, false).await?;
             let visible = self.visible_rules(&mut tx, Permission::Configure).await?;
             let rules = rules_on(&mut tx).await?;
@@ -342,21 +342,11 @@ impl Intake {
                     e
                 }
             })?;
-            let scope = self
-                .rule_scope(&mut tx, &rule.id, rule.version, Permission::Configure)
-                .await?;
-            if let Some(identity) = &self.identity {
-                identity
-                    .audit_resource(
-                        &mut tx,
-                        scope,
-                        "rule_preview",
-                        &rule.id,
-                        rule.version,
-                        "observed",
-                    )
-                    .await?;
-            }
+            self.rule_scope(&mut tx, &rule.id, rule.version, Permission::Configure).await?;
+            let actor = match &self.identity {
+                Some(identity) => Some(identity.lock(&mut tx).await?.id),
+                None => None,
+            };
             let now = Utc::now();
             let mut cursor: Option<(String, String)> = None;
             let mut items = Vec::new();
@@ -373,11 +363,22 @@ impl Intake {
                 if candidates.is_empty() {
                     break;
                 }
+                let groups = candidates.iter().map(|c| c.group_id.clone()).collect::<Vec<_>>();
+                let origins = Catalog::intake_origins(&mut tx, &groups, actor).await?;
                 for candidate in candidates {
                     cursor = Some((candidate.group_id.clone(), candidate.line_id.clone()));
                     let mut item = preview_item(&rule, &rules, candidate, now)?;
-                    if self.identity.is_some() {
-                        item.conflicts.clear();
+                    let Some((account, key, name)) = origins.get(&item.candidate.group_id) else { continue; };
+                    item.account_id = account.clone();
+                    item.upstream_key = Some(key.clone());
+                    item.candidate.group_name.clone_from(name);
+                    let count = item.conflicts.len();
+                    item.conflicts.retain(|id| visible.iter().any(|r| &r.id == id));
+                    item.hidden_conflict = count != item.conflicts.len();
+                    for peer in visible.iter().filter(|r| item.conflicts.contains(&r.id)) {
+                        if !item.targets.contains(&peer.spec.target) {
+                            item.targets.push(peer.spec.target.clone());
+                        }
                     }
                     if item.matched
                         && last_matched_group.as_deref() != Some(&item.candidate.group_id)

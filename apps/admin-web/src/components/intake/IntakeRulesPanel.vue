@@ -259,7 +259,7 @@ const personal = usePersonal()
                     <span class="text-[11px] text-muted-foreground">{{ matchModeCopy(rule.match_mode) }}</span>
                   </div>
                   <p class="text-[11px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">
-                    <span class="tabular-nums">倍率上限 {{ formatMaxMultiplier(rule.max_multiplier) }}</span>
+                    <span class="tabular-nums">折算倍率：下限 {{ formatMaxMultiplier(rule.min_multiplier) }} · 上限 {{ formatMaxMultiplier(rule.max_multiplier) }}</span>
                     · 方案 {{ rule.plan.key }} v{{ rule.plan.version }} · {{ rule.plan.rounds }} 轮 ·
                     {{ rule.plan.checks.map(checkCopy).join('、') }}
                     <template v-if="!rule.target.group_id"> · {{ personal ? '全部目标分组' : '实例内全部目标分组' }}</template>

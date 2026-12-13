@@ -29,7 +29,8 @@ fn spec(tag: &str) -> RuleSpec {
         tag_keys: vec![tag.into()],
         match_mode: MatchMode::Any,
         allow_suggested_tags: false,
-        max_multiplier: Decimal::new(25, 2),
+        min_multiplier: None,
+        max_multiplier: Some(Decimal::new(25, 2)),
         plan: Plan {
             key: tag.into(),
             version: 1,

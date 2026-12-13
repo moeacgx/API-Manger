@@ -833,6 +833,20 @@ impl Catalog {
     }
 
     /// 稳定键集扫描，数据库最多返回 limit 条；scope 固定创建执行时已提交的线路集合。
+    pub async fn intake_origins(
+        conn: &mut sqlx::PgConnection, groups: &[String], actor: Option<i64>,
+    ) -> Result<std::collections::BTreeMap<String,(Option<String>,String,String)>, Error> {
+        let rows: Vec<(String,Option<String>,String,String)> = sqlx::query_as(r#"
+            SELECT g.id,ag.account_id,COALESCE(ag.upstream_key,g.upstream_key),
+                   COALESCE(catalog_purpose_facts(g.id)->>'group',g.name)
+            FROM catalog_groups g LEFT JOIN catalog_account_groups ag ON ag.group_id=g.id
+            LEFT JOIN catalog_account_directory a ON a.id=ag.account_id AND a.site_id=g.site_id
+            WHERE g.id=ANY($1) AND (ag.account_id IS NULL OR
+                (a.id IS NOT NULL AND (a.actor_id IS NULL OR a.actor_id=$2)))
+        "#).bind(groups).bind(actor).fetch_all(conn).await?;
+        Ok(rows.into_iter().map(|(id,a,k,n)| (id,(a,k,n))).collect())
+    }
+
     pub async fn intake_page_on(
         connection: &mut sqlx::PgConnection,
         after: Option<(&str, &str)>,
@@ -1184,9 +1198,30 @@ impl Catalog {
 }
 
 fn intake_select() -> String {
-    LINE_SELECT.replace("SELECT l.id,", "SELECT l.current_quote_id,s.version site_version,g.version group_version,l.version line_version, ARRAY(SELECT t.key FROM catalog_group_tags gt JOIN catalog_tags t ON t.key=gt.tag_key WHERE gt.group_id=g.id AND t.active ORDER BY t.key) active_confirmed_tags, ARRAY(SELECT DISTINCT tag_key FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY tag_key) evidence_suggested_tags, ARRAY(SELECT id FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY id) suggestion_evidence_ids, l.id,")
+    LINE_SELECT.replace("SELECT l.id,", r#"SELECT l.current_quote_id,s.version site_version,g.version group_version,l.version line_version,
+        NOT EXISTS(SELECT FROM catalog_account_groups ag WHERE ag.group_id=g.id AND NOT EXISTS(
+            SELECT FROM catalog_account_directory a
+            JOIN catalog_site_api_connections c ON c.site_id=a.site_id AND c.account_id=a.id AND c.envelope_scope='account'
+            JOIN catalog_site_api_grants grant_row ON grant_row.site_id=c.site_id AND grant_row.account_id=c.account_id
+              AND grant_row.api_base_url=c.api_base_url AND grant_row.method=c.method
+            WHERE a.site_id=g.site_id AND a.id=ag.account_id AND grant_row.enabled AND grant_row.expires_at>statement_timestamp()
+        )) AS account_allowed,
+        ARRAY(SELECT t.key FROM catalog_group_tags gt JOIN catalog_tags t ON t.key=gt.tag_key
+            JOIN catalog_categories cat ON cat.key=t.category_key AND cat.active AND cat.key=g.category_key
+            WHERE gt.group_id=g.id AND t.active AND cat.key<>'other'
+              AND NOT EXISTS(SELECT FROM catalog_group_classification_reviews rev WHERE rev.group_id=g.id AND rev.state='needs_review')
+            ORDER BY t.key) active_confirmed_tags,
+        ARRAY(SELECT DISTINCT tag_key FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY tag_key) evidence_suggested_tags,
+        ARRAY(SELECT id FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY id) suggestion_evidence_ids, l.id,"#)
+        .replace("q.id=l.current_quote_id", "q.id=l.current_quote_id AND q.line_id=l.id")
 }
 fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error> {
+    let mut quote = quote_input(row)?;
+    if !row.try_get::<Option<bool>, _>("rank_ready")?.unwrap_or(false)
+        || row.try_get::<Option<String>, _>("rank_multiplier")?.is_none()
+        || quote.validate(Utc::now()).is_err() {
+        quote.checked_at = None;
+    }
     Ok(crate::domain::IntakeCandidate {
         line_id: row.try_get("id")?,
         site_id: row.try_get("site_id")?,
@@ -1196,14 +1231,16 @@ fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error
         model_key: row.try_get("model_key")?,
         collected: row.try_get("collected")?,
         review_required: row.try_get("review_required")?,
-        authorization_state: row.try_get("authorization_state")?,
+        authorization_state: if row.try_get::<bool,_>("account_allowed")? {
+            row.try_get("authorization_state")?
+        } else { "account_unauthorized".into() },
         group_listed: row.try_get("group_listed")?,
         listed: row.try_get("listed")?,
         site_version: row.try_get("site_version")?,
         group_version: row.try_get("group_version")?,
         line_version: row.try_get("line_version")?,
         quote_id: row.try_get("current_quote_id")?,
-        quote: quote_input(row)?,
+        quote,
         confirmed_tags: row.try_get("active_confirmed_tags")?,
         suggested_tags: row.try_get("evidence_suggested_tags")?,
         suggestion_evidence_ids: row.try_get("suggestion_evidence_ids")?,

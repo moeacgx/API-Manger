@@ -150,15 +150,14 @@ function openEdit(rule: IntakeRule) {
   editorOpen.value = true
 }
 
-async function submitEditor(payload: { input: CreateRuleInput; expectedVersion: number | null }) {
+async function submitEditor(payload: { input: CreateRuleInput; expectedVersion: number | null; enabled: boolean }) {
   editorError.value = null
   const result =
     payload.expectedVersion === null || editingRule.value === null
       ? await createRule(payload.input)
       : await saveRule(editingRule.value.id, payload.expectedVersion, {
           ...payload.input,
-          // 新建表单没有启用开关；编辑时由列表的启停操作单独处理。
-          enabled: editingRule.value.enabled,
+          enabled: payload.enabled,
         })
   if (result.ok) {
     editorOpen.value = false

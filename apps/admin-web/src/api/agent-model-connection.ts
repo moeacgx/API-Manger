@@ -49,6 +49,7 @@ function kindForResponse(status: number, text: string, write: boolean): ModelCon
   const code = readErrorCode(text)
   if (status === 401) return 'unauthorized'
   if (status === 403) return code === 'destination_not_allowed' ? 'destination_not_allowed' : 'forbidden'
+  if (status === 404) return 'unavailable'
   if (status === 409) return 'version_conflict'
   if (status === 422) {
     return code === 'model_not_available' || code === 'token_required_for_address' ? code : 'invalid_input'

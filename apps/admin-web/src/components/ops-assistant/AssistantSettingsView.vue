@@ -19,7 +19,7 @@ import { describeAgentError } from './agent-format'
 const props = withDefaults(defineProps<{ role?: string; api?: OpsAgentApi; modelConnectionApi?: ModelConnectionApi }>(), {
   role: 'reader',
 })
-const emit = defineEmits<{ 'default-model': [model: string | null] }>()
+const emit = defineEmits<{ 'default-model': [model: string | null]; 'dismiss-unavailable': [] }>()
 
 const { settings, saves, refresh, save, reset } = useAgentSettings({ api: props.api })
 
@@ -55,12 +55,13 @@ onActivated(() => {
   <section class="min-w-0 space-y-4" aria-labelledby="agent-settings-heading" data-testid="agent-settings">
     <h2 id="agent-settings-heading" class="sr-only">Agent 设置</h2>
 
-    <AssistantModelConnection :role="props.role" :api="props.modelConnectionApi" @default-model="emit('default-model', $event)" />
+    <div class="flex items-center gap-2"><h3 class="text-sm font-semibold">模型连接</h3><HelpTip label="模型连接">个人安装级 OpenAI 兼容模型。咨询服务另受自身开关和证据权限约束。</HelpTip></div>
+    <AssistantModelConnection :role="props.role" :api="props.modelConnectionApi" @default-model="emit('default-model', $event)" @dismiss-unavailable="emit('dismiss-unavailable')" />
 
     <details class="group rounded-lg border bg-card px-4" data-testid="agent-approval-settings">
       <summary class="flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm font-medium [&::-webkit-details-marker]:hidden">
         <ShieldCheck class="size-4 text-muted-foreground" aria-hidden="true" />
-        操作审批
+        操作审批与实例开关
         <ChevronRight class="ml-auto size-4 text-muted-foreground transition-transform group-open:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
       </summary>
 

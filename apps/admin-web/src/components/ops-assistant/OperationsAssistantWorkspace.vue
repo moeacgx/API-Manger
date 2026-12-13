@@ -68,6 +68,11 @@ function openTool(id: ToolId) {
   open.value = true
 }
 
+function dismissUnavailable() {
+  tool.value = 'runs'
+  open.value = false
+}
+
 // 离开页面（KeepAlive 停用）时收起抽屉；各工具内部自己取消在途请求。
 onDeactivated(() => {
   inactive = true
@@ -132,7 +137,8 @@ onDeactivated(() => {
             :role="props.role"
             :api="props.agentApi"
             :model-connection-api="props.modelConnectionApi"
-            @default-model="generation++; defaultModel = $event"
+            @default-model="generation.value++; defaultModel = $event"
+            @dismiss-unavailable="dismissUnavailable"
           />
           <AssistantActionPanel v-else :role="props.role" :api="props.agentApi" />
         </div>

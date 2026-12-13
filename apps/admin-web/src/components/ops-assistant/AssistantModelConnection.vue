@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { HelpTip } from '@/components/ui/help'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Alert } from '@/components/ui/alert'
 import { useAgentModelConnection } from '@/composables/useAgentModelConnection'
 
 // 模型连接：API 地址、掩码令牌、获取模型、默认模型与单一保存动作。
@@ -15,7 +16,7 @@ import { useAgentModelConnection } from '@/composables/useAgentModelConnection'
 // 令牌只留在本组件的内存里，关闭即卸载并清除；反馈只用固定文案，不回显任何服务端原文。
 
 const props = withDefaults(defineProps<{ role?: string; api?: ModelConnectionApi }>(), { role: 'reader' })
-const emit = defineEmits<{ 'default-model': [model: string | null] }>()
+const emit = defineEmits<{ 'default-model': [model: string | null]; 'dismiss-unavailable': [] }>()
 
 const c = useAgentModelConnection({ api: props.api })
 let inactive = false
@@ -96,12 +97,22 @@ watch(
       <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
       正在读取模型连接…
     </p>
-    <p v-if="state.phase === 'error'" role="alert" class="mb-2 flex items-start gap-2 text-xs text-warning" data-testid="model-connection-error">
+    <p v-if="state.phase === 'error' && state.error !== 'unavailable'" role="alert" class="mb-2 flex items-start gap-2 text-xs text-warning" data-testid="model-connection-error">
       <TriangleAlert class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
       {{ ERRORS[state.error ?? 'failed'] }}
     </p>
+    <Alert v-if="state.phase === 'error' && state.error === 'unavailable'" variant="warning" role="status" data-testid="model-connection-installation-help">
+      <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
+      <div class="grid min-w-0 gap-1">
+        <p>模型连接服务未就绪；不影响此处的其他全局设置。</p>
+        <p class="text-xs">部署须包含模型连接路由、迁移 242、API 地址白名单和服务身份可读的独立密钥文件。请确认当前 API 包与包外配置一致，修复后重新读取。</p>
+        <p v-if="props.role !== 'administrator'" class="text-xs">请联系部署管理员核对配置；当前账号不能管理全局密钥。</p>
+        <Button v-if="editable" type="button" size="sm" variant="outline" class="mt-1 w-fit" :disabled="state.phase === 'loading'" @click="c.refresh()"><RefreshCw aria-hidden="true" />重试读取</Button>
+        <Button type="button" size="sm" variant="ghost" class="w-fit" @click="emit('dismiss-unavailable')">知道了</Button>
+      </div>
+    </Alert>
 
-    <p class="mb-3 text-xs text-muted-foreground">OpenAI 兼容接口。咨询还需单独启用 API_MANGER_OPS_CONSULTATION_ENABLED 并登记可读证据目标；保存模型不开放业务操作。</p>
+    <p class="mb-3 text-xs text-muted-foreground">OpenAI 兼容接口。聊天咨询还需单独启用 API_MANGER_OPS_CONSULTATION_ENABLED 并登记可读证据目标；保存连接不会更改审批权限或执行任何业务操作。</p>
     <template v-if="state.connection">
       <p class="mb-2 text-sm">当前默认模型：{{ readonlyModel }}</p>
       <div v-if="editable" class="space-y-3" data-testid="model-connection-form">

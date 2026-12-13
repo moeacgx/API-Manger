@@ -46,8 +46,8 @@ const ERROR_COPY: Record<OpsAgentErrorKind, ErrorCopy> = {
     retryable: false,
   },
   unavailable: {
-    title: '操作审批服务暂不可用',
-    detail: '请检查 API 的审批服务装配或稍后重试。模型连接可单独配置。',
+    title: '操作审批设置读取失败',
+    detail: '这表示实例审批设置接口读取失败，不表示实例未开通。请检查当前会话的 Read 授权、实例读取范围和数据库状态；全局模型连接可在“设置”中单独管理。',
     retryable: true,
   },
   invalid_response: {

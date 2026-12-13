@@ -48,6 +48,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/v1/quality/jobs/{id}/artifacts/{reference}",
             get(download),
         )
+        .route("/api/v1/quality/jobs/{id}/drawing-preview", get(drawing_preview))
         .layer(DefaultBodyLimit::max(65536))
 }
 async fn defaults(Extension(s): Extension<AppState>) -> Result<Json<PlanDefaults>, QualityHttpError> {
@@ -240,6 +241,27 @@ async fn download(
 ) -> Result<Response, QualityHttpError> {
     let artifact = s.quality.download_artifact(&id, &reference).await?;
     Ok(artifact_response(artifact))
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrawingPreviewQuery {
+    round: i32,
+    sample_id: String,
+}
+async fn drawing_preview(
+    Extension(s): Extension<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<DrawingPreviewQuery>,
+) -> Result<Response, QualityHttpError> {
+    let artifact = s.quality.drawing_preview(&id, query.round, &query.sample_id).await?;
+    Ok(([
+        ("content-type", "image/png"),
+        ("content-disposition", "inline; filename=drawing-preview.png"),
+        ("x-content-type-options", "nosniff"),
+        ("content-security-policy", "default-src 'none'; sandbox"),
+        ("cache-control", "no-store"),
+        ("cross-origin-resource-policy", "same-origin"),
+    ], artifact.content.to_vec()).into_response())
 }
 fn artifact_response(artifact: api_manger_quality_jobs::artifacts::ArtifactDownload) -> Response {
     // 强制不透明附件下载，禁止同源内联渲染。

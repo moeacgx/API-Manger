@@ -44,6 +44,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'manual-intake': [line: ModelLine]
+  'open-quality': [modelKey: string]
   'show-model': [modelKey: string]
   'edit-metadata': [line: ModelLine]
 }>()
@@ -194,6 +195,9 @@ function submit() {
             >
               <FlaskConical aria-hidden="true" />
               单独试测
+            </Button>
+            <Button variant="ghost" size="sm" :aria-label="`在模型测试中查找 ${line.model_name}`" @click="emit('open-quality', line.model_key)">
+              在模型测试中查找
             </Button>
             <Button
               variant="ghost"

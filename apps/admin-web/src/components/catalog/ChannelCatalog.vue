@@ -64,7 +64,14 @@ const props = withDefaults(
 )
 // 目录页有两种首屏：模型汇总（外壳渲染“渠道与分组”H1）和模型详情（详情页自己渲染模型名 H1）。
 // 只上报“是否处于详情”，由外壳决定是否让出通用页名；不传模型名，也不改变任何请求。
-const emit = defineEmits<{ 'detail-change': [open: boolean] }>()
+const emit = defineEmits<{
+  'detail-change': [open: boolean]
+  'open-quality': [payload: { target?: LineItem; modelKey?: string }]
+}>()
+
+function openQuality(target?: LineItem, modelKey?: string) {
+  emit('open-quality', { target, modelKey })
+}
 const canManageTaxonomy = computed(() => props.role === 'administrator')
 const discovering = ref(false)
 watch(canManageTaxonomy, (allowed) => { if (!allowed) discovering.value = false })
@@ -595,6 +602,7 @@ function onSourceImported() {
         @back="management ? returnToSite() : clearModelFilter()"
         @open-site="openSite"
         @manual-intake="manualLine = $event"
+        @open-quality="openQuality($event)"
         @clear-filters="management ? returnToSite() : clearFilters()"
         @retry="reload"
       />
@@ -657,6 +665,7 @@ function onSourceImported() {
             @open-site="openSite"
             @open-model="focusModel"
             @manual-intake="manualLine = $event"
+            @open-quality="openQuality($event)"
             @clear-filters="clearFilters"
             @retry="reload"
           />
@@ -768,6 +777,7 @@ function onSourceImported() {
       @edit-metadata="onEditMetadata"
       @add-manual="onAddManual"
       @manual-intake="onDrawerManualIntake"
+      @open-quality="openQuality(undefined, $event)"
       @imported="onSourceImported"
       @close="closeDetail"
       @show-model="compareFromSite"

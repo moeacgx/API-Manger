@@ -91,6 +91,7 @@ const emit = defineEmits<{
   'favorite-add': [id: string]
   'favorite-remove': [id: string]
   'manual-intake': [line: ModelLine]
+  'open-quality': [modelKey: string]
   /** 结构化导入成功：目录需要重新读取当前站点与列表。 */
   imported: []
   /** 打开展示资料编辑：只改名称（站点另可改图标），不改入口、授权或上架。 */
@@ -559,6 +560,7 @@ function errorCopy() {
                   :intake="intake"
                   :can-edit-metadata="canEditMetadata"
                   @manual-intake="emit('manual-intake', $event)"
+                  @open-quality="emit('open-quality', $event)"
                   @show-model="emit('show-model', $event)"
                   @edit-metadata="
                     (line) => emit('edit-metadata', { kind: 'line', id: line.id, name: line.model_name })

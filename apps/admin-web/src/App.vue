@@ -13,6 +13,7 @@ import IntakePage from '@/components/intake/IntakePage.vue'
 import OperationsAssistantWorkspace from '@/components/ops-assistant/OperationsAssistantWorkspace.vue'
 import OperationsHomePage from '@/components/operations/OperationsHomePage.vue'
 import QualityPage from '@/components/quality/QualityPage.vue'
+import type { LineItem } from '@/api/catalog'
 import SetupPage from '@/components/setup/SetupPage.vue'
 import AppShell from '@/components/shell/AppShell.vue'
 import ReadinessPanel from '@/components/shell/ReadinessPanel.vue'
@@ -23,6 +24,21 @@ import { isValidSiteId } from '@/api/quality'
 import { DEFAULT_PAGE, resolveLandingPage, type AppPage, type ChannelIntent } from '@/lib/app-pages'
 
 const page = ref<AppPage>(DEFAULT_PAGE)
+const qualityTarget = ref<LineItem | null>(null)
+const qualityModelKey = ref<string | null>(null)
+let qualityTargetNonce = 0
+function openQualityTarget(payload: { target?: LineItem; modelKey?: string }) {
+  qualityTargetNonce++
+  qualityTarget.value = payload.target ?? null
+  qualityModelKey.value = payload.target?.model_key ?? payload.modelKey ?? null
+  page.value = 'quality'
+}
+watch(page, next => {
+  if (next !== 'quality') {
+    qualityTarget.value = null
+    qualityModelKey.value = null
+  }
+})
 // 登录前可见的健康页；只显示后端就绪状态，不含管理数据。
 const publicHealth = ref(false)
 // 运行状态是可选排障项：启动时不预取，只在账户菜单或登录页打开时才检查。
@@ -59,6 +75,8 @@ watch(
   () => {
     intakeFocus.value = null
     channelIntent.value = null
+    qualityTarget.value = null
+    qualityModelKey.value = null
   },
 )
 
@@ -160,6 +178,7 @@ function navigate(target: AppPage) {
         v-else-if="page === 'catalog'"
         key="catalog"
         :role="session.user.role"
+        @open-quality="openQualityTarget"
         @detail-change="setCatalogDetail"
       />
       <ChannelCatalog
@@ -169,6 +188,7 @@ function navigate(target: AppPage) {
         :role="session.user.role"
         initial-tab="collected"
         :channel-intent="channelIntent"
+        @open-quality="openQualityTarget"
         heading="站点与账号维护"
         :description="personal ? '在站点资料的 API 连接中配置上游。' : '已收录与未收录站点、来源与配置。收录只是登记来源，授权接入与上架各自独立。'"
         @detail-change="setCatalogDetail"
@@ -184,6 +204,9 @@ function navigate(target: AppPage) {
         v-else-if="page === 'quality'"
         :user-id="session.user.id"
         :role="session.user.role"
+        :key="`quality-${qualityTargetNonce}`"
+        :initial-target="qualityTarget"
+        :initial-model-key="qualityModelKey"
         @open-channel="openChannel"
       />
       <OperationsHomePage

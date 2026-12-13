@@ -48,6 +48,7 @@ const emit = defineEmits<{
   'open-model': [key: string]
   /** 手动加入试测：把整条线路交给入库页的资格检查入口。 */
   'manual-intake': [line: LineItem]
+  'open-quality': [line: LineItem]
   'clear-filters': []
   retry: []
 }>()
@@ -335,6 +336,9 @@ const groups = computed<GroupBlock[]>(() => {
                 @click="emit('open-site', line.site_id)"
               >
                 {{ line.model_name }}
+              </button>
+              <button type="button" class="ml-2 inline-flex min-h-9 items-center gap-1 rounded-md px-2 text-xs font-medium text-primary hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring" :aria-label="`在模型测试中核对 ${line.model_name}`" @click="emit('open-quality', line)">
+                <FlaskConical class="size-4" aria-hidden="true" />模型测试
               </button>
               <div class="mt-0.5 flex flex-wrap gap-1">
                 <span

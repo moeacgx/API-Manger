@@ -30,6 +30,7 @@ const emit = defineEmits<{
   back: []
   'open-site': [id: string]
   'manual-intake': [line: LineItem]
+  'open-quality': [line: LineItem]
   'clear-filters': []
   retry: []
 }>()
@@ -235,6 +236,7 @@ const chipClass =
       :model-key="modelKey"
       @open-site="emit('open-site', $event)"
       @manual-intake="emit('manual-intake', $event)"
+      @open-quality="emit('open-quality', $event)"
       @clear-filters="onClearFilters"
       @retry="emit('retry')"
     />

@@ -50,6 +50,7 @@ const props = withDefaults(
   defineProps<{
     role?: string | null
     initialTab?: CatalogTab
+    management?: boolean
     heading?: string
     description?: string
     channelIntent?: ChannelIntent | null
@@ -376,6 +377,7 @@ const manualMaxMultiplier = computed(() => {
 
 function onTab(value: string | number) {
   if (typeof value !== 'string') return
+  if (props.management && value !== 'collected' && value !== 'uncollected') return
   if (value === 'groups') {
     directoryView.value = 'groups'
     cancelList()
@@ -458,9 +460,17 @@ function openAccountManager(siteId: string, name?: string | null) {
   accountSite.value = { id: siteId, name: name ?? site?.name ?? siteId }
 }
 
-// 模型详情是独立层级：只在“模型”页签且带模型键时出现，退出后回到模型目录。
+// 管理页只从站点抽屉进入模型对比，返回时恢复原站点列表。
 const detailModelKey = computed(() => view.value.modelKey ?? '')
-const isModelDetail = computed(() => directoryView.value === 'models' && view.value.tab === 'models' && detailModelKey.value !== '')
+const isModelDetail = computed(() => view.value.tab === 'models' && detailModelKey.value !== '')
+function compareFromSite(key: string) {
+  if (!props.management) directoryView.value = 'models'
+  showModel(key)
+}
+function returnToSite() {
+  backToSite()
+  directoryView.value = view.value.tab
+}
 
 // KeepAlive 下页面会被缓存：切回本页时要重新报告当前层级，
 // 否则缓存中的详情页重新出现时，外壳会错误地补回通用页名。
@@ -535,8 +545,8 @@ function onSourceImported() {
           稳定标签
         </Button>
         <ImportedChannelsDialog v-if="canManageTaxonomy" @open-site="openSite" />
-        <DispatchCheckDialog v-if="canManageTaxonomy && initialTab === 'collected'" />
-        <Button v-if="canManageTaxonomy && initialTab === 'models'" variant="outline" data-action="discover" :aria-expanded="discovering" @click="discovering = !discovering">
+        <DispatchCheckDialog v-if="canManageTaxonomy && management" />
+        <Button v-if="canManageTaxonomy && !management" variant="outline" data-action="discover" :aria-expanded="discovering" @click="discovering = !discovering">
           <Globe aria-hidden="true" />{{ discovering ? '返回目录' : '站点采集' }}
         </Button>
         <Button @click="addOpen = true">
@@ -579,12 +589,13 @@ function onSourceImported() {
         :state="lines"
         :tags="tags.items"
         :model-key="detailModelKey"
+        :return-to-site="management"
         :has-filters="hasFilters"
         :busy="mutating"
-        @back="clearModelFilter"
+        @back="management ? returnToSite() : clearModelFilter()"
         @open-site="openSite"
         @manual-intake="manualLine = $event"
-        @clear-filters="clearFilters"
+        @clear-filters="management ? returnToSite() : clearFilters()"
         @retry="reload"
       />
       <CatalogPagination
@@ -600,12 +611,12 @@ function onSourceImported() {
 
     <SiteDiscovery v-else-if="discovering" :sources="sources" :collect="collectSite" :busy="mutating" :collecting-id="collectingId" @open="openSite" @imported="onSourceImported" @add-site="addOpen = true" />
     <Tabs v-else :model-value="directoryView" @update:model-value="onTab">
-      <TabsList aria-label="渠道目录视图">
-        <TabsTrigger value="models">
+      <TabsList :aria-label="management ? '渠道管理视图' : '渠道目录视图'">
+        <TabsTrigger v-if="!management" value="models">
           <ListChecks aria-hidden="true" />
           模型目录
         </TabsTrigger>
-        <TabsTrigger value="groups">
+        <TabsTrigger v-if="!management" value="groups">
           <Tags aria-hidden="true" />
           站点分组排行
         </TabsTrigger>
@@ -636,7 +647,7 @@ function onSourceImported() {
           @clear-model="clearModelFilter"
         />
 
-        <TabsContent value="models" class="space-y-4">
+        <TabsContent v-if="!management" value="models" class="space-y-4">
           <ModelLinesTable
             :state="lines"
             :tags="tags.items"
@@ -660,7 +671,7 @@ function onSourceImported() {
           />
         </TabsContent>
 
-        <TabsContent value="groups" class="space-y-4">
+        <TabsContent v-if="!management" value="groups" class="space-y-4">
           <GroupRankingPanel
             v-if="directoryView === 'groups'"
             :policy-version="taxonomy.policyVersion.value"
@@ -759,8 +770,8 @@ function onSourceImported() {
       @manual-intake="onDrawerManualIntake"
       @imported="onSourceImported"
       @close="closeDetail"
-      @show-model="showModel"
-      @back-to-site="backToSite"
+      @show-model="compareFromSite"
+      @back-to-site="returnToSite"
       @save-classification="onSaveClassification"
       @reload-detail="refreshDetail"
       @dismiss-failure="dismissClassificationFailure"

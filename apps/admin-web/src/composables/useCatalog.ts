@@ -131,7 +131,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
 
   /** 从详情跳到模型线路后，“返回站点”要恢复的站点与标签页。 */
   const returnSiteId = shallowRef<string | null>(null)
-  const returnTab = shallowRef<CatalogTab>('collected')
+  let returnView: CatalogView = { ...DEFAULT_VIEW, tab: 'collected' }
 
   const canReturnToSite = computed(
     () => returnSiteId.value !== null && view.value.tab === 'models',
@@ -399,7 +399,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
 
   function openSite(id: string) {
     returnSiteId.value = id
-    returnTab.value = view.value.tab === 'models' ? 'collected' : view.value.tab
+    if (view.value.tab !== 'models') returnView = { ...view.value }
+    else if (!view.value.modelKey) returnView = { ...DEFAULT_VIEW, tab: 'collected' }
     void loadDetail(id)
   }
 
@@ -415,7 +416,6 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   function showModel(modelKey: string) {
     if (detail.value.phase === 'ready') {
       returnSiteId.value = detail.value.id
-      if (returnTab.value === 'models') returnTab.value = 'collected'
     }
     detailController?.abort()
     detailSequence++
@@ -437,15 +437,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   function backToSite() {
     const siteId = returnSiteId.value
     if (!siteId) return
-    view.value = {
-      ...view.value,
-      tab: returnTab.value,
-      q: '',
-      categoryKey: null,
-      tagKey: null,
-      modelKey: null,
-      page: 1,
-    }
+    view.value = { ...returnView }
     void reload()
     void loadDetail(siteId)
   }

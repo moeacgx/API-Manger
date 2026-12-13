@@ -19,6 +19,7 @@ const props = withDefaults(
     state: ListState<LineItem>
     tags: TagItem[]
     modelKey: string
+    returnToSite?: boolean
     hasFilters?: boolean
     busy?: boolean
   }>(),
@@ -126,11 +127,11 @@ const chipClass =
     <button
       type="button"
       class="-ml-1 inline-flex items-center gap-1.5 rounded px-1 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
-      aria-label="返回模型目录"
+      :aria-label="returnToSite ? '返回站点' : '返回模型目录'"
       @click="emit('back')"
     >
       <ArrowLeft class="size-3.5" aria-hidden="true" />
-      渠道与分组
+      {{ returnToSite ? '返回站点' : '渠道与分组' }}
     </button>
 
     <!-- 首屏层级对齐 Demo 的模型页：返回入口之后就是页面级 H1（模型名）。

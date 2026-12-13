@@ -40,8 +40,8 @@ const catalogDetailOpen = ref(false)
 function setCatalogDetail(open: boolean) {
   catalogDetailOpen.value = open
 }
-watch(page, (next) => {
-  if (next !== 'catalog') catalogDetailOpen.value = false
+watch(page, () => {
+  catalogDetailOpen.value = false
 })
 
 // 运营首页待办精确直达：点击某条待办时带上 job_id 与自增 nonce，
@@ -148,7 +148,7 @@ function navigate(target: AppPage) {
     :key="session.epoch"
     :page="page"
     :user="session.user"
-    :hide-title="(page === 'catalog' && catalogDetailOpen) || page === 'ops-assistant'"
+    :hide-title="((page === 'catalog' || page === 'channels') && catalogDetailOpen) || page === 'ops-assistant'"
     @navigate="navigate"
     @logout="signOut"
   >
@@ -165,10 +165,11 @@ function navigate(target: AppPage) {
       <ChannelCatalog
         v-else-if="page === 'channels'"
         key="channels"
+        management
         :role="session.user.role"
         initial-tab="collected"
         :channel-intent="channelIntent"
-        heading="站点收录"
+        heading="站点与账号维护"
         :description="personal ? '在站点资料的 API 连接中配置上游。' : '已收录与未收录站点、来源与配置。收录只是登记来源，授权接入与上架各自独立。'"
         @detail-change="setCatalogDetail"
       />

@@ -11,7 +11,7 @@ mod postgres;
 use installation::PatPermit;
 
 use crate::{Secret, token_digest};
-pub use crypto::KeyRing;
+pub use crypto::{AgentEnvelope, KeyRing};
 use std::{future::Future, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

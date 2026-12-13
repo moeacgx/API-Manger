@@ -46,8 +46,8 @@ const ERROR_COPY: Record<OpsAgentErrorKind, ErrorCopy> = {
     retryable: false,
   },
   unavailable: {
-    title: '该实例未开通或暂不可用',
-    detail: '运营助手审批服务未装配、已关闭或暂时不可用。已读内容保留；可稍后手动重试，不会自动重试。',
+    title: '操作审批服务暂不可用',
+    detail: '请检查 API 的审批服务装配或稍后重试。模型连接可单独配置。',
     retryable: true,
   },
   invalid_response: {

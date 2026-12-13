@@ -16,6 +16,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+pub mod agent_model_connection;
 pub mod auth;
 pub mod consultation_http;
 pub mod credential_commands;
@@ -484,6 +485,7 @@ fn router_configured(
         .merge(knowledge_http::router(config.clone()))
         .merge(ops_agent_http::router(pool.clone(), config.clone()))
         .merge(consultation_http::router(config.clone()))
+        .merge(agent_model_connection::router(config.clone()))
         .merge(auth::router(pool.clone(), config.clone()))
         .merge(setup_http::router(pool, config, credential_writes))
 }

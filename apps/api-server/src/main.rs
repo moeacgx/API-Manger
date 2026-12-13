@@ -5,6 +5,7 @@ use std::{
 
 use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool, http_addr};
 
+mod agent_model_installation;
 mod consultation_installation;
 mod knowledge_installation;
 mod site_connection_installation;
@@ -74,6 +75,7 @@ async fn run() -> Result<(), &'static str> {
     let auth = api_server::auth::AuthConfig::from_env(addr)?;
     // 只在 serve 分支读取安装配置；无效值必须在绑定监听端口之前拒绝。
     let consultation = consultation_installation::Installation::from_env()?;
+    let model = agent_model_installation::Installation::from_env()?;
     let upstream_pat = upstream_pat_installation::Installation::from_env()?;
     let knowledge = knowledge_installation::Installation::from_env()?;
     #[cfg(feature = "isolated-loss-fixture")]
@@ -110,7 +112,7 @@ async fn run() -> Result<(), &'static str> {
     let activation_pool = pool.clone();
     let root = std::env::var_os("ADMIN_WEB_ROOT");
     let prepared = startup::prepare(
-        knowledge.install(consultation.install(router, pool.clone()), pool.clone()),
+        knowledge.install(model.install(consultation.install(router, pool.clone()), pool.clone()), pool.clone()),
         root.as_deref().map(std::path::Path::new),
         move || {
             let pool = activation_pool.clone();

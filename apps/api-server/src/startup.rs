@@ -152,6 +152,8 @@ fn unavailable(path: &str, method: &Method) -> Response {
         json!({"error":{"code":"connection_unavailable","message":"站点 API 连接暂不可用"}})
     } else if path.starts_with("/api/v1/ops/knowledge/") {
         json!({"error":{"code":"knowledge_unavailable","message":"知识操作未完成，请核对会话、权限、登记或版本"}})
+    } else if path.starts_with("/api/v1/ops/agent/model-connection") {
+        json!({"error":{"code":"agent_model_connection_unavailable"}})
     } else if path.starts_with("/api/v1/ops/agent/") {
         json!({"error":{"code":"agent_unavailable","message":"运营助手暂不可用"}})
     } else if path == "/api/v1/ops/targets" || path == "/api/v1/ops/consultation" {

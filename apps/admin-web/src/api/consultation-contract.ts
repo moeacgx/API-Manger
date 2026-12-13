@@ -75,6 +75,8 @@ export interface Consultation {
   flags: EvidenceFlag[]
   previewReason: PreviewReason
   providerFailure: ProviderFailure | null
+  /** 模型的有界纯文本补充说明：与权威证据解释并列，不是证据；老回执缺字段时为 null。 */
+  modelExplanation: string | null
   history: OperationHistoryView
 }
 
@@ -185,12 +187,24 @@ function parseHistory(value: unknown): OperationHistoryView {
   return { status, window: span, events }
 }
 
+export const MAX_MODEL_EXPLANATION_CHARS = 1200
+
+/** 模型补充说明：可选、至多 1200 个字符的纯文本（允许换行与制表）；空白按缺失处理，其他控制字符整体拒绝。 */
+function parseModelExplanation(v: unknown): string | null {
+  if (v === undefined || v === null) return null
+  if (typeof v !== 'string') return bad()
+  const chars = [...v]
+  if (chars.length > MAX_MODEL_EXPLANATION_CHARS) return bad()
+  if (chars.some((ch) => /\p{Cc}/u.test(ch) && ch !== '\n' && ch !== '\t')) return bad()
+  return v.trim().length === 0 ? null : v
+}
+
 /** 咨询响应：绑定本轮 selector 与业务版本；preview 在当前合同恒为 null，非空即视为契约不符。 */
 export function parseConsultation(value: unknown, expected: { selector: string; businessVersion: number }): Consultation {
   const r = rec(value, [
     'selector', 'business_version', 'evidence_version', 'intent', 'status', 'explanation',
     'assessment', 'unavailable_sources', 'preview', 'preview_reason', 'provider_failure', 'operation_history',
-  ])
+  ], ['model_explanation'])
   if (r.selector !== expected.selector || r.business_version !== expected.businessVersion) return bad()
   if (r.preview !== null) return bad()
   if (!Array.isArray(r.unavailable_sources) || r.unavailable_sources.join('|') !== UNAVAILABLE_SOURCES.join('|')) return bad()
@@ -211,5 +225,6 @@ export function parseConsultation(value: unknown, expected: { selector: string; 
     previewReason: pick(r.preview_reason, PREVIEW_REASONS),
     providerFailure: r.provider_failure === null ? null : pick(r.provider_failure, PROVIDER_FAILURES),
     history: parseHistory(r.operation_history),
+    modelExplanation: parseModelExplanation(r.model_explanation),
   }
 }

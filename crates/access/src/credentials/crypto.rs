@@ -14,7 +14,70 @@ pub struct KeyRing {
     active: i32,
     keys: BTreeMap<i32, Zeroizing<[u8; 32]>>,
 }
+/// 仅加密存储字段，不实现 Debug 或 Serialize。
+pub struct AgentEnvelope {
+    pub key_version: i32,
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+}
 impl KeyRing {
+    /// Agent 专用域；不接受站点或试测凭据引用。目标、配置版本和模型均参与认证。
+    pub fn seal_agent(&self, binding: &[u8], secret: &Secret) -> Result<AgentEnvelope, Reason> {
+        if binding.len() > 2048 || secret.is_empty() || secret.len() > 4096 {
+            return Err(Reason::InvalidInput);
+        }
+        let key = self.keys.get(&self.active).ok_or(Reason::CryptoFailed)?;
+        let cipher =
+            ChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| Reason::CryptoFailed)?;
+        let mut nonce = vec![0; 12];
+        OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| Reason::CryptoFailed)?;
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: secret.as_bytes(),
+                    aad: &agent_aad(binding, self.active),
+                },
+            )
+            .map_err(|_| Reason::CryptoFailed)?;
+        Ok(AgentEnvelope {
+            key_version: self.active,
+            nonce,
+            ciphertext,
+        })
+    }
+    pub fn open_agent(&self, binding: &[u8], envelope: &AgentEnvelope) -> Result<Secret, Reason> {
+        if binding.len() > 2048
+            || envelope.nonce.len() != 12
+            || !(17..=4112).contains(&envelope.ciphertext.len())
+        {
+            return Err(Reason::CryptoFailed);
+        }
+        let key = self
+            .keys
+            .get(&envelope.key_version)
+            .ok_or(Reason::CryptoFailed)?;
+        let cipher =
+            ChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| Reason::CryptoFailed)?;
+        let bytes = Zeroizing::new(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&envelope.nonce),
+                    Payload {
+                        msg: &envelope.ciphertext,
+                        aad: &agent_aad(binding, envelope.key_version),
+                    },
+                )
+                .map_err(|_| Reason::CryptoFailed)?,
+        );
+        Ok(Secret::new(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| Reason::CryptoFailed)?
+                .to_owned(),
+        ))
+    }
     pub fn from_env() -> Result<Self, Reason> {
         if let Some(path) = std::env::var_os("CREDENTIAL_STORE_KEYS_FILE") {
             if std::env::var_os("CREDENTIAL_STORE_KEYS").is_some() {
@@ -243,6 +306,12 @@ fn site_connection_aad(version: i32, context: &[u8]) -> Zeroizing<Vec<u8>> {
     bytes.extend_from_slice(&version.to_be_bytes());
     bytes.extend_from_slice(context);
     bytes
+}
+fn agent_aad(binding: &[u8], key_version: i32) -> Vec<u8> {
+    let mut aad = b"api-manger/agent-model-connection/v1\0".to_vec();
+    aad.extend(key_version.to_be_bytes());
+    aad.extend(binding);
+    aad
 }
 fn version(raw: &str) -> Result<i32, Reason> {
     raw.parse::<i32>()

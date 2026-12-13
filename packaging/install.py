@@ -183,9 +183,16 @@ def _configuration_fields(config):
             and set(config) <= keys | {"operations_consultation_enabled", "upstream_pat_keys_file", "operations_knowledge_mode",
                                       "setup_sha256", "setup_expires_at",
                                       "model_test_registrations_file", "model_test_keys_file",
-                                      "site_connection_keys_file", "site_connection_grants_file"} | READ_FEATURES.keys()
+                                      "site_connection_keys_file", "site_connection_grants_file",
+                                      "agent_model_allowed_bases", "agent_model_keys_file"} | READ_FEATURES.keys()
             | DISCOVERY_FIELDS.keys(), "CONFIG_KEYS")
     _discovery_environment(config)
+    if 'agent_model_allowed_bases' in config or 'agent_model_keys_file' in config:
+        bases = config.get('agent_model_allowed_bases')
+        require(isinstance(bases, list) and 1 <= len(bases) <= 16
+                and all(isinstance(base, str) and 0 < len(base) <= 512 for base in bases)
+                and isinstance(config.get('agent_model_keys_file'), str), 'CONFIG_TYPES')
+        _upstream_pat_path(config['agent_model_keys_file'])
     require(all(isinstance(config[k], str) for k in keys - {"isolated_loopback"})
             and type(config["isolated_loopback"]) is bool
             and type(config.get("operations_consultation_enabled", False)) is bool
@@ -319,6 +326,8 @@ def configuration(path, root):
     config = _configuration_fields(json.loads(path.read_text(encoding="utf-8")))
     if "upstream_pat_keys_file" in config:
         _upstream_pat_file(config["upstream_pat_keys_file"], root)
+    if 'agent_model_keys_file' in config:
+        _model_test_file(_upstream_pat_path(config['agent_model_keys_file']), root, 4096)
     model_test_paths = _model_test_paths(config)
     if model_test_paths:
         for path, maximum in zip(model_test_paths, (65536, 4096)):
@@ -361,6 +370,9 @@ def environment(config, root, command=None):
         env["API_MANGER_OPS_CONSULTATION_ENABLED"] = "true"
     if command == "api" and "upstream_pat_keys_file" in config:
         env["API_MANGER_UPSTREAM_PAT_KEYS_FILE"] = str(_upstream_pat_path(config["upstream_pat_keys_file"]))
+    if command == 'api' and 'agent_model_keys_file' in config:
+        env['API_MANGER_AGENT_MODEL_KEYS_FILE'] = str(_upstream_pat_path(config['agent_model_keys_file']))
+        env['API_MANGER_AGENT_MODEL_ALLOWED_BASES'] = json.dumps(config['agent_model_allowed_bases'])
     site_paths = _site_connection_paths(config)
     if command == "api" and "site_connection_keys_file" in site_paths:
         env["API_MANGER_SITE_CONNECTION_KEYS_FILE"] = str(site_paths["site_connection_keys_file"])

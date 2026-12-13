@@ -12,10 +12,11 @@ import CredentialsSection from './CredentialsSection.vue'
 import GrantsSection from './GrantsSection.vue'
 import InstancesSection from './InstancesSection.vue'
 import UsersSection from './UsersSection.vue'
+import AssistantModelConnection from '../ops-assistant/AssistantModelConnection.vue'
 
 // 设置页只在服务端确认身份后随受保护外壳挂载；入口显示是辅助，
 // 直接访问、降权与 403 仍由服务端裁决。api 仅供组件测试注入。
-const props = defineProps<{ api?: AccessApi; ownerId?: number }>()
+const props = defineProps<{ api?: AccessApi; ownerId?: number; role?: string }>()
 
 const setup = useAccessSetup({ api: props.api })
 const { phase, snapshot, stale, error, busy, recheck, failure, receipt, load, run, clearReceipt } = setup
@@ -92,6 +93,7 @@ function onTab(value: string | number) {
       </div>
     </Alert>
 
+    <AssistantModelConnection :role="role" />
     <UsersSection v-if="snapshot && ownerId" :snapshot="snapshot" :owner-id="ownerId" :locked="locked" :run="run" />
     <Tabs v-else-if="snapshot" :model-value="tab" @update:model-value="onTab">
       <TabsList aria-label="设置分区">

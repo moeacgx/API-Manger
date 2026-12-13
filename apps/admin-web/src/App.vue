@@ -172,7 +172,7 @@ function navigate(target: AppPage) {
         :description="personal ? '在站点资料的 API 连接中配置上游。' : '已收录与未收录站点、来源与配置。收录只是登记来源，授权接入与上架各自独立。'"
         @detail-change="setCatalogDetail"
       />
-      <SetupPage v-else-if="page === 'setup'" :owner-id="personal ? session.user.id : undefined" />
+      <SetupPage v-else-if="page === 'setup'" :role="session.user.role" :owner-id="personal ? session.user.id : undefined" />
       <IntakePage
         v-else-if="page === 'intake'"
         :role="session.user.role"

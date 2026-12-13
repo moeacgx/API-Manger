@@ -3,6 +3,9 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { RefreshCw, Play, Ban } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
+import { Check, X } from '@lucide/vue'
+import { decideTrial, IntakeApiError } from '@/api/intake'
 import { previewRule, batchTrials, stopTrial, trials, type IntakeRule, type IntakeTrial, type PreviewItem } from '@/api/intake'
 import { reasonLabel } from '@/lib/intake-format'
 import { formatTimestamp } from '@/lib/catalog-format'
@@ -19,6 +22,27 @@ const current = computed(() => groups.value.find(i => i.candidate.group_id === g
 const members = computed(() => candidates.value.filter(i => i.account_id === current.value?.account_id && i.candidate.group_id === group.value))
 const receipts = ref<string[]>([])
 const stage = ref('')
+const review = ref<IntakeTrial | null>(null)
+const note = ref('')
+const failure = ref('')
+async function decide(choice: 'approve' | 'reject') {
+  const item = review.value
+  if (!item || busy.value) return
+  if (choice === 'reject' && !note.value.trim()) { failure.value = '请填写驳回原因。'; return }
+  if (new TextEncoder().encode(note.value.trim()).length > 1000) { failure.value = '原因不能超过 1000 字节。'; return }
+  busy.value = true
+  failure.value = ''
+  try {
+    await decideTrial(item,choice,note.value.trim())
+    review.value = null
+    message.value = choice === 'approve' ? '已批准待下发，尚未下发。' : '已驳回。'
+    await refresh()
+  } catch (e) {
+    if (!review.value) message.value += ' 清单刷新失败，请重新读取。'
+    else failure.value = e instanceof IntakeApiError && e.kind === 'conflict'
+      ? '记录已变化、失效或已有其他决定，请关闭后刷新清单。' : '决定未确认，请刷新核对记录及审核权限。'
+  } finally { busy.value = false }
+}
 const historyPage = ref(1)
 const historyTotal = ref(0)
 let epoch = 0
@@ -45,6 +69,7 @@ const items = ref<IntakeTrial[]>([])
 const page = ref(1)
 const total = ref(0)
 const labels: Record<string,string> = { stopped:'已停止待审流转', queued:'等待质量执行器', running:'试测中',
+  approved_pending_dispatch:'已批准待下发', rejected:'已驳回', invalidated:'已失效',
   testing:'等待后台复核', rechecking:'复核已到期', verified_rounds:'真实轮次已核验', manual_stop:'人工停止',
   result_unknown:'结果未知，请刷新核对', duplicate_or_scope:'重复线路或范围不符', checks_not_passed:'测项未通过',
   failed:'试测未通过', blocked:'执行受阻', observing:'观察中', pending_review:'待人工审核',
@@ -120,7 +145,7 @@ onMounted(() => void run(refresh))
   <section class="mb-5 space-y-3 border-b pb-4 text-sm" aria-label="正式试测中转区" :aria-busy="busy">
     <div class="flex flex-wrap items-center justify-between"><h3 class="font-semibold">正式试测中转区 · 共 {{ historyTotal }} 条</h3>
       <select v-model="stage" aria-label="中转状态" :disabled="busy" class="rounded-md border bg-background p-2" @change="run(() => refresh(1))">
-        <option value="">全部状态</option><option v-for="s in ['queued','running','testing','observing','pending_review','rechecking','blocked','failed','stopped']" :key="s" :value="s">{{ labels[s] }}</option>
+        <option value="">全部状态</option><option v-for="s in ['queued','running','testing','observing','pending_review','approved_pending_dispatch','rejected','invalidated','rechecking','blocked','failed','stopped']" :key="s" :value="s">{{ labels[s] }}</option>
       </select>
       <Button variant="ghost" size="sm" :disabled="busy" @click="run(refresh)"><RefreshCw aria-hidden="true" />刷新清单</Button></div>
     <details><summary class="cursor-pointer py-2">从已启用规则选择模型</summary>
@@ -149,9 +174,28 @@ onMounted(() => void run(refresh))
       <div class="min-w-0 break-all"><strong>{{ item.model }} · {{ labels[item.state] ?? item.state }}</strong>
         <p>{{ item.account }} / {{ item.group }} · {{ item.plan }} · {{ labels[item.reason] ?? item.reason }}</p>
         <p>方案 v{{ item.version }} · 目标 {{ item.target.instance_id }}/{{ item.target.group_id }} · 轮次证据 {{ item.rounds?.join('、') || '暂无' }}</p>
+        <p>规则 {{ item.rule_id }} v{{ item.rule_version }} · 折算 {{ item.price }}× · 报价 {{ item.quote_id }}</p>
+        <p v-if="item.decision">{{ item.decision === 'approve' ? '批准记录（未下发）' : '驳回记录' }} · 用户 {{ item.reviewer }} · {{ formatTimestamp(item.decided_at) }} · {{ item.decision_reason || '无备注' }}</p>
         <p>观察 {{ item.seconds }} 秒 · {{ item.start ? formatTimestamp(item.start) : '尚未开始' }} 至 {{ item.end ? formatTimestamp(item.end) : '未定' }}</p></div>
-      <Button v-if="item.state !== 'stopped'" variant="outline" size="sm" :disabled="busy" @click="run(async () => { await stopTrial(item.job_id); await refresh() })"><Ban aria-hidden="true" />停止待审流转</Button>
+      <Button v-if="item.can_decide && item.state === 'pending_review'" size="sm" :disabled="busy" @click="review=item; note=''; failure=''">审核模型</Button>
+      <Button v-if="!['stopped','rejected','invalidated','failed','blocked'].includes(item.state)" variant="outline" size="sm" :disabled="busy" @click="run(async () => { await stopTrial(item.job_id); await refresh() })"><Ban aria-hidden="true" />停止流转</Button>
     </div>
+    <Dialog :open="!!review" @update:open="open => { if (!open && !busy) review=null }">
+      <DialogContent v-if="review" class="max-h-[85dvh] overflow-auto break-all p-5">
+        <DialogTitle>审核 {{ review.model }}</DialogTitle>
+        <DialogDescription>{{ review.account }} / {{ review.group }} · 目标 {{ review.target.instance_id }}/{{ review.target.group_id }}</DialogDescription>
+        <p>厂商 {{ review.vendor }} · {{ review.tags.join('、') }} · 折算 {{ review.price }}×</p>
+        <p>规则 {{ review.rule_id }} v{{ review.rule_version }} · {{ review.plan }} v{{ review.version }} · 证据 {{ review.rounds?.join('、') }}</p>
+        <p>观察 {{ formatTimestamp(review.start) }} 至 {{ formatTimestamp(review.end) }}</p>
+        <label>原因（驳回必填）<Input v-model="note" :disabled="busy" /></label>
+        <p v-if="failure" role="alert" class="text-danger">{{ failure }}</p>
+        <div class="flex flex-wrap justify-end gap-2">
+          <Button variant="ghost" :disabled="busy" @click="review=null">取消</Button>
+          <Button variant="outline" :disabled="busy" @click="decide('reject')"><X aria-hidden="true" />驳回</Button>
+          <Button :disabled="busy" @click="decide('approve')"><Check aria-hidden="true" />{{ busy ? '复核中…' : '批准待下发' }}</Button>
+        </div>
+      </DialogContent>
+    </Dialog>
     <nav v-if="historyPage>1 || historyTotal>25" aria-label="中转清单分页" class="flex items-center gap-3">
       <Button variant="outline" size="sm" :disabled="busy || historyPage<=1" @click="run(() => refresh(historyPage-1))">上一页</Button>
       第 {{ historyPage }} 页

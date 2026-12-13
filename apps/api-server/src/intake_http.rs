@@ -46,6 +46,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/intake/trials", get(trials::list).post(trials::start))
         .route("/api/v1/intake/trials/batch", post(trials::batch))
         .route("/api/v1/intake/trials/{id}/stop", post(trials::stop))
+        .route("/api/v1/intake/trials/{id}/decision", post(trials::decide))
         .route("/api/v1/intake/rules", get(rules).post(create))
         .route(
             "/api/v1/intake/rules/{id}",

@@ -619,6 +619,9 @@ export interface IntakeRequestOptions {
 }
 
 export interface IntakeTrial {
+  review_version: number; can_decide: boolean; rule_id: string; rule_version: number; line_id: string
+  quote_id: string; price: string; vendor: string; tags: string[]
+  decision: 'approve' | 'reject' | null; decision_reason: string | null; decided_at: string | null; reviewer: number | null
   target: RuleTarget; version: number; rounds: number[] | null; reviewed_at: string | null
   job_id: string; model: string; account: string; group: string; plan: string
   state: string; reason: string; seconds: number; start: string | null; end: string | null
@@ -629,6 +632,11 @@ export function trials(page = 1, stage = '') {
 export function batchTrials(account_id: string, group_id: string, items: Parameters<typeof startTrial>[0][]) {
   return request<{items: Awaited<ReturnType<typeof startTrial>>[]}>('/trials/batch', {
     method: 'POST', body: { account_id, group_id, items }, timeoutMs: 60000,
+  })
+}
+export function decideTrial(item: IntakeTrial, decision: 'approve' | 'reject', reason: string) {
+  return request<{job_id:string;replayed:boolean}>(`/trials/${encodeURIComponent(item.job_id)}/decision`, {
+    method: 'POST', body: { expected_version: item.review_version, decision, reason },
   })
 }
 export function stopTrial(id: string) {

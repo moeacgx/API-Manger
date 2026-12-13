@@ -118,6 +118,14 @@ async fn register_plan(conn: &mut PgConnection, plan: &Plan) -> Result<(), Error
 }
 
 impl Intake {
+    pub async fn trial_reviewer(&self, conn: &mut PgConnection, instance: i64) -> Result<i64, Error> {
+        let identity = self.identity.as_ref().ok_or(Error::Unauthenticated)?;
+        let actor = identity.installation(conn,true).await?;
+        identity.instance(conn,instance,Permission::ApproveBind).await?;
+        identity.instance(conn,instance,Permission::Configure).await?;
+        Ok(actor.id)
+    }
+
     pub async fn trial_actor(&self) -> Result<i64, Error> {
         let mut tx = self.transaction(false).await?;
         let actor = self.identity.as_ref().ok_or(Error::Unauthenticated)?.lock(&mut tx).await?;

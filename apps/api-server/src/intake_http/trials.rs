@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
+use sqlx::Row;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,11 +100,17 @@ pub(super) async fn list(Extension(s): Extension<AppState>, Query(filter): Query
     let page = filter.page.unwrap_or(1);
     if page==0 { return Err(IntakeError::Invalid.into()); }
     let value: Value = sqlx::query_scalar(r#"WITH visible AS (
-        SELECT t.*,j.reason,CASE WHEN t.stopped_at IS NOT NULL THEN 'stopped'
+        SELECT t.*,j.reason,d.decision,d.reason AS decision_reason,d.decided_at,d.actor_id AS reviewer,
+          EXISTS(SELECT FROM access_grants ap WHERE ap.instance_id=sc.instance_id AND ap.actor_id=t.actor_id AND ap.permission='approve_bind') AS can_decide,
+          CASE WHEN t.stopped_at IS NOT NULL THEN 'stopped'
+          WHEN d.decision='reject' THEN 'rejected'
+          WHEN t.stage='blocked' AND t.observation_start IS NOT NULL THEN 'invalidated'
           WHEN t.stage='testing' AND j.status IN ('queued','running') THEN j.status
           WHEN t.stage='pending_review' AND t.next_check<=statement_timestamp() THEN 'rechecking'
+          WHEN t.stage='pending_review' AND d.decision='approve' THEN 'approved_pending_dispatch'
           ELSE t.stage END AS state
         FROM intake_trials t JOIN quality_jobs j ON j.id=t.job_id
+        LEFT JOIN intake_trial_decisions d ON d.job_id=t.job_id
         JOIN intake_rule_scopes sc ON sc.rule_id=t.rule_id AND sc.rule_version=t.rule_version
         JOIN access_grants p ON p.instance_id=sc.instance_id AND p.actor_id=t.actor_id AND p.permission='configure'
         JOIN access_instances inst ON inst.id=p.instance_id AND inst.enabled
@@ -115,6 +122,9 @@ pub(super) async fn list(Extension(s): Extension<AppState>, Query(filter): Query
     page AS (SELECT * FROM filtered ORDER BY created_at DESC,job_id DESC LIMIT 25 OFFSET $3)
     SELECT jsonb_build_object('total',(SELECT count(*) FROM filtered),'items',COALESCE(jsonb_agg(jsonb_build_object(
         'job_id',job_id,'model',facts->>'model','account',account_id,'group',facts#>>'{origin,upstream}',
+        'rule_id',rule_id,'rule_version',rule_version,'line_id',line_id,'price',facts->>'price','quote_id',facts->>'quote',
+        'review_version',review_version,'can_decide',can_decide,'decision',decision,'decision_reason',decision_reason,
+        'decided_at',decided_at,'reviewer',reviewer,'vendor',facts#>>'{origin,vendor}','tags',facts->'tags',
         'state',state,'reason',CASE WHEN stage='testing' THEN reason ELSE stage_reason END,'plan',plan_key,
         'version',plan_version,'target',target,'rounds',evidence_ids,'reviewed_at',reviewed_at,
         'seconds',observation_seconds,'start',observation_start,'end',observation_end
@@ -125,8 +135,76 @@ pub(super) async fn list(Extension(s): Extension<AppState>, Query(filter): Query
 
 pub(super) async fn stop(Extension(s): Extension<AppState>, Path(id): Path<String>) -> Result<Json<Value>,IntakeHttpError> {
     let actor = s.intake.trial_actor().await?;
-    let count = sqlx::query("UPDATE intake_trials SET stopped_at=COALESCE(stopped_at,clock_timestamp()),stage='stopped',stage_reason='manual_stop' WHERE job_id=$1 AND actor_id=$2")
+    let count = sqlx::query("UPDATE intake_trials t SET stopped_at=COALESCE(stopped_at,clock_timestamp()),stage='stopped',stage_reason='manual_stop' WHERE job_id=$1 AND actor_id=$2 AND NOT EXISTS(SELECT FROM intake_trial_decisions d WHERE d.job_id=t.job_id AND d.decision='reject') AND EXISTS(SELECT FROM intake_rule_scopes sc JOIN access_grants p ON p.instance_id=sc.instance_id AND p.actor_id=$2 AND p.permission='configure' WHERE sc.rule_id=t.rule_id AND sc.rule_version=t.rule_version)")
         .bind(&id).bind(actor).execute(&s.pool).await?.rows_affected();
     if count!=1 { return Err(IntakeError::NotFound.into()); }
     Ok(Json(json!({"job_id":id,"state":"stopped"})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DecisionInput {
+    expected_version: i64,
+    decision: String,
+    reason: String,
+}
+
+pub(super) async fn decide(Extension(s): Extension<AppState>, Path(id): Path<String>, Json(input): Json<DecisionInput>)
+    -> Result<Json<Value>, IntakeHttpError> {
+    let reason = input.reason.trim();
+    if !matches!(input.decision.as_str(), "approve" | "reject") || input.expected_version < 1
+        || (input.decision == "reject" && reason.is_empty()) || reason.len() > 1000
+        || reason.chars().any(char::is_control) { return Err(IntakeError::Invalid.into()); }
+    let mut tx = s.pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout='3s'").execute(&mut *tx).await?;
+    let row = sqlx::query(r#"SELECT t.*,sc.instance_id FROM intake_trials t
+        JOIN intake_rule_scopes sc ON sc.rule_id=t.rule_id AND sc.rule_version=t.rule_version
+        WHERE t.job_id=$1 FOR UPDATE OF t"#).bind(&id).fetch_optional(&mut *tx).await?.ok_or(IntakeError::Forbidden)?;
+    let instance: i64 = row.try_get("instance_id")?;
+    let actor = s.intake.trial_reviewer(&mut tx,instance).await?;
+    if actor != row.try_get::<i64,_>("actor_id")? { return Err(IntakeError::Forbidden.into()); }
+    let version: i64 = row.try_get("review_version")?;
+    if input.expected_version != version || row.try_get::<&str,_>("stage")? != "pending_review" {
+        return Err(IntakeError::Conflict.into());
+    }
+    let prior: Option<(String,String,i64)> = sqlx::query_as("SELECT decision,reason,review_version FROM intake_trial_decisions WHERE job_id=$1")
+        .bind(&id).fetch_optional(&mut *tx).await?;
+    if let Some((choice,text,original)) = prior {
+        if choice!=input.decision || text!=reason || original!=version { return Err(IntakeError::Conflict.into()); }
+        return Ok(Json(json!({"job_id":id,"replayed":true})));
+    }
+    let facts: Value = row.try_get("facts")?;
+    let current = api_manger_intake::Intake::review_facts(&mut tx,row.try_get("rule_id")?,row.try_get("rule_version")?,
+        row.try_get("line_id")?,actor).await.map_err(|_| IntakeError::Conflict)?;
+    if current != facts || facts["target"] != row.try_get::<Value,_>("target")?
+        || facts["origin"]["account"].as_str()!=Some(row.try_get::<&str,_>("account_id")?) {
+        return Err(IntakeError::Conflict.into());
+    }
+    let proof = api_manger_quality_jobs::QualityJobs::intake_evidence(&mut tx,&id,actor).await
+        .map_err(|_| IntakeError::Conflict)?;
+    let candidate = &proof["candidate"];
+    if proof["status"]!="pending_confirmation" || candidate["job_id"]!=id.as_str()
+        || candidate["evidence_ids"]!=row.try_get::<Value,_>("evidence_ids")?
+        || candidate["snapshot"]["binding"]["expected_model"]!=facts["model"] {
+        return Err(IntakeError::Conflict.into());
+    }
+    // Only the server snapshot enters the append-only ledger. Check deadlines after lock waits.
+    let inserted = sqlx::query(r#"INSERT INTO intake_trial_decisions(job_id,review_version,actor_id,instance_id,decision,reason,snapshot)
+        SELECT t.job_id,t.review_version,t.actor_id,$2,$3,$4,jsonb_build_object('facts',t.facts,'rule',t.rule_id,
+          'rule_version',t.rule_version,'plan',t.plan_key,'plan_version',t.plan_version,'target_version',j.target_version,
+          'evidence_ids',t.evidence_ids,'start',t.observation_start,'end',t.observation_end,'target',t.target)
+        FROM intake_trials t JOIN quality_jobs j ON j.id=t.job_id AND j.line_id=t.line_id
+        JOIN quality_target_versions tv ON tv.line_id=j.line_id AND tv.version=j.target_version
+        JOIN catalog_quotes q ON q.line_id=t.line_id AND q.id=t.facts->>'quote'
+        JOIN catalog_site_api_grants p ON p.account_id=t.account_id AND p.generation::text=t.facts#>>'{origin,grant}'
+        WHERE t.job_id=$1 AND t.stopped_at IS NULL AND t.stage='pending_review' AND t.next_check>clock_timestamp()
+          AND t.observation_start=(SELECT max(recorded_at) FROM quality_rounds WHERE job_id=t.job_id AND source='authorized_trial' AND outcome='passed')
+          AND t.observation_end=t.observation_start+make_interval(secs=>t.observation_seconds) AND t.observation_end<=clock_timestamp()
+          AND q.valid_until>clock_timestamp() AND tv.expires_at>clock_timestamp() AND p.enabled AND p.expires_at>clock_timestamp()
+          AND j.status='completed' AND j.reason='rounds_completed' AND NOT EXISTS(SELECT FROM quality_jobs n
+            WHERE n.line_id=j.line_id AND n.plan_key=j.plan_key AND n.created_at>=j.created_at AND n.id<>j.id)"#)
+        .bind(&id).bind(instance).bind(&input.decision).bind(reason).execute(&mut *tx).await?;
+    if inserted.rows_affected()!=1 { return Err(IntakeError::Conflict.into()); }
+    tx.commit().await?;
+    Ok(Json(json!({"job_id":id,"replayed":false})))
 }

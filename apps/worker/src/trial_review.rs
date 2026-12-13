@@ -32,10 +32,14 @@ async fn step(pool: &PgPool) -> Result<bool,sqlx::Error> {
     sqlx::query("SET LOCAL lock_timeout='2s'").execute(&mut *tx).await?;
     let Some(row) = sqlx::query(r#"SELECT t.*,j.status,j.reason FROM intake_trials t
         JOIN quality_jobs j ON j.id=t.job_id WHERE t.stopped_at IS NULL
+        AND NOT EXISTS(SELECT FROM intake_trial_decisions d WHERE d.job_id=t.job_id AND d.decision='reject')
         AND t.stage IN ('testing','observing','pending_review') AND t.next_check<=statement_timestamp()
         AND j.status NOT IN ('queued','running') ORDER BY t.next_check,t.job_id LIMIT 1 FOR UPDATE OF t SKIP LOCKED"#)
         .fetch_optional(&mut *tx).await? else { return Ok(false) };
     let job: &str = row.try_get("job_id")?;
+    // A decision may have committed between the claim snapshot and the row lock.
+    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM intake_trial_decisions WHERE job_id=$1 AND decision='reject')")
+        .bind(job).fetch_one(&mut *tx).await? { return Ok(true); }
     let actor = row.try_get("actor_id")?;
     let facts: Value = row.try_get("facts")?;
     let mut stage = "blocked";

@@ -184,6 +184,27 @@ export interface GroupCatalogRow {
   upstream_key: string
   group_name: string
   category_key: string | null
+  classification_state: 'confirmed' | 'needs_review' | 'uncategorized' | 'not_applicable'
+  classification_source: string | null
+  classification_actor_id: number | null
+  classification_at: string | null
+  classification_matches: {
+    kind: 'category' | 'tag'
+    key: string
+    category_key: string | null
+    rule_version: number
+    verdict: 'match' | 'no_match' | 'insufficient'
+    reason: string
+    evidence: {
+      key: string
+      kind: 'group_name' | 'group_description' | 'model' | 'supplier_claim' | 'administrator'
+      text: string
+      provenance: string
+      include_terms: string[]
+      exclude_terms: string[]
+    }[]
+    recorded_at: string
+  }[]
   tag_keys: string[]
   models: GroupCatalogModel[]
   model_keys: string[]
@@ -292,6 +313,7 @@ export interface GroupCatalogQuery {
   vendor?: string
   platform?: string
   category_key?: string
+  classification_state?: 'confirmed' | 'needs_review' | 'uncategorized'
   tag_key?: string
   model_key?: string
   sort?: 'group' | 'price'
@@ -489,6 +511,7 @@ export function fetchGroupCatalog(
     vendor: query.vendor,
     platform: query.platform,
     category_key: query.category_key,
+    classification_state: query.classification_state,
     tag_key: query.tag_key,
     model_key: query.model_key,
     sort: query.sort ?? 'group',

@@ -95,12 +95,16 @@ normal_rows AS (
           AND gnt.enabled AND gnt.expires_at>statement_timestamp())) AS platform_key,
        g.id AS group_id,g.version AS group_version,COALESCE(ag.upstream_key,g.upstream_key) AS upstream_key,
       g.name AS group_name,g.category_key,
+      COALESCE(classification.state,'needs_review') AS classification_state,
+      classification.source AS classification_source,classification.actor_id AS classification_actor_id,
+      classification.decided_at AS classification_at,COALESCE(classification.matches,'[]'::jsonb) AS classification_matches,
       COALESCE((SELECT array_agg(t.tag_key ORDER BY t.tag_key COLLATE "C")
                 FROM catalog_group_tags t WHERE t.group_id=g.id),ARRAY[]::text[]) AS tag_keys,
       COALESCE(models.model_keys,ARRAY[]::text[]) AS model_keys,
       COALESCE(models.models,'[]'::jsonb) AS models,
       COALESCE(models.vendor_keys,ARRAY[]::text[]) AS vendor_keys,
       COALESCE(models.vendor_assignments,'[]'::jsonb) AS vendor_assignments,
+      models.group_vendor_assignments,
       COALESCE(models.aliases,ARRAY[]::text[]) AS aliases,
       COALESCE(models.line_count,0)::bigint AS line_count,
       COALESCE(models.listed_line_count,0)::bigint AS listed_line_count,
@@ -121,6 +125,7 @@ normal_rows AS (
     JOIN catalog_sites s ON s.id=g.site_id
     LEFT JOIN catalog_account_groups ag ON ag.site_id=s.id AND ag.group_id=g.id
     LEFT JOIN catalog_upstream_accounts account ON account.site_id=ag.site_id AND account.id=ag.account_id
+    LEFT JOIN catalog_group_classification_status classification ON classification.group_id=g.id
     LEFT JOIN LATERAL (
       SELECT
         (SELECT c.data->>'parent_channel_id' FROM catalog_apw_facts c
@@ -179,7 +184,7 @@ normal_rows AS (
          COALESCE(jsonb_agg(DISTINCT jsonb_build_object('model_key',l.model_key,'vendor_key',mv.vendor_key,
            'vendor_name',v.name,'state',mv.state,'version',mv.version,'evidence_url',mv.evidence_url))
            FILTER (WHERE mv.group_id IS NOT NULL),'[]'::jsonb) AS group_vendor_assignments,
-        ARRAY(SELECT DISTINCT alias_name FROM catalog_lines alias_line
+        ARRAY(SELECT DISTINCT alias_name COLLATE "C" FROM catalog_lines alias_line
               CROSS JOIN LATERAL (VALUES(alias_line.model_name),(alias_line.model_key)) AS aliases(alias_name)
               WHERE alias_line.group_id=g.id AND alias_name IS NOT NULL
               ORDER BY alias_name COLLATE "C") AS aliases
@@ -253,12 +258,16 @@ apw_rows AS (
        g.id AS group_id,g.version AS group_version,
        a.group_data->>'id' AS upstream_key,
       a.group_data->>'name' AS group_name,g.category_key,
+      COALESCE(classification.state,'needs_review') AS classification_state,
+      classification.source AS classification_source,classification.actor_id AS classification_actor_id,
+      classification.decided_at AS classification_at,COALESCE(classification.matches,'[]'::jsonb) AS classification_matches,
       COALESCE((SELECT array_agg(t.tag_key ORDER BY t.tag_key COLLATE "C")
                 FROM catalog_group_tags t WHERE t.group_id=g.id),ARRAY[]::text[]) AS tag_keys,
       COALESCE(models.model_keys,ARRAY[]::text[]) AS model_keys,
       COALESCE(models.models,'[]'::jsonb) AS models,
       COALESCE(models.vendor_keys,ARRAY[]::text[]) AS vendor_keys,
       COALESCE(models.vendor_assignments,'[]'::jsonb) AS vendor_assignments,
+      models.group_vendor_assignments,
       COALESCE(models.aliases,ARRAY[]::text[]) AS aliases,
        cardinality(COALESCE(models.model_keys,ARRAY[]::text[]))::bigint AS line_count,
       COALESCE(lines.listed_line_count,0)::bigint AS listed_line_count,
@@ -290,6 +299,7 @@ apw_rows AS (
       ON account.source_instance=a.source_instance AND account.channel_id=a.group_data->>'channel_id'
     LEFT JOIN catalog_sites s ON s.id=COALESCE(a.site_id,account.site_id)
     LEFT JOIN catalog_groups g ON g.id=a.group_id
+    LEFT JOIN catalog_group_classification_status classification ON classification.group_id=g.id
     LEFT JOIN LATERAL (
       SELECT count(*) AS line_count,count(*) FILTER (WHERE l.listed) AS listed_line_count
       FROM catalog_lines l WHERE l.group_id=a.group_id
@@ -409,6 +419,8 @@ public_rows AS (
       NULL::text AS source_instance,NULL::text AS channel_id,public_vendor.selected_vendor_key AS vendor_key,NULL::text AS platform_key,
       NULL::text AS group_id,NULL::bigint AS group_version,
       p.group_key AS upstream_key,p.group_name,NULL::text AS category_key,
+      'not_applicable'::text AS classification_state,NULL::text AS classification_source,
+      NULL::bigint AS classification_actor_id,NULL::timestamptz AS classification_at,'[]'::jsonb AS classification_matches,
       ARRAY[]::text[] AS tag_keys,ARRAY[]::text[] AS model_keys,
       (SELECT COALESCE(jsonb_agg(jsonb_build_object('key',NULL::text,'name',member.model_name,'listed',NULL::boolean,
                 'vendor_key',NULL::text,'vendor_name',NULL::text,'vendor_state','needs_review',
@@ -487,6 +499,7 @@ filtered AS (
            )))
       AND ($12::text IS NULL OR r.site_id=$12)
       AND ($13::text IS NULL OR r.account_id=$13)
+      AND ($15::text IS NULL OR r.classification_state=$15)
 ),
 ranked AS (
     SELECT f.*,
@@ -531,6 +544,9 @@ SELECT jsonb_build_object(
     'channel_id',p.channel_id,'vendor',p.vendor_key,'platform',p.platform_key,
     'group_id',p.group_id,'group_version',p.group_version,'upstream_key',p.upstream_key,'group_name',p.group_name,
     'category_key',p.category_key,'tag_keys',p.tag_keys,
+    'classification_state',p.classification_state,'classification_source',p.classification_source,
+    'classification_actor_id',p.classification_actor_id,'classification_at',p.classification_at,
+    'classification_matches',p.classification_matches,
     'models',p.models,'model_keys',p.model_keys,'aliases',p.aliases,
     'vendor_keys',p.vendor_keys,'vendor_assignments',p.vendor_assignments,
     'group_vendor_assignments',p.group_vendor_assignments,
@@ -548,6 +564,6 @@ SELECT jsonb_build_object(
   'total',stats.total,
   'counts',jsonb_build_object('all',stats.all_count,'collected',stats.collected_count,
       'uncollected',stats.uncollected_count,'unknown',stats.unknown_count),
-  'page',$14,'limit',$9,'sort', $8
+  'page',$14::bigint,'limit',$9,'sort', $8
 )
 FROM stats

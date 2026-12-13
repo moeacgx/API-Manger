@@ -23,6 +23,8 @@ export type Verdict = 'match' | 'no_match' | 'insufficient'
 export interface RuleConfiguration {
   name: string
   description: string
+  include_keywords: string[]
+  exclude_keywords: string[]
   match_prompt: string
   exclude_prompt: string
   positive_examples: string[]
@@ -184,6 +186,34 @@ export interface AnalysisItem {
   current_tag_keys: string[]
 }
 
+export interface RuleMatchEvidence {
+  key: string
+  kind: PreviewEvidence['kind']
+  text: string
+  provenance: string
+  include_terms: string[]
+  exclude_terms: string[]
+}
+
+export interface RuleMatchDecision {
+  kind: RuleKind
+  key: string
+  category_key: string | null
+  rule_version: number
+  verdict: Verdict
+  reason: string
+  evidence: RuleMatchEvidence[]
+}
+
+export interface RuleMatchResult {
+  group_id: string
+  group_version: number
+  policy_version: number
+  suggestion_state: 'needs_review' | 'uncategorized'
+  decisions: RuleMatchDecision[]
+  recorded_at: string
+}
+
 export interface AnalysisPage {
   items: AnalysisItem[]
   next_after: string | null
@@ -266,6 +296,20 @@ export function fetchTaxonomyPreview(
     `/groups/${encodeURIComponent(groupId)}/taxonomy/preview`,
     { ...options },
   )
+}
+
+/** Persist deterministic keyword evidence; this path never invokes an inference backend. */
+export function matchGroupTaxonomy(
+  groupId: string,
+  input: { expected_group_version: number; expected_policy_version: number },
+  options: CatalogRequestOptions = {},
+): Promise<RuleMatchResult> {
+  if (!isUsableVersion(input.expected_group_version) || !isUsableVersion(input.expected_policy_version)) {
+    return Promise.reject(new CatalogApiError('invalid', undefined, '缺少分组或政策版本，已阻止计算；请重新读取。'))
+  }
+  return catalogRequest<RuleMatchResult>(`/groups/${encodeURIComponent(groupId)}/taxonomy/matches`, {
+    method: 'POST', body: input, ...options,
+  })
 }
 
 export function fetchAnalyses(

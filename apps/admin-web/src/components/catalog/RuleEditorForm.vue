@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { LoaderCircle, Save, TriangleAlert } from '@lucide/vue'
 import type { RuleConfiguration, RuleKind, TaxonomyRule } from '@/api/taxonomy'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -15,6 +15,7 @@ const props = defineProps<{
   rule?: TaxonomyRule
   /** 可选的父分类键（启用的一级分类）。 */
   categories?: string[]
+  variables?: string[]
   saving?: boolean
   errorText?: string | null
 }>()
@@ -39,18 +40,26 @@ const key = ref('')
 const parent = ref('')
 const name = ref(initial?.name ?? '')
 const description = ref(initial?.description ?? '')
+const includeKeywords = ref((initial?.include_keywords ?? []).join('\n'))
+const excludeKeywords = ref((initial?.exclude_keywords ?? []).join('\n'))
 const matchPrompt = ref(initial?.match_prompt ?? '')
 const excludePrompt = ref(initial?.exclude_prompt ?? '')
 const positive = ref((initial?.positive_examples ?? []).join('\n'))
 const negative = ref((initial?.negative_examples ?? []).join('\n'))
 const active = ref(initial?.active ?? true)
 const errors = ref<Partial<Record<'key' | 'name' | 'parent', string>>>({})
+const publicVariables = computed(() => (props.variables ?? []).filter(name => !['match_prompt', 'exclude_prompt', 'examples'].includes(name)))
+const ownVariable = computed(() => props.mode === 'edit' ? props.rule?.key ?? null : key.value.trim() || null)
 
 function lines(text: string): string[] {
   return text
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line !== '')
+}
+
+function token(name: string): string {
+  return `{{${name}}}`
 }
 
 function submit() {
@@ -69,6 +78,8 @@ function submit() {
   const configuration: RuleConfiguration = {
     name: name.value.trim(),
     description: description.value.trim(),
+    include_keywords: lines(includeKeywords.value),
+    exclude_keywords: lines(excludeKeywords.value),
     match_prompt: matchPrompt.value.trim(),
     exclude_prompt: excludePrompt.value.trim(),
     positive_examples: lines(positive.value),
@@ -142,6 +153,19 @@ const area =
     </div>
     <div class="grid gap-3 sm:grid-cols-2">
       <div class="grid gap-1.5">
+        <Label for="rule-include-keywords">纳入关键词（每行一条，任一命中）</Label>
+        <textarea id="rule-include-keywords" v-model="includeKeywords" rows="3" :class="area" />
+      </div>
+      <div class="grid gap-1.5">
+        <Label for="rule-exclude-keywords">排除关键词（每行一条）</Label>
+        <textarea id="rule-exclude-keywords" v-model="excludeKeywords" rows="3" :class="area" />
+      </div>
+    </div>
+    <p class="text-xs text-muted-foreground">
+      本地确定性匹配只读原组名称/说明和明确关联模型；排除词与纳入词同时命中时标为待核对。关键词只生成建议，不自动确认或改变入库范围。
+    </p>
+    <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid gap-1.5">
         <Label for="rule-match">匹配提示词</Label>
         <textarea id="rule-match" v-model="matchPrompt" rows="3" :class="area" />
       </div>
@@ -159,7 +183,11 @@ const area =
       </div>
     </div>
     <p class="text-xs text-muted-foreground">
-      提示词可用公共变量和本规则自己的稳定键，写成两层花括号包住变量名；未知变量会被服务端拒绝，不会静默留空。
+      可用模板变量：
+      <code v-for="name in publicVariables" :key="name" class="ml-1 rounded border px-1">{{ token(name) }}</code>
+      <code v-if="ownVariable" class="ml-1 rounded border px-1">{{ token(ownVariable) }}</code>
+      <span v-else>新增后也可用本规则稳定键。</span>
+      服务端拒绝未声明变量。提示词与例子用于人工审阅/后续提供者，本地匹配仅使用上面的关键词。
     </p>
     <div class="flex items-center gap-2">
       <Checkbox id="rule-active" v-model="active" aria-label="启用这条规则" />

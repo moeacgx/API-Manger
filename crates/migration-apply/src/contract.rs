@@ -37,9 +37,9 @@ mod tests {
             .collect();
         assert_eq!(exact.len(), SCHEMA_MIGRATION_COUNT);
         assert!(matches(&exact));
-        assert_eq!(exact.last().unwrap().0, 202612070237);
+        assert_eq!(exact.last().unwrap().0, 202612070238);
         assert!(!exact.iter().any(|m| m.0 == 202612070234));
-        for version in [202612070233, 202612070235, 202612070236, 202612070237] {
+        for version in [202612070233, 202612070235, 202612070236, 202612070237, 202612070238] {
             let index = exact.iter().position(|m| m.0 == version).unwrap();
             let mut missing = exact.clone();
             missing.remove(index);

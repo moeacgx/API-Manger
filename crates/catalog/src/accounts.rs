@@ -2,7 +2,7 @@ use crate::{Catalog, Error, ManualCreate, MAX_METADATA_VERSION, metadata_name};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Row};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

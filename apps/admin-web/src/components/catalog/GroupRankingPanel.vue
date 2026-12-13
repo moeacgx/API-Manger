@@ -5,8 +5,12 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import SiteIcon from './SiteIcon.vue'
+import { matchGroupTaxonomy } from '@/api/taxonomy'
+import { formatTimestamp } from '@/lib/catalog-format'
+import { RefreshCw } from '@lucide/vue'
 import {
   createVendor,
+  fetchModelVendorRule,
   fetchGroupCatalog,
   fetchVendors,
   saveModelVendorRule,
@@ -21,6 +25,7 @@ import {
 } from '@/api/catalog'
 
 const props = defineProps<{
+  policyVersion: number | null
   categories: string[]
   tags: TagItem[]
   reloadToken: number
@@ -44,6 +49,25 @@ const q = ref('')
 const vendor = ref('')
 const platform = ref('')
 const categoryKey = ref('')
+const classification = ref<NonNullable<GroupCatalogQuery['classification_state']> | ''>('')
+const matching = ref<string | null>(null)
+const matchNotice = ref('')
+const matchError = ref('')
+async function calculate(row: GroupCatalogRow) {
+  if (!row.group_id || !row.group_version || !props.policyVersion || matching.value) return
+  matching.value = row.row_id
+  matchNotice.value = matchError.value = ''
+  try {
+    const result = await matchGroupTaxonomy(row.group_id, {
+      expected_group_version: row.group_version, expected_policy_version: props.policyVersion,
+    })
+    matchNotice.value = `${row.group_name}：${result.decisions.length ? '已计算本地建议' : '暂无启用的关键词规则，待核对'}`
+    await load()
+  } catch (cause) {
+    matchError.value = (cause as CatalogApiError).kind === 'conflict'
+      ? '规则或分组已变化，请重新打开分类配置并刷新分组。' : '计算未确认，请核对管理权限和证据数量后重试。'
+  } finally { matching.value = null }
+}
 const tagKey = ref('')
 const modelKey = ref('')
 const sort = ref<'group' | 'price'>('group')
@@ -79,6 +103,7 @@ function requestQuery(): GroupCatalogQuery {
     vendor: vendor.value.trim() || undefined,
     platform: platform.value.trim() || undefined,
     category_key: categoryKey.value || undefined,
+    classification_state: classification.value || undefined,
     tag_key: tagKey.value || undefined,
     model_key: modelKey.value.trim() || undefined,
     sort: sort.value,
@@ -391,8 +416,17 @@ onBeforeUnmount(() => controller?.abort())
           <option value="price">同厂商、用途、模型的已核验报价</option>
         </select>
       </label>
+      <label class="space-y-1 text-sm">分类状态
+        <select v-model="classification" class="h-10 w-full rounded-md border bg-background px-3 focus-visible:outline-ring">
+          <option value="">全部状态</option><option value="confirmed">已确认</option>
+          <option value="needs_review">待核对</option><option value="uncategorized">未分类</option>
+        </select>
+      </label>
       <div class="flex items-end"><Button type="submit" :disabled="loading">应用筛选</Button></div>
     </form>
+    <p v-if="matchError" role="alert" class="text-sm text-danger">{{ matchError }}</p>
+    <p v-else-if="matchNotice" role="status" class="text-sm">{{ matchNotice }}</p>
+    <p v-if="canManageVendors && !policyVersion" role="status" class="text-sm">尚未取得规则版本，请打开分类与标签配置重新读取。</p>
 
     <Alert>
       <AlertDescription>
@@ -433,8 +467,8 @@ onBeforeUnmount(() => controller?.abort())
             :aria-label="`${row.site_name ?? '未映射站点'}，${row.group_name}，打开详情`"
             class="cursor-pointer border-t align-top focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
             @click="openRow(row, $event)"
-            @keydown.enter.stop.prevent="openRow(row, $event)"
-            @keydown.space.stop.prevent="openRow(row, $event)"
+            @keydown.enter.self.stop.prevent="openRow(row, $event)"
+            @keydown.space.self.stop.prevent="openRow(row, $event)"
           >
             <td class="p-3">
               <div class="flex items-center gap-2">
@@ -467,7 +501,22 @@ onBeforeUnmount(() => controller?.abort())
               <span class="block text-xs text-muted-foreground">{{ row.listed_line_count }} 已上架 / {{ row.line_count }} 个持久模型关联</span>
             </td>
             <td class="p-3">
-              <span>{{ row.category_key ?? '待判断' }}</span>
+              <span>{{ row.category_key ?? '无本地用途' }}</span>
+              <p class="text-xs text-muted-foreground">{{ row.classification_state === 'confirmed' ? '已确认' : row.classification_state === 'uncategorized' ? '未分类' : row.classification_state === 'not_applicable' ? '公开参考' : '待核对' }}</p>
+              <p v-if="row.classification_at" class="text-xs">管理员 · {{ formatTimestamp(row.classification_at) }}</p>
+              <p v-else-if="row.classification_source === 'legacy_catalog'" class="text-xs">既有目录记录 · 时间未知</p>
+              <template v-if="canManageVendors && row.group_id && row.site_id">
+                <Button size="sm" variant="outline" :disabled="!!matching || !policyVersion || loading" @click.stop="calculate(row)"><RefreshCw aria-hidden="true" />{{ matching === row.row_id ? '计算中…' : '计算建议' }}</Button>
+                <Button size="sm" variant="ghost" @click.stop="openGroup(row)">核对分类</Button>
+                <details v-if="row.classification_matches.length" class="max-w-xs break-words text-xs" @click.stop>
+                  <summary class="cursor-pointer py-2">关键词依据（{{ row.classification_matches.length }}）</summary>
+                  <div v-for="item in row.classification_matches" :key="item.key" class="border-t py-2">
+                    <strong>{{ item.key }} · {{ item.verdict === 'match' ? '匹配' : item.verdict === 'no_match' ? '不匹配' : '证据不足' }}</strong>
+                    <p>{{ item.reason }} · {{ formatTimestamp(item.recorded_at) }}</p>
+                    <p v-for="fact in item.evidence" :key="fact.key">{{ fact.provenance }}：{{ fact.text }}（{{ [...fact.include_terms, ...fact.exclude_terms].join('、') }}）</p>
+                  </div>
+                </details>
+              </template>
               <span v-for="tag in row.tag_keys" :key="tag" class="mt-1 block text-xs text-muted-foreground">{{ tag }}</span>
             </td>
             <td class="p-3">

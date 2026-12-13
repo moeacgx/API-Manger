@@ -11,6 +11,8 @@ fn rule(kind: RuleKind, key: &str, parent: Option<&str>) -> Rule {
         configuration: RuleConfiguration {
             name: key.into(),
             description: "用途配置".into(),
+            include_keywords: vec![],
+            exclude_keywords: vec![],
             match_prompt: format!("仅判断 {{{{{key}}}}}；参考 {{{{group_name}}}}"),
             exclude_prompt: "排除缺少模型清单的猜测".into(),
             positive_examples: vec!["Codex Plus 来源声明".into()],

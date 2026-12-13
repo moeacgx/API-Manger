@@ -15,7 +15,7 @@ function overview() {
       version: 5,
       template: '公共模板',
       rules: [{ kind: 'tag', key: 'm2_fixture', category_key: 'codex', version: 2, configuration: {
-        name: '隔离标签', description: '', match_prompt: '', exclude_prompt: '', positive_examples: [], negative_examples: [], active: true,
+        name: '隔离标签', description: '', include_keywords: [], exclude_keywords: [], match_prompt: '', exclude_prompt: '', positive_examples: [], negative_examples: [], active: true,
       } }],
     },
     public_variables: ['group_name'],

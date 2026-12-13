@@ -11,6 +11,8 @@ import { useTaxonomy, type TaxonomyApi } from './useTaxonomy'
 const configuration: RuleConfiguration = {
   name: 'Codex Plus',
   description: '带 Plus 的 Codex 线路',
+  include_keywords: [],
+  exclude_keywords: [],
   match_prompt: '名称写明 Plus',
   exclude_prompt: '',
   positive_examples: ['Codex Plus 分组'],

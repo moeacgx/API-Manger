@@ -652,6 +652,11 @@ impl Catalog {
         keys.sort();
         keys.dedup();
         let mut tx = self.write_transaction().await?;
+        let actor_id = if let Some(identity) = &self.identity {
+            Some(identity.lock(&mut tx).await?.id)
+        } else {
+            None
+        };
         let version: Option<i64> =
             sqlx::query_scalar("SELECT version FROM catalog_groups WHERE id=$1 FOR UPDATE")
                 .bind(id)
@@ -660,6 +665,9 @@ impl Catalog {
         let version = version.ok_or(Error::NotFound)?;
         if version != expected_version {
             return Err(Error::Conflict);
+        }
+        if let Some(actor) = actor_id {
+            Self::check_group_owner(&mut tx, id, actor).await?;
         }
         if let Some(category_key) = &input.category_key {
             let category: Option<bool> =
@@ -684,7 +692,7 @@ impl Catalog {
         }
         sqlx::query("UPDATE catalog_groups SET category_key=$2,version=version+1 WHERE id=$1")
             .bind(id)
-            .bind(input.category_key)
+            .bind(&input.category_key)
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM catalog_group_tags WHERE group_id=$1")
@@ -698,6 +706,13 @@ impl Catalog {
                 .execute(&mut *tx)
                 .await?;
         }
+        let state = if input.category_key.as_deref().is_some_and(|key| key != "other") {
+            "confirmed"
+        } else {
+            "needs_review"
+        };
+        sqlx::query("INSERT INTO catalog_group_classification_reviews(group_id,state,source,actor_id,decided_at) VALUES($1,$2,'administrator',$3,clock_timestamp()) ON CONFLICT(group_id) DO UPDATE SET state=EXCLUDED.state,source=EXCLUDED.source,actor_id=EXCLUDED.actor_id,decided_at=EXCLUDED.decided_at")
+            .bind(id).bind(state).bind(actor_id).execute(&mut *tx).await?;
         self.audit_write(&mut tx, id, Some(expected_version + 1))
             .await?;
         tx.commit().await?;

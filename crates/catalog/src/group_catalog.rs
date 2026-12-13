@@ -13,6 +13,7 @@ pub struct GroupCatalogQuery {
     pub vendor: Option<String>,
     pub platform: Option<String>,
     pub category_key: Option<String>,
+    pub classification_state: Option<String>,
     pub tag_key: Option<String>,
     pub model_key: Option<String>,
     pub sort: Option<String>,
@@ -32,6 +33,7 @@ impl Catalog {
             || query.vendor.as_ref().is_some_and(|v| v.len() > 128)
             || query.platform.as_ref().is_some_and(|v| v.len() > 128)
             || query.category_key.as_ref().is_some_and(|v| v.len() > 64)
+            || query.classification_state.as_deref().is_some_and(|v| !matches!(v, "confirmed" | "needs_review" | "uncategorized"))
             || query.site_id.as_ref().is_some_and(|v| v.len() > 200)
             || query.account_id.as_ref().is_some_and(|v| v.len() > 512)
             || query.tag_key.as_ref().is_some_and(|v| v.len() > 64)
@@ -76,6 +78,7 @@ impl Catalog {
             .bind(&query.site_id)
             .bind(&query.account_id)
             .bind(page)
+            .bind(&query.classification_state)
             .fetch_one(&self.pool)
             .await?;
         Ok(sanitize_citations(result))

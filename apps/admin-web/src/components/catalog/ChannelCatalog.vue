@@ -80,7 +80,7 @@ const {
   detailRefresh,
   classificationFailure,
   canReturnToSite,
-  categories,
+  categories: existingCategories,
   activeTags,
   hasFilters,
   setTab,
@@ -137,6 +137,18 @@ function onOpenFavoriteSite(id: string) {
 
 // 分类配置只在管理员打开对话框时读取，避免普通浏览多发请求。
 const taxonomy = useTaxonomy({ autoLoad: false })
+const categories = computed(() => taxonomy.overview.value.phase === 'ready'
+  ? taxonomy.rules.value.filter(r => r.kind === 'category' && r.configuration.active).map(r => r.key)
+  : existingCategories.value)
+watch(directoryView, tab => {
+  if (tab === 'groups' && canManageTaxonomy.value) void taxonomy.loadOverview()
+})
+watch(taxonomy.policyVersion, version => {
+  if (version !== null) {
+    groupCatalogReloadToken.value++
+    void retryTags()
+  }
+})
 const taxonomyOpen = ref(false)
 watch(taxonomyOpen, (open) => {
   if (open) {
@@ -640,6 +652,7 @@ function onSourceImported() {
 
         <TabsContent value="groups" class="space-y-4">
           <GroupRankingPanel
+            :policy-version="taxonomy.policyVersion.value"
             :categories="categories"
             :tags="tags.items"
             :reload-token="groupCatalogReloadToken"

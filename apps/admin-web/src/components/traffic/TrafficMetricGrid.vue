@@ -18,15 +18,21 @@ const rows = computed(() => {
   return [
     {
       key: 'attempts',
-      label: '尝试',
+      label: '渠道尝试',
       value: formatCount(metrics.attempts),
       hint: `质量分母 ${formatCount(metrics.quality_eligible)}`,
     },
     {
       key: 'successes',
-      label: '成功 / 失败',
+      label: '尝试成功 / 失败',
       value: `${formatCount(metrics.successes)} / ${formatCount(metrics.failures)}`,
       hint: `合格尝试 ${formatCount(metrics.attempt_eligible)}`,
+    },
+    {
+      key: 'retries',
+      label: '重试次数',
+      value: formatCount(metrics.retries),
+      hint: '不抵消先前失败',
     },
     {
       key: 'cancelled',
@@ -36,7 +42,7 @@ const rows = computed(() => {
     },
     {
       key: 'quality',
-      label: '质量成功',
+      label: '来源报告的质量成功',
       value: formatCoverage(metrics.quality_successes, metrics.quality_eligible),
       hint: '样本 / 质量分母',
     },
@@ -54,9 +60,15 @@ const rows = computed(() => {
     },
     {
       key: 'http_errors',
-      label: '429 / 4xx / 5xx',
-      value: `${formatCount(metrics.upstream_429)} / ${formatCount(metrics.upstream_4xx)} / ${formatCount(metrics.upstream_5xx)}`,
+      label: '上游 4xx / 5xx',
+      value: `${formatCount(metrics.upstream_4xx)} / ${formatCount(metrics.upstream_5xx)}`,
       hint: null,
+    },
+    {
+      key: 'rate_limit',
+      label: '上游 429',
+      value: metrics.upstream_status_samples ? formatCount(metrics.upstream_429) : '未知',
+      hint: `状态样本 ${formatCount(metrics.upstream_status_samples)}`,
     },
     {
       key: 'latency',

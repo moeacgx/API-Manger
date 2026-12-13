@@ -21,6 +21,7 @@ import TrafficMetricGrid from './TrafficMetricGrid.vue'
 import {
   describeTrafficError,
   formatCount,
+  formatMoment,
   formatWindow,
   isRejectedTrafficError,
   isRetryableTrafficError,
@@ -52,6 +53,20 @@ const isScopeChange = computed(
 const moreCopy = computed(() => describeTrafficError(history.value.moreError))
 
 const summary = computed(() => history.value.summary)
+// Never sum overlapping buckets or interpret a history cursor as an event watermark.
+const observedThrough = computed(() => {
+  let end = 0
+  for (const row of history.value.items) {
+    const m = row.metadata
+    if (row.state !== 'Observed' || !row.metrics || row.late || row.conflicting || row.reasons.length || m.partial
+      || !m.reliable_from_ts || m.reliable_from_ts > row.window.start || !m.data_start_ts || m.data_start_ts > row.window.start
+      || m.last_flushed_at < row.window.end || m.data_end_ts < row.window.end || m.runtime_pending_batch_count
+      || m.dropped_failure_event_count || m.dropped_metric_event_count || m.dimension_hash_collision_count
+      || m.dimension_overflow_count || m.invalid_sample_count || m.uncovered_channel_types.length) continue
+    end = Math.max(end, row.window.end)
+  }
+  return end ? formatMoment(end) : '暂无可核实窗口'
+})
 const noNewRows = computed(
   () => history.value.phase === 'ready' && !summary.value?.first && history.value.items.length === 0,
 )
@@ -145,7 +160,7 @@ function reloadAfterScopeChange() {
         class="min-w-0 space-y-4"
         data-testid="traffic-detail"
       >
-        <h2 id="traffic-history-heading" class="text-base font-semibold">历史记录</h2>
+        <h2 id="traffic-history-heading" class="text-base font-semibold">下游请求反馈</h2>
 
         <div
           v-if="history.target"
@@ -228,10 +243,18 @@ function reloadAfterScopeChange() {
         <template v-else-if="history.phase === 'ready' && summary">
           <div class="space-y-3 rounded-lg border bg-card p-4" data-state="summary">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <h3 class="text-sm font-semibold">第一页摘要</h3>
+              <h3 class="text-sm font-semibold">最近记录 · 渠道尝试汇总</h3>
               <TrafficStateBadge :state="summary.pageState" role="page" />
             </div>
+            <dl class="grid grid-cols-2 gap-3 border-y py-3 text-sm sm:grid-cols-4">
+              <div><dt class="text-xs text-muted-foreground">业务请求样本</dt><dd>未知</dd></div>
+              <div><dt class="text-xs text-muted-foreground">主动试测次数</dt><dd>未知</dd></div>
+              <div><dt class="text-xs text-muted-foreground">来源未知 / 未归属</dt><dd>未知 / 未知</dd></div>
+              <div><dt class="text-xs text-muted-foreground">逐尝试事件水位</dt><dd>未接入</dd></div>
+            </dl>
+            <p class="text-xs text-muted-foreground">已读取范围内最近有效聚合窗口截止：{{ observedThrough }}。缺少逐次事件身份和请求来源，无法去重业务请求或拆分试测。聚合窗口未封口，不计入模型稳定性和成本。</p>
             <template v-if="summary.first">
+              <p v-if="summary.first.conflicting || summary.first.late || summary.first.metadata.partial || summary.first.reasons.length" class="text-sm text-warning">该窗口存在冲突、迟到或证据缺口，计数仅为来源记录。</p>
               <p class="text-sm">
                 首条窗口 {{ formatWindow(summary.first.window.start, summary.first.window.end) }} ·
                 记录 ID {{ summary.first.id }} · 尝试 {{ formatCount(summary.first.metrics?.attempts ?? null) }}

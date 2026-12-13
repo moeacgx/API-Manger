@@ -243,7 +243,7 @@ pub(crate) async fn observation_authority_current(
 fn project(page: ObservationPage) -> serde_json::Value {
     let items:Vec<_>=page.items.into_iter().map(|item|{
         let metrics=item.sample.metrics.map(|m|json!({
-            "attempts":m.channel_attempt_count,"attempt_eligible":m.attempt_eligible_count,"successes":m.attempt_success_count,"failures":m.failure_count,"cancelled":m.client_cancelled_count,
+            "attempts":m.channel_attempt_count,"retries":m.retry_count,"attempt_eligible":m.attempt_eligible_count,"successes":m.attempt_success_count,"failures":m.failure_count,"cancelled":m.client_cancelled_count,
             "quality_eligible":m.quality_eligible_count,"quality_successes":m.quality_success_count,"upstream_calls":m.upstream_call_count,"upstream_status_samples":m.upstream_status_sample_count,"upstream_429":m.upstream_429_count,"upstream_4xx":m.upstream_4xx_count,"upstream_5xx":m.upstream_5xx_count,
             "latency_samples":m.latency_sample_count,"avg_latency_ms":m.avg_latency_ms,"p95_latency_ms":m.p95_latency_ms,"ttft_samples":m.ttft_sample_count,"avg_ttft_ms":m.avg_ttft_ms,"p95_ttft_ms":m.p95_ttft_ms,
             "live_events":m.live_event_count,"legacy_events":m.legacy_event_count,"minimum_samples":m.minimum_sample_count,"sample_sufficient":m.sample_sufficient

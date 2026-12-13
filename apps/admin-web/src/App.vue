@@ -1,6 +1,10 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, provide, ref, watch } from 'vue'
+import { personalKey } from '@/composables/usePersonal'
 import LoginPage from '@/components/auth/LoginPage.vue'
+import AuthLayout from '@/components/auth/AuthLayout.vue'
+import { Button } from '@/components/ui/button'
+import { useSetupLink } from '@/composables/useSetupLink'
 import PublicHealthPage from '@/components/auth/PublicHealthPage.vue'
 import SessionStatusPage from '@/components/auth/SessionStatusPage.vue'
 import ChannelCatalog from '@/components/catalog/ChannelCatalog.vue'
@@ -23,7 +27,11 @@ const page = ref<AppPage>(DEFAULT_PAGE)
 const publicHealth = ref(false)
 // 运行状态是可选排障项：启动时不预取，只在账户菜单或登录页打开时才检查。
 const { state, check } = useReadiness({ autoStart: false })
-const { state: session, loginStatus, refresh, signIn, signOut } = useSession()
+const { state: session, loginStatus, refresh, signIn, signOut } = useSession({ autoStart: false })
+const personal = computed(() => session.value.phase === 'authenticated' ? session.value.user.personal : undefined)
+provide(personalKey, personal)
+const { active, checking, blocked, error, busy, create, finish } = useSetupLink(refresh)
+if (!active.value) void refresh()
 
 // 模型详情是目录页自己的层级：它把模型名作为页面 H1（与 Demo 一致），
 // 此时外壳不再重复渲染通用页名，避免一屏出现两个页面标题、也避免顶栏区多出一行标题。
@@ -124,9 +132,19 @@ function navigate(target: AppPage) {
 </script>
 
 <template>
+  <AuthLayout v-if="active && (checking || blocked)">
+    <h1 class="text-3xl font-semibold tracking-tight">初始化 API-Manger</h1>
+    <p v-if="checking" class="mt-2 text-sm text-muted-foreground" role="status">正在验证初始化链接…</p>
+    <template v-else>
+      <p class="mt-4 text-sm" role="alert">{{ blocked }}</p>
+      <Button class="mt-6 w-full" @click="finish">返回登录</Button>
+    </template>
+  </AuthLayout>
+  <LoginPage v-else-if="active" initializing reason="initial" :status="loginStatus"
+    :creating="busy" :creation-error="error" @create="create" @cancel="finish" />
   <!-- 受保护页面只在身份已由服务端确认时挂载；:key 绑定会话代际，新会话一定重新取数据。 -->
   <AppShell
-    v-if="session.phase === 'authenticated'"
+    v-else-if="session.phase === 'authenticated'"
     :key="session.epoch"
     :page="page"
     :user="session.user"
@@ -151,10 +169,10 @@ function navigate(target: AppPage) {
         initial-tab="collected"
         :channel-intent="channelIntent"
         heading="站点收录"
-        description="已收录与未收录站点、来源与配置。收录只是登记来源，授权接入与上架各自独立。"
+        :description="personal ? '在站点资料的 API 连接中配置上游。' : '已收录与未收录站点、来源与配置。收录只是登记来源，授权接入与上架各自独立。'"
         @detail-change="setCatalogDetail"
       />
-      <SetupPage v-else-if="page === 'setup'" />
+      <SetupPage v-else-if="page === 'setup'" :owner-id="personal ? session.user.id : undefined" />
       <IntakePage
         v-else-if="page === 'intake'"
         :role="session.user.role"

@@ -1,5 +1,8 @@
 //! PostgreSQL 适配器。驱动错误只映射固定错误，不把 SQL、绑定参数或 DSN 交给调用者。
-use crate::{Actor, Credential, Error, Permission, Secret, Store};
+use crate::{
+    Access, Actor, Credential, Error, Permission, Secret, SessionToken, Store, new_session_token,
+    token_digest,
+};
 use sqlx::{PgPool, Row};
 
 #[derive(Clone)]
@@ -15,15 +18,96 @@ fn unavailable(_: sqlx::Error) -> Error {
     Error::Unavailable
 }
 
-impl Store for PostgresStore {
-    async fn initialize(&self, login: &str, hash: &str) -> Result<i64, Error> {
+#[derive(Clone)]
+pub struct SetupLink {
+    digest: String,
+    expires_at: u64,
+}
+
+impl SetupLink {
+    pub fn new(digest: String, expires_at: u64) -> Result<Self, Error> {
+        if token_digest(&digest).is_err()
+            || expires_at == 0
+            || expires_at > unix_now()?.saturating_add(86400)
+        {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self { digest, expires_at })
+    }
+
+    fn check_time(&self) -> Result<(), Error> {
+        if unix_now()? >= self.expires_at {
+            return Err(Error::Unauthenticated);
+        }
+        Ok(())
+    }
+}
+
+fn unix_now() -> Result<u64, Error> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::Unavailable)?
+        .as_secs())
+}
+
+const INITIALIZED: &str =
+    "SELECT EXISTS(SELECT 1 FROM access_initialization) OR EXISTS(SELECT 1 FROM access_users)";
+
+impl Access<PostgresStore> {
+    pub async fn check_setup(&self, link: &SetupLink, token: &Secret) -> Result<(), Error> {
+        if token_digest(token)? != link.digest {
+            return Err(Error::Unauthenticated);
+        }
+        link.check_time()?;
+        if sqlx::query_scalar::<_, bool>(INITIALIZED)
+            .fetch_one(&self.store.pool)
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(Error::AlreadyInitialized);
+        }
+        Ok(())
+    }
+
+    pub async fn initialize_from_link(
+        &self,
+        link: &SetupLink,
+        token: Secret,
+        login: &str,
+        password: Secret,
+        confirmation: Secret,
+    ) -> Result<SessionToken, Error> {
+        self.check_setup(link, &token).await?;
+        if password != confirmation {
+            return Err(Error::InvalidInput);
+        }
+        let hash = self.initial_hash(login, password).await?;
+        let session = new_session_token()?;
+        let digest = token_digest(session.as_str())?;
+        self.store
+            .initialize_once(login, &hash, Some((link, &digest)))
+            .await?;
+        Ok(session)
+    }
+}
+
+impl PostgresStore {
+    async fn initialize_once(
+        &self,
+        login: &str,
+        hash: &str,
+        session: Option<(&SetupLink, &str)>,
+    ) -> Result<i64, Error> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         // 事务级锁串行化空库初始化；永久 singleton 标记防止删除管理员后重置。
         sqlx::query("SELECT pg_advisory_xact_lock(1481201)")
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM access_initialization) OR EXISTS(SELECT 1 FROM access_users)").fetch_one(&mut *tx).await.map_err(unavailable)?;
+        let exists: bool = sqlx::query_scalar(INITIALIZED)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(unavailable)?;
         if exists {
             return Err(Error::AlreadyInitialized);
         }
@@ -37,8 +121,34 @@ impl Store for PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
+        sqlx::query("SELECT access_initialize_personal()")
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        if let Some((link, digest)) = session {
+            insert_session(&mut tx, id, digest).await?;
+            // 等锁、哈希或写入期间过期也要整体回滚。
+            link.check_time()?;
+        }
         tx.commit().await.map_err(unavailable)?;
         Ok(id)
+    }
+}
+
+async fn insert_session(conn: &mut sqlx::PgConnection, id: i64, digest: &str) -> Result<(), Error> {
+    sqlx::query("INSERT INTO access_sessions(token_digest,actor_id,session_version) SELECT $1,id,session_version FROM access_users WHERE id=$2 RETURNING actor_id")
+        .bind(digest).bind(id).fetch_one(&mut *conn).await.map_err(unavailable)?;
+    sqlx::query("INSERT INTO access_audit(actor_id,event) VALUES ($1,'login_succeeded')")
+        .bind(id)
+        .execute(conn)
+        .await
+        .map_err(unavailable)?;
+    Ok(())
+}
+
+impl Store for PostgresStore {
+    async fn initialize(&self, login: &str, hash: &str) -> Result<i64, Error> {
+        self.initialize_once(login, hash, None).await
     }
 
     async fn claim_login_attempt(&self) -> Result<(), Error> {
@@ -86,20 +196,7 @@ impl Store for PostgresStore {
         // 只清理当前操作者的失效会话，正常会话允许多设备并存。
         sqlx::query("DELETE FROM access_sessions WHERE actor_id=$1 AND (session_version<>$2 OR created_at<=now()-interval '12 hours' OR last_seen_at<=now()-interval '30 minutes')")
             .bind(id).bind(credential.version).execute(&mut *tx).await.map_err(unavailable)?;
-        sqlx::query(
-            "INSERT INTO access_sessions(token_digest,actor_id,session_version) VALUES ($1,$2,$3)",
-        )
-        .bind(digest)
-        .bind(id)
-        .bind(credential.version)
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?;
-        sqlx::query("INSERT INTO access_audit(actor_id,event) VALUES ($1,'login_succeeded')")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
+        insert_session(&mut tx, id, digest).await?;
         tx.commit().await.map_err(unavailable)
     }
 

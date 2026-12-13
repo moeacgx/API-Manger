@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { usePersonal } from '@/composables/usePersonal'
 import { Info, LoaderCircle, TriangleAlert } from '@lucide/vue'
 import type { CreateRuleInput, IntakeRule, MatchMode, TestCheck, TestPlan } from '@/api/intake'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -43,6 +44,7 @@ const DEFAULT_PLAN: TestPlan = {
 const CHECKS: TestCheck[] = ['availability', 'text_authenticity', 'image']
 
 const name = ref('')
+const personal = usePersonal()
 const instanceId = ref('')
 const groupId = ref('')
 const tagKeys = ref<string[]>([])
@@ -64,7 +66,7 @@ watch(
   ([open, rule]) => {
     if (!open) return
     name.value = rule?.name ?? ''
-    instanceId.value = rule?.target.instance_id ?? ''
+    instanceId.value = rule?.target.instance_id ?? personal.value?.stable_key ?? ''
     groupId.value = rule?.target.group_id ?? ''
     tagKeys.value = rule ? [...rule.tag_keys] : []
     matchMode.value = rule?.match_mode ?? 'any'
@@ -181,7 +183,7 @@ const chipClass =
             </p>
           </div>
 
-          <div class="grid gap-1.5">
+          <div v-if="!personal" class="grid gap-1.5">
             <Label for="rule-instance">目标实例</Label>
             <Input
               id="rule-instance"
@@ -201,7 +203,7 @@ const chipClass =
               v-model="groupId"
               autocomplete="off"
               spellcheck="false"
-              placeholder="留空表示实例内全部目标分组"
+              :placeholder="personal ? '留空表示全部目标分组' : '留空表示实例内全部目标分组'"
             />
           </div>
 

@@ -96,6 +96,7 @@ pub enum CollectionState {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteSearch {
+    pub discovery_source: Option<String>,
     pub q: Option<String>,
     pub page: Option<u32>,
     pub limit: Option<u32>,
@@ -104,6 +105,15 @@ pub struct SiteSearch {
 
 impl SiteSearch {
     fn pagination(&self) -> Result<(i64, i64, i64), Error> {
+        if let Some(id) = &self.discovery_source
+            && (id.len() > 64
+                || !id.starts_with(|c: char| c.is_ascii_lowercase())
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'))
+        {
+            return Err(Error::Invalid);
+        }
         let page = i64::from(self.page.unwrap_or(1));
         let limit = i64::from(self.limit.unwrap_or(25));
         if page < 1 || !(1..=100).contains(&limit) || self.q.as_ref().is_some_and(|q| q.len() > 200)
@@ -275,7 +285,7 @@ impl Catalog {
             identity: Some(identity),
         }
     }
-    async fn write_transaction(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
+    pub(crate) async fn write_transaction(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL lock_timeout='2s'")
             .execute(&mut *tx)
@@ -289,7 +299,7 @@ impl Catalog {
         Ok(tx)
     }
 
-    async fn audit_write(
+    pub(crate) async fn audit_write(
         &self,
         conn: &mut sqlx::PgConnection,
         resource: &str,
@@ -351,17 +361,22 @@ impl Catalog {
             .collection_state
             .map(|state| matches!(state, CollectionState::Collected));
         // 总数和分页共用完整谓词，分组名命中也必须满足收录状态。
-        let filter = " WHERE ($2::boolean IS NULL OR s.collected=$2) AND ($1::text IS NULL OR strpos(lower(s.name || ' ' || s.entry_url),lower($1))>0 OR EXISTS(SELECT 1 FROM catalog_groups g WHERE g.site_id=s.id AND strpos(lower(g.name),lower($1))>0))";
+        let filter = " WHERE ($2::boolean IS NULL OR s.collected=$2)
+            AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM catalog_sources c
+                WHERE c.site_id=s.id AND c.source='discovery:' || $3))
+            AND ($1::text IS NULL OR strpos(lower(s.name || ' ' || s.entry_url),lower($1))>0 OR EXISTS(SELECT 1 FROM catalog_groups g WHERE g.site_id=s.id AND strpos(lower(g.name),lower($1))>0))";
         let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_sites s{filter}"))
             .bind(&search.q)
             .bind(collected)
+            .bind(&search.discovery_source)
             .fetch_one(&self.pool)
             .await?;
         let rows = sqlx::query(&format!(
-            "{SITE_SELECT}{filter} ORDER BY s.name,s.id LIMIT $3 OFFSET $4"
+            "{SITE_SELECT}{filter} ORDER BY s.name,s.id LIMIT $4 OFFSET $5"
         ))
         .bind(&search.q)
         .bind(collected)
+        .bind(&search.discovery_source)
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)

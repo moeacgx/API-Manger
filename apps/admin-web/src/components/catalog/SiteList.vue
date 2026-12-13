@@ -29,6 +29,7 @@ import {
   listingCounts,
   quotePrimary,
   rankLines,
+  siteEntryText,
 } from '@/lib/catalog-format'
 import type { FavoriteStatus } from '@/composables/useFavorites'
 import FavoriteButton from './FavoriteButton.vue'
@@ -54,6 +55,7 @@ const props = defineProps<{
    * 这里不承载写权限，分类、来源与资料编辑仍在站点详情抽屉里按管理员门禁。
    */
   role?: string | null
+  canEditSite?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -61,6 +63,8 @@ const emit = defineEmits<{
   collect: [id: string]
   'favorite-add': [id: string]
   'favorite-remove': [id: string]
+  'manage-accounts': [id: string]
+  'edit-site': [id: string]
   'add-site': []
   'clear-filters': []
   retry: []
@@ -83,14 +87,6 @@ let detailSequence = 0
 
 const showDetailPane = computed(() => mobilePane.value && selectedId.value !== null)
 const canManageTaxonomy = computed(() => props.role === 'administrator')
-
-function hostnameOf(url: string): string {
-  try {
-    return new URL(url).hostname
-  } catch {
-    return url
-  }
-}
 
 function errorCopy() {
   return describeCatalogError(props.state.error)
@@ -294,7 +290,7 @@ function paneErrorCopy() {
                       {{ site.name }}
                     </span>
                     <span class="block text-[11px] break-all text-muted-foreground">
-                      {{ hostnameOf(site.entry_url) }} · {{ site.group_count }} 个分组
+                      {{ siteEntryText(site.entry_url, true) }} · {{ site.group_count }} 个分组
                     </span>
                     <span class="mt-1 flex flex-wrap items-center gap-1.5">
                       <StatusBadge
@@ -333,6 +329,8 @@ function paneErrorCopy() {
                     @remove="emit('favorite-remove', site.id)"
                   />
                   <Button variant="outline" size="sm" @click="emit('open', site.id)">打开分组</Button>
+                  <Button v-if="tab === 'collected' && canEditSite" variant="outline" size="sm" @click="emit('edit-site', site.id)">编辑资料</Button>
+                  <Button v-if="tab === 'collected' && canManageTaxonomy" variant="outline" size="sm" @click="emit('manage-accounts', site.id)">账号 / 接入</Button>
                   <Button
                     v-if="tab === 'uncollected'"
                     size="sm"
@@ -377,7 +375,7 @@ function paneErrorCopy() {
                     {{ selectedSummary.name }}
                   </h3>
                   <p class="text-[11px] break-all text-muted-foreground">
-                    {{ hostnameOf(selectedSummary.entry_url) }}
+                    {{ siteEntryText(selectedSummary.entry_url, true) }}
                   </p>
                   <div class="mt-1 flex flex-wrap items-center gap-1.5">
                     <StatusBadge :tone="collectionStatus(selectedSummary.collection_state).tone">
@@ -484,7 +482,7 @@ function paneErrorCopy() {
                     <dt class="text-muted-foreground">最低可比倍率</dt>
                     <dd class="tabular-nums">{{ paneMin ?? '暂无可比报价' }}</dd>
                     <dt class="text-muted-foreground">入口</dt>
-                    <dd class="break-all">{{ selectedSummary.entry_url }}</dd>
+                    <dd class="break-all">{{ siteEntryText(selectedSummary.entry_url) }}</dd>
                   </dl>
                   <p class="mt-1.5 text-[11px] text-muted-foreground">
                     这些值来自该站点的目录详情；没有的字段显示待核对，不补官方参考价或监测数据。

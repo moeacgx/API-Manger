@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonal } from '@/composables/usePersonal'
 import { computed } from 'vue'
 import { ChevronDown, ChevronRight, Database, LoaderCircle, RefreshCw, Server, TriangleAlert } from '@lucide/vue'
 import type { TrafficTarget, TrafficTargetCursor } from '@/api/traffic'
@@ -54,6 +55,7 @@ function repeats(item: TrafficTarget): boolean {
 function shortKey(target: string): string {
   return target.length > 10 ? `${target.slice(0, 10)}…` : target
 }
+const personal = usePersonal()
 </script>
 
 <template>
@@ -112,7 +114,8 @@ function shortKey(target: string): string {
     >
       <p class="font-medium">没有可读取的目标</p>
       <p class="mt-1 text-muted-foreground">
-        当前会话的实例读取授权下没有已登记、已启用的流量目标。请联系管理员完成实例授权与目标登记后再试。
+        <template v-if="personal">暂无可用的流量目标。站点开始采集流量后再查看。</template>
+        <template v-else>当前会话的实例读取授权下没有已登记、已启用的流量目标。请联系管理员完成实例授权与目标登记后再试。</template>
       </p>
     </div>
 

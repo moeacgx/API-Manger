@@ -6,17 +6,30 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { Input } from '@/components/ui/input'
 import SiteIcon from './SiteIcon.vue'
 import {
+  createVendor,
   fetchGroupCatalog,
+  fetchVendors,
+  saveModelVendorRule,
+  saveGroupModelVendor,
   type CatalogApiError,
+  type CreateVendorInput,
   type GroupCatalogQuery,
   type GroupCatalogRow,
+  type GroupModelVendor,
   type TagItem,
+  type VendorItem,
 } from '@/api/catalog'
 
-const props = defineProps<{ categories: string[]; tags: TagItem[]; reloadToken: number }>()
+const props = defineProps<{
+  categories: string[]
+  tags: TagItem[]
+  reloadToken: number
+  canManageVendors: boolean
+}>()
 const emit = defineEmits<{
   'open-group': [target: { siteId: string; groupId: string }]
   'collect-site': [siteId: string]
+  'manage-accounts': [target: { siteId: string; siteName: string }]
 }>()
 
 const scopes = [
@@ -42,6 +55,20 @@ const counts = ref({ all: 0, collected: 0, uncollected: 0, unknown: 0 })
 const loading = ref(false)
 const error = ref<CatalogApiError | null>(null)
 const reference = ref<GroupCatalogRow | null>(null)
+const vendorItems = ref<VendorItem[]>([])
+const vendorLoadError = ref(false)
+const attributionTarget = ref<{ row: GroupCatalogRow; modelKey: string; modelName: string; hasModelKey: boolean; current: GroupModelVendor | null } | null>(null)
+const vendorDialogOpen = ref(false)
+const vendorBusy = ref(false)
+const vendorError = ref<string | null>(null)
+const evidenceUrl = ref('')
+const attributionState = ref<'confirmed' | 'needs_review'>('confirmed')
+const selectedVendorKey = ref('')
+const vendorScope = ref<'group_model' | 'model_key' | 'public_name'>('group_model')
+const vendorRuleVersion = ref(0)
+const createVendorOpen = ref(false)
+const newVendor = ref<CreateVendorInput>({ key: '', name: '', evidence_url: '' })
+const createVendorError = ref<string | null>(null)
 let generation = 0
 let controller: AbortController | null = null
 
@@ -129,6 +156,12 @@ function collectSite(row: GroupCatalogRow) {
   if (row.site_id) emit('collect-site', row.site_id)
 }
 
+function manageAccounts(row: GroupCatalogRow) {
+  if (row.site_id && row.site_name && row.collection_state === 'collected') {
+    emit('manage-accounts', { siteId: row.site_id, siteName: row.site_name })
+  }
+}
+
 function openRow(row: GroupCatalogRow, event?: MouseEvent | KeyboardEvent) {
   if (event?.target instanceof Element && event.target.closest('a,button,summary,details,input,select')) return
   if (row.site_id && row.group_id) {
@@ -146,12 +179,145 @@ function closeReference() {
   reference.value = null
 }
 
+async function loadVendors() {
+  vendorLoadError.value = false
+  try {
+    vendorItems.value = (await fetchVendors()).items
+  } catch {
+    vendorLoadError.value = true
+  }
+}
+
+function editVendor(row: GroupCatalogRow, modelKey: string | null, modelName: string) {
+  const scope = modelKey ? 'group_model' : 'public_name'
+  const identifier = modelKey ?? modelName
+  attributionTarget.value = {
+    row,
+    modelKey: identifier,
+    modelName,
+    hasModelKey: modelKey !== null,
+    current: modelKey ? row.group_vendor_assignments.find((assignment) => assignment.model_key === modelKey) ?? null : null,
+  }
+  attributionState.value = attributionTarget.value.current?.state ?? 'confirmed'
+  vendorScope.value = scope
+  selectedVendorKey.value = attributionTarget.value.current?.vendor_key ?? ''
+  evidenceUrl.value = attributionTarget.value.current?.evidence_url ?? ''
+  vendorRuleVersion.value = 0
+  vendorError.value = null
+  vendorDialogOpen.value = true
+}
+
+let vendorRuleReadGeneration = 0
+watch(vendorScope, async (scope) => {
+  const target = attributionTarget.value
+  if (!target || !vendorDialogOpen.value) return
+  const generation = ++vendorRuleReadGeneration
+  if (scope === 'group_model') {
+    const current = target.row.group_vendor_assignments.find((entry) => entry.model_key === target.modelKey) ?? null
+    target.current = current
+    vendorRuleVersion.value = current?.version ?? 0
+    attributionState.value = current?.state ?? 'confirmed'
+    selectedVendorKey.value = current?.vendor_key ?? ''
+    evidenceUrl.value = current?.evidence_url ?? ''
+    return
+  }
+  if (scope === 'model_key' && !target.hasModelKey) {
+    vendorError.value = '没有规范模型键；不能按公开名称冒充模型键。'
+    return
+  }
+  const identifier = scope === 'public_name' ? target.modelName : target.modelKey
+  try {
+    const rule = await fetchModelVendorRule(scope, identifier)
+    if (generation !== vendorRuleReadGeneration || attributionTarget.value !== target) return
+    vendorRuleVersion.value = rule.version
+    attributionState.value = rule.state
+    selectedVendorKey.value = rule.vendor_key ?? ''
+    evidenceUrl.value = rule.evidence_url ?? ''
+    vendorError.value = null
+  } catch {
+    if (generation === vendorRuleReadGeneration) vendorError.value = '读取精确模型厂商规则失败。'
+  }
+})
+
+function closeVendorEditor() {
+  if (vendorBusy.value) return
+  vendorDialogOpen.value = false
+  attributionTarget.value = null
+  vendorError.value = null
+}
+
+async function saveVendorAttribution() {
+  const target = attributionTarget.value
+  if (!target) return
+  const vendorKey = attributionState.value === 'confirmed' ? selectedVendorKey.value : null
+  if (attributionState.value === 'confirmed' && (!vendorKey || !evidenceUrl.value.trim())) {
+    vendorError.value = '确认归属需要选择厂商并提供来源证据链接。'
+    return
+  }
+  vendorBusy.value = true
+  vendorError.value = null
+  try {
+    const state = attributionState.value
+    const evidence = evidenceUrl.value.trim() || null
+    if (vendorScope.value === 'group_model') {
+      if (target.row.group_id === null || target.row.group_version === null) {
+        vendorError.value = '该分组没有可写入的持久目录身份。'
+        return
+      }
+      await saveGroupModelVendor(target.row.group_id, {
+        expected_group_version: target.row.group_version,
+        model_key: target.modelKey,
+        expected_attribution_version: target.current?.version ?? 0,
+        vendor_key: vendorKey || null,
+        state,
+        evidence_url: evidence,
+      })
+    } else {
+      if (vendorScope.value === 'model_key' && !target.hasModelKey) {
+        vendorError.value = '该来源没有规范模型键，只能保持未知或按公开模型名另行确认。'
+        return
+      }
+      const exact = vendorScope.value === 'public_name' ? target.modelName : target.modelKey
+      await saveModelVendorRule({
+        namespace: vendorScope.value,
+        identifier: exact,
+        expected_version: vendorRuleVersion.value,
+        vendor_key: vendorKey || null,
+        evidence_url: evidence,
+      })
+    }
+    closeVendorEditor()
+    await load()
+  } catch {
+    vendorError.value = '保存未完成；可能有并发修改。请重新读取分组和当前归属后重试。'
+  } finally {
+    vendorBusy.value = false
+  }
+}
+
+async function submitVendor() {
+  createVendorError.value = null
+  try {
+    await createVendor({
+      key: newVendor.value.key.trim(),
+      name: newVendor.value.name.trim(),
+      evidence_url: newVendor.value.evidence_url.trim(),
+    })
+    createVendorOpen.value = false
+    newVendor.value = { key: '', name: '', evidence_url: '' }
+    await loadVendors()
+  } catch {
+    createVendorError.value = '厂商未创建；请核对唯一稳定键、名称和公开来源链接。'
+  }
+}
+
 watch(() => [scope.value, sort.value], () => {
   page.value = 1
   void load()
 })
 watch(() => props.reloadToken, () => void load())
 onMounted(() => void load())
+onMounted(() => void loadVendors())
 onBeforeUnmount(() => controller?.abort())
 </script>
 
@@ -164,7 +330,10 @@ onBeforeUnmount(() => controller?.abort())
           按真实站点、来源渠道和原组身份列出分组；不因模型关联缺失而省略分组。公开快照只读，核验报价与原始倍率分开。
         </p>
       </div>
-      <Button variant="outline" :disabled="loading" @click="load">{{ loading ? '读取中…' : '重新读取' }}</Button>
+      <div class="flex gap-2">
+        <Button v-if="canManageVendors" variant="outline" @click="createVendorOpen = true">维护厂商名录</Button>
+        <Button variant="outline" :disabled="loading" @click="load">{{ loading ? '读取中…' : '重新读取' }}</Button>
+      </div>
     </div>
 
     <div class="flex flex-wrap gap-2" role="group" aria-label="按站点收录状态筛选分组">
@@ -187,7 +356,11 @@ onBeforeUnmount(() => controller?.abort())
       </label>
       <label class="space-y-1 text-sm">
         <span>厂商（无元数据则未知）</span>
-        <Input v-model="vendor" placeholder="输入已明确记录的厂商或 unknown" />
+        <select v-model="vendor" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm">
+          <option value="">全部厂商</option>
+          <option value="unknown">厂商未知</option>
+          <option v-for="item in vendorItems" :key="item.key" :value="item.key">{{ item.name }} · {{ item.key }}</option>
+        </select>
       </label>
       <label class="space-y-1 text-sm">
         <span>平台</span>
@@ -272,6 +445,7 @@ onBeforeUnmount(() => controller?.abort())
               <span class="mt-1 block text-xs text-muted-foreground">{{ row.collection_state === 'unknown' ? '收录状态未知' : row.collection_state === 'collected' ? '已收录' : '未收录' }}</span>
               <span class="block text-xs text-muted-foreground">当前接入 {{ row.authorization_state ?? '未知' }}</span>
               <Button v-if="row.collection_state === 'uncollected' && row.site_id" size="sm" variant="outline" class="mt-2" @click="collectSite(row)">收录站点</Button>
+              <Button v-if="row.collection_state === 'collected' && row.site_id" size="sm" variant="outline" class="mt-2" @click="manageAccounts(row)">账号 / 接入</Button>
             </td>
             <td class="p-3">
               <template v-if="row.account_id">
@@ -280,6 +454,7 @@ onBeforeUnmount(() => controller?.abort())
                 <span v-if="row.account_parent_id" class="block text-xs text-muted-foreground">父渠道 #{{ row.account_parent_id }}</span>
                 <span class="block text-xs text-muted-foreground">来源余额比例 {{ row.account_balance_scale ?? '未知' }}（不代替核验报价）</span>
                 <span class="block text-xs text-muted-foreground">归档状态：渠道 {{ row.source_channel_enabled === null ? '未知' : row.source_channel_enabled ? '启用' : '停用' }} · 分组 {{ row.source_group_available === null ? '未知' : row.source_group_available ? '可用' : '不可用' }}</span>
+                <span class="block text-xs text-amber-800">独立账号凭据未配置；不会回落到站点级连接</span>
               </template>
               <span v-else class="text-muted-foreground">无账号归属</span>
               <span class="mt-1 block text-xs">平台：{{ row.platform ?? '未知' }}</span>
@@ -297,9 +472,16 @@ onBeforeUnmount(() => controller?.abort())
             </td>
             <td class="p-3">
               <template v-if="row.models.length">
-                <span v-for="model in row.models" :key="`${model.line_id ?? ''}:${model.key ?? model.name}`" class="mb-1 block">
-                  {{ model.name }}<span v-if="model.key && model.key !== model.name" class="text-xs text-muted-foreground"> · {{ model.key }}</span>
-                </span>
+                <div v-for="model in row.models" :key="`${model.line_id ?? ''}:${model.key ?? model.name}`" class="mb-1 flex flex-wrap items-center gap-x-2">
+                  <span>
+                    {{ model.name }}<span v-if="model.key && model.key !== model.name" class="text-xs text-muted-foreground"> · {{ model.key }}</span>
+                    <span class="ml-1 text-xs" :class="model.vendor_name ? 'text-primary' : 'text-muted-foreground'">厂商 {{ model.vendor_state === 'needs_review' ? '待确认' : model.vendor_name ?? '未知' }}</span>
+                  </span>
+                  <a v-if="model.vendor_evidence_url" :href="model.vendor_evidence_url" target="_blank" rel="noreferrer" class="text-xs text-primary underline" @click.stop>厂商证据</a>
+                  <Button v-if="canManageVendors && row.group_id && model.key" size="sm" variant="ghost" @click.stop="editVendor(row, model.key, model.name)">本组归属</Button>
+                  <Button v-else-if="canManageVendors && model.key" size="sm" variant="ghost" @click.stop="editVendor(row, model.key, model.name)">模型键规则</Button>
+                  <Button v-else-if="canManageVendors" size="sm" variant="ghost" @click.stop="editVendor(row, null, model.name)">公开名规则</Button>
+                </div>
                 <span v-for="alias in row.aliases" :key="`alias:${alias}`" class="block text-xs text-muted-foreground">别名 / 来源键 {{ alias }}</span>
               </template>
               <span v-else class="text-muted-foreground">没有明确模型关联</span>
@@ -368,6 +550,65 @@ onBeforeUnmount(() => controller?.abort())
             </li>
           </ul>
           <DialogClose as-child><Button variant="outline" @click="closeReference">关闭</Button></DialogClose>
+        </div>
+      </DialogContent>
+    </Dialog>
+
+    <Dialog :open="vendorDialogOpen" @update:open="(open) => { if (!open) closeVendorEditor() }">
+      <DialogContent class="max-h-[85dvh] overflow-y-auto">
+        <DialogTitle>确认模型厂商归属</DialogTitle>
+        <DialogDescription>
+          归属绑定到当前站点的原组与确切模型键；来源渠道、平台、用途和相同显示名均不能代替厂商证据。保存会增加分组版本，不会改规则、试测或执行范围。
+        </DialogDescription>
+        <div v-if="attributionTarget" class="space-y-4">
+          <p class="text-sm">{{ attributionTarget.row.site_name }} · {{ attributionTarget.row.account_name ?? '无账号归属' }} · {{ attributionTarget.row.group_name }} · {{ attributionTarget.modelKey }}</p>
+          <label class="block space-y-1 text-sm">
+            <span>归属适用范围</span>
+            <select v-model="vendorScope" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm">
+              <option value="group_model">仅此原组与模型</option>
+              <option v-if="attributionTarget.hasModelKey" value="model_key">相同规范模型键（精确匹配）</option>
+              <option value="public_name">相同公开模型名（精确匹配）</option>
+            </select>
+          </label>
+          <label class="flex items-start gap-2 text-sm">
+            <input v-model="attributionState" type="radio" value="confirmed" :disabled="vendorBusy" />
+            <span>按证据确认</span>
+          </label>
+          <label class="flex items-start gap-2 text-sm">
+            <input v-model="attributionState" type="radio" value="needs_review" :disabled="vendorBusy" />
+            <span>保持待确认（不参与厂商筛选或价格排名）</span>
+          </label>
+          <label v-if="attributionState === 'confirmed'" class="block space-y-1 text-sm">
+            <span>厂商</span>
+            <select v-model="selectedVendorKey" class="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm" :disabled="vendorBusy">
+              <option value="">选择已有厂商</option>
+              <option v-for="item in vendorItems" :key="item.key" :value="item.key">{{ item.name }} · {{ item.key }}</option>
+            </select>
+            <span v-if="vendorLoadError" class="text-xs text-destructive">厂商名录读取失败，请重试。</span>
+          </label>
+          <label v-if="attributionState === 'confirmed'" class="block space-y-1 text-sm">
+            <span>厂商来源证据链接</span>
+            <Input v-model="evidenceUrl" type="url" autocomplete="url" :disabled="vendorBusy" />
+          </label>
+          <p v-if="vendorError" class="text-sm text-destructive" role="alert">{{ vendorError }}</p>
+          <div class="flex justify-end gap-2">
+            <Button variant="outline" :disabled="vendorBusy" @click="closeVendorEditor">取消</Button>
+            <Button :disabled="vendorBusy" @click="saveVendorAttribution">{{ vendorBusy ? '保存中…' : '保存归属' }}</Button>
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
+
+    <Dialog :open="createVendorOpen" @update:open="(open) => { if (!open) createVendorOpen = false }">
+      <DialogContent>
+        <DialogTitle>新增厂商名录项</DialogTitle>
+        <DialogDescription>稳定键创建后不可改；此处只登记带来源证据的厂商名，不自动标注任何分组或模型。</DialogDescription>
+        <div class="space-y-3">
+          <label class="block space-y-1 text-sm"><span>稳定键</span><Input v-model="newVendor.key" placeholder="如 anthropic" autocomplete="off" /></label>
+          <label class="block space-y-1 text-sm"><span>显示名称</span><Input v-model="newVendor.name" /></label>
+          <label class="block space-y-1 text-sm"><span>来源证据链接</span><Input v-model="newVendor.evidence_url" type="url" autocomplete="url" /></label>
+          <p v-if="createVendorError" class="text-sm text-destructive" role="alert">{{ createVendorError }}</p>
+          <div class="flex justify-end gap-2"><Button variant="outline" @click="createVendorOpen = false">取消</Button><Button @click="submitVendor">保存厂商</Button></div>
         </div>
       </DialogContent>
     </Dialog>

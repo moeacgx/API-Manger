@@ -15,7 +15,7 @@ import ConfirmDialog from './ConfirmDialog.vue'
 // 不存在取回候选的途径。候选只存在于输入框，形成请求的同一刻清空控件，
 // 切换槽位、切页与卸载时也清空；失败后由管理员重新输入，并先核对当前状态。
 // 管理员仍须具有对应业务授权才可写凭据，最终由服务端裁决（403 原地说明）。
-const props = defineProps<{ snapshot: SetupSnapshot; api?: AccessApi }>()
+const props = defineProps<{ snapshot?: SetupSnapshot; downstream?: number; api?: AccessApi }>()
 
 const selectClass =
   'flex min-h-11 w-full rounded-md border border-input bg-card px-3 py-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-60'
@@ -23,8 +23,8 @@ const selectClass =
 const slot = useCredentialSlot({ api: props.api })
 const { phase, meta, error, busy, recheck, failure, actions } = slot
 
-const instanceId = ref<number | null>(null)
-const purpose = ref<CredentialPurpose>('upstream_admin')
+const instanceId = ref<number | null>(props.downstream ?? null)
+const purpose = ref<CredentialPurpose>(props.downstream ? 'downstream_admin' : 'upstream_admin')
 const targetId = ref<number | null>(null)
 const candidate = ref('')
 const missing = ref(false)
@@ -33,9 +33,9 @@ const candidateInput = ref<{ $el: HTMLInputElement } | null>(null)
 const errorBox = ref<{ $el: HTMLElement } | null>(null)
 
 const needsTarget = computed(() => purposeNeedsTarget(purpose.value))
-const targets = computed(() => props.snapshot.targets.filter((item) => item.instance_id === instanceId.value))
-const instance = computed(() => props.snapshot.instances.find((item) => item.id === instanceId.value) ?? null)
-const selectable = computed(() => instance.value !== null && (!needsTarget.value || targetId.value !== null))
+const targets = computed(() => props.snapshot?.targets.filter((item) => item.instance_id === instanceId.value) ?? [])
+const instance = computed(() => props.snapshot?.instances.find((item) => item.id === instanceId.value) ?? null)
+const selectable = computed(() => !!props.downstream || (instance.value !== null && (!needsTarget.value || targetId.value !== null)))
 
 const readError = computed(() => (phase.value === 'error' ? describeAccessError(error.value) : null))
 const writeError = computed(() => (failure.value ? describeAccessError(failure.value) : null))
@@ -60,7 +60,7 @@ watch([instanceId, purpose, targetId], () => {
   } else {
     slot.close()
   }
-})
+}, { immediate: !!props.downstream })
 
 watch(instanceId, () => {
   targetId.value = null
@@ -93,12 +93,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="space-y-5">
-    <p v-if="snapshot.instances.length === 0" class="rounded-lg border bg-card p-4 text-sm text-muted-foreground">
+    <p v-if="!downstream && snapshot?.instances.length === 0" class="rounded-lg border bg-card p-4 text-sm text-muted-foreground">
       还没有实例。凭据按实例、用途与目标分槽位，请先登记实例并完成授权。
     </p>
 
     <template v-else>
-      <section class="grid gap-3 rounded-lg border bg-card p-4 sm:grid-cols-2" aria-labelledby="setup-cred-pick">
+      <section v-if="snapshot && !downstream" class="grid gap-3 rounded-lg border bg-card p-4 sm:grid-cols-2" aria-labelledby="setup-cred-pick">
         <h3 id="setup-cred-pick" class="text-sm font-semibold sm:col-span-2">选择凭据槽位</h3>
         <div class="space-y-1.5">
           <Label for="setup-cred-instance">实例</Label>

@@ -141,6 +141,11 @@ export interface GroupCatalogModel {
   key: string | null
   name: string
   listed: boolean | null
+  vendor_key: string | null
+  vendor_name: string | null
+  vendor_state: 'confirmed' | 'needs_review' | null
+  vendor_version: number | null
+  vendor_evidence_url: string | null
 }
 
 export interface GroupCatalogSourceReference {
@@ -175,6 +180,7 @@ export interface GroupCatalogRow {
   vendor: string | null
   platform: string | null
   group_id: string | null
+  group_version: number | null
   upstream_key: string
   group_name: string
   category_key: string | null
@@ -182,6 +188,9 @@ export interface GroupCatalogRow {
   models: GroupCatalogModel[]
   model_keys: string[]
   aliases: string[]
+  vendor_keys: string[]
+  vendor_assignments: GroupModelVendor[]
+  group_vendor_assignments: GroupModelVendor[]
   line_count: number
   listed_line_count: number
   raw_multiplier: string | null
@@ -198,8 +207,87 @@ export interface GroupCatalogRow {
   source_references: GroupCatalogSourceReference[]
 }
 
+export interface GroupModelVendor {
+  model_key: string
+  vendor_key: string | null
+  vendor_name: string | null
+  state: 'confirmed' | 'needs_review'
+  version: number
+  evidence_url: string | null
+}
+
+export interface VendorItem {
+  key: string
+  name: string
+  evidence_url: string
+  active: boolean
+}
+
+export interface AccountItem {
+  id: string
+  display_name: string
+  version: number
+  source: string | null
+  channel_id: string | null
+  platform: string | null
+  configured: boolean
+  verified_at: string | null
+}
+
+export interface SiteAccounts {
+  site_id: string
+  legacy_pending: boolean
+  items: AccountItem[]
+}
+
+export interface CreateVendorInput {
+  key: string
+  name: string
+  evidence_url: string
+}
+
+export interface SaveGroupModelVendorInput {
+  expected_group_version: number
+  model_key: string
+  expected_attribution_version: number
+  vendor_key: string | null
+  state: 'confirmed' | 'needs_review'
+  evidence_url: string | null
+}
+
+export interface ModelVendorRuleRecord {
+  namespace: 'model_key' | 'public_name'
+  identifier: string
+  version: number
+  vendor_key: string | null
+  vendor_name: string | null
+  evidence_url: string | null
+  state: 'confirmed' | 'needs_review'
+}
+
+export interface SaveModelVendorRuleInput {
+  namespace: ModelVendorRuleRecord['namespace']
+  identifier: string
+  expected_version: number
+  vendor_key: string | null
+  evidence_url: string | null
+}
+
+export interface GroupModelVendorReceipt {
+  group_id: string
+  site_id: string
+  group_version: number
+  model_key: string
+  vendor_key: string | null
+  state: 'confirmed' | 'needs_review'
+  evidence_url: string | null
+  version: number
+}
+
 export interface GroupCatalogQuery {
   scope?: 'all' | CollectionState
+  site_id?: string
+  account_id?: string
   q?: string
   vendor?: string
   platform?: string
@@ -221,6 +309,7 @@ export interface GroupCatalogResult {
 }
 
 export interface SiteQuery {
+  discovery_source?: string
   q?: string
   page?: number
   limit?: number
@@ -394,6 +483,8 @@ export function fetchGroupCatalog(
 ): Promise<GroupCatalogResult> {
   const suffix = buildQuery({
     scope: query.scope ?? 'all',
+    site_id: query.site_id,
+    account_id: query.account_id,
     q: query.q,
     vendor: query.vendor,
     platform: query.platform,
@@ -407,6 +498,95 @@ export function fetchGroupCatalog(
   return request<GroupCatalogResult>(`/groups/ranking${suffix}`, { ...options })
 }
 
+export function fetchVendors(options: CatalogRequestOptions = {}): Promise<{ items: VendorItem[] }> {
+  return request<{ items: VendorItem[] }>('/vendors', { ...options })
+}
+
+export function createVendor(
+  input: CreateVendorInput,
+  options: CatalogRequestOptions = {},
+): Promise<VendorItem> {
+  return request<VendorItem>('/vendors', { method: 'POST', body: input, ...options })
+}
+
+export function fetchGroupVendorAttributions(
+  groupId: string,
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; group_id: string; group_version: number; items: GroupModelVendor[] }> {
+  return request(`/groups/${encodeURIComponent(groupId)}/vendor-attributions`, { ...options })
+}
+
+export function saveGroupModelVendor(
+  groupId: string,
+  input: SaveGroupModelVendorInput,
+  options: CatalogRequestOptions = {},
+): Promise<GroupModelVendorReceipt> {
+  return request<GroupModelVendorReceipt>(`/groups/${encodeURIComponent(groupId)}/vendor-attributions`, {
+    method: 'PUT', body: input, ...options,
+  })
+}
+
+export function fetchModelVendorRule(
+  namespace: ModelVendorRuleRecord['namespace'],
+  identifier: string,
+  options: CatalogRequestOptions = {},
+): Promise<ModelVendorRuleRecord> {
+  const suffix = buildQuery({ namespace, identifier })
+  return request<ModelVendorRuleRecord>(`/model-vendor-rules${suffix}`, { ...options })
+}
+
+export function saveModelVendorRule(
+  input: SaveModelVendorRuleInput,
+  options: CatalogRequestOptions = {},
+): Promise<ModelVendorRuleRecord> {
+  return request<ModelVendorRuleRecord>('/model-vendor-rules', { method: 'PUT', body: input, ...options })
+}
+
+export function fetchSiteAccounts(siteId: string, options: CatalogRequestOptions = {}): Promise<SiteAccounts> {
+  return request<SiteAccounts>(`/sites/${encodeURIComponent(siteId)}/accounts`, { ...options })
+}
+
+export function createSiteAccount(
+  siteId: string,
+  input: { display_name: string; expected_version: number },
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; id: string; version: number; display_name: string }> {
+  return request(`/sites/${encodeURIComponent(siteId)}/accounts`, { method: 'POST', body: input, ...options })
+}
+
+export function confirmLegacyAccountOwnership(
+  siteId: string,
+  accountId: string,
+  expectedAccountVersion: number,
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; id: string; version: number; connection_moved: boolean }> {
+  return request(`/sites/${encodeURIComponent(siteId)}/accounts/${encodeURIComponent(accountId)}/resolve-legacy`, {
+    method: 'POST', body: { expected_account_version: expectedAccountVersion }, ...options,
+  })
+}
+
+export function renameSiteAccount(
+  siteId: string,
+  accountId: string,
+  input: { display_name: string; expected_version: number },
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; id: string; version: number; display_name: string }> {
+  return request(`/sites/${encodeURIComponent(siteId)}/accounts/${encodeURIComponent(accountId)}`, {
+    method: 'PUT', body: input, ...options,
+  })
+}
+
+export function createAccountGroup(
+  siteId: string,
+  accountId: string,
+  input: { expected_parent_version: number; stable_key: string; display_name: string },
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; account_id: string; group_id: string; upstream_key: string; listed: boolean }> {
+  return request(`/sites/${encodeURIComponent(siteId)}/accounts/${encodeURIComponent(accountId)}/groups/manual`, {
+    method: 'POST', body: input, ...options,
+  })
+}
+
 export function fetchSites(
   query: SiteQuery,
   options: CatalogRequestOptions = {},
@@ -416,6 +596,7 @@ export function fetchSites(
     page: query.page ?? 1,
     limit: query.limit ?? DEFAULT_LIMIT,
     collection_state: query.collection_state,
+    discovery_source: query.discovery_source,
   })
   return request<PageResult<SiteSummary>>(`/sites${suffix}`, { ...options })
 }

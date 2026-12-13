@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use api_manger_catalog::{
-    Catalog, CreateSite, CreateTag, Error, GroupCatalogQuery, LineSearch, SiteSearch,
+    Catalog, CreateSite, CreateTag, CreateVendor, Error, GroupCatalogQuery, LineSearch,
+    ModelVendorRuleQuery, SaveGroupModelVendor, SaveModelVendorRule, SiteSearch,
     domain::QuoteInput,
 };
 use axum::{
@@ -418,7 +419,19 @@ fn router_configured(
     let admin = Router::new()
         .merge(discovery)
         .route("/api/v1/catalog/sites", get(sites).post(create_site))
+        .route("/api/v1/catalog/imported-channels", get(imported_channels))
+        .route("/api/v1/catalog/sites/{id}/accounts", get(site_accounts).post(add_account))
+        .route("/api/v1/catalog/sites/{id}/accounts/{account_id}/resolve-legacy", post(resolve_legacy_account))
+        .route("/api/v1/catalog/sites/{id}/accounts/{account_id}", put(rename_account))
+        .route("/api/v1/catalog/sites/{id}/accounts/{account_id}/groups/manual", post(account_group))
+        .route("/api/v1/catalog/model-vendors", put(set_model_vendor))
+        .route("/api/v1/catalog/model-vendor-rules", get(model_vendor_rule).put(save_model_vendor_rule))
         .route("/api/v1/catalog/groups/ranking", get(group_ranking))
+        .route("/api/v1/catalog/vendors", get(vendors).post(create_vendor))
+        .route(
+            "/api/v1/catalog/groups/{id}/vendor-attributions",
+            get(group_vendor_attributions).put(save_group_vendor_attribution),
+        )
         .route("/api/v1/catalog/sites/{id}", get(site_detail))
         .route(
             "/api/v1/catalog/sites/{id}/sources",
@@ -865,6 +878,79 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedChannelsQuery {
+    page: u32,
+}
+
+async fn imported_channels(
+    Extension(state): Extension<AppState>,
+    Query(q): Query<ImportedChannelsQuery>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.imported_channels(q.page).await?))
+}
+
+async fn site_accounts(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.site_accounts(&id).await?))
+}
+
+async fn add_account(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<api_manger_catalog::AccountEdit>,
+) -> Result<impl IntoResponse, HttpError> {
+    let account_id = String::new();
+    Ok((StatusCode::CREATED, Json(state.catalog.edit_account(&id, account_id, input).await?)))
+}
+
+async fn resolve_legacy_account(
+    Extension(state): Extension<AppState>,
+    Path((id, account_id)): Path<(String,String)>,
+    Json(input): Json<api_manger_catalog::LegacyAccountResolve>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.resolve_legacy_account(&id,&account_id,input.expected_account_version).await?))
+}
+
+async fn rename_account(
+    Extension(state): Extension<AppState>,
+    Path((id, account_id)): Path<(String, String)>,
+    Json(input): Json<api_manger_catalog::AccountEdit>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.edit_account(&id, account_id, input).await?))
+}
+
+async fn account_group(
+    Extension(state): Extension<AppState>,
+    Path((id, account_id)): Path<(String, String)>,
+    Json(input): Json<api_manger_catalog::ManualCreate>,
+) -> Result<impl IntoResponse, HttpError> {
+    let result = state.catalog.create_account_group(&id, &account_id, &input).await?;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+async fn set_model_vendor(
+    Extension(state): Extension<AppState>,
+    Json(input): Json<api_manger_catalog::ModelVendorRule>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.save_model_vendor_rule(input).await?))
+}
+async fn save_model_vendor_rule(
+    Extension(state): Extension<AppState>,
+    Json(input): Json<SaveModelVendorRule>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.save_model_vendor_rule(input).await?))
+}
+async fn model_vendor_rule(
+    Extension(state): Extension<AppState>,
+    Query(query): Query<ModelVendorRuleQuery>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.model_vendor_rule(&query).await?))
+}
+
 async fn sites(
     Extension(state): Extension<AppState>,
     Query(q): Query<SiteSearch>,
@@ -876,6 +962,30 @@ async fn group_ranking(
     Query(q): Query<GroupCatalogQuery>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.group_catalog(&q).await?))
+}
+async fn vendors(
+    Extension(state): Extension<AppState>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.vendors().await?))
+}
+async fn create_vendor(
+    Extension(state): Extension<AppState>,
+    Json(input): Json<CreateVendor>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok((StatusCode::CREATED, Json(state.catalog.create_vendor(input).await?)))
+}
+async fn group_vendor_attributions(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.group_vendor_attributions(&id).await?))
+}
+async fn save_group_vendor_attribution(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<SaveGroupModelVendor>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.save_group_model_vendor(&id, input).await?))
 }
 async fn site_detail(
     Extension(state): Extension<AppState>,

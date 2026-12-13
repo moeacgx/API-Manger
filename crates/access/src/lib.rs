@@ -85,6 +85,11 @@ impl<S: Store> Access<S> {
     }
 
     pub async fn initialize(&self, login: &str, password: Secret) -> Result<i64, Error> {
+        let hash = self.initial_hash(login, password).await?;
+        self.store.initialize(login, &hash).await
+    }
+
+    async fn initial_hash(&self, login: &str, password: Secret) -> Result<Secret, Error> {
         if !valid_login(login) || !(12..=1024).contains(&password.len()) {
             return Err(Error::InvalidInput);
         }
@@ -99,7 +104,7 @@ impl<S: Store> Access<S> {
         })
         .await
         .map_err(|_| Error::Unavailable)??;
-        self.store.initialize(login, &hash).await
+        Ok(hash)
     }
 
     pub async fn login(&self, login: &str, password: Secret) -> Result<SessionToken, Error> {
@@ -136,11 +141,7 @@ impl<S: Store> Access<S> {
             return Err(Error::Unauthenticated);
         }
         let credential = credential.ok_or(Error::Unauthenticated)?;
-        let mut bytes = [0_u8; 32];
-        OsRng
-            .try_fill_bytes(&mut bytes)
-            .map_err(|_| Error::Unavailable)?;
-        let token = SessionToken(Secret::new(hex(&bytes)));
+        let token = new_session_token()?;
         self.store
             .create_session(&credential, &token_digest(token.as_str())?)
             .await?;
@@ -173,6 +174,14 @@ impl<S: Store> Access<S> {
     pub async fn logout(&self, token: &str) -> Result<(), Error> {
         self.store.logout(&token_digest(token)?).await
     }
+}
+
+fn new_session_token() -> Result<SessionToken, Error> {
+    let mut bytes = [0_u8; 32];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| Error::Unavailable)?;
+    Ok(SessionToken(Secret::new(hex(&bytes))))
 }
 
 fn valid_login(login: &str) -> bool {

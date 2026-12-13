@@ -7,6 +7,7 @@ use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool, http_addr};
 
 mod consultation_installation;
 mod knowledge_installation;
+mod site_connection_installation;
 mod startup;
 mod upstream_pat_installation;
 
@@ -27,12 +28,25 @@ async fn run() -> Result<(), &'static str> {
         [] => "serve",
         [arg] if arg == "--migrate" => "migrate",
         [arg] if arg == "--init-admin" => "initialize",
-        _ => return Err("用法：api-server [--migrate | --init-admin]；密码不得放入参数"),
+        [arg] if arg == "--install-site-connections" => "site-connections",
+        _ => {
+            return Err(
+                "用法：api-server [--migrate | --init-admin | --install-site-connections]；密码不得放入参数",
+            );
+        }
     };
     if mode == "initialize" {
         return initialize().await;
     }
     let config = DatabaseConfig::from_env()?;
+    if mode == "site-connections" {
+        let pool = config.pool();
+        let result = site_connection_installation::install(&pool).await;
+        close_pool(&pool).await?;
+        result?;
+        println!("SITE_CONNECTION_INSTALLATION_OK");
+        return Ok(());
+    }
     if mode == "migrate" {
         let pool = config.pool();
         let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {

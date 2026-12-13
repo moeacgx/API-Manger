@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonal } from '@/composables/usePersonal'
 import { computed, ref } from 'vue'
 import { ChevronDown, Eye, LoaderCircle, Pencil, Play, TriangleAlert } from '@lucide/vue'
 import type { IntakeRule } from '@/api/intake'
@@ -92,6 +93,7 @@ function errorCopy() {
 
 const chipClass =
   'inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground aria-pressed:border-primary aria-pressed:bg-accent aria-pressed:text-accent-foreground disabled:pointer-events-none disabled:opacity-60'
+const personal = usePersonal()
 </script>
 
 <template>
@@ -178,7 +180,7 @@ const chipClass =
           <h3 class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[13px] font-semibold text-foreground">
             {{ purpose.purposeName }}
             <span class="text-[11px] font-normal text-muted-foreground">
-              {{ ruleCount(purpose) }} 条规则 · {{ purpose.instances.length }} 个下游实例
+              {{ ruleCount(purpose) }} 条规则<template v-if="!personal"> · {{ purpose.instances.length }} 个下游实例</template>
             </span>
           </h3>
           <span class="text-[11px] text-muted-foreground">同一用途可指向多个目标分组</span>
@@ -188,11 +190,11 @@ const chipClass =
           v-for="instance in purpose.instances"
           :key="instance.instanceId"
           role="group"
-          :aria-label="`目标实例 ${instance.instanceName}`"
+          :aria-label="personal ? '目标分组' : `目标实例 ${instance.instanceName}`"
           class="overflow-hidden rounded-lg border bg-card"
         >
           <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 border-b bg-muted/40 px-3 py-1.5">
-            <p class="min-w-0 truncate text-xs font-medium text-foreground">目标实例 {{ instance.instanceName }}</p>
+            <p v-if="!personal" class="min-w-0 truncate text-xs font-medium text-foreground">目标实例 {{ instance.instanceName }}</p>
             <span class="shrink-0 text-[11px] font-normal text-muted-foreground">
               {{ instance.groups.length }} 个目标分组
             </span>
@@ -260,7 +262,7 @@ const chipClass =
                     <span class="tabular-nums">倍率上限 {{ formatMaxMultiplier(rule.max_multiplier) }}</span>
                     · 方案 {{ rule.plan.key }} v{{ rule.plan.version }} · {{ rule.plan.rounds }} 轮 ·
                     {{ rule.plan.checks.map(checkCopy).join('、') }}
-                    <template v-if="!rule.target.group_id"> · 实例内全部目标分组</template>
+                    <template v-if="!rule.target.group_id"> · {{ personal ? '全部目标分组' : '实例内全部目标分组' }}</template>
                   </p>
                 </div>
                 <div class="flex flex-wrap gap-1 sm:justify-end">

@@ -26,11 +26,12 @@ import {
 
 const props = defineProps<{
   siteId: string
+  accountId?: string | null
   /** 组件测试注入；生产里使用同源客户端。 */
   api?: SiteConnectionApi
 }>()
 
-const state = useSiteApiConnection({ api: props.api })
+const state = useSiteApiConnection({ api: props.api, accountId: props.accountId })
 
 watch(
   () => props.siteId,
@@ -110,9 +111,9 @@ function onMethodChange(event: Event) {
       <Alert v-if="unavailable" variant="warning" data-testid="site-connection-unavailable">
         <TriangleAlert class="mt-0.5 size-5 shrink-0 text-warning" aria-hidden="true" />
         <div class="grid gap-1">
-          <AlertTitle>此站点尚未开放 API 连接配置</AlertTitle>
+          <AlertTitle>{{ props.accountId ? '此账号尚未开放 API 连接配置' : '旧站点连接需先选择账号核对' }}</AlertTitle>
           <AlertDescription>
-            部署没有为这个站点登记连接能力，测试与保存都已关闭；已有配置不会被删除。
+            {{ props.accountId ? '部署尚未启用连接密钥，或此账号的许可缺失、过期。请检查所选账号许可；不会改用其他账号或站点级连接。' : '请从站点账号管理中选择一个确定的账号作用域；本站点级旧密封值不会回退用于账号请求。' }}
           </AlertDescription>
         </div>
       </Alert>

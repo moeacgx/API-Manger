@@ -40,6 +40,8 @@ impl Snapshot {
         &self,
         batch: &str,
         existing: &BTreeMap<String, String>,
+        existing_groups: &BTreeMap<(String, String), String>,
+        existing_lines: &BTreeMap<(String, String, String), String>,
         now: DateTime<Utc>,
     ) -> Result<Projection> {
         let mut out = Projection {
@@ -77,27 +79,26 @@ impl Snapshot {
             let Some(url) = entries.get(g.channel_id.as_str()) else {
                 continue;
             };
-            let id = target(batch, "group", &g.id, "");
             let stable = format!(
                 "apw_{}",
-                hash(
-                    json!([self.source_instance, g.channel_id, g.id])
-                        .to_string()
-                        .as_bytes()
-                )
+                hash(json!([self.source_instance,g.channel_id,g.id]).to_string().as_bytes())
             );
             let channel = channels[&g.channel_id];
+            let upstream_key = g.id.clone();
+            let existing_id = existing_groups.get(&(g.channel_id.clone(), upstream_key.clone()));
+            let id = existing_id.cloned().unwrap_or_else(|| target(batch, "group", &stable, ""));
+            let created = existing_id.is_none();
             let name = format!("#{} {} · {}", channel.id, channel.name, g.name);
             let name: String = name.chars().take(80).collect();
-            let mut row = json!({"id":id,"site_id":urls[url],"upstream_key":stable,"name":name,"category_key":null,"tags":[]});
-            if let Some((j, c)) = confirms.get(&g.id) {
+            let mut row = json!({"id":id,"site_id":urls[url],"upstream_key":stable,"account_id":channel.id,"name":name,"category_key":null,"tags":[]});
+            if created && let Some((j, c)) = confirms.get(&g.id) {
                 row["category_key"] = json!(c.category_key);
                 row["tags"] = json!(c.target_tag_keys);
                 targets.insert(("group_confirmations", *j), (id.clone(), true));
             }
             groups.insert(&g.id, id.clone());
-            targets.insert(("group_rates", i), (id, true));
-            out.groups.push(row);
+            targets.insert(("group_rates", i), (id.clone(), created));
+            if created { out.groups.push(row); }
         }
         let reviews: BTreeMap<_, _> = self
             .quote_reviews
@@ -109,9 +110,12 @@ impl Snapshot {
             let Some(group) = groups.get(&l.group_rate_id) else {
                 continue;
             };
-            let id = target(batch, "line", group, &l.model_key);
-            out.lines
-                .push(json!({"id":id,"group_id":group,"model_key":l.model_key}));
+            let rate = self.group_rates.iter().find(|candidate| candidate.id == l.group_rate_id).ok_or("model_link_group")?;
+            let upstream_key = rate.id.clone();
+            let id = existing_lines.get(&(rate.channel_id.clone(),upstream_key.clone(),l.model_key.clone()))
+                .cloned().unwrap_or_else(|| target(batch, "line", group, &l.model_key));
+            let created = !existing_lines.contains_key(&(rate.channel_id.clone(),upstream_key,l.model_key.clone()));
+            if created { out.lines.push(json!({"id":id,"group_id":group,"model_key":l.model_key})); }
             if let Some((j, q)) = reviews.get(&(&l.group_rate_id, &l.model_key)) {
                 let quote_id = target(batch, "quote", &id, "");
                 let mut quote = json!(q);
@@ -121,7 +125,7 @@ impl Snapshot {
                 out.quotes.push(quote);
                 targets.insert(("quote_reviews", *j), (quote_id, true));
             }
-            targets.insert(("model_links", i), (id, true));
+            targets.insert(("model_links", i), (id, created));
         }
         let mut raw = json!(self);
         for name in json!(self.counts).as_object().unwrap().keys() {

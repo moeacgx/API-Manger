@@ -30,7 +30,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn knowledge_entry_index_requires_the_exact_38_entry_set() {
+    fn personal_scope_and_import_require_exact_successful_migrations() {
+        let exact: Vec<_> = MIGRATIONS
+            .iter()
+            .map(|m| (m.version, m.checksum.to_vec(), true))
+            .collect();
+        assert_eq!(exact.len(), SCHEMA_MIGRATION_COUNT);
+        assert!(matches(&exact));
+        assert_eq!(exact.last().unwrap().0, 202612070237);
+        assert!(!exact.iter().any(|m| m.0 == 202612070234));
+        for version in [202612070233, 202612070235, 202612070236, 202612070237] {
+            let index = exact.iter().position(|m| m.0 == version).unwrap();
+            let mut missing = exact.clone();
+            missing.remove(index);
+            assert!(!matches(&missing));
+            let mut changed = exact.clone();
+            changed[index].1[0] ^= 1;
+            assert!(!matches(&changed));
+            let mut failed = exact.clone();
+            failed[index].2 = false;
+            assert!(!matches(&failed));
+        }
+    }
+
+    #[test]
+    fn knowledge_entry_index_requires_the_exact_candidate_set() {
         let exact: Vec<_> = MIGRATIONS
             .iter()
             .map(|m| (m.version, m.checksum.to_vec(), true))

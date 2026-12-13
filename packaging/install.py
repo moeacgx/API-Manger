@@ -18,8 +18,8 @@ from urllib.parse import urlsplit
 ERROR_CODES = frozenset("""PKG_ROOT PKG_LINK PKG_DIR PKG_SPECIAL PKG_ALLOWLIST PKG_FORMAT
 PKG_CONTRACT PKG_SHA PKG_RECIPE PKG_FILES PKG_REQUIRED PKG_HASH PKG_SUMS PKG_DUPLICATE
 CONFIG_PATH CONFIG_PERMISSIONS CONFIG_OUTSIDE_PACKAGE CONFIG_KEYS CONFIG_TYPES CONFIG_READ_FEATURES_FORMAT
-CONFIG_DATABASE CONFIG_DEDICATED_DATABASE CONFIG_BIND CONFIG_ORIGIN CONFIG_LOOPBACK
-CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED CONFIG_UPSTREAM_PAT CONFIG_MODEL_TEST CONFIG_OPS_KNOWLEDGE_MODE PLATFORM PLATFORM_RELEASE
+CONFIG_DATABASE CONFIG_DEDICATED_DATABASE CONFIG_BIND CONFIG_ORIGIN CONFIG_LOOPBACK CONFIG_DISCOVERY
+CONFIG_HTTPS CONFIG_STATE CONFIG_STATE_PERMISSIONS CONFIG_REQUIRED CONFIG_UPSTREAM_PAT CONFIG_MODEL_TEST CONFIG_SITE_CONNECTION CONFIG_OPS_KNOWLEDGE_MODE PLATFORM PLATFORM_RELEASE
 RUN_AS_DEDICATED_USER INIT_LOCAL_TERMINAL DATABASE_CLIENT_VERSION DATABASE_CHECK
 DATABASE_IDENTITY DATABASE_FOREIGN_TABLES SCHEMA_UNTRACKED SCHEMA_NEWER SCHEMA_DIVERGED
 SCHEMA_PENDING MIGRATION_FAILED PACKAGE_INPUT_OR_RUNTIME_ERROR""".split())
@@ -131,21 +131,93 @@ READ_FEATURES = {
 }
 
 
+DISCOVERY_FIELDS = {
+    'discovery_sources': 'API_MANGER_DISCOVERY_SOURCES_JSON',
+    'discovery_fetch_grants': 'API_MANGER_DISCOVERY_FETCH_GRANTS_JSON',
+}
+
+
+def _discovery_environment(config):
+    # 校验安装边界；许可有效期、固定目标和采集能力仍由 API 的来源合同裁决。
+    env, ids = {}, set()
+    for key, variable in DISCOVERY_FIELDS.items():
+        entries = config.get(key, [])
+        require(isinstance(entries, list) and len(ids) + len(entries) <= 32, 'CONFIG_DISCOVERY')
+        if not entries:
+            continue
+        fetching = key == 'discovery_fetch_grants'
+        for entry in entries:
+            require(isinstance(entry, dict), 'CONFIG_DISCOVERY')
+            if fetching:
+                required = {'stable_id', 'name', 'origin', 'documentation_reference'}
+                require(set(entry) <= required | {'source', 'icon_path', 'icon_permission_reference'}
+                        and all(isinstance(entry.get(k), str) and entry[k].strip() for k in required),
+                        'CONFIG_DISCOVERY')
+            source = entry.get('source') if fetching else entry
+            require(isinstance(source, dict) and set(source) <= {
+                'id', 'kind', 'enabled', 'acquisition', 'permission', 'permission_reference', 'permission_expires_at'
+            }, 'CONFIG_DISCOVERY')
+            identifier = source.get('id')
+            require(isinstance(identifier, str) and re.fullmatch('[a-z][a-z0-9_]{0,63}', identifier)
+                    and identifier not in ids and type(source.get('enabled', False)) is bool
+                    and source.get('acquisition') == ('server_fetch' if fetching else 'administrator_import')
+                    and source.get('kind') in (('price_ai', 'original_new_api') if fetching else
+                                               ('price_ai', 'veridrop', 'original_new_api', 'administrator'))
+                    and source.get('permission') in ('missing', 'approved_export', 'administrator_owned')
+                    and (source['permission'] != 'administrator_owned' or source['kind'] == 'administrator')
+                    and isinstance(source.get('permission_reference'), str), 'CONFIG_DISCOVERY')
+            ids.add(identifier)
+        try:
+            text = json.dumps(entries, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+            require(len(text.encode('utf-8')) <= 32768, 'CONFIG_DISCOVERY')
+        except ValueError:
+            raise Refused('CONFIG_DISCOVERY') from None
+        env[variable] = text
+    return env
+
+
 def _configuration_fields(config):
     keys = {"DATABASE_URL", "dedicated_database", "HTTP_ADDR", "AUTH_ORIGIN",
             "state_directory", "isolated_loopback"}
     require(isinstance(config, dict) and keys <= set(config)
             and set(config) <= keys | {"operations_consultation_enabled", "upstream_pat_keys_file", "operations_knowledge_mode",
-                                      "model_test_registrations_file", "model_test_keys_file"} | READ_FEATURES.keys(), "CONFIG_KEYS")
+                                      "setup_sha256", "setup_expires_at",
+                                      "model_test_registrations_file", "model_test_keys_file",
+                                      "site_connection_keys_file", "site_connection_grants_file"} | READ_FEATURES.keys()
+            | DISCOVERY_FIELDS.keys(), "CONFIG_KEYS")
+    _discovery_environment(config)
     require(all(isinstance(config[k], str) for k in keys - {"isolated_loopback"})
             and type(config["isolated_loopback"]) is bool
             and type(config.get("operations_consultation_enabled", False)) is bool
             and all(type(config.get(key, False)) is bool for key in READ_FEATURES), "CONFIG_TYPES")
+    if "setup_sha256" in config or "setup_expires_at" in config:
+        require(not config["isolated_loopback"] and isinstance(config.get("setup_sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", config["setup_sha256"])
+                and type(config.get("setup_expires_at")) is int
+                and 0 < config["setup_expires_at"] < 2**63, "CONFIG_TYPES")
     _knowledge_mode(config)
     if "upstream_pat_keys_file" in config:
         _upstream_pat_path(config["upstream_pat_keys_file"])
     _model_test_paths(config)
+    _site_connection_paths(config)
     return config
+
+
+def _site_connection_paths(config):
+    names = ("site_connection_keys_file", "site_connection_grants_file")
+    if "site_connection_grants_file" in config:
+        require("site_connection_keys_file" in config, "CONFIG_SITE_CONNECTION")
+    paths = {}
+    try:
+        for name in names:
+            if name in config:
+                path = _upstream_pat_path(config[name])
+                require(str(path) == config[name] and path != Path(path.anchor), "CONFIG_SITE_CONNECTION")
+                paths[name] = path
+    except Refused:
+        raise Refused("CONFIG_SITE_CONNECTION") from None
+    require(len(set(paths.values())) == len(paths), "CONFIG_SITE_CONNECTION")
+    return paths
 
 
 def _model_test_paths(config):
@@ -167,7 +239,7 @@ def _model_test_paths(config):
 
 
 def _model_test_file(path, root, maximum):
-    # 安装器只核对实际打开对象的元数据；正文仅由 Worker 从自己的受保护句柄读取。
+    # 安装器只核对实际打开对象的元数据；正文由对应服务从自己的受保护句柄读取。
     require(sys.platform == "linux", "CONFIG_MODEL_TEST")
     directory = None
     opened = None
@@ -251,6 +323,11 @@ def configuration(path, root):
     if model_test_paths:
         for path, maximum in zip(model_test_paths, (65536, 4096)):
             _model_test_file(path, root, maximum)
+    for name, path in _site_connection_paths(config).items():
+        try:
+            _model_test_file(path, root, 4096 if name == "site_connection_keys_file" else 65536)
+        except Refused:
+            raise Refused("CONFIG_SITE_CONNECTION") from None
     connection_fields(config)
     host, port = config["HTTP_ADDR"].rsplit(":", 1)
     host = host.strip("[]")
@@ -284,7 +361,17 @@ def environment(config, root, command=None):
         env["API_MANGER_OPS_CONSULTATION_ENABLED"] = "true"
     if command == "api" and "upstream_pat_keys_file" in config:
         env["API_MANGER_UPSTREAM_PAT_KEYS_FILE"] = str(_upstream_pat_path(config["upstream_pat_keys_file"]))
+    site_paths = _site_connection_paths(config)
+    if command == "api" and "site_connection_keys_file" in site_paths:
+        env["API_MANGER_SITE_CONNECTION_KEYS_FILE"] = str(site_paths["site_connection_keys_file"])
+    if command == "install-site-connections":
+        require("site_connection_grants_file" in site_paths, "CONFIG_SITE_CONNECTION")
+        env["API_MANGER_SITE_CONNECTION_GRANTS_FILE"] = str(site_paths["site_connection_grants_file"])
     if command == "api":
+        env.update(_discovery_environment(config))
+        if "setup_sha256" in config:
+            env["API_MANGER_SETUP_SHA256"] = config["setup_sha256"]
+            env["API_MANGER_SETUP_EXPIRES_AT"] = str(config["setup_expires_at"])
         for key, variable in READ_FEATURES.items():
             if config.get(key, False) is True:
                 env[variable] = "true"
@@ -344,7 +431,7 @@ def schema(config, root, complete):
 
 def main():
     parser = argparse.ArgumentParser(description="显式校验、迁移、初始化与前台运行；不注册系统服务")
-    parser.add_argument("command", choices=["verify", "version", "check", "migrate", "init-admin", "api", "worker"])
+    parser.add_argument("command", choices=["verify", "version", "check", "migrate", "init-admin", "install-site-connections", "api", "worker"])
     parser.add_argument("--config", type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
@@ -370,7 +457,7 @@ def main():
     env = environment(config, root, args.command)
     binary = root / "bin" / ("worker" if args.command == "worker" else "api-server")
     command = [str(binary)]
-    if args.command in {"migrate", "init-admin"}:
+    if args.command in {"migrate", "init-admin", "install-site-connections"}:
         command.append("--" + args.command)
     if args.command == "migrate":
         try:

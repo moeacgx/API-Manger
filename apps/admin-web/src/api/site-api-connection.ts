@@ -64,6 +64,7 @@ export interface SiteConnectionRecord {
 /** GET / PUT 成功都是同一个 DTO。version 为 0 表示没有已保存连接。 */
 export interface SiteConnection {
   site_id: string
+  account_id?: string | null
   version: number
   platform: ConnectionPlatform | null
   availability: ConnectionAvailability
@@ -72,6 +73,7 @@ export interface SiteConnection {
 }
 
 export interface SiteConnectionDraft {
+  account_id?: string | null
   expected_version: number
   api_base_url: string
   method: ConnectionMethod
@@ -88,11 +90,16 @@ export interface SaveSiteConnectionInput extends SiteConnectionDraft {
 
 export interface SiteConnectionTestReceipt {
   site_id: string
+  account_id?: string | null
   version: number
   api_base_url: string
   method: ConnectionMethod
   proof: string
   expires_at: string
+}
+
+export interface SiteConnectionRequestOptions extends CatalogRequestOptions {
+  accountId?: string | null
 }
 
 const METHODS: readonly ConnectionMethod[] = ['account', 'authorized', 'key']
@@ -238,6 +245,11 @@ export function siteConnectionPath(siteId: string): string {
   return `${CATALOG_BASE}/sites/${encodeURIComponent(siteId)}/api-connection`
 }
 
+function scopedConnectionPath(siteId: string, accountId?: string | null): string {
+  const path = siteConnectionPath(siteId)
+  return accountId ? `${path}?account_id=${encodeURIComponent(accountId)}` : path
+}
+
 export function siteConnectionTestPath(siteId: string): string {
   return `${siteConnectionPath(siteId)}/test`
 }
@@ -324,6 +336,7 @@ function assertSiteId(siteId: string): void {
 /** 严格解码 GET / PUT 回执；任何一项不符都按 invalid_response。 */
 export function parseSiteConnection(raw: unknown, siteId: string): SiteConnection {
   if (!isRecord(raw) || raw.site_id !== siteId) throw invalidResponse(200)
+  if (raw.account_id != null && (typeof raw.account_id !== 'string' || raw.account_id === '')) throw invalidResponse(200)
   if (!isVersion(raw.version)) throw invalidResponse(200)
   if (raw.platform !== null && !isPlatform(raw.platform)) throw invalidResponse(200)
   if (!isAvailability(raw.availability)) throw invalidResponse(200)
@@ -353,6 +366,7 @@ export function parseSiteConnection(raw: unknown, siteId: string): SiteConnectio
 
   return {
     site_id: siteId,
+    account_id: (raw.account_id ?? null) as string | null,
     version: raw.version,
     platform: raw.platform,
     availability: raw.availability,
@@ -372,10 +386,14 @@ export function buildConnectionDraft(input: SiteConnectionDraft): SiteConnection
   if (input.account !== null && typeof input.account !== 'string') {
     throw new SiteConnectionApiError('invalid_input')
   }
+  if (input.account_id != null && (typeof input.account_id !== 'string' || input.account_id === '' || input.account_id.length > 200)) {
+    throw new SiteConnectionApiError('invalid_input')
+  }
   if (typeof input.secret !== 'string' || connectionCredentialProblem(input.method, input.account, input.secret)) {
     throw new SiteConnectionApiError('invalid_input')
   }
   return {
+    account_id: input.account_id ?? null,
     expected_version: input.expected_version,
     api_base_url: address.value,
     method: input.method,
@@ -390,6 +408,7 @@ export function parseTestReceipt(
   expected: { siteId: string; draft: SiteConnectionDraft },
 ): SiteConnectionTestReceipt {
   if (!isRecord(raw) || raw.site_id !== expected.siteId) throw invalidResponse(200)
+  if ((raw.account_id ?? null) !== (expected.draft.account_id ?? null)) throw invalidResponse(200)
   if (raw.version !== expected.draft.expected_version) throw invalidResponse(200)
   if (raw.method !== expected.draft.method) throw invalidResponse(200)
   if (typeof raw.proof !== 'string' || raw.proof === '') throw invalidResponse(200)
@@ -403,6 +422,7 @@ export function parseTestReceipt(
 
   return {
     site_id: expected.siteId,
+    account_id: (raw.account_id ?? null) as string | null,
     version: raw.version,
     api_base_url: address.value,
     method: expected.draft.method,
@@ -420,6 +440,7 @@ export function parseSavedConnection(
   expected: { siteId: string; submitted: SiteConnectionDraft },
 ): SiteConnection {
   const parsed = parseSiteConnection(raw, expected.siteId)
+  if (parsed.account_id !== (expected.submitted.account_id ?? null)) throw invalidResponse(200)
   if (parsed.version !== expected.submitted.expected_version + 1) throw invalidResponse(200)
   if (!parsed.connection) throw invalidResponse(200)
   if (parsed.connection.api_base_url !== expected.submitted.api_base_url) {
@@ -433,21 +454,25 @@ export function parseSavedConnection(
 // 调用方永远不需要同时处理同步抛出与异步失败。
 export async function fetchSiteConnection(
   siteId: string,
-  options: CatalogRequestOptions = {},
+  options: SiteConnectionRequestOptions = {},
 ): Promise<SiteConnection> {
   assertSiteId(siteId)
-  const reply = await requestRaw(siteConnectionPath(siteId), { method: 'GET', ...options })
-  return parseSiteConnection(parseJson(reply), siteId)
+  const reply = await requestRaw(scopedConnectionPath(siteId, options.accountId), { method: 'GET', ...options })
+  const parsed = parseSiteConnection(parseJson(reply), siteId)
+  if (parsed.account_id !== (options.accountId ?? null)) throw invalidResponse(200)
+  return parsed
 }
 
 export async function testSiteConnection(
   siteId: string,
   draft: SiteConnectionDraft,
-  options: CatalogRequestOptions = {},
+  options: SiteConnectionRequestOptions = {},
 ): Promise<SiteConnectionTestReceipt> {
   assertSiteId(siteId)
   const body = buildConnectionDraft(draft)
-  const reply = await requestRaw(siteConnectionTestPath(siteId), {
+  if ((options.accountId ?? null) !== (body.account_id ?? null)) throw new SiteConnectionApiError('invalid_input')
+  const testPath = siteConnectionTestPath(siteId)
+  const reply = await requestRaw(options.accountId ? `${testPath}?account_id=${encodeURIComponent(options.accountId)}` : testPath, {
     method: 'POST',
     body,
     ...options,
@@ -458,15 +483,16 @@ export async function testSiteConnection(
 export async function saveSiteConnection(
   siteId: string,
   input: SaveSiteConnectionInput,
-  options: CatalogRequestOptions = {},
+  options: SiteConnectionRequestOptions = {},
 ): Promise<SiteConnection> {
   assertSiteId(siteId)
   const body = buildConnectionDraft(input)
+  if ((options.accountId ?? null) !== (body.account_id ?? null)) throw new SiteConnectionApiError('invalid_input')
   if (typeof input.proof !== 'string' || input.proof === '') {
     throw new SiteConnectionApiError('invalid_input')
   }
   const submitted: SaveSiteConnectionInput = { ...body, proof: input.proof }
-  const reply = await requestRaw(siteConnectionPath(siteId), {
+  const reply = await requestRaw(scopedConnectionPath(siteId, submitted.account_id), {
     method: 'PUT',
     body: submitted,
     ...options,

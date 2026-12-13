@@ -9,7 +9,7 @@ use api_manger_access::authorization::RequestIdentity;
 use api_manger_access::{Actor, Role, Secret, credentials::KeyRing};
 use api_manger_discovery::site_api::{Protocol, Verification, normalize_base};
 use axum::{
-    extract::rejection::JsonRejection,
+    extract::{Query, rejection::JsonRejection},
     http::{Method, header},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -18,7 +18,7 @@ use sqlx::{Postgres, Transaction};
 use url::Url;
 use zeroize::Zeroizing;
 
-pub use store::{InstallGrant, install_grant, revoke_grant};
+pub use store::{InstallGrant, install_grant, install_grants, revoke_account_grant, revoke_grant};
 
 const PATH: &str = "/api/v1/catalog/sites/{id}/api-connection";
 const TEST_PATH: &str = "/api/v1/catalog/sites/{id}/api-connection/test";
@@ -259,6 +259,8 @@ async fn administrator(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Draft {
+    #[serde(default)]
+    account_id: Option<String>,
     expected_version: i64,
     api_base_url: String,
     method: MethodKind,
@@ -270,6 +272,8 @@ struct Draft {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Save {
+    #[serde(default)]
+    account_id: Option<String>,
     expected_version: i64,
     api_base_url: String,
     method: MethodKind,
@@ -284,7 +288,10 @@ impl Draft {
         let visible = |value: &str, limit| {
             !value.trim().is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
         };
-        if !(0..MAX_VERSION).contains(&self.expected_version) || !visible(&self.secret, 2048) {
+        if !(0..MAX_VERSION).contains(&self.expected_version)
+            || !visible(&self.secret, 2048)
+            || self.account_id.as_ref().is_some_and(|id| id.is_empty() || id.len()>200 || id.chars().any(char::is_control))
+        {
             return Err(Failure::Invalid);
         }
         let account = self.account.as_ref();
@@ -362,6 +369,7 @@ struct Connection {
 #[derive(Serialize)]
 struct View {
     site_id: String,
+    account_id: Option<String>,
     version: i64,
     platform: Option<Platform>,
     availability: &'static str,
@@ -372,6 +380,7 @@ struct View {
 #[derive(Serialize)]
 struct Tested<'a> {
     site_id: &'a str,
+    account_id: Option<&'a str>,
     version: i64,
     api_base_url: &'a str,
     method: MethodKind,
@@ -382,6 +391,7 @@ struct Tested<'a> {
 #[derive(Clone, Copy)]
 struct Binding<'a> {
     site_id: &'a str,
+    account_id: Option<&'a str>,
     cookie: &'a str,
     url: &'a Url,
     draft: &'a Draft,
@@ -393,9 +403,10 @@ fn field(target: &mut Vec<u8>, value: &str) {
     target.extend_from_slice(value.as_bytes());
 }
 
-fn connection_aad(site_id: &str, url: &Url, method: MethodKind, version: i64) -> Vec<u8> {
+fn connection_aad(site_id: &str, account_scope: &str, url: &Url, method: MethodKind, version: i64) -> Vec<u8> {
     let mut aad = b"connection\0".to_vec();
     field(&mut aad, site_id);
+    if !account_scope.is_empty() { field(&mut aad, "account"); field(&mut aad, account_scope); }
     field(&mut aad, url.as_str());
     field(&mut aad, method.as_str());
     aad.extend_from_slice(&version.to_be_bytes());
@@ -407,6 +418,10 @@ impl<'a> Binding<'a> {
         let mut aad = Zeroizing::new(Vec::with_capacity(2900));
         aad.extend_from_slice(b"proof\0");
         field(&mut aad, self.site_id);
+        if let Some(account_id) = self.account_id {
+            field(&mut aad, "account");
+            field(&mut aad, account_id);
+        }
         field(&mut aad, self.url.as_str());
         field(&mut aad, self.draft.method.as_str());
         aad.extend_from_slice(&self.draft.expected_version.to_be_bytes());
@@ -434,6 +449,7 @@ impl<'a> Binding<'a> {
             .map_err(|_| Failure::Unavailable)?;
         Ok(Tested {
             site_id: self.site_id,
+            account_id: self.account_id,
             version: self.draft.expected_version,
             api_base_url: self.url.as_str(),
             method: self.draft.method,
@@ -471,6 +487,7 @@ impl<'a> Binding<'a> {
 fn seal(
     keys: &KeyRing,
     site_id: &str,
+    account_scope: &str,
     url: &Url,
     draft: &Draft,
     version: i64,
@@ -482,21 +499,27 @@ fn seal(
     );
     field(&mut payload, &draft.secret);
     keys.seal_site_connection(
-        &connection_aad(site_id, url, draft.method, version),
+        &connection_aad(site_id, account_scope, url, draft.method, version),
         &payload,
     )
     .map_err(|_| Failure::Unavailable)
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountScopeQuery { account_id: Option<String> }
+
 async fn read(
     State(service): State<Service>,
     Extension(session): Extension<Arc<Session>>,
     Path(site_id): Path<String>,
+    Query(scope): Query<AccountScopeQuery>,
 ) -> Result<Json<View>, Failure> {
     let mut tx = store::begin(&service.pool).await?;
     administrator(&session.identity, &mut tx).await?;
     store::site(&mut tx, &site_id, false).await?;
-    let response = store::view(&mut tx, site_id, service.keys.is_some()).await?;
+    if let Some(account_id)=scope.account_id.as_deref() { store::verify_account(&mut tx,&site_id,account_id).await?; }
+    let response = store::view(&mut tx, site_id, scope.account_id, service.keys.is_some()).await?;
     tx.commit().await?;
     Ok(Json(response))
 }
@@ -505,12 +528,15 @@ async fn test(
     State(service): State<Service>,
     Extension(session): Extension<Arc<Session>>,
     Path(site_id): Path<String>,
+    Query(scope): Query<AccountScopeQuery>,
     body: Result<Json<Draft>, JsonRejection>,
 ) -> Result<Response, Failure> {
     let Json(draft) = body.map_err(|_| Failure::Invalid)?;
+    if scope.account_id != draft.account_id { return Err(Failure::Invalid); }
     let url = draft.validate()?;
+    let account_scope = draft.account_id.as_deref().unwrap_or("");
     let grant = service
-        .precheck(&session, &site_id, &url, &draft, None)
+        .precheck(&session, &site_id, account_scope, &url, &draft, None)
         .await?;
     let keys = service.keys.as_ref().ok_or(Failure::Unavailable)?;
     let _attempt = service
@@ -524,7 +550,7 @@ async fn test(
         protocol
             .verify(&url, draft.account.as_ref(), &draft.secret, || async {
                 service
-                    .precheck(&session, &site_id, &url, &draft, Some(grant))
+                    .precheck(&session, &site_id, account_scope, &url, &draft, Some(grant))
                     .await
                     .is_ok()
             })
@@ -541,7 +567,8 @@ async fn test(
     let mut tx = store::begin(&service.pool).await?;
     let actor = administrator(&session.identity, &mut tx).await?;
     store::site(&mut tx, &site_id, false).await?;
-    let current = store::check(&mut tx, &site_id, &url, &draft).await?;
+    if !account_scope.is_empty() { store::verify_account(&mut tx,&site_id,account_scope).await?; }
+    let current = store::check(&mut tx, &site_id, account_scope, &url, &draft).await?;
     if current != grant {
         return Err(Failure::Unavailable);
     }
@@ -553,6 +580,7 @@ async fn test(
         &mut tx,
         actor.id,
         &site_id,
+        account_scope,
         "test",
         result,
         draft.expected_version,
@@ -560,6 +588,7 @@ async fn test(
     .await?;
     let binding = Binding {
         site_id: &site_id,
+        account_id: draft.account_id.as_deref(),
         cookie: &session.cookie,
         url: &url,
         draft: &draft,
@@ -577,6 +606,7 @@ impl Service {
         &self,
         session: &Session,
         site_id: &str,
+        account_id: &str,
         url: &Url,
         draft: &Draft,
         expected: Option<Grant>,
@@ -584,10 +614,11 @@ impl Service {
         let mut tx = store::begin(&self.pool).await?;
         administrator(&session.identity, &mut tx).await?;
         store::site(&mut tx, site_id, false).await?;
+        if !account_id.is_empty() { store::verify_account(&mut tx,site_id,account_id).await?; }
         if self.keys.is_none() {
             return Err(Failure::Unavailable);
         }
-        let grant = store::check(&mut tx, site_id, url, draft).await?;
+        let grant = store::check(&mut tx, site_id, account_id, url, draft).await?;
         if expected.is_some_and(|expected| expected != grant) {
             return Err(Failure::Unavailable);
         }
@@ -600,9 +631,11 @@ async fn save(
     State(service): State<Service>,
     Extension(session): Extension<Arc<Session>>,
     Path(site_id): Path<String>,
+    Query(scope): Query<AccountScopeQuery>,
     body: Result<Json<Save>, JsonRejection>,
 ) -> Result<Json<View>, Failure> {
     let Json(Save {
+        account_id,
         expected_version,
         api_base_url,
         method,
@@ -610,7 +643,9 @@ async fn save(
         secret,
         proof,
     }) = body.map_err(|_| Failure::Invalid)?;
+    if scope.account_id != account_id { return Err(Failure::Invalid); }
     let draft = Draft {
+        account_id,
         expected_version,
         api_base_url,
         method,
@@ -618,14 +653,17 @@ async fn save(
         secret,
     };
     let url = draft.validate()?;
+    let account_scope = draft.account_id.as_deref().unwrap_or("");
     let mut tx = store::begin(&service.pool).await?;
     let actor = administrator(&session.identity, &mut tx).await?;
     store::site(&mut tx, &site_id, true).await?;
+    if !account_scope.is_empty() { store::verify_account(&mut tx,&site_id,account_scope).await?; }
     let keys = service.keys.as_ref().ok_or(Failure::Unavailable)?;
-    let grant = store::check_for_save(&mut tx, &site_id, &url, &draft).await?;
+    let grant = store::check_for_save(&mut tx, &site_id, account_scope, &url, &draft).await?;
     let now = store::now(&mut tx).await?;
     let binding = Binding {
         site_id: &site_id,
+        account_id: draft.account_id.as_deref(),
         cookie: &session.cookie,
         url: &url,
         draft: &draft,
@@ -634,10 +672,11 @@ async fn save(
     let verified_at = DateTime::from_timestamp(binding.check(keys, &proof, now)?, 0)
         .ok_or(Failure::TestRequired)?;
     let version = expected_version + 1;
-    let sealed = seal(keys, &site_id, &url, &draft, version)?;
+    let sealed = seal(keys, &site_id, account_scope, &url, &draft, version)?;
     store::write(
         &mut tx,
         &site_id,
+        account_scope,
         expected_version,
         Connection {
             api_base_url: url.to_string(),
@@ -647,9 +686,9 @@ async fn save(
         &sealed,
     )
     .await?;
-    store::audit(&mut tx, actor.id, &site_id, "save", "committed", version).await?;
+    store::audit(&mut tx, actor.id, &site_id, account_scope, "save", "committed", version).await?;
     session.identity.activity(&mut tx).await?;
-    let response = store::view(&mut tx, site_id, true).await?;
+    let response = store::view(&mut tx, site_id, draft.account_id, true).await?;
     tx.commit().await?;
     Ok(Json(response))
 }

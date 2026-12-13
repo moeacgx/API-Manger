@@ -74,6 +74,7 @@ export interface ClassificationFailure {
 export type ActionResult<T> = { ok: true; value: T } | { ok: false; error: unknown }
 
 export interface UseCatalogOptions {
+  discoverySource?: () => string | undefined
   api?: CatalogApi
   limit?: number
   /** 默认创建后立即载入列表；身份来自会话 cookie，由受保护页面的挂载时机保证。 */
@@ -217,6 +218,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
           page: view.value.page,
           limit,
           collection_state: expected,
+          discovery_source: options.discoverySource?.(),
         },
         { signal: controller.signal },
       )

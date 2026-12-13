@@ -1,4 +1,7 @@
-use api_manger_access::{Access, Error, Secret, postgres::PostgresStore};
+use api_manger_access::{
+    Access, Error, Secret, SessionToken,
+    postgres::{PostgresStore, SetupLink},
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State, rejection::JsonRejection},
@@ -14,6 +17,7 @@ use std::net::SocketAddr;
 pub struct AuthConfig {
     origin: String,
     insecure_loopback: bool,
+    setup: Option<SetupLink>,
 }
 impl AuthConfig {
     pub fn parse(
@@ -52,6 +56,7 @@ impl AuthConfig {
         Ok(Self {
             origin: origin.to_owned(),
             insecure_loopback,
+            setup: None,
         })
     }
 
@@ -66,7 +71,25 @@ impl AuthConfig {
             Ok(v) if v == "1" => true,
             _ => return Err("AUTH_INSECURE_LOOPBACK 只能显式设为 1，正式环境请移除此变量"),
         };
-        Self::parse(&origin, insecure, bind)
+        let config = Self::parse(&origin, insecure, bind)?;
+        let invalid = "SETUP_LINK_CONFIG_INVALID";
+        match (
+            std::env::var("API_MANGER_SETUP_SHA256"),
+            std::env::var("API_MANGER_SETUP_EXPIRES_AT"),
+        ) {
+            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {
+                Ok(config)
+            }
+            (Ok(digest), Ok(expiry)) if !insecure && expiry.bytes().all(|b| b.is_ascii_digit()) => {
+                let link = SetupLink::new(digest, expiry.parse().map_err(|_| invalid)?)
+                    .map_err(|_| invalid)?;
+                Ok(Self {
+                    setup: Some(link),
+                    ..config
+                })
+            }
+            _ => Err(invalid),
+        }
     }
 
     fn cookie_name(&self) -> &'static str {
@@ -142,20 +165,29 @@ impl AuthConfig {
 
 #[derive(Clone)]
 struct AuthState {
+    pool: PgPool,
     access: Access<PostgresStore>,
     config: AuthConfig,
-    pool: PgPool,
 }
 pub fn router(pool: PgPool, config: AuthConfig) -> Router {
-    Router::new()
+    let mut routes = Router::new();
+    if config.setup.is_some() {
+        routes = routes
+            .route("/api/v1/auth/setup/check", post(check_setup))
+            .route(
+                "/api/v1/auth/setup",
+                post(initialize).layer(DefaultBodyLimit::max(16384)),
+            );
+    }
+    routes
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/session", get(current))
         .route("/api/v1/auth/logout", post(logout))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(AuthState {
-            access: Access::new(PostgresStore::new(pool.clone())),
+            pool: pool.clone(),
+            access: Access::new(PostgresStore::new(pool)),
             config,
-            pool,
         })
 }
 
@@ -206,6 +238,68 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkCheck {
+    token: Secret,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialAdmin {
+    token: Secret,
+    login: String,
+    password: Secret,
+    confirmation: Secret,
+}
+
+impl AuthConfig {
+    fn setup_link(
+        &self,
+        headers: &HeaderMap,
+        uri: &axum::http::Uri,
+    ) -> Result<&SetupLink, HttpError> {
+        self.check_origin(headers)?;
+        if uri.query().is_some() {
+            return Err(HttpError(Error::InvalidInput));
+        }
+        self.setup.as_ref().ok_or(HttpError(Error::Forbidden))
+    }
+}
+
+async fn check_setup(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Result<Json<LinkCheck>, JsonRejection>,
+) -> Result<Response, HttpError> {
+    let link = state.config.setup_link(&headers, &uri)?;
+    let Json(input) = body.map_err(|_| HttpError(Error::InvalidInput))?;
+    state.access.check_setup(link, &input.token).await?;
+    Ok(no_store(StatusCode::NO_CONTENT.into_response()))
+}
+
+async fn initialize(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Result<Json<InitialAdmin>, JsonRejection>,
+) -> Result<Response, HttpError> {
+    let link = state.config.setup_link(&headers, &uri)?;
+    let Json(input) = body.map_err(|_| HttpError(Error::InvalidInput))?;
+    let token = state
+        .access
+        .initialize_from_link(
+            link,
+            input.token,
+            &input.login,
+            input.password,
+            input.confirmation,
+        )
+        .await?;
+    authenticated(&state.config, token)
+}
+
 async fn login(
     State(state): State<AuthState>,
     headers: HeaderMap,
@@ -215,13 +309,17 @@ async fn login(
     let Json(input) = body.map_err(|_| HttpError(Error::InvalidInput))?;
     // 忽略既有 cookie；新身份完全由本次密码验证决定，永不复用客户端会话 ID。
     let token = state.access.login(&input.login, input.password).await?;
+    authenticated(&state.config, token)
+}
+
+fn authenticated(config: &AuthConfig, token: SessionToken) -> Result<Response, HttpError> {
     let mut response = Json(Status {
         status: "authenticated",
     })
     .into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_str(&state.config.cookie(token.as_str(), false))
+        HeaderValue::from_str(&config.cookie(token.as_str(), false))
             .map_err(|_| HttpError(Error::Unavailable))?,
     );
     Ok(no_store(response))
@@ -241,7 +339,8 @@ async fn current(
     .await
     .map_err(|_| HttpError(Error::Unavailable))?
     {
-        body["personal"] = serde_json::json!({"instance_id":instance_id,"stable_key":stable_key});
+        body["personal"] =
+            serde_json::json!({"instance_id": instance_id, "stable_key": stable_key});
     }
     Ok(no_store(Json(body).into_response()))
 }
@@ -261,6 +360,41 @@ async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn setup_routes_are_opt_in_and_require_same_origin() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/fixture")
+            .unwrap();
+        pool.close().await;
+        let mut config = AuthConfig::parse(
+            "https://localhost",
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+        )
+        .unwrap();
+        let disabled = router(pool.clone(), config.clone());
+        config.setup = Some(SetupLink::new("a".repeat(64), 1).unwrap());
+        let enabled = router(pool, config);
+        for path in ["/api/v1/auth/setup", "/api/v1/auth/setup/check"] {
+            let request = || {
+                Request::post(path)
+                    .header("origin", "https://other.test")
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            assert_eq!(
+                disabled.clone().oneshot(request()).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+            let response = enabled.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+    }
+
     #[test]
     fn read_origin_rejects_cross_site_absent_and_duplicate_headers() {
         let auth = AuthConfig::parse(

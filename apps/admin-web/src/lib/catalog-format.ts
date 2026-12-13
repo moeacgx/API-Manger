@@ -258,8 +258,15 @@ export function safeExternalUrl(value: string): string | null {
     return null
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (url.hostname.replace(/\.$/, '') === 'unconfirmed.invalid') return null
   if (url.username || url.password) return null
   return url.href
+}
+
+export function siteEntryText(value: string, hostOnly = false): string {
+  const href = safeExternalUrl(value)
+  if (!href) return '官网待核对'
+  return hostOnly ? new URL(href).hostname : value
 }
 
 /** 模型线路表中的主行标识：同名模型来自不同站点或分组时保持独立。 */

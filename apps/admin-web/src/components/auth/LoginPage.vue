@@ -9,9 +9,17 @@ import type { AnonymousReason, LoginStatus } from '@/composables/useSession'
 import { describeLoginError } from '@/lib/auth-text'
 import AuthLayout from './AuthLayout.vue'
 
-const props = defineProps<{ status: LoginStatus; reason: AnonymousReason }>()
+const props = defineProps<{
+  status: LoginStatus
+  reason: AnonymousReason
+  initializing?: boolean
+  creating?: boolean
+  creationError?: string
+}>()
 const emit = defineEmits<{
   submit: [login: string, secret: string]
+  create: [login: string, secret: string, confirmation: string]
+  cancel: []
   health: []
 }>()
 
@@ -19,6 +27,9 @@ const emit = defineEmits<{
 // 提交的同时清空密码框，密码只随 submit 事件交给会话层这一次调用。
 const account = ref('')
 const secret = ref('')
+const confirmation = ref('')
+const confirmationInput = ref<{ $el: HTMLInputElement } | null>(null)
+const mismatch = ref(false)
 const reveal = ref(false)
 const missing = ref<'login' | 'secret' | null>(null)
 
@@ -26,15 +37,17 @@ const accountInput = ref<{ $el: HTMLInputElement } | null>(null)
 const secretInput = ref<{ $el: HTMLInputElement } | null>(null)
 const errorBox = ref<{ $el: HTMLElement } | null>(null)
 
-const busy = computed(() => props.status.phase === 'submitting')
+const busy = computed(() => props.creating || props.status.phase === 'submitting')
 
 const failure = computed(() => {
+  if (mismatch.value) return { title: '两次密码不一致', detail: '请重新确认密码。' }
   if (missing.value) {
     return {
       title: missing.value === 'login' ? '请输入账号' : '请输入密码',
-      detail: '账号和密码都需要填写后才能登录。',
+      detail: props.initializing ? '请填写管理员账号和密码。' : '账号和密码都需要填写后才能登录。',
     }
   }
+  if (props.creationError) return { title: '未能创建管理员', detail: props.creationError }
   return props.status.phase === 'error'
     ? describeLoginError(props.status.reason, props.status.retryAfterSeconds)
     : null
@@ -64,9 +77,17 @@ function onSubmit() {
     void nextTick(() => (missing.value === 'login' ? accountInput : secretInput).value?.$el.focus())
     return
   }
+  if (props.initializing && confirmation.value !== value) {
+    mismatch.value = true
+    void nextTick(() => confirmationInput.value?.$el.focus())
+    return
+  }
+  const confirmed = confirmation.value
+  confirmation.value = ''
   secret.value = ''
   reveal.value = false
-  emit('submit', login, value)
+  if (props.initializing) emit('create', login, value, confirmed)
+  else emit('submit', login, value)
 }
 
 // 错误出现后把焦点放到该处理的地方：凭据错误回到密码框重输，其余错误聚焦错误提示本身。
@@ -81,7 +102,8 @@ watch(
   },
 )
 
-watch([account, secret], () => {
+watch([account, secret, confirmation], () => {
+  mismatch.value = false
   if (missing.value) missing.value = null
 })
 
@@ -90,8 +112,8 @@ onMounted(() => accountInput.value?.$el.focus())
 
 <template>
   <AuthLayout>
-    <h1 class="text-3xl font-semibold tracking-tight">登录 API-Manger</h1>
-    <p class="mt-2 text-sm text-muted-foreground">使用管理员账号进入管理端。</p>
+    <h1 class="text-3xl font-semibold tracking-tight">{{ initializing ? '创建首个管理员' : '登录 API-Manger' }}</h1>
+    <p class="mt-2 text-sm text-muted-foreground">{{ initializing ? '创建后自动登录，初始化链接随即失效。' : '使用管理员账号进入管理端。' }}</p>
 
     <Alert v-if="notice && !failure" variant="warning" class="mt-6">
       <Info class="mt-0.5 size-5 shrink-0 text-warning" aria-hidden="true" />
@@ -130,8 +152,9 @@ onMounted(() => accountInput.value?.$el.focus())
           maxlength="64"
           required
           :aria-invalid="missing === 'login' ? 'true' : undefined"
-          :aria-describedby="missing === 'login' ? 'login-error' : undefined"
+          :aria-describedby="missing === 'login' ? 'login-error' : initializing ? 'account-help' : undefined"
         />
+        <p v-if="initializing" id="account-help" class="text-sm text-muted-foreground">1–64 位，可用小写字母、数字、点、短横线和下划线。</p>
       </div>
 
       <div class="space-y-1.5">
@@ -143,7 +166,7 @@ onMounted(() => accountInput.value?.$el.focus())
             v-model="secret"
             name="password"
             :type="reveal ? 'text' : 'password'"
-            autocomplete="current-password"
+            :autocomplete="initializing ? 'new-password' : 'current-password'"
             autocapitalize="none"
             autocorrect="off"
             spellcheck="false"
@@ -151,7 +174,7 @@ onMounted(() => accountInput.value?.$el.focus())
             required
             class="pr-12"
             :aria-invalid="invalidSecret ? 'true' : undefined"
-            :aria-describedby="failure ? 'login-error' : undefined"
+            :aria-describedby="failure ? 'login-error' : initializing ? 'secret-help' : undefined"
           />
           <button
             type="button"
@@ -164,6 +187,14 @@ onMounted(() => accountInput.value?.$el.focus())
             <Eye v-else class="size-4" aria-hidden="true" />
           </button>
         </div>
+        <p v-if="initializing" id="secret-help" class="text-sm text-muted-foreground">密码长度为 12–1024 字节。</p>
+      </div>
+
+      <div v-if="initializing" class="space-y-1.5">
+        <Label for="login-confirmation">确认密码</Label>
+        <Input id="login-confirmation" ref="confirmationInput" v-model="confirmation"
+          type="password" autocomplete="new-password" maxlength="1024" required
+          :aria-invalid="mismatch ? 'true' : undefined" :aria-describedby="mismatch ? 'login-error' : undefined" />
       </div>
 
       <Button
@@ -174,13 +205,14 @@ onMounted(() => accountInput.value?.$el.focus())
       >
         <LoaderCircle v-if="busy" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
         <LogIn v-else aria-hidden="true" />
-        {{ busy ? '登录中' : '登录' }}
+        {{ initializing ? (busy ? '创建中' : '创建并登录') : (busy ? '登录中' : '登录') }}
       </Button>
       <p class="sr-only" role="status">{{ busy ? '正在登录' : '' }}</p>
     </form>
 
     <div class="mt-6 border-t pt-4">
-      <Button variant="ghost" size="sm" @click="emit('health')">查看服务运行状态</Button>
+      <Button v-if="initializing" variant="ghost" size="sm" :disabled="busy" @click="emit('cancel')">返回登录</Button>
+      <Button v-else variant="ghost" size="sm" @click="emit('health')">查看服务运行状态</Button>
     </div>
   </AuthLayout>
 </template>

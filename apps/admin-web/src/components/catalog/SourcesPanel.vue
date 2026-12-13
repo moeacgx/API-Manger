@@ -24,7 +24,8 @@ import StatusBadge from './StatusBadge.vue'
 // 结构化 JSON 导入只对启用且许可已登记的 administrator_import 来源开放；
 // 它与固定路径刷新是两条入口，成功同样只写证据与回执。
 const props = defineProps<{
-  siteId: string
+  siteId?: string
+  sourceId?: string
   sources: ReturnType<typeof useSources>
   /** 组件测试注入；生产里使用同源客户端。 */
   importApi?: SourceImportApi
@@ -37,6 +38,12 @@ const importTarget = ref<DiscoverySource | null>(null)
 const importOpen = ref(false)
 const importNotice = ref<string | null>(null)
 
+// 切换登记编号时关闭旧弹窗，使未完成的 File.text() 失效；保留待核对回执。
+watch(() => props.sourceId, () => {
+  importOpen.value = false
+  importNotice.value = null
+}, { flush: 'sync' })
+
 function isImportEligible(entry: DiscoverySource): boolean {
   return (
     entry.acquisition === 'administrator_import' && entry.enabled && entry.permission_configured
@@ -44,6 +51,11 @@ function isImportEligible(entry: DiscoverySource): boolean {
 }
 
 function openImport(entry: DiscoverySource) {
+  if (!isImportEligible(entry) || (!props.siteId && entry.id !== props.sourceId)) return
+  if (importer.state.value.busy) {
+    importNotice.value = '上一个来源正在提交，请等待回执后再打开导入。'
+    return
+  }
   const unresolved =
     importer.state.value.result?.kind === 'unknown' ||
     importer.state.value.result?.kind === 'conflict'
@@ -60,7 +72,7 @@ function openImport(entry: DiscoverySource) {
 
 /** 导入成功后同时刷新本页的来源记录，并让目录重读当前站点与列表。 */
 function onImported() {
-  void props.sources.loadHistory(props.siteId)
+  if (props.siteId) void props.sources.loadHistory(props.siteId)
   emit('imported')
 }
 
@@ -75,12 +87,14 @@ const caps = computed(() => props.sources.capabilities.value)
 const attempts = computed(() => props.sources.attempts.value)
 const receipts = computed(() => props.sources.receipts.value)
 const history = computed(() => props.sources.history.value)
-const sourceList = computed(() => caps.value.data?.sources ?? [])
+const sourceList = computed(() => (caps.value.data?.sources ?? []).filter(
+  entry => props.siteId || entry.id === props.sourceId,
+))
 
 watch(
   () => props.siteId,
   (id) => {
-    void props.sources.loadHistory(id)
+    if (id) void props.sources.loadHistory(id)
   },
   { immediate: true },
 )
@@ -144,9 +158,9 @@ const historyError = computed(() => (history.value.phase === 'error' ? describeC
 </script>
 
 <template>
-  <section aria-labelledby="sources-panel-title" class="space-y-6">
+  <section :aria-labelledby="siteId ? 'sources-panel-title' : 'discovery-panel-title'" class="space-y-4">
     <div>
-      <h3 id="sources-panel-title" class="text-sm font-semibold text-foreground">来源与回执</h3>
+      <h3 :id="siteId ? 'sources-panel-title' : 'discovery-panel-title'" class="text-sm font-semibold text-foreground">来源与回执</h3>
       <p class="mt-0.5 text-xs text-muted-foreground">
         刷新只按服务端固定路径读取已登记的来源；成功只代表资料导入，不授权、不收录、不上架，也不是同步。
       </p>
@@ -177,14 +191,14 @@ const historyError = computed(() => (history.value.phase === 'error' ? describeC
       </div>
     </Alert>
     <p v-else-if="caps.phase === 'ready' && sourceList.length === 0" class="text-sm text-muted-foreground">
-      服务端没有登记任何来源，因此没有可刷新或可导入的来源。
+      {{ siteId ? '服务端没有登记任何来源，因此没有可刷新或可导入的来源。' : '尚未登记来源。请在安装配置的 discovery_sources 数组登记 JSON 导入来源，或在 discovery_fetch_grants 数组登记支持的固定采集来源。重启 API 后重新打开站点采集。' }}
     </p>
 
     <ul v-if="sourceList.length" class="divide-y border-y">
       <li v-for="entry in sourceList" :key="entry.id" class="py-4">
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div class="min-w-0">
-            <p class="text-sm font-medium text-foreground">{{ KIND_LABEL[entry.kind] }}</p>
+            <p class="text-sm font-medium text-foreground">{{ entry.kind === 'price_ai' && entry.acquisition === 'server_fetch' ? 'PriceAI 中转站价格榜' : KIND_LABEL[entry.kind] }}</p>
             <p class="font-mono text-xs break-all text-muted-foreground">{{ entry.id }}</p>
             <div class="mt-1 flex flex-wrap gap-1">
               <StatusBadge :tone="entry.enabled ? 'success' : 'neutral'">{{ entry.enabled ? '已启用' : '已禁用' }}</StatusBadge>
@@ -227,7 +241,7 @@ const historyError = computed(() => (history.value.phase === 'error' ? describeC
               >
                 <LoaderCircle v-if="attemptBusy(entry.id)" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 <RefreshCw v-else aria-hidden="true" />
-                刷新
+                {{ siteId ? '刷新' : '立即采集' }}
               </Button>
               <p v-else-if="!sources.canRefresh(entry.id)" class="text-right text-xs text-muted-foreground">
                 {{ sources.refreshBlockReason(entry.id) }}
@@ -270,7 +284,7 @@ const historyError = computed(() => (history.value.phase === 'error' ? describeC
       </li>
     </ul>
 
-    <div>
+    <div v-if="siteId">
       <div class="flex items-center gap-2">
         <History class="size-4 text-muted-foreground" aria-hidden="true" />
         <h3 class="text-sm font-semibold text-foreground">来源记录（{{ history.total }}）</h3>

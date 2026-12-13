@@ -15,7 +15,7 @@ import UsersSection from './UsersSection.vue'
 
 // 设置页只在服务端确认身份后随受保护外壳挂载；入口显示是辅助，
 // 直接访问、降权与 403 仍由服务端裁决。api 仅供组件测试注入。
-const props = defineProps<{ api?: AccessApi }>()
+const props = defineProps<{ api?: AccessApi; ownerId?: number }>()
 
 const setup = useAccessSetup({ api: props.api })
 const { phase, snapshot, stale, error, busy, recheck, failure, receipt, load, run, clearReceipt } = setup
@@ -40,8 +40,8 @@ function onTab(value: string | number) {
   <section aria-labelledby="setup-title" class="space-y-5">
     <div class="flex flex-wrap items-start justify-between gap-4">
       <div class="flex min-w-0 flex-wrap items-center gap-2">
-        <h2 id="setup-title" class="text-lg font-semibold">安装设置</h2>
-        <HelpTip label="安装顺序与审计口径">
+        <h2 id="setup-title" class="text-lg font-semibold">{{ ownerId ? '账号安全' : '安装设置' }}</h2>
+        <HelpTip v-if="!ownerId" label="安装顺序与审计口径">
           依次登记实例、创建独立人员、授予实例权限，再登记目标并授予用途操作权。登记实例与取得业务权限是两个分别审计的动作。
         </HelpTip>
       </div>
@@ -92,7 +92,8 @@ function onTab(value: string | number) {
       </div>
     </Alert>
 
-    <Tabs v-if="snapshot" :model-value="tab" @update:model-value="onTab">
+    <UsersSection v-if="snapshot && ownerId" :snapshot="snapshot" :owner-id="ownerId" :locked="locked" :run="run" />
+    <Tabs v-else-if="snapshot" :model-value="tab" @update:model-value="onTab">
       <TabsList aria-label="设置分区">
         <TabsTrigger value="instances">
           <Building2 aria-hidden="true" />

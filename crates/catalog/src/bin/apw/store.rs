@@ -78,8 +78,9 @@ async fn import(
     s: &Snapshot,
     approval: Option<&String>,
 ) -> Result<Value> {
-    // A single active full snapshot per source. Tombstones continue to reserve snapshot IDs.
-    let prior:Vec<(String,String,bool,i64,i64)>=sqlx::query_as("SELECT b.batch,b.plan,r.batch IS NOT NULL,b.actor_id,b.instance_id FROM catalog_apw_batches b LEFT JOIN catalog_apw_rollbacks r USING(batch) WHERE b.source_instance=$1 AND (b.snapshot_id=$2 OR r.batch IS NULL)")
+    // Snapshot IDs are immutable idempotency keys. New snapshots append membership facts;
+    // omissions never delete previously imported groups or model links.
+    let prior:Vec<(String,String,bool,i64,i64)>=sqlx::query_as("SELECT b.batch,b.plan,r.batch IS NOT NULL,b.actor_id,b.instance_id FROM catalog_apw_batches b LEFT JOIN catalog_apw_rollbacks r USING(batch) WHERE b.source_instance=$1 AND b.snapshot_id=$2")
         .bind(&s.source_instance).bind(&s.snapshot_id).fetch_all(&mut *conn).await.map_err(db)?;
     if !prior.is_empty() {
         let [(id, plan, false, a, i)] = prior.as_slice() else {
@@ -99,22 +100,23 @@ async fn import(
         .iter()
         .map(|(u, id, _)| (u.clone(), id.clone()))
         .collect();
+    let existing_group_rows:Vec<(String,String,String)>=sqlx::query_as(
+        "SELECT a.channel_id,g.upstream_key,g.group_id FROM catalog_account_directory a JOIN catalog_account_groups g ON g.account_id=a.id WHERE a.source_instance=$1 AND (a.actor_id IS NULL OR a.actor_id=$2) ORDER BY a.channel_id,g.upstream_key COLLATE \"C\"",
+    ).bind(&s.source_instance).bind(owner.0).fetch_all(&mut *conn).await.map_err(db)?;
+    let existing_groups:BTreeMap<(String,String),String>=existing_group_rows.iter()
+        .map(|(channel,key,group)|(channel.clone(),key.clone(),group.clone())).map(|(c,k,g)|((c,k),g)).collect();
+    let existing_line_rows:Vec<(String,String,String,String)>=sqlx::query_as(
+        "SELECT a.channel_id,ag.upstream_key,l.model_key,l.id FROM catalog_account_directory a JOIN catalog_account_groups ag ON ag.account_id=a.id JOIN catalog_lines l ON l.group_id=ag.group_id WHERE a.source_instance=$1 AND (a.actor_id IS NULL OR a.actor_id=$2) ORDER BY a.channel_id,ag.upstream_key COLLATE \"C\",l.model_key COLLATE \"C\"",
+    ).bind(&s.source_instance).bind(owner.0).fetch_all(&mut *conn).await.map_err(db)?;
+    let existing_lines:BTreeMap<(String,String,String),String>=existing_line_rows.iter()
+        .map(|(channel,group,model,line)|((channel.clone(),group.clone(),model.clone()),line.clone())).collect();
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *conn)
         .await
         .map_err(db)?;
-    let p = s.project(batch, &existing, now)?;
-    let keys: Vec<_> = p
-        .groups
-        .iter()
-        .map(|g| g["upstream_key"].as_str().unwrap())
-        .collect();
-    let collision: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM catalog_groups WHERE upstream_key=ANY($1))")
-            .bind(keys)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db)?;
+    let p = s.project(batch, &existing, &existing_groups, &existing_lines, now)?;
+    let collision: bool = sqlx::query_scalar("WITH planned AS (SELECT * FROM jsonb_to_recordset($1) x(id text,site_id text,upstream_key text)) SELECT EXISTS(SELECT FROM catalog_groups g JOIN planned p ON p.site_id=g.site_id AND p.upstream_key=g.upstream_key WHERE g.id<>p.id)")
+        .bind(sqlx::types::Json(&p.groups)).fetch_one(&mut *conn).await.map_err(db)?;
     check(!collision, "group_conflict")?;
     let categories: Vec<_> = s
         .group_confirmations
@@ -212,6 +214,11 @@ async fn insert(conn: &mut PgConnection, batch: &str, p: &Projection) -> Result<
             .bind(batch).bind(sqlx::types::Json(chunk)).execute(&mut *conn).await.map_err(db)?.rows_affected();
         check(n == chunk.len() as u64, "receipt_count")?;
     }
+    sqlx::query("SELECT catalog_register_apw_accounts($1)")
+        .bind(batch)
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
     let n = sqlx::query(&format!("INSERT INTO catalog_apw_created {IMAGES}"))
         .bind(batch)
         .execute(conn)
@@ -253,6 +260,8 @@ async fn rollback(
     if let Some(expected) = approval {
         check(*expected == plan, "stale_plan")?;
         for statement in [
+            "DELETE FROM catalog_account_groups WHERE account_id IN (SELECT id FROM catalog_upstream_accounts WHERE apw_batch=$1) AND group_id IN (SELECT target_id FROM catalog_apw_created WHERE batch=$1 AND kind='grp')",
+            "DELETE FROM catalog_upstream_accounts WHERE apw_batch=$1 AND version=1",
             "UPDATE catalog_lines SET current_quote_id=NULL WHERE current_quote_id IN (SELECT target_id FROM catalog_apw_created WHERE batch=$1 AND kind='quote') AND id IN (SELECT target_id FROM catalog_apw_created WHERE batch=$1 AND kind='line')",
             "DELETE FROM catalog_quotes WHERE id IN (SELECT target_id FROM catalog_apw_created WHERE batch=$1 AND kind='quote')",
             "DELETE FROM catalog_lines WHERE id IN (SELECT target_id FROM catalog_apw_created WHERE batch=$1 AND kind='line')",

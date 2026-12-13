@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonal } from '@/composables/usePersonal'
 import { computed } from 'vue'
 import { ChevronRight, ClipboardCheck, Info, LoaderCircle, ShieldAlert, TriangleAlert } from '@lucide/vue'
 import type { DemoAlert, PendingApprovals, PendingJob } from '@/api/operations'
@@ -35,10 +36,10 @@ const props = withDefaults(
 const emit = defineEmits<{
   openIntake: []
   openJob: [id: string]
-  navigate: [page: 'finance' | 'traffic']
+  navigate: [page: 'finance' | 'traffic' | 'channels']
 }>()
 
-const reason = computed(() => (props.pending ? pendingReasonCopy(props.pending.reason) : null))
+const pendingReason = computed(() => (props.pending ? pendingReasonCopy(props.pending.reason) : null))
 /** 可复核条数只在权威待复核结果就绪时给出；它不是待办总数。 */
 const openable = computed(() =>
   props.pending !== null && props.pending.state === 'ready_to_review' ? props.pending.items.length : null,
@@ -83,6 +84,7 @@ function canOpen(job: PendingJob): string {
   }
   return job.job_id
 }
+const personal = usePersonal()
 </script>
 
 <template>
@@ -122,7 +124,7 @@ function canOpen(job: PendingJob): string {
             本机演示中的“成本未对账”“容量告警”“疑似亏损”只按种类进入已有的财务核对或流量历史页，
             不携带详情链接，也不改变任何审批或报价资格。
           </p>
-          <p v-if="reason" class="mt-1.5" data-state="omitted">{{ reason }}</p>
+          <p v-if="pendingReason" class="mt-1.5" data-state="omitted">{{ pendingReason }}</p>
         </HelpTip>
       </h3>
     </div>
@@ -136,8 +138,14 @@ function canOpen(job: PendingJob): string {
     <Alert v-else-if="state === 'unavailable'" variant="warning" data-state="unverifiable" data-testid="ops-todo-unverifiable">
       <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
       <AlertDescription>
-        <template v-if="reason === 'no-scope'">
-          当前账号没有可用的已授权用途与模型范围，暂不可核对待办。这不等于没有待办。
+        <template v-if="props.reason === 'no-scope'">
+          <template v-if="personal">
+            暂无可用的模型范围。添加站点并为线路分类后，才能核对待办。
+            <Button variant="outline" size="sm" @click="emit('navigate', 'channels')">
+              去添加渠道<ChevronRight aria-hidden="true" />
+            </Button>
+          </template>
+          <template v-else>当前账号没有可用的已授权用途与模型范围，暂不可核对待办。这不等于没有待办。</template>
         </template>
         <template v-else>
           运营数据读取失败，暂不可核对待办。可以稍后重新读取；这不是“没有待办”。
@@ -156,7 +164,7 @@ function canOpen(job: PendingJob): string {
 
       <Alert v-else-if="pending?.state === 'unavailable'" variant="warning" data-state="unavailable">
         <TriangleAlert class="mt-0.5 size-5 shrink-0" aria-hidden="true" />
-        <AlertDescription>{{ reason ?? '待复核暂时无法读取。' }}</AlertDescription>
+        <AlertDescription>{{ pendingReason ?? '待复核暂时无法读取。' }}</AlertDescription>
       </Alert>
 
       <Alert v-if="pending?.state === 'ready_to_review' && pending.truncated" variant="warning" data-state="truncated">

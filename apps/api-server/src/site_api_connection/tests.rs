@@ -3,6 +3,7 @@ use super::*;
 #[cfg(feature = "postgres-integration")]
 fn draft() -> Draft {
     Draft {
+        account_id: None,
         expected_version: 4,
         api_base_url: "https://api.example.org/v1/".into(),
         method: MethodKind::Account,
@@ -108,6 +109,8 @@ fn proof_and_ciphertext_are_bound_to_exact_context() {
     };
     let initial = Binding {
         site_id: "site-a",
+        account_id: None,
+        account_id: None,
         cookie: "session-a",
         url: &base,
         draft: &input,
@@ -184,14 +187,15 @@ fn proof_and_ciphertext_are_bound_to_exact_context() {
             Err(Failure::TestRequired)
         );
     }
-    let ciphertext = seal(&keys, "site-a", &base, &input, 5).unwrap();
-    let aad = connection_aad("site-a", &base, MethodKind::Account, 5);
+    let ciphertext = seal(&keys, "site-a", "", &base, &input, 5).unwrap();
+    let aad = connection_aad("site-a", "", &base, MethodKind::Account, 5);
     assert!(keys.open_site_connection(&aad, &ciphertext).is_ok());
     for aad in [
-        connection_aad("site-b", &base, MethodKind::Account, 5),
-        connection_aad("site-a", &other_base, MethodKind::Account, 5),
-        connection_aad("site-a", &base, MethodKind::Key, 5),
-        connection_aad("site-a", &base, MethodKind::Account, 6),
+        connection_aad("site-b", "", &base, MethodKind::Account, 5),
+        connection_aad("site-a", "", &other_base, MethodKind::Account, 5),
+        connection_aad("site-a", "", &base, MethodKind::Key, 5),
+        connection_aad("site-a", "", &base, MethodKind::Account, 6),
+        connection_aad("site-a", "account-a", &base, MethodKind::Account, 5),
     ] {
         assert!(keys.open_site_connection(&aad, &ciphertext).is_err());
     }

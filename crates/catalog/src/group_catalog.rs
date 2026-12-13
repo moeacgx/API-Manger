@@ -7,6 +7,8 @@ use url::Url;
 #[serde(deny_unknown_fields)]
 pub struct GroupCatalogQuery {
     pub scope: Option<String>,
+    pub site_id: Option<String>,
+    pub account_id: Option<String>,
     pub q: Option<String>,
     pub vendor: Option<String>,
     pub platform: Option<String>,
@@ -30,6 +32,8 @@ impl Catalog {
             || query.vendor.as_ref().is_some_and(|v| v.len() > 128)
             || query.platform.as_ref().is_some_and(|v| v.len() > 128)
             || query.category_key.as_ref().is_some_and(|v| v.len() > 64)
+            || query.site_id.as_ref().is_some_and(|v| v.len() > 200)
+            || query.account_id.as_ref().is_some_and(|v| v.len() > 512)
             || query.tag_key.as_ref().is_some_and(|v| v.len() > 64)
             || query.model_key.as_ref().is_some_and(|v| v.len() > 200)
             || query
@@ -69,6 +73,8 @@ impl Catalog {
             .bind(limit)
             .bind((page - 1) * limit)
             .bind(actor_id)
+            .bind(&query.site_id)
+            .bind(&query.account_id)
             .bind(page)
             .fetch_one(&self.pool)
             .await?;

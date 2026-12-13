@@ -130,7 +130,7 @@ export const CHECK_KINDS: readonly CheckKindInfo[] = [
     kind: 'model_authenticity',
     label: '模型验真',
     configured: false,
-    note: '需要已登记的本地样本库、摘要与许可；未登记时只会得到证据不足。',
+    note: '需要按绑定和方案版本登记本地样本库、摘要、预算与许可；未配置时不产生通过结论。',
   },
   {
     kind: 'veridrop',
@@ -141,14 +141,14 @@ export const CHECK_KINDS: readonly CheckKindInfo[] = [
   {
     kind: 'html_drawing',
     label: 'HTML 绘画',
-    configured: false,
-    note: '只定义受限作品引用；不执行任何后台同源 HTML。',
+    configured: true,
+    note: '已有执行分支；仍需目标的文本/HTML 能力、受信适配器与作品存储。只显示受限预览，不执行外来 HTML。',
   },
   {
     kind: 'image_generation',
     label: '生图',
-    configured: false,
-    note: '适配器尚未接线；上游缺能力时可标不适用。',
+    configured: true,
+    note: '已有执行分支；仍需目标的图片能力、受信适配器与作品存储。缺能力标不适用，缺配置不算失败。',
   },
 ]
 
@@ -206,6 +206,10 @@ const REASONS: Record<string, ReasonCopy> = {
     title: '授权被拒绝或已撤回',
     detail: '需要服务端重新登记或恢复实例授权后才能执行。',
   },
+  configure_forbidden: {
+    title: '没有此目标的执行权限',
+    detail: '当前账号缺少管理员身份或实例配置权限，读取目录不代表可以发起试测。',
+  },
   administrator_cancelled: {
     title: '管理员已取消',
     detail: '已发出的请求不会自动退费；停止刷新只停止浏览器读取。',
@@ -213,6 +217,10 @@ const REASONS: Record<string, ReasonCopy> = {
   prior_unknown: {
     title: '同线路存在未知结果',
     detail: '新的执行会被挡住，避免重复提交计费请求。',
+  },
+  target_busy: {
+    title: '此线路仍有进行中的测试',
+    detail: '请先查看已有任务回执，结束后再重测，避免不知情地重复计费。',
   },
   plan_disabled: {
     title: '方案已停用',

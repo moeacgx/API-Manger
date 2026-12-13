@@ -29,6 +29,8 @@ impl IntoResponse for QualityHttpError {
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/quality/plan-defaults", get(defaults).put(save_defaults))
+        .route("/api/v1/quality/targets/{line}", get(target))
+        .route("/api/v1/quality/targets", get(targets))
         .route("/api/v1/quality/plans", get(plans))
         .route("/api/v1/quality/plans/{key}", get(plan).put(save))
         .route("/api/v1/quality/plans/{key}/executions", post(enqueue))
@@ -50,6 +52,24 @@ pub(super) fn routes() -> Router<AppState> {
 }
 async fn defaults(Extension(s): Extension<AppState>) -> Result<Json<PlanDefaults>, QualityHttpError> {
     Ok(Json(s.quality.plan_defaults().await?))
+}
+
+async fn target(
+    Extension(s): Extension<AppState>,
+    Path(line): Path<String>,
+) -> Result<impl IntoResponse, QualityHttpError> {
+    Ok(([("cache-control", "no-store")], Json(s.quality.inspect_target(&line).await?)))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetQuery { q: Option<String>, page: Option<i64> }
+
+async fn targets(
+    Extension(s): Extension<AppState>,
+    Query(q): Query<TargetQuery>,
+) -> Result<impl IntoResponse, QualityHttpError> {
+    Ok(([("cache-control", "no-store")], Json(s.quality.search_targets(q.q.as_deref().unwrap_or(""), q.page.unwrap_or(1)).await?)))
 }
 
 async fn save_defaults(

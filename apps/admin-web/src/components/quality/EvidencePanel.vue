@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { EyeOff, FileText, ListFilter, LoaderCircle, TriangleAlert } from '@lucide/vue'
 import {
+  QualityApiError,
   isVisibleEvidence,
   type CheckKind,
   type EvidenceItem,
@@ -19,6 +20,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { evidenceWindowError, type EvidenceState } from '@/composables/useQuality'
 import { formatTimestamp } from '@/lib/catalog-format'
+import type { QualityTestKind } from '@/lib/quality-tests'
 import { describeQualityError, isQualityRetryable } from '@/lib/quality-error'
 import {
   CHECK_KINDS,
@@ -55,6 +57,7 @@ import QualityModelCards from './QualityModelCards.vue'
 
 const props = defineProps<{
   state: EvidenceState
+  activeKind?: QualityTestKind
   lineNames: Record<string, string>
   /** 当前账号 id 的字符串；为空时不读写浏览器偏好。 */
   preferenceOwner?: string | null
@@ -79,6 +82,7 @@ const emit = defineEmits<{
   refresh: []
   open: [item: EvidenceItem]
   'open-channel': [{ siteId: string; intent: 'groups' | 'edit' }]
+  'update:active-kind': [kind: QualityTestKind]
 }>()
 
 const SOURCE_OPTIONS: { value: Source | null; label: string }[] = [
@@ -96,6 +100,20 @@ const untilLocal = ref('')
 const sourceDraft = ref<Source | null>(null)
 const selected = ref<EvidenceItem | ComparisonDrawerItem | null>(null)
 const chosenTab = ref<Tab | null>(null)
+const historyView = ref<'records' | 'comparison'>('records')
+const modelFilter = ref('')
+const groupFilter = ref('')
+const modelOptions = computed(() => evidenceBlocked.value ? [] : [...new Set(props.state.items.filter(isVisibleEvidence).map(item => item.snapshot.binding.request_model))].sort())
+const groupOptions = computed(() => {
+  const found = new Map<string, string>()
+  if (evidenceBlocked.value) return []
+  for (const item of props.state.items) {
+    if (!isVisibleEvidence(item)) continue
+    const group = item.snapshot.binding.group_id
+    found.set(group, `${item.catalog?.site_name ?? '归属未知'} / ${item.catalog?.group_name ?? group}（${group}）`)
+  }
+  return [...found].map(([id, label]) => ({ id, label }))
+})
 
 /** 模型卡片偏好：只保存白名单键，按账号字符串隔离。 */
 const preferences = ref<CardPreferences>(readCardPreferences(props.storage, props.preferenceOwner ?? null))
@@ -136,7 +154,7 @@ watch(effectiveSiteId, (value) => {
   siteDraft.value = value
 }, { immediate: true })
 
-const siteProjection = computed(() => projectEvidenceSites(props.state.items))
+const siteProjection = computed(() => projectEvidenceSites(evidenceBlocked.value ? [] : props.state.items))
 
 /** 本地筛选下被排除的可展示记录：分开“别的渠道”和“无法核对”，不能当作完整渠道。 */
 const unknownSiteCount = computed(() => {
@@ -156,11 +174,15 @@ const otherSiteCount = computed(() => {
 })
 
 const panelItems = computed<EvidenceItem[]>(() => {
-  if (!localSiteFilter.value) return props.state.items
+  if (evidenceBlocked.value) return []
   const site = effectiveSiteId.value
   return props.state.items.filter((item) => {
-    if (!isVisibleEvidence(item)) return true
-    return readEvidenceCatalog(item)?.siteId === site
+    if (props.activeKind === 'request_mapping') return false
+    if (!isVisibleEvidence(item)) return !modelFilter.value && !groupFilter.value
+    if (localSiteFilter.value && readEvidenceCatalog(item)?.siteId !== site) return false
+    if (modelFilter.value && item.snapshot.binding.request_model !== modelFilter.value) return false
+    if (groupFilter.value && item.snapshot.binding.group_id !== groupFilter.value) return false
+    return !props.activeKind || item.evidence.checks.some(check => check.kind === props.activeKind)
   })
 })
 
@@ -194,6 +216,8 @@ watch(
     chosenTab.value = null
     siteDraft.value = null
     appliedSiteLocal.value = null
+    modelFilter.value = ''
+    groupFilter.value = ''
   },
 )
 
@@ -252,24 +276,16 @@ function checksOf(item: EvidenceItem) {
   return isVisibleEvidence(item) ? (item.evidence.checks ?? []) : []
 }
 
-/** 已加载证据里实际出现过的测项；未出现的类型不显示，避免空页签。 */
-const presentKinds = computed(() => {
-  const seen = new Set<CheckKind>()
-  for (const item of panelItems.value) {
-    for (const check of checksOf(item)) seen.add(check.kind)
-  }
-  return [...seen].sort((a, b) => {
-    const ai = KIND_ORDER.indexOf(a)
-    const bi = KIND_ORDER.indexOf(b)
-    return (ai === -1 ? KIND_ORDER.length : ai) - (bi === -1 ? KIND_ORDER.length : bi)
-  })
-})
+/** Empty kinds remain discoverable. A missing record is never a passing result. */
+const presentKinds = computed(() => [...KIND_ORDER])
 
 /** 没有可展示测项的行（无可展示证据，或服务端没给测项）：单独一页，不并入任何类型。 */
 const otherItems = computed(() => panelItems.value.filter((item) => checksOf(item).length === 0))
 
 /** 应用筛选后某个测项可能整体消失：页签回落到仍然存在的第一个类型。 */
 const activeTab = computed<Tab | null>(() => {
+  if (props.activeKind === 'request_mapping') return null
+  if (props.activeKind) return props.activeKind
   const chosen = chosenTab.value
   if (chosen === 'other' && otherItems.value.length > 0) return 'other'
   if (chosen && chosen !== 'other' && presentKinds.value.includes(chosen)) return chosen
@@ -281,6 +297,7 @@ const activeKind = computed<CheckKind | null>(() =>
 
 function selectTab(tab: Tab) {
   chosenTab.value = tab
+  if (tab !== 'other') emit('update:active-kind', tab)
 }
 
 function checkOfKind(item: EvidenceItem, kind: CheckKind) {
@@ -434,7 +451,17 @@ function clearFilters() {
   sourceDraft.value = null
   siteDraft.value = null
   appliedSiteLocal.value = null
+  modelFilter.value = ''
+  groupFilter.value = ''
   emit('clear')
+}
+
+function lastSevenDays() {
+  const until = new Date()
+  const from = new Date(until.getTime() - 7 * 86400000)
+  fromLocal.value = new Date(from.getTime() - from.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+  untilLocal.value = new Date(until.getTime() - until.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+  apply()
 }
 
 function retry() {
@@ -455,8 +482,16 @@ const drawerItem = computed(() => (evidenceBlocked.value ? null : selected.value
 /** 逐轮证据由对比读取派生：对比读取被撤权（401/403）时，立即清空选中项并关闭常驻抽屉，且持续阻断重开。 */
 function revokeDerivedEvidence() {
   selected.value = null
+  modelFilter.value = ''
+  groupFilter.value = ''
   revokedAtSeq.value = props.state.requestSeq
 }
+
+watch(() => [props.activeKind, modelFilter.value, groupFilter.value], () => { selected.value = null })
+
+watch(() => props.state.error, error => {
+  if (error instanceof QualityApiError && (error.kind === 'unauthorized' || error.kind === 'forbidden')) revokeDerivedEvidence()
+}, { flush: 'sync' })
 
 /** 所有详情入口（运行记录表、窄容器卡片、对比下钻）都经过这里。 */
 function openEvidence(item: EvidenceItem | ComparisonDrawerItem) {
@@ -485,6 +520,14 @@ function errorCopy() {
   <section aria-labelledby="evidence-heading" class="space-y-3">
     <!-- 页名由外壳承担；默认先看模型卡片，逐轮证据与样本收进「每次运行」。 -->
     <h2 id="evidence-heading" class="sr-only">证据与运行记录</h2>
+    <div class="flex flex-wrap gap-2" role="group" aria-label="历史视图">
+      <Button size="sm" :variant="historyView === 'records' ? 'default' : 'outline'" :aria-pressed="historyView === 'records'" @click="historyView = 'records'">测试记录</Button>
+      <Button size="sm" :variant="historyView === 'comparison' ? 'default' : 'outline'" :aria-pressed="historyView === 'comparison'" @click="historyView = 'comparison'">渠道对比</Button>
+    </div>
+    <p v-if="historyView === 'comparison'" class="text-xs text-muted-foreground">模型与分组筛选限定已加载记录及比较口径的发现。渠道对比仍使用服务端完整口径汇总，精确分组与日期在渠道下钻中查看，不把本地筛选当作服务端统计分母。</p>
+    <p v-if="state.phase === 'ready' && state.items.length > 0 && panelItems.length === 0" class="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+      当前测项、模型或分组下没有可展示记录。没有样本不代表通过或 0%；请求映射尚无独立正式证据。
+    </p>
 
     <!-- 紧凑筛选条：时间窗、来源与渠道只缩小当前查询，不改变统计口径。 -->
     <div class="flex flex-wrap items-end gap-x-3 gap-y-2 rounded-lg border border-primary/25 bg-card px-3 py-2">
@@ -493,6 +536,12 @@ function errorCopy() {
         :projection="siteProjection"
         :list-sites="listSites"
       />
+      <label class="grid min-w-0 gap-0.5 text-[10px] text-muted-foreground">模型（已加载记录）
+        <select v-model="modelFilter" class="h-8 max-w-full rounded-md border bg-card px-2 text-xs"><option value="">全部模型</option><option v-for="model in modelOptions" :key="model">{{ model }}</option></select>
+      </label>
+      <label class="grid min-w-0 gap-0.5 text-[10px] text-muted-foreground">分组（精确 ID）
+        <select v-model="groupFilter" class="h-8 max-w-full rounded-md border bg-card px-2 text-xs"><option value="">全部分组</option><option v-for="group in groupOptions" :key="group.id" :value="group.id">{{ group.label }}</option></select>
+      </label>
       <div class="grid gap-0.5">
         <Label for="quality-evidence-from" class="text-[10px] font-normal text-muted-foreground">开始时间</Label>
         <Input id="quality-evidence-from" v-model="fromLocal" type="datetime-local" class="h-8 min-h-8 w-[11.5rem] px-2 py-0 text-[13px]" />
@@ -527,6 +576,7 @@ function errorCopy() {
         </div>
       </div>
       <div class="ml-auto flex flex-wrap items-center gap-1.5">
+        <Button size="sm" variant="ghost" @click="lastSevenDays">近 7 天</Button>
         <p v-if="windowError" class="text-xs text-danger">{{ windowError }}</p>
         <Button size="sm" :disabled="Boolean(windowError) || state.phase === 'loading'" @click="apply">
           应用筛选
@@ -583,6 +633,7 @@ function errorCopy() {
       <!-- 已加载为空：渠道对比入口仍在，明确说明没有可比历史、范围只来自已加载证据，不假装没有数据或覆盖全历史；
          清除筛选沿用上面的现有按钮，这里只补充“加载更多”。 -->
       <ChannelComparisonPanel
+        v-if="historyView === 'comparison'"
         :plan-key="state.key"
         :plan-version="planVersion ?? null"
         :items="state.items"
@@ -614,9 +665,10 @@ function errorCopy() {
 
       <!-- 渠道质量对比：服务端有界汇总，排行 → 日期 → 精确分组与逐轮证据；取代原先混合各渠道的每日总柱图。 -->
       <ChannelComparisonPanel
+        v-if="historyView === 'comparison'"
         :plan-key="state.key"
         :plan-version="planVersion ?? null"
-        :items="state.items"
+        :items="panelItems"
         :can-edit-channel="canEditChannel"
         :has-more="state.hasMore"
         :loading-more="state.loadingMore"
@@ -631,7 +683,7 @@ function errorCopy() {
       />
 
       <!-- 默认视图：按渠道/分组/模型/来源拆开的模型卡片。 -->
-      <section aria-labelledby="model-cards-heading" class="space-y-2" data-testid="model-cards">
+      <section v-if="historyView === 'records'" aria-labelledby="model-cards-heading" class="space-y-2" data-testid="model-cards">
         <div class="flex flex-wrap items-start justify-between gap-2">
           <div class="flex items-center gap-1.5">
             <h3 id="model-cards-heading" class="text-sm font-semibold">模型卡片</h3>
@@ -697,6 +749,8 @@ function errorCopy() {
 
       <!-- 次级视图：原有的测项趋势、逐轮证据与样本明细按需展开。 -->
       <details
+        v-if="historyView === 'records'"
+        open
         class="overflow-hidden rounded-lg border border-primary/25 bg-card"
         data-testid="round-evidence"
       >
@@ -707,9 +761,9 @@ function errorCopy() {
         </summary>
 
         <div class="space-y-3 border-t px-3 py-3">
-          <!-- 测试类型页签：每个类型独立，没有「全部」合并；只列已加载且适用的证据，不建空页签。 -->
+      <!-- Standalone uses all contract kinds; QualityPage owns the eight primary entries. -->
           <div
-            v-if="activeTab !== null"
+            v-if="activeTab !== null && !props.activeKind"
             class="flex flex-wrap items-center gap-x-1 gap-y-1 border-b"
             role="tablist"
             aria-label="测试类型"

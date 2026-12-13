@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 mod candidate_evidence;
 mod comparison;
 mod history;
+mod targets;
 
 #[derive(Serialize, serde::Deserialize, sqlx::FromRow)]
 #[serde(deny_unknown_fields)]

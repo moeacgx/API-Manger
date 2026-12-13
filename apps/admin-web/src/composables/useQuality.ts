@@ -695,6 +695,18 @@ export function useQuality(options: UseQualityOptions = {}) {
       if (stopped || operationSeqs.get(key) !== seq || isCancelled(error)) return
       const current = operations.value[key]
       if (!current || current.operation?.id !== id) return
+      if (error instanceof QualityApiError && (error.kind === 'unauthorized' || error.kind === 'forbidden')) {
+        clearPollTimer(key)
+        setOperation(key, { ...idleOperation(key), phase: 'error', error })
+        if (selectedKey.value === key) {
+          resetEvidence(key)
+          evidence.value = { ...evidence.value, phase: 'error', error }
+          detail.value = { phase: 'error', key, plan: null, error }
+          resetArtifacts()
+          closeCandidate()
+        }
+        return
+      }
       const failures = current.failures + 1
       const giveUp = failures >= maxPollFailures
       setOperation(key, {
@@ -862,8 +874,17 @@ export function useQuality(options: UseQualityOptions = {}) {
       if (stopped || seq !== evidenceSeq || isCancelled(error)) return
       if (selectedKey.value !== key) return
       const current = evidence.value
+      const revoked = error instanceof QualityApiError && (error.kind === 'unauthorized' || error.kind === 'forbidden')
+      if (revoked) {
+        pausePolling(key)
+        setOperation(key, idleOperation(key))
+        detail.value = { phase: 'error', key, plan: null, error }
+        resetArtifacts()
+        closeCandidate()
+      }
       evidence.value = {
         ...current,
+        ...(revoked ? { items: [], nextAfter: null, hasMore: false } : {}),
         phase: reset ? 'error' : current.phase,
         error,
         loadingMore: false,

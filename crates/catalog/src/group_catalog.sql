@@ -1,27 +1,8 @@
 -- Keep identity, scope counts and details in the same statement snapshot.
-WITH options AS (
+options AS (
     SELECT $8::text='group' AND coalesce(cardinality($2::text[]),0)=0
        AND $3::text IS NULL AND $4::text IS NULL AND $5::text IS NULL
        AND $6::text IS NULL AND $7::text IS NULL AND $15::text IS NULL AS page_first
-), batches AS MATERIALIZED (
-    SELECT b.batch,b.source_instance,b.source_revision,b.snapshot_id,b.exported_at,b.applied_at
-    FROM catalog_apw_batches b JOIN access_personal_scope ps
-      ON ps.actor_id=b.actor_id AND ps.instance_id=b.instance_id AND ps.actor_id=$11
-    WHERE NOT EXISTS (SELECT FROM catalog_apw_rollbacks rb WHERE rb.batch=b.batch)
-), channels AS MATERIALIZED (
-    SELECT f.batch,f.data->>'id' AS channel_id,f.data,r.target_id AS site_id
-    FROM batches b JOIN catalog_apw_facts f USING(batch)
-    JOIN catalog_apw_receipts r USING(batch,kind,ordinal)
-    WHERE f.kind='channels'
-), archived AS (
-    SELECT DISTINCT ON (b.source_instance,c.channel_id,f.data->>'id')
-      b.source_instance,c.channel_id,c.site_id,c.data AS channel_data,f.data AS group_data,
-      r.target_id AS group_id,b.snapshot_id,b.source_revision,b.exported_at
-    FROM batches b JOIN catalog_apw_facts f USING(batch)
-    JOIN catalog_apw_receipts r USING(batch,kind,ordinal)
-    JOIN channels c ON c.batch=b.batch AND c.channel_id=f.data->>'channel_id'
-    WHERE f.kind='group_rates'
-    ORDER BY b.source_instance,c.channel_id,f.data->>'id',b.exported_at DESC,b.applied_at DESC,b.batch DESC
 ), snapshots AS MATERIALIZED (
     SELECT DISTINCT ON (c.id) c.site_id,c.source,c.stable_id,s.id AS snapshot_id,
       s.url,s.captured_at,s.review_required,s.payload
@@ -57,13 +38,14 @@ WITH options AS (
     SELECT 'apw:'||jsonb_build_array(a.source_instance,a.channel_id,a.group_data->>'id')::text,
       'account_group',coalesce(a.site_id,account.site_id),account.id,coalesce(account.display_name,a.channel_data->>'name'),
       a.source_instance,a.channel_id,a.group_id,a.group_data->>'id',a.group_data->>'name',
-      NULL,a.channel_data,a.group_data,a.snapshot_id,a.source_revision,a.exported_at
-    FROM archived a LEFT JOIN catalog_upstream_accounts account
+      NULL::text,a.channel_data,a.group_data,a.snapshot_id,a.source_revision,a.exported_at
+    FROM archived a LEFT JOIN catalog_account_directory account
       ON account.source_instance=a.source_instance AND account.channel_id=a.channel_id
     WHERE account.actor_id IS NULL OR account.actor_id=$11
     UNION ALL
     SELECT 'public:'||jsonb_build_array(p.site_id,p.group_key)::text,'public_reference',
-      p.site_id,NULL,NULL,NULL,NULL,NULL,p.group_key,p.group_name,p.group_key,NULL,NULL,NULL,NULL,NULL
+      p.site_id,NULL::text,NULL::text,NULL::text,NULL::text,NULL::text,p.group_key,p.group_name,p.group_key,
+      NULL::jsonb,NULL::jsonb,NULL::text,NULL::text,NULL::timestamptz
     FROM public_groups p
     WHERE NOT EXISTS (SELECT FROM catalog_groups g WHERE g.site_id=p.site_id AND g.upstream_key=p.group_key)
 ), candidates AS MATERIALIZED (
@@ -127,7 +109,9 @@ WITH options AS (
     FROM (SELECT DISTINCT row_key,model_key FROM links) l JOIN work w USING(row_key)
     LEFT JOIN catalog_lines c ON c.group_id=w.group_id AND c.model_key=l.model_key
     UNION ALL
-    SELECT DISTINCT w.row_key,NULL,NULL,NULL,m.model_name,NULL
+    -- DISTINCT resolves untyped NULLs to text before UNION type matching.
+    -- This last column must remain nullable boolean, like catalog_lines.listed.
+    SELECT DISTINCT w.row_key,NULL::text,NULL::text,NULL::text,m.model_name,NULL::boolean
     FROM work w JOIN public_items i ON i.site_id=w.site_id AND i.group_key=w.public_key
     JOIN public_members m ON m.snapshot_id=i.snapshot_id AND m.group_key=i.group_key
     WHERE w.record_kind='public_reference'
@@ -194,7 +178,7 @@ WITH options AS (
       coalesce(m.assignments,'[]'::jsonb) AS vendor_assignments,coalesce(m.manual_assignments,'[]'::jsonb) AS group_vendor_assignments,
       m.selected_vendor AS vendor_key,coalesce(a.names,ARRAY[]::text[]) AS aliases,
       (SELECT count(*) FROM catalog_lines line WHERE line.group_id=w.group_id AND line.listed) AS listed_line_count,
-      coalesce(w.group_data->>'rate',p.raw_multiplier) AS raw_multiplier,
+      CASE WHEN w.source_instance IS NOT NULL THEN av.raw_multiplier ELSE p.raw_multiplier END AS raw_multiplier,
       CASE WHEN w.record_kind='public_reference' THEN 'public_reference'
            WHEN $7::text IS NULL THEN 'select_model' WHEN l.id IS NULL THEN 'model_not_linked'
            WHEN q.id IS NULL THEN 'unknown' WHEN q.checked_at IS NULL OR NOT q.rank_ready THEN 'unverified'
@@ -211,6 +195,8 @@ WITH options AS (
         CASE WHEN w.record_kind='public_reference' THEN p.source_aliases END,array_to_string(m.model_keys,' '),
         array_to_string(a.names,' '),(SELECT string_agg(i.entry_url,' ') FROM catalog_identities i WHERE i.site_id=w.site_id)) END AS search_text
     FROM work w LEFT JOIN catalog_groups g ON g.id=w.group_id
+    LEFT JOIN archived_values av ON av.source_instance=w.source_instance AND av.channel_id=w.channel_id
+      AND av.group_data->>'id'=w.upstream_key AND av.site_id IS NOT DISTINCT FROM w.site_id
     LEFT JOIN LATERAL (SELECT * FROM catalog_group_classification_status c WHERE c.group_id=w.group_id OFFSET 0) cl ON true
     LEFT JOIN models m ON m.row_key=w.row_key LEFT JOIN aliases a ON a.row_key=w.row_key
     LEFT JOIN public_details p ON p.site_id=w.site_id AND p.group_key=w.public_key

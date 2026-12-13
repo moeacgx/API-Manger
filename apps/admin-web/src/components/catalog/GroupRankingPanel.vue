@@ -612,8 +612,8 @@ onBeforeUnmount(suspend)
                   <li v-for="source in row.source_references" :key="`${source.source}/${source.stable_id}/${source.snapshot_id}`" class="border-l pl-2">
                     <span class="block">{{ source.source }} · {{ source.stable_id }}</span>
                     <span v-if="source.source_revision || source.channel_id" class="block">{{ source.source_revision ? '修订 ' + source.source_revision : '' }}{{ source.channel_id ? ' · 渠道 ' + source.channel_id + ' / 组 ' + source.group_id : '' }}</span>
-                    <span class="block">采集时间 {{ source.captured_at }} · {{ source.review_required ? '待核对' : '已保存快照' }}</span>
-                    <span class="block">公开原值 {{ formatMultiplier(source.raw_multiplier) }}（参考价，不参与账号报价排名）</span>
+                    <span class="block">{{ row.account_source ? '归档导出时间' : '采集时间' }} {{ source.captured_at }} · {{ source.review_required ? '待核对' : '已保存快照' }}</span>
+                    <span class="block">{{ row.account_source ? '历史原始倍率' : '公开参考原值' }} {{ formatMultiplier(source.raw_multiplier) }}（不参与核验报价排名）</span>
                     <a v-if="source.url" :href="source.url" target="_blank" rel="noreferrer" class="text-primary underline">查看来源</a>
                   </li>
                 </ul>

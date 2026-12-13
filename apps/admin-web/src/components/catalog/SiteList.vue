@@ -26,6 +26,7 @@ import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import {
   authorizationStatus,
   collectionStatus,
+  groupRawSources,
   listingCounts,
   quotePrimary,
   rankLines,
@@ -35,6 +36,8 @@ import type { FavoriteStatus } from '@/composables/useFavorites'
 import FavoriteButton from './FavoriteButton.vue'
 import SiteIcon from './SiteIcon.vue'
 import StatusBadge from './StatusBadge.vue'
+import GroupRawMultiplier from './GroupRawMultiplier.vue'
+import GroupRawSources from './GroupRawSources.vue'
 
 // 站点列表 + 站点详情：主从两栏，左边选站点，右边看当前站点的授权、分组与线路。
 // 列表只用 GET /catalog/sites 已有的摘要；选中某个站点才按站点 ID 读取一次同源详情
@@ -145,14 +148,11 @@ function backToList() {
 }
 
 // 角色变更：在途响应一律作废，避免旧角色的读取结果落在新角色下；
-// 已显示的详情是只读事实，保留不动，也不因角色变化自动重新请求。
+// 详情含账号归档投影，角色变化后清空，等待同源后端重新授权读取。
 watch(
   () => props.role,
   () => {
-    detailController?.abort()
-    detailController = null
-    detailSequence++
-    if (pane.value.phase === 'loading') pane.value = { phase: 'idle' }
+    resetPane()
   },
 )
 
@@ -177,6 +177,7 @@ const paneGroups = computed<GroupInfo[]>(() =>
   pane.value.phase === 'ready' ? pane.value.detail.groups : [],
 )
 const paneListing = computed(() => listingCounts(paneGroups.value.flatMap((group) => group.lines)))
+const rawSources = computed(() => groupRawSources(paneGroups.value))
 
 /** 站点内最低可比倍率；没有可比报价时留空，不补 0。 */
 const paneMin = computed(() => {
@@ -503,6 +504,7 @@ function paneErrorCopy() {
                     <span class="text-[11px] text-muted-foreground">原站名称保持原样</span>
                   </div>
 
+                  <GroupRawSources :sources="rawSources" />
                   <ul v-if="paneGroups.length" class="mt-2 space-y-2">
                     <li
                       v-for="group in paneGroups"
@@ -531,7 +533,8 @@ function paneErrorCopy() {
                           </span>
                         </div>
                       </div>
-                      <p class="mt-0.5 text-[10px] text-muted-foreground">
+                      <GroupRawMultiplier :group="group" :sources="rawSources" />
+                      <p v-if="group.lines.length" class="mt-0.5 text-[10px] text-muted-foreground">
                         <template v-if="groupMin(group)">最低 {{ groupMin(group) }}</template>
                         <template v-else>暂无可比报价</template>
                       </p>
@@ -554,7 +557,6 @@ function paneErrorCopy() {
                           </span>
                         </li>
                       </ul>
-                      <p v-else class="mt-1 text-[11px] text-muted-foreground">没有模型线路。</p>
                     </li>
                   </ul>
                   <p v-else class="mt-2 text-sm text-muted-foreground">这个站点还没有分组记录。</p>

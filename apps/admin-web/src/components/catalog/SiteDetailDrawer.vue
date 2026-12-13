@@ -30,6 +30,7 @@ import {
   collectionStatus,
   formatRawValue,
   formatTimestamp,
+  groupRawSources,
   listingCounts,
 } from '@/lib/catalog-format'
 import { upstreamReferencePrices } from '@/lib/upstream-price'
@@ -40,6 +41,8 @@ import StatusBadge from './StatusBadge.vue'
 import FavoriteButton from './FavoriteButton.vue'
 import GroupAnalysisPanel from './GroupAnalysisPanel.vue'
 import GroupLinesPanel from './GroupLinesPanel.vue'
+import GroupRawMultiplier from './GroupRawMultiplier.vue'
+import GroupRawSources from './GroupRawSources.vue'
 import GroupTaxonomyPreview from './GroupTaxonomyPreview.vue'
 import SiteIcon from './SiteIcon.vue'
 import LowRatePanel from './LowRatePanel.vue'
@@ -233,6 +236,7 @@ watch(
 const ready = computed(() => (props.state.phase === 'ready' ? props.state.detail : null))
 const site = computed(() => ready.value?.site ?? null)
 const groups = computed<GroupInfo[]>(() => ready.value?.groups ?? [])
+const rawSources = computed(() => groupRawSources(groups.value))
 const siteSources = computed(() => ready.value?.sources ?? [])
 const rawEntries = computed(() => (site.value ? Object.entries(site.value) : []))
 const listing = computed(() =>
@@ -489,6 +493,7 @@ function errorCopy() {
               </Button>
             </div>
 
+            <GroupRawSources :sources="rawSources" />
             <ul v-if="groups.length" class="mt-2 space-y-3">
               <li
                 v-for="group in groups"
@@ -533,6 +538,7 @@ function errorCopy() {
                   </div>
                 </div>
 
+                <GroupRawMultiplier :group="group" :sources="rawSources" />
                 <div
                   v-if="hasConflict(group)"
                   class="mt-2 flex items-start gap-1.5 rounded-md border border-warning/40 bg-warning/5 px-2.5 py-1.5"

@@ -72,7 +72,11 @@ impl Catalog {
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
         sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
         sqlx::query("SET LOCAL statement_timeout='4s'").execute(&mut *tx).await?;
-        let result: Value = sqlx::query_scalar(include_str!("group_catalog.sql"))
+        let statement = format!(
+            "WITH viewer AS (SELECT $11::bigint AS actor_id,$12::text AS site_id), {}, {}",
+            include_str!("archived_groups.sql"), include_str!("group_catalog.sql")
+        );
+        let result: Value = sqlx::query_scalar(&statement)
             .bind(query.scope.as_deref().unwrap_or("all"))
             .bind(&terms)
             .bind(query.vendor.as_deref())

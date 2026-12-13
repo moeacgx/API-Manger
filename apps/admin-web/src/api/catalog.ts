@@ -74,6 +74,15 @@ export interface TagSuggestion {
   created_at: string
 }
 
+export interface GroupRawSource {
+  source: string
+  channel_id: string
+  upstream_key: string
+  account_id: string
+  captured_at: string
+  snapshot_id: string
+}
+
 export interface GroupInfo {
   id: string
   name: string
@@ -88,6 +97,9 @@ export interface GroupInfo {
    */
   version?: number | null
   lines: ModelLine[]
+  /** Historical account-group value, independent of model quote eligibility. */
+  raw_multiplier?: string | null
+  raw_source?: GroupRawSource | null
 }
 
 export interface SourceRef {

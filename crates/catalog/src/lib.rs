@@ -6,6 +6,7 @@ pub use accounts::*;
 mod manual_create;
 mod metadata;
 mod group_catalog;
+mod group_raw_multipliers;
 pub use group_catalog::*;
 mod vendor_attribution;
 pub use vendor_attribution::*;

@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import SiteApiConnectionPanel from './SiteApiConnectionPanel.vue'
 import type { SiteConnectionApi } from '@/api/site-api-connection'
-import { formatTimestamp } from '@/lib/catalog-format'
+import { formatMultiplier, formatTimestamp } from '@/lib/catalog-format'
 
 const props = defineProps<{ siteId: string; siteName: string; connectionApi?: SiteConnectionApi }>()
 const emit = defineEmits<{ 'open-group': [target: { siteId: string; groupId: string }] }>()
@@ -249,7 +249,7 @@ onBeforeUnmount(() => {
             <li v-for="group in groupRows" :key="group.row_id">
               <div class="flex min-w-0 flex-wrap items-start justify-between gap-2 border-t py-2 first:border-t-0">
                 <div class="min-w-0">
-                  <p class="font-medium">{{ group.group_name }} <span class="font-normal text-muted-foreground">· {{ group.raw_multiplier ?? '原始倍率未知' }}</span></p>
+                  <p class="font-medium">{{ group.group_name }} <span class="font-normal text-muted-foreground">· 原始倍率 {{ formatMultiplier(group.raw_multiplier) ?? '未知' }}</span></p>
                   <p class="break-all text-xs text-muted-foreground">上游组 {{ group.upstream_key }} · {{ group.line_count }} 个模型 · {{ group.source_references[0]?.source ?? '出处未知' }} · {{ group.source_references[0]?.captured_at ? formatTimestamp(group.source_references[0].captured_at) : '时间未知' }}</p>
                 </div>
                 <Button v-if="group.group_id" variant="ghost" size="sm" class="h-auto whitespace-normal text-left" @click="emit('open-group', { siteId: props.siteId, groupId: group.group_id })">查看分组</Button>

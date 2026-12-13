@@ -134,6 +134,13 @@ const groupCatalogReloadToken = ref(0)
 const pendingRankedGroup = ref<{ siteId: string; groupId: string } | null>(null)
 const accountSite = ref<{ id: string; name: string } | null>(null)
 const pendingSiteEditId = ref<string | null>(null)
+// Account archive projections must be read again after a role change.
+watch(() => props.role, () => {
+  closeDetail()
+  accountSite.value = null
+  pendingSiteEditId.value = null
+  groupCatalogReloadToken.value++
+})
 // 每次打开都重新读取，以服务端的收藏列表为准。
 watch(favoritesOpen, (open) => {
   if (open) void favorites.loadFirst()

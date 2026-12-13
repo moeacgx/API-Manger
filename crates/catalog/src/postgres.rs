@@ -1004,27 +1004,45 @@ impl Catalog {
     pub async fn site_detail(&self, id: &str) -> Result<Value, Error> {
         let site = self.site(id).await?;
         let groups=sqlx::query("SELECT id,name,description,listed,category_key,version FROM catalog_groups WHERE site_id=$1 ORDER BY name,id").bind(id).fetch_all(&self.pool).await?;
+        // Fetch each detail collection once for the site, including groups that
+        // have no lines. The suggestion limit remains per group.
+        let bucket = |rows: Vec<PgRow>| -> Result<std::collections::BTreeMap<String, Vec<PgRow>>, Error> {
+            let mut result = std::collections::BTreeMap::<String, Vec<PgRow>>::new();
+            for row in rows {
+                result.entry(row.try_get("group_id")?).or_default().push(row);
+            }
+            Ok(result)
+        };
+        let mut tags_by_group = bucket(sqlx::query(
+            "SELECT t.group_id,t.tag_key FROM catalog_group_tags t JOIN catalog_groups g ON g.id=t.group_id WHERE g.site_id=$1 ORDER BY t.group_id,t.tag_key"
+        ).bind(id).fetch_all(&self.pool).await?)?;
+        let mut lines_by_group = bucket(sqlx::query(&format!(
+            "{LINE_SELECT} WHERE s.id=$1 ORDER BY g.id,l.model_name,l.id"
+        )).bind(id).fetch_all(&self.pool).await?)?;
+        let mut suggestions_by_group = bucket(sqlx::query(
+            "SELECT g.id AS group_id,s.* FROM catalog_groups g CROSS JOIN LATERAL (SELECT s.id AS suggestion_id,s.tag_key,s.verdict,s.confidence,s.reason,s.evidence,s.created_at,s.analysis_id,s.evidence_keys,s.rule_version,EXISTS(SELECT 1 FROM catalog_current_suggestions c WHERE c.id=s.id) current_for_trial FROM catalog_suggestions s WHERE s.group_id=g.id ORDER BY s.created_at DESC,s.id DESC LIMIT 100) s WHERE g.site_id=$1 ORDER BY g.id,s.created_at DESC,s.suggestion_id DESC"
+        ).bind(id).fetch_all(&self.pool).await?)?;
         let mut data = Vec::new();
         for group in groups {
             let gid: String = group.try_get("id")?;
-            let tags: Vec<String> = sqlx::query_scalar(
-                "SELECT tag_key FROM catalog_group_tags WHERE group_id=$1 ORDER BY tag_key",
-            )
-            .bind(&gid)
-            .fetch_all(&self.pool)
-            .await?;
-            let lines = sqlx::query(&format!(
-                "{LINE_SELECT} WHERE g.id=$1 ORDER BY l.model_name,l.id"
-            ))
-            .bind(&gid)
-            .fetch_all(&self.pool)
-            .await?;
-            let suggestions=sqlx::query("SELECT s.tag_key,s.verdict,s.confidence,s.reason,s.evidence,s.created_at,s.analysis_id,s.evidence_keys,s.rule_version,EXISTS(SELECT 1 FROM catalog_current_suggestions c WHERE c.id=s.id) current_for_trial FROM catalog_suggestions s WHERE s.group_id=$1 ORDER BY s.created_at DESC,s.id DESC LIMIT 100").bind(&gid).fetch_all(&self.pool).await?;
+            let tags = tags_by_group.remove(&gid).unwrap_or_default().iter()
+                .map(|row| row.try_get::<String, _>("tag_key")).collect::<Result<Vec<_>, _>>()?;
+            let lines = lines_by_group.remove(&gid).unwrap_or_default();
+            let suggestions = suggestions_by_group.remove(&gid).unwrap_or_default();
             data.push(json!({"id":gid,"version":group.try_get::<i64,_>("version")?,"name":group.try_get::<String,_>("name")?,"description":group.try_get::<String,_>("description")?,"listed":group.try_get::<bool,_>("listed")?,"category_key":group.try_get::<Option<String>,_>("category_key")?,"confirmed_tag_keys":tags,"suggested_tag_keys":suggestions.iter().map(|r|json!({"key":r.get::<String,_>("tag_key"),"verdict":r.get::<String,_>("verdict"),"confidence":r.get::<i16,_>("confidence"),"reason":r.get::<String,_>("reason"),"analysis_id":r.get::<Option<String>,_>("analysis_id"),"evidence_keys":r.get::<Option<Value>,_>("evidence_keys"),"current_for_trial":r.get::<bool,_>("current_for_trial"),"record_kind":"candidate_suggestion","evidence":if self.identity.is_some(){"按稳定证据键读取".to_owned()}else{r.get::<String,_>("evidence")},"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>(),"lines":lines.iter().map(|r|line(r,Utc::now())).collect::<Result<Vec<_>,_>>()?}));
         }
         let sources=sqlx::query("WITH ranked AS (SELECT c.source,c.stable_id,s.url,s.captured_at,s.payload,s.review_required,count(*) OVER(PARTITION BY c.id) AS history_count,row_number() OVER(PARTITION BY c.id ORDER BY s.snapshot_order DESC) AS position FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1) SELECT * FROM ranked WHERE position=1 ORDER BY source,stable_id LIMIT 32").bind(id).fetch_all(&self.pool).await?;
         let source_data=sources.iter().map(|r|json!({"name":r.get::<String,_>("source"),"url":r.get::<String,_>("url"),"captured_at":r.get::<DateTime<Utc>,_>("captured_at"),"stable_id":r.get::<String,_>("stable_id"),"review_required":r.get::<bool,_>("review_required"),"history_count":r.get::<i64,_>("history_count"),"raw_snapshot":crate::taxonomy_postgres::safe_catalog_source(&r.get::<Value,_>("payload"))})).collect::<Vec<_>>();
         let history_count: i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1").bind(id).fetch_one(&self.pool).await?;
+        // Read private archive data last, rechecking the session at the end of
+        // that bounded transaction without holding its lock over other reads.
+        let raw_multipliers = self.site_group_raw_multipliers(id).await?;
+        for group in &mut data {
+            let gid = group["id"].as_str().ok_or(Error::Unavailable)?;
+            let raw = &raw_multipliers[gid];
+            group["raw_multiplier"] = raw["raw_multiplier"].clone();
+            group["raw_source"] = raw["raw_source"].clone();
+        }
         Ok(
             json!({"site":site,"groups":data,"sources":source_data,"source_history_count":history_count}),
         )

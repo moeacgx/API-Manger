@@ -97,14 +97,18 @@ where
     }
     let activation_gate = gate.clone();
     let task = tokio::spawn(async move {
+        let mut attempts = 0_u64;
         loop {
+            attempts = attempts.saturating_add(1);
             // 不跳过空来源；同一个完整事务串行重试，只有 commit 后返回成功才开门。
-            if matches!(
-                tokio::time::timeout(attempt_timeout, activate()).await,
-                Ok(Ok(()))
-            ) {
-                activation_gate.0.store(true, Ordering::Release);
-                break;
+            match tokio::time::timeout(attempt_timeout, activate()).await {
+                Ok(Ok(())) => {
+                    activation_gate.0.store(true, Ordering::Release);
+                    break;
+                }
+                Ok(Err(())) if attempts == 1 || attempts % 30 == 0 => eprintln!("API 启动检查仍未通过：来源激活失败"),
+                Err(_) if attempts == 1 || attempts % 30 == 0 => eprintln!("API 启动检查仍未通过：来源激活超时"),
+                _ => {},
             }
             tokio::time::sleep(retry_delay).await;
         }

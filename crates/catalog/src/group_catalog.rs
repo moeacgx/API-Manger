@@ -50,12 +50,14 @@ impl Catalog {
             return Err(Error::Invalid);
         }
 
+        // One bounded catalog statement must not occupy a shared API pool slot
+        // indefinitely after an abandoned client request.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL statement_timeout='4s'").execute(&mut *tx).await?;
         let actor_id = if let Some(identity) = &self.identity {
-            let mut connection = self.pool.acquire().await?;
-            Some(identity.installation(&mut connection, false).await?.id)
-        } else {
-            None
-        };
+            Some(identity.installation(&mut tx, false).await?.id)
+        } else { None };
         let terms = query
             .q
             .as_deref()
@@ -79,8 +81,9 @@ impl Catalog {
             .bind(&query.account_id)
             .bind(page)
             .bind(&query.classification_state)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(sanitize_citations(result))
     }
 }

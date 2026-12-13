@@ -99,7 +99,7 @@ pub async fn revoke_grant(
     let mut tx = begin(pool).await.map_err(|_| INVALID)?;
     site(&mut tx, site_id, true).await.map_err(|_| INVALID)?;
     if let Some(account_id) = account_id {
-        verify_account(&mut tx, site_id, account_id).await.map_err(|_| INVALID)?;
+        verify_account(&mut tx, site_id, &account_id).await.map_err(|_| INVALID)?;
     }
     let changed = sqlx::query("UPDATE catalog_site_api_grants SET enabled=false,generation=nextval('catalog_site_api_grant_generation') WHERE site_id=$1 AND account_id IS NOT DISTINCT FROM $2 AND api_base_url=$3 AND method=$4 AND enabled")
         .bind(site_id).bind(account_id).bind(base.as_str()).bind(method).execute(&mut *tx).await.map_err(|_| INVALID)?;

@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { ArrowLeft, ArrowRight, Info, TriangleAlert, X } from '@lucide/vue'
 import type { fetchLines, LineItem } from '@/api/catalog'
 import type { PlanDetail, PlanSpec } from '@/api/quality'
+import { fetchPlanDefaults } from '@/api/quality'
 import type { SaveConflict } from '@/composables/useQuality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -152,15 +153,35 @@ const errors = ref<DraftError[]>([])
 const errorBox = ref<HTMLElement | null>(null)
 const stepBody = ref<HTMLElement | null>(null)
 const scroller = ref<HTMLElement | null>(null)
+const defaultsHint = ref('')
 
 watch(
   () => props.open,
-  (open) => {
+  (open, _old, onCleanup) => {
+    defaultsHint.value = ''
     if (!open) {
       errors.value = []
       return
     }
     initialize()
+    if (props.mode !== 'create') return
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    const initial = draft.value
+    defaultsHint.value = '正在读取全局试测默认值…'
+    void fetchPlanDefaults(controller.signal).then(value => {
+      if (controller.signal.aborted || draft.value !== initial) return
+      if (step.value !== 'name' || visited.value.length !== 1) {
+        defaultsHint.value = '已开始编辑，请在执行步骤核对当前参数。'
+        return
+      }
+      initial.rounds = String(value.rounds)
+      initial.interval_seconds = String(value.interval_seconds)
+      initial.minimum_observation_seconds = String(value.minimum_observation_seconds)
+      defaultsHint.value = ''
+    }).catch(() => {
+      if (!controller.signal.aborted) defaultsHint.value = '未能读取全局默认值，请在执行步骤手动核对参数。'
+    })
   },
   { immediate: true },
 )
@@ -526,6 +547,7 @@ function onOpenChange(open: boolean) {
         :advanced="advancedLabel"
         @select="onProgressSelect"
       />
+      <p v-if="defaultsHint" role="status" class="px-4 text-xs text-muted-foreground">{{ defaultsHint }}</p>
 
       <form
         class="flex min-h-0 flex-1 flex-col"

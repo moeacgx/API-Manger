@@ -10,6 +10,15 @@ mod candidate_evidence;
 mod comparison;
 mod history;
 
+#[derive(Serialize, serde::Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct PlanDefaults {
+    pub revision: i64,
+    pub rounds: i32,
+    pub interval_seconds: i32,
+    pub minimum_observation_seconds: i32,
+}
+
 #[derive(Clone)]
 pub struct QualityJobs {
     pub(crate) pool: PgPool,
@@ -37,6 +46,45 @@ pub(crate) async fn transaction(pool: &PgPool) -> Result<Transaction<'_, Postgre
     Ok(tx)
 }
 impl QualityJobs {
+    pub async fn plan_defaults(&self) -> Result<PlanDefaults, Error> {
+        let mut tx = transaction(&self.pool).await?;
+        self.actor(&mut tx, false).await?;
+        let defaults = sqlx::query_as::<_, PlanDefaults>(
+            "SELECT revision,rounds,interval_seconds,minimum_observation_seconds FROM quality_plan_defaults WHERE singleton",
+        ).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(defaults)
+    }
+
+    pub async fn save_plan_defaults(&self, input: PlanDefaults) -> Result<PlanDefaults, Error> {
+        if !(1..=20).contains(&input.rounds)
+            || !(1..=86400).contains(&input.interval_seconds)
+            || !(0..=604800).contains(&input.minimum_observation_seconds)
+            || !(1..9007199254740991).contains(&input.revision)
+        {
+            return Err(Error::Invalid);
+        }
+        let mut tx = transaction(&self.pool).await?;
+        let actor = self.actor(&mut tx, true).await?;
+        let saved = sqlx::query_as::<_, PlanDefaults>(
+            "UPDATE quality_plan_defaults SET rounds=$1,interval_seconds=$2,minimum_observation_seconds=$3,
+             updated_by=$4,updated_at=clock_timestamp(),revision=revision+1 WHERE singleton AND revision=$5
+             RETURNING revision,rounds,interval_seconds,minimum_observation_seconds",
+        )
+        .bind(input.rounds)
+        .bind(input.interval_seconds)
+        .bind(input.minimum_observation_seconds)
+        .bind(actor)
+        .bind(input.revision)
+        .fetch_optional(&mut *tx).await?.ok_or(Error::Conflict)?;
+        sqlx::query("INSERT INTO quality_plan_defaults_audit(revision,actor_id,rounds,interval_seconds,minimum_observation_seconds) VALUES($1,$2,$3,$4,$5)")
+            .bind(saved.revision).bind(actor).bind(saved.rounds).bind(saved.interval_seconds)
+            .bind(saved.minimum_observation_seconds).execute(&mut *tx).await?;
+        self.actor(&mut tx, true).await?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
     pub fn worker(pool: PgPool) -> Self {
         Self {
             pool,

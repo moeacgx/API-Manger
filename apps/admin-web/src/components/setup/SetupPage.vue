@@ -13,6 +13,7 @@ import GrantsSection from './GrantsSection.vue'
 import InstancesSection from './InstancesSection.vue'
 import UsersSection from './UsersSection.vue'
 import AssistantModelConnection from '../ops-assistant/AssistantModelConnection.vue'
+import PlanDefaultsSection from './PlanDefaultsSection.vue'
 
 // 设置页只在服务端确认身份后随受保护外壳挂载；入口显示是辅助，
 // 直接访问、降权与 403 仍由服务端裁决。api 仅供组件测试注入。
@@ -39,6 +40,12 @@ function onTab(value: string | number) {
 
 <template>
   <section aria-labelledby="setup-title" class="space-y-5">
+    <section v-if="role === 'administrator'" class="space-y-4" aria-label="全局参数">
+      <h2 class="text-lg font-semibold">全局参数</h2>
+      <PlanDefaultsSection />
+      <AssistantModelConnection :role="role" />
+      <p class="text-sm text-muted-foreground">上游账号与接入许可请到「渠道管理 → 已收录站点 → 账号 / 接入」核对。</p>
+    </section>
     <div class="flex flex-wrap items-start justify-between gap-4">
       <div class="flex min-w-0 flex-wrap items-center gap-2">
         <h2 id="setup-title" class="text-lg font-semibold">{{ ownerId ? '账号安全' : '安装设置' }}</h2>
@@ -93,7 +100,6 @@ function onTab(value: string | number) {
       </div>
     </Alert>
 
-    <AssistantModelConnection :role="role" />
     <UsersSection v-if="snapshot && ownerId" :snapshot="snapshot" :owner-id="ownerId" :locked="locked" :run="run" />
     <Tabs v-else-if="snapshot" :model-value="tab" @update:model-value="onTab">
       <TabsList aria-label="设置分区">

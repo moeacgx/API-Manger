@@ -460,6 +460,32 @@ async function request<T>(path: string, options: RequestOptions): Promise<T> {
   }
 }
 
+export interface PlanDefaults {
+  revision: number
+  rounds: number
+  interval_seconds: number
+  minimum_observation_seconds: number
+}
+
+async function planDefaults(options: RequestOptions): Promise<PlanDefaults> {
+  const data = await request<PlanDefaults>('/plan-defaults', options)
+  if (!data || !Number.isSafeInteger(data.revision) || data.revision < 1 ||
+      !Number.isInteger(data.rounds) || data.rounds < 1 || data.rounds > 20 ||
+      !Number.isInteger(data.interval_seconds) || data.interval_seconds < 1 || data.interval_seconds > 86400 ||
+      !Number.isInteger(data.minimum_observation_seconds) || data.minimum_observation_seconds < 0 || data.minimum_observation_seconds > 604800) {
+    throw new QualityApiError('invalid_response')
+  }
+  return data
+}
+
+export function fetchPlanDefaults(signal?: AbortSignal) {
+  return planDefaults({ signal })
+}
+
+export function savePlanDefaults(body: PlanDefaults) {
+  return planDefaults({ method: 'PUT', body })
+}
+
 export function fetchPlans(
   query: { after?: string } = {},
   options: QualityRequestOptions = {},

@@ -1,6 +1,7 @@
 //! 正式 Cookie/同源路由；所有写命令还会在业务事务中重验权限。
 use super::*;
 use api_manger_quality_jobs::{Error as QualityError, domain::*};
+use api_manger_quality_jobs::postgres::PlanDefaults;
 
 struct QualityHttpError(QualityError);
 impl From<QualityError> for QualityHttpError {
@@ -27,6 +28,7 @@ impl IntoResponse for QualityHttpError {
 }
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/quality/plan-defaults", get(defaults).put(save_defaults))
         .route("/api/v1/quality/plans", get(plans))
         .route("/api/v1/quality/plans/{key}", get(plan).put(save))
         .route("/api/v1/quality/plans/{key}/executions", post(enqueue))
@@ -46,6 +48,17 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .layer(DefaultBodyLimit::max(65536))
 }
+async fn defaults(Extension(s): Extension<AppState>) -> Result<Json<PlanDefaults>, QualityHttpError> {
+    Ok(Json(s.quality.plan_defaults().await?))
+}
+
+async fn save_defaults(
+    Extension(s): Extension<AppState>,
+    Json(input): Json<PlanDefaults>,
+) -> Result<Json<PlanDefaults>, QualityHttpError> {
+    Ok(Json(s.quality.save_plan_defaults(input).await?))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlanQuery {

@@ -29,6 +29,7 @@ import IntakeRulesPanel from './IntakeRulesPanel.vue'
 import JobApprovalPanel from './JobApprovalPanel.vue'
 import JobRounds from './JobRounds.vue'
 import RuleEditorDialog from './RuleEditorDialog.vue'
+import TrialStage from './TrialStage.vue'
 import RulePreviewDialog from './RulePreviewDialog.vue'
 import { jobGroupName, jobModelName, jobSiteName } from '@/lib/intake-format'
 
@@ -425,6 +426,7 @@ const personal = usePersonal()
       </TabsList>
 
       <TabsContent value="rules" class="mt-4">
+        <TrialStage :rules="rules.items" />
         <IntakeRulesPanel
           :state="rules"
           :groups="rulesByPurpose"

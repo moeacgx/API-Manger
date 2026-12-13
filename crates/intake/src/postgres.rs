@@ -118,6 +118,37 @@ async fn register_plan(conn: &mut PgConnection, plan: &Plan) -> Result<(), Error
 }
 
 impl Intake {
+    pub async fn trial_actor(&self) -> Result<i64, Error> {
+        let mut tx = self.transaction(false).await?;
+        let actor = self.identity.as_ref().ok_or(Error::Unauthenticated)?.lock(&mut tx).await?;
+        if actor.role != api_manger_access::Role::Administrator { return Err(Error::Forbidden); }
+        Ok(actor.id)
+    }
+
+    /// Re-evaluate the selected line under the same locks as the quality operation.
+    pub async fn trial_facts(&self, conn: &mut PgConnection, id: &str, version: i64, line: &str)
+        -> Result<Value, Error> {
+        let actor = self.identity.as_ref().ok_or(Error::Unauthenticated)?.installation(conn,true).await?;
+        lock_rules(conn,false).await?;
+        self.rule_scope(conn,id,version,Permission::Configure).await?;
+        let rules = rules_on(conn).await?;
+        let rule = find_rule(&rules,id)?;
+        if rule.version != version || !rule.spec.enabled { return Err(Error::Conflict); }
+        Catalog::lock_intake_line(conn,line).await?;
+        let candidate = Catalog::intake_candidate_on(conn,line).await?.ok_or(Error::NotFound)?;
+        let origin = Catalog::trial_origin(conn,line,actor.id).await?;
+        let now = sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(&mut *conn).await?;
+        let item = preview_item(&rule,&rules,candidate,now)?;
+        if !item.eligible || item.suggested_only || item.candidate.quote_id.is_none() {
+            return Ok(json!({"blocked":item.reasons}));
+        }
+        let c = item.candidate;
+        Ok(json!({"actor":actor.id,"target":rule.spec.target,"origin":origin,
+            "site":c.site_id,"group":c.group_id,"model":c.model_key,"line":line,
+            "versions":[c.site_version,c.group_version,c.line_version],"quote":c.quote_id,
+            "price":item.effective_multiplier,"tags":c.confirmed_tags}))
+    }
+
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,

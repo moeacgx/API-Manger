@@ -87,6 +87,7 @@ export interface UpdateRuleInput {
 
 /** 候选线路身份；后端还会带站点/分组名称、上架与授权状态、版本与标签。 */
 export interface Candidate {
+  quote_id?: string | null
   quote?: {
     nominal_multiplier: string | null
     already_effective: boolean
@@ -613,6 +614,19 @@ export interface IntakeRequestOptions {
   signal?: AbortSignal
   timeoutMs?: number
   fetchImpl?: typeof fetch
+}
+
+export interface IntakeTrial {
+  job_id: string; model: string; account: string; group: string; plan: string
+  state: string; reason: string; seconds: number; start: string | null; end: string | null
+}
+export function trials() { return request<{ items: IntakeTrial[] }>('/trials', {}) }
+export function stopTrial(id: string) {
+  return request<unknown>(`/trials/${encodeURIComponent(id)}/stop`, { method: 'POST' })
+}
+export function startTrial(body: { rule_id: string; rule_version: number; line_id: string; quote_id: string;
+  plan_key: string; plan_version: number; observation_seconds: number }) {
+  return request<{ job_id?: string; blocked?: string | string[]; reused?: boolean }>('/trials', { method: 'POST', body })
 }
 
 export function fetchRules(

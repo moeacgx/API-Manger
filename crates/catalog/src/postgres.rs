@@ -833,6 +833,23 @@ impl Catalog {
     }
 
     /// 稳定键集扫描，数据库最多返回 limit 条；scope 固定创建执行时已提交的线路集合。
+    pub async fn trial_origin(conn: &mut sqlx::PgConnection, line: &str, actor: i64) -> Result<Value,Error> {
+        let origin = sqlx::query_scalar::<_,Value>(r#"
+            SELECT jsonb_build_object('account',a.id,'upstream',ag.upstream_key,
+                'connection',c.version,'grant',perm.generation,'vendor',v.key,'vendor_version',mv.version)
+            FROM catalog_lines l JOIN catalog_account_groups ag ON ag.group_id=l.group_id
+            JOIN catalog_account_directory a ON a.site_id=ag.site_id AND a.id=ag.account_id
+            JOIN catalog_site_api_connections c ON c.site_id=a.site_id AND c.account_id=a.id AND c.envelope_scope='account'
+            JOIN catalog_site_api_grants perm ON perm.site_id=c.site_id AND perm.account_id=c.account_id
+              AND perm.method=c.method AND perm.api_base_url=c.api_base_url
+            JOIN catalog_group_model_vendors mv ON mv.group_id=l.group_id AND mv.model_key=l.model_key AND mv.state='confirmed'
+            JOIN catalog_vendors v ON v.key=mv.vendor_key AND v.active
+            WHERE l.id=$1 AND (a.actor_id IS NULL OR a.actor_id=$2) AND perm.enabled AND perm.expires_at>clock_timestamp()
+            FOR SHARE OF c,perm,mv,v
+        "#).bind(line).bind(actor).fetch_optional(conn).await?;
+        origin.ok_or(Error::Forbidden)
+    }
+
     pub async fn intake_origins(
         conn: &mut sqlx::PgConnection, groups: &[String], actor: Option<i64>,
     ) -> Result<std::collections::BTreeMap<String,(Option<String>,String,String)>, Error> {

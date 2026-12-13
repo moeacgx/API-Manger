@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import type { LineItem } from '@/api/catalog'
-import { QualityApiError, qualityApi, type PlanDetail, type PlanSpec, type QualityApi, type QualityTarget, type QualityTargetOption, type QualityTargetPage } from '@/api/quality'
+import { QualityApiError, qualityApi, type CheckKind, type PlanDetail, type PlanSpec, type QualityApi, type QualityTarget, type QualityTargetOption, type QualityTargetPage } from '@/api/quality'
 import type { QualityController } from '@/composables/useQuality'
 import { hasLiveJobs } from '@/composables/useQuality'
 import { Button } from '@/components/ui/button'
@@ -10,24 +10,24 @@ import { Label } from '@/components/ui/label'
 import { buildSpec, emptyDraft } from '@/lib/quality-draft'
 import { describeQualityError } from '@/lib/quality-error'
 import { describeReason, formatBudget, sourceCopy } from '@/lib/quality-format'
-import { QUALITY_TESTS, type QualityTestKind } from '@/lib/quality-tests'
+import { qualityTestFor } from '@/lib/quality-tests'
 
 const props = defineProps<{
   quality: QualityController
   api?: QualityApi
-  kind: QualityTestKind
+  kind: CheckKind
   initialTarget?: LineItem | null
   initialModelKey?: string | null
   reusePlan?: PlanDetail | null
   reuseNonce?: number
 }>()
 const emit = defineEmits<{
-  'update:kind': [kind: QualityTestKind]
+  'update:kind': [kind: CheckKind]
   'execution-context': [key: string | null]
   busy: [value: boolean]
 }>()
 const client = props.api ?? qualityApi
-const item = computed(() => QUALITY_TESTS.find(item => item.kind === props.kind)!)
+const item = computed(() => qualityTestFor(props.kind))
 const query = ref(props.initialModelKey ?? '')
 const page = ref<QualityTargetPage | null>(null)
 const selectionOpen = ref(false)
@@ -71,7 +71,7 @@ const reason = computed(() => {
 })
 const built = computed(() => {
   const current = target.value
-  if (!current || props.kind === 'request_mapping') return null
+  if (!current) return null
   const draft = emptyDraft()
   draft.name = planName.value.trim() || `${item.value.label} ${current.model_name}`
   draft.rounds = rounds.value
@@ -85,7 +85,7 @@ const built = computed(() => {
     line_id: current.line_id, group_id: current.group_id,
     site_name: current.site_name, group_name: current.group_name,
     model_name: current.model_name, model_key: current.model_key, listed: current.listed,
-    checks: [{ kind: props.kind, mode: 'required', samples: samples.value, minimum_samples: samples.value }],
+    checks: [{ kind: item.value.kind, mode: 'required', samples: samples.value, minimum_samples: samples.value }],
   }]
   return buildSpec(draft)
 })

@@ -2,7 +2,7 @@
 import { computed, onDeactivated, ref } from 'vue'
 import { ArrowLeft, Info, ListChecks, ShieldOff, TriangleAlert, X } from '@lucide/vue'
 import type { fetchLines, LineItem } from '@/api/catalog'
-import type { ArtifactFile, PlanDetail, PlanSpec, QualityApi, QualityJob } from '@/api/quality'
+import type { ArtifactFile, CheckKind, PlanDetail, PlanSpec, QualityApi, QualityJob } from '@/api/quality'
 import type { ComparisonApi } from '@/api/quality-comparison'
 import { isValidSiteId, QualityApiError } from '@/api/quality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -17,7 +17,7 @@ import PlanEditorDialog from './PlanEditorDialog.vue'
 import PlanHeader from './PlanHeader.vue'
 import PlanList from './PlanList.vue'
 import QuickTestPanel from './QuickTestPanel.vue'
-import { QUALITY_TESTS, type QualityTestKind } from '@/lib/quality-tests'
+import { QUALITY_TESTS, qualityTestFor } from '@/lib/quality-tests'
 
 // 正式「模型测试」管理端。
 // - 与 M1 模拟试测分开展示，名称、来源和证据都明确区分。
@@ -106,7 +106,11 @@ const editorOpen = ref(false)
 const editorMode = ref<'create' | 'edit'>('create')
 /** First-use controls are independent of plan/history availability. */
 const view = ref<'evidence' | 'plans'>('evidence')
-const testKind = ref<QualityTestKind>('availability')
+const testKind = ref<CheckKind>('availability')
+
+function selectKind(kind: CheckKind) {
+  testKind.value = qualityTestFor(kind).kind
+}
 const quickBusy = ref(false)
 const quickKey = ref<string | null>(null)
 const reusePlan = ref<PlanDetail | null>(null)
@@ -259,7 +263,7 @@ onDeactivated(() => {
       <p class="text-[11px] text-muted-foreground">通过只成为「待确认候选」，不自动入库或同步</p>
       <HelpTip label="统计口径与执行边界">
         <p>
-          八项入口始终可查看，各测项独立统计；完成样本计入通过率，未测、证据不足与不适用单列，不跨类型合并。
+          各测项独立统计。完成样本计入通过率，未测、证据不足与不适用单列。可用性详情可查看请求配置和样本记录。
         </p>
         <p class="mt-1.5">
           方案在独立质量队列运行真实测项；通过只成为「待确认候选」，不自动入库或同步。
@@ -303,11 +307,11 @@ onDeactivated(() => {
     </Alert>
 
     <div v-if="view === 'evidence'" class="space-y-3">
-      <div class="grid grid-cols-4 gap-1.5 lg:grid-cols-8" role="group" aria-label="选择测试项目">
+      <div class="grid grid-cols-4 gap-1.5 lg:grid-cols-7" role="group" aria-label="选择测试项目">
         <Button v-for="item in QUALITY_TESTS" :key="item.kind" :variant="testKind === item.kind ? 'default' : 'outline'" class="h-auto min-h-10 whitespace-normal px-1.5 py-2 text-xs" :aria-pressed="testKind === item.kind" :disabled="quickBusy" @click="testKind = item.kind">{{ item.label }}</Button>
       </div>
       <QuickTestPanel
-        :quality="quality" :api="api" v-model:kind="testKind"
+        :quality="quality" :api="api" :kind="testKind" @update:kind="selectKind"
         :initial-target="initialTarget" :initial-model-key="initialModelKey"
         :reuse-plan="reusePlan" :reuse-nonce="reuseNonce"
         @busy="quickBusy = $event" @execution-context="setQuickContext"
@@ -361,7 +365,7 @@ onDeactivated(() => {
         v-else
         :state="evidence"
         :active-kind="testKind"
-        @update:active-kind="testKind = $event"
+        @update:active-kind="selectKind"
         :line-names="mergedNames"
         :preference-owner="preferenceOwner"
         :can-edit-channel="canEditChannel"

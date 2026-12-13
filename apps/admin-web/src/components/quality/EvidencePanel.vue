@@ -20,7 +20,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { evidenceWindowError, type EvidenceState } from '@/composables/useQuality'
 import { formatTimestamp } from '@/lib/catalog-format'
-import type { QualityTestKind } from '@/lib/quality-tests'
+import { qualityTestFor } from '@/lib/quality-tests'
 import { describeQualityError, isQualityRetryable } from '@/lib/quality-error'
 import {
   CHECK_KINDS,
@@ -57,7 +57,7 @@ import QualityModelCards from './QualityModelCards.vue'
 
 const props = defineProps<{
   state: EvidenceState
-  activeKind?: QualityTestKind
+  activeKind?: CheckKind
   lineNames: Record<string, string>
   /** 当前账号 id 的字符串；为空时不读写浏览器偏好。 */
   preferenceOwner?: string | null
@@ -82,7 +82,7 @@ const emit = defineEmits<{
   refresh: []
   open: [item: EvidenceItem]
   'open-channel': [{ siteId: string; intent: 'groups' | 'edit' }]
-  'update:active-kind': [kind: QualityTestKind]
+  'update:active-kind': [kind: CheckKind]
 }>()
 
 const SOURCE_OPTIONS: { value: Source | null; label: string }[] = [
@@ -100,6 +100,7 @@ const untilLocal = ref('')
 const sourceDraft = ref<Source | null>(null)
 const selected = ref<EvidenceItem | ComparisonDrawerItem | null>(null)
 const chosenTab = ref<Tab | null>(null)
+const requestedKind = computed(() => props.activeKind == null ? null : qualityTestFor(props.activeKind).kind)
 const historyView = ref<'records' | 'comparison'>('records')
 const modelFilter = ref('')
 const groupFilter = ref('')
@@ -177,12 +178,11 @@ const panelItems = computed<EvidenceItem[]>(() => {
   if (evidenceBlocked.value) return []
   const site = effectiveSiteId.value
   return props.state.items.filter((item) => {
-    if (props.activeKind === 'request_mapping') return false
     if (!isVisibleEvidence(item)) return !modelFilter.value && !groupFilter.value
     if (localSiteFilter.value && readEvidenceCatalog(item)?.siteId !== site) return false
     if (modelFilter.value && item.snapshot.binding.request_model !== modelFilter.value) return false
     if (groupFilter.value && item.snapshot.binding.group_id !== groupFilter.value) return false
-    return !props.activeKind || item.evidence.checks.some(check => check.kind === props.activeKind)
+    return !requestedKind.value || item.evidence.checks.some(check => check.kind === requestedKind.value)
   })
 })
 
@@ -284,8 +284,7 @@ const otherItems = computed(() => panelItems.value.filter((item) => checksOf(ite
 
 /** 应用筛选后某个测项可能整体消失：页签回落到仍然存在的第一个类型。 */
 const activeTab = computed<Tab | null>(() => {
-  if (props.activeKind === 'request_mapping') return null
-  if (props.activeKind) return props.activeKind
+  if (requestedKind.value) return requestedKind.value
   const chosen = chosenTab.value
   if (chosen === 'other' && otherItems.value.length > 0) return 'other'
   if (chosen && chosen !== 'other' && presentKinds.value.includes(chosen)) return chosen
@@ -526,7 +525,7 @@ function errorCopy() {
     </div>
     <p v-if="historyView === 'comparison'" class="text-xs text-muted-foreground">模型与分组筛选限定已加载记录及比较口径的发现。渠道对比仍使用服务端完整口径汇总，精确分组与日期在渠道下钻中查看，不把本地筛选当作服务端统计分母。</p>
     <p v-if="state.phase === 'ready' && state.items.length > 0 && panelItems.length === 0" class="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
-      当前测项、模型或分组下没有可展示记录。没有样本不代表通过或 0%；请求映射尚无独立正式证据。
+      当前测项、模型或分组下没有可展示记录。无有效样本时通过率显示为“—”。
     </p>
 
     <!-- 紧凑筛选条：时间窗、来源与渠道只缩小当前查询，不改变统计口径。 -->
@@ -761,7 +760,7 @@ function errorCopy() {
         </summary>
 
         <div class="space-y-3 border-t px-3 py-3">
-      <!-- Standalone uses all contract kinds; QualityPage owns the eight primary entries. -->
+          <!-- 独立使用时在这里选择测项，页面内复用顶部选择。 -->
           <div
             v-if="activeTab !== null && !props.activeKind"
             class="flex flex-wrap items-center gap-x-1 gap-y-1 border-b"

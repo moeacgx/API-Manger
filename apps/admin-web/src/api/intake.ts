@@ -87,6 +87,8 @@ export interface UpdateRuleInput {
 
 /** 候选线路身份；后端还会带站点/分组名称、上架与授权状态、版本与标签。 */
 export interface Candidate {
+  listed?: boolean
+  group_listed?: boolean
   quote_id?: string | null
   quote?: {
     nominal_multiplier: string | null
@@ -617,10 +619,18 @@ export interface IntakeRequestOptions {
 }
 
 export interface IntakeTrial {
+  target: RuleTarget; version: number; rounds: number[] | null; reviewed_at: string | null
   job_id: string; model: string; account: string; group: string; plan: string
   state: string; reason: string; seconds: number; start: string | null; end: string | null
 }
-export function trials() { return request<{ items: IntakeTrial[] }>('/trials', {}) }
+export function trials(page = 1, stage = '') {
+  return request<{ items: IntakeTrial[]; total: number }>(`/trials?page=${page}&stage=${encodeURIComponent(stage)}`.replace(/&stage=$/, ''), {})
+}
+export function batchTrials(account_id: string, group_id: string, items: Parameters<typeof startTrial>[0][]) {
+  return request<{items: Awaited<ReturnType<typeof startTrial>>[]}>('/trials/batch', {
+    method: 'POST', body: { account_id, group_id, items }, timeoutMs: 60000,
+  })
+}
 export function stopTrial(id: string) {
   return request<unknown>(`/trials/${encodeURIComponent(id)}/stop`, { method: 'POST' })
 }

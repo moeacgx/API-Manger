@@ -262,7 +262,7 @@ function paneErrorCopy() {
           <div class="flex items-baseline justify-between gap-2 px-1 pb-2">
             <h3 class="text-xs font-semibold text-foreground">
               站点库
-              <span class="font-normal tabular-nums text-muted-foreground">{{ state.items.length }}</span>
+              <span class="font-normal tabular-nums text-muted-foreground">本页 {{ state.items.length }} / 共 {{ state.total }}</span>
             </h3>
             <span class="text-[11px] text-muted-foreground">
               {{ tab === 'collected' ? '已收录' : '未收录' }}

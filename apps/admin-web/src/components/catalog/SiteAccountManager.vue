@@ -6,12 +6,16 @@ import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import SiteApiConnectionPanel from './SiteApiConnectionPanel.vue'
 import type { SiteConnectionApi } from '@/api/site-api-connection'
+import { formatTimestamp } from '@/lib/catalog-format'
 
 const props = defineProps<{ siteId: string; siteName: string; connectionApi?: SiteConnectionApi }>()
 const emit = defineEmits<{ 'open-group': [target: { siteId: string; groupId: string }] }>()
 const accounts = ref<SiteAccounts | null>(null)
 const groupRows = ref<GroupCatalogRow[]>([])
+const groupTotal = ref(0)
+const groupPage = ref(1)
 const groupLoading = ref(false)
+const groupError = ref<string | null>(null)
 const selectedId = ref('')
 const loading = ref(false)
 const saving = ref(false)
@@ -19,6 +23,8 @@ const error = ref<string | null>(null)
 const editingName = ref('')
 let controller: AbortController | null = null
 let generation = 0
+let groupController: AbortController | null = null
+let groupGeneration = 0
 const groupKey = ref('')
 const groupName = ref('')
 const legacyDialogOpen = ref(false)
@@ -40,11 +46,13 @@ async function load(preferId?: string) {
     if (seq !== generation) return
     accounts.value = data
     const preferred = preferId ?? selectedId.value
-    selectedId.value = data.items.some((item) => item.id === preferred)
+    const nextId = data.items.some((item) => item.id === preferred)
       ? preferred
       : data.items[0]?.id ?? ''
-    editingName.value = data.items.find((item) => item.id === selectedId.value)?.display_name ?? ''
-    await loadGroups()
+    const selectionChanged = selectedId.value !== nextId
+    selectedId.value = nextId
+    editingName.value = data.items.find((item) => item.id === nextId)?.display_name ?? ''
+    if (!selectionChanged) await loadGroups()
   } catch {
     if (seq === generation) error.value = '读取账号列表失败，请重试。'
   } finally {
@@ -52,17 +60,33 @@ async function load(preferId?: string) {
   }
 }
 
-async function loadGroups() {
+async function loadGroups(page = groupPage.value) {
+  groupController?.abort()
+  const current = new AbortController()
+  groupController = current
+  const seq = ++groupGeneration
+  groupPage.value = page
+  groupError.value = null
   const account = selected.value
-  if (!account) { groupRows.value = []; return }
+  if (!account) {
+    groupRows.value = []
+    groupTotal.value = 0
+    groupLoading.value = false
+    return
+  }
   groupLoading.value = true
   try {
-    const result = await fetchGroupCatalog({ scope: 'all', site_id: props.siteId, account_id: account.id, page: 1, limit: 100 })
+    const result = await fetchGroupCatalog({ scope: 'all', site_id: props.siteId, account_id: account.id, page, limit: 25 }, { signal: current.signal })
+    if (seq !== groupGeneration || selectedId.value !== account.id) return
     groupRows.value = result.items.filter((row) => row.record_kind !== 'public_reference')
+    groupTotal.value = result.total
   } catch {
-    groupRows.value = []
+    if (seq === groupGeneration) {
+      groupRows.value = []
+      groupError.value = '读取本账号分组失败；可重新读取，不会切换到其他账号。'
+    }
   } finally {
-    groupLoading.value = false
+    if (seq === groupGeneration) groupLoading.value = false
   }
 }
 
@@ -140,6 +164,10 @@ async function addGroup() {
 }
 
 watch(() => props.siteId, () => {
+  groupController?.abort()
+  groupGeneration++
+  groupRows.value = []
+  groupTotal.value = 0
   accounts.value = null
   selectedId.value = ''
   editingName.value = ''
@@ -147,10 +175,17 @@ watch(() => props.siteId, () => {
 })
 watch(selectedId, (id) => {
   editingName.value = accounts.value?.items.find((item) => item.id === id)?.display_name ?? ''
-  void loadGroups()
-})
+  groupRows.value = []
+  groupTotal.value = 0
+  void loadGroups(1)
+}, { flush: 'sync' })
 onMounted(() => void load())
-onBeforeUnmount(() => controller?.abort())
+onBeforeUnmount(() => {
+  controller?.abort()
+  groupController?.abort()
+  generation++
+  groupGeneration++
+})
 </script>
 
 <template>
@@ -166,6 +201,10 @@ onBeforeUnmount(() => controller?.abort())
     <div v-if="accounts?.legacy_pending" class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
       <span>此站点存在旧站级连接，尚不能映射到账号；它不会用于下方任何账号。</span>
       <Button variant="outline" size="sm" @click="legacyDialogOpen = true">核对并选择唯一归属账号</Button>
+    </div>
+    <div role="status" class="rounded-md border-l-2 border-muted-foreground/40 bg-muted/40 px-3 py-2 text-sm">
+      <p class="font-medium">账号分组自动同步尚不可用</p>
+      <p class="mt-1 text-xs text-muted-foreground">当前只读接入验证没有对应的账号分组读取接口和后台消费任务。保存连接或验证许可不会同步分组；此处只显示已导入或目录中已有的数据。</p>
     </div>
     <div v-if="accounts" class="grid gap-4 lg:grid-cols-[minmax(15rem,0.8fr)_minmax(0,1.2fr)]">
       <div class="space-y-3 rounded-lg border p-3">
@@ -204,14 +243,26 @@ onBeforeUnmount(() => controller?.abort())
         <section v-if="selected" class="space-y-2 border-t pt-3" aria-label="所选账号分组">
           <h4 class="text-sm font-medium">该账号的分组</h4>
           <p v-if="groupLoading" role="status" class="text-xs text-muted-foreground">读取分组…</p>
-          <p v-else-if="!groupRows.length" class="text-xs text-muted-foreground">没有与此账号关联的分组。其他账号的同名分组不会显示在此处。</p>
+          <p v-else-if="groupError" role="alert" class="text-xs text-destructive">{{ groupError }}</p>
+          <p v-else-if="!groupRows.length" class="text-xs text-muted-foreground">没有与此账号关联的目录分组。其他账号的同名分组不会显示在此处。</p>
           <ul v-else class="space-y-1">
             <li v-for="group in groupRows" :key="group.row_id">
-              <Button v-if="group.group_id" variant="ghost" size="sm" class="h-auto max-w-full whitespace-normal text-left" @click="emit('open-group', { siteId: props.siteId, groupId: group.group_id })">
-                {{ group.group_name }} · {{ group.upstream_key }} · {{ group.raw_multiplier ?? '倍率未知' }}
-              </Button>
+              <div class="flex min-w-0 flex-wrap items-start justify-between gap-2 border-t py-2 first:border-t-0">
+                <div class="min-w-0">
+                  <p class="font-medium">{{ group.group_name }} <span class="font-normal text-muted-foreground">· {{ group.raw_multiplier ?? '原始倍率未知' }}</span></p>
+                  <p class="break-all text-xs text-muted-foreground">上游组 {{ group.upstream_key }} · {{ group.line_count }} 个模型 · {{ group.source_references[0]?.source ?? '出处未知' }} · {{ group.source_references[0]?.captured_at ? formatTimestamp(group.source_references[0].captured_at) : '时间未知' }}</p>
+                </div>
+                <Button v-if="group.group_id" variant="ghost" size="sm" class="h-auto whitespace-normal text-left" @click="emit('open-group', { siteId: props.siteId, groupId: group.group_id })">查看分组</Button>
+              </div>
             </li>
           </ul>
+          <div v-if="groupTotal > 0" class="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-xs text-muted-foreground">
+            <span>本页 {{ groupRows.length }} 条 / 共 {{ groupTotal }} 条</span>
+            <div class="flex gap-2">
+              <Button variant="outline" size="sm" :disabled="groupLoading || groupPage <= 1" @click="loadGroups(groupPage - 1)">上一页</Button>
+              <Button variant="outline" size="sm" :disabled="groupLoading || groupPage * 25 >= groupTotal" @click="loadGroups(groupPage + 1)">下一页</Button>
+            </div>
+          </div>
           <details class="rounded-md border p-2">
             <summary class="cursor-pointer text-sm">新增本账号分组</summary>
             <div class="mt-2 space-y-2">

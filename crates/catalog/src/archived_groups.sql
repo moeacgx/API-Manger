@@ -15,7 +15,7 @@ batches AS MATERIALIZED (
 ), archived AS MATERIALIZED (
     SELECT DISTINCT ON (b.source_instance,c.channel_id,f.data->>'id')
       b.source_instance,c.channel_id,c.site_id,c.data AS channel_data,f.data AS group_data,
-      r.target_id AS group_id,b.snapshot_id,b.source_revision,b.exported_at
+      r.target_id AS group_id,b.snapshot_id,b.source_revision,b.exported_at,b.batch
     FROM batches b JOIN catalog_apw_facts f USING(batch)
     JOIN catalog_apw_receipts r USING(batch,kind,ordinal)
     JOIN channels c ON c.batch=b.batch AND c.channel_id=f.data->>'channel_id'

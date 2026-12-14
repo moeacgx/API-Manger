@@ -10,6 +10,7 @@ import { collectionStatus, siteEntryText } from '@/lib/catalog-format'
 import MetadataEditorDialog from './MetadataEditorDialog.vue'
 import SiteAccountManager from './SiteAccountManager.vue'
 import SiteGroupBrowser from './SiteGroupBrowser.vue'
+import SiteTokenHistory from './SiteTokenHistory.vue'
 import SiteIcon from './SiteIcon.vue'
 
 const props = defineProps<{
@@ -26,12 +27,13 @@ const emit = defineEmits<{
   'group-created': []
 }>()
 const name = ref(props.site.name)
-const panel = ref(props.admin ? props.initialPanel : 'groups')
+const panel = ref<typeof props.initialPanel | 'tokens'>(props.admin ? props.initialPanel : 'groups')
 const manager = ref<InstanceType<typeof SiteAccountManager> | null>(null)
 const editor = ref<InstanceType<typeof MetadataEditorDialog> | null>(null)
 const content = ref<HTMLElement | null>(null)
 const accountId = ref('')
 const accounts = computed(() => manager.value?.accounts?.items)
+const currentAccount = computed(() => accounts.value?.find(item => item.id === accountId.value))
 const role = useAdminRole({ autoLoad: false })
 const scope = computed(() => accounts.value ? (accounts.value.some(item => item.configured) ? 'collected' : 'uncollected') : props.site.collection_state)
 const busy = computed(() => props.refreshing || !!manager.value?.busy || !!editor.value?.saving)
@@ -45,7 +47,7 @@ watch(panel, value => {
   if (content.value) content.value.scrollTop = 0
 }, { immediate: true })
 watch(() => manager.value?.selectedId, id => {
-  if (panel.value === 'accounts' || accountId.value) accountId.value = id ?? ''
+  if (panel.value === 'accounts' || panel.value === 'tokens' || accountId.value) accountId.value = id ?? ''
 })
 watch(accounts, (items, previous) => {
   if (items && !previous && (scope.value !== props.site.collection_state ||
@@ -96,8 +98,8 @@ function filterAccount(event: Event) {
 }
 function switchPanel(value: string | number) {
   if (busy.value || pending.value || !props.admin) return
-  if (value !== 'groups' && value !== 'edit' && value !== 'accounts') return
-  if (value === 'accounts' || panel.value === 'accounts') accountId.value = manager.value?.selectedId ?? ''
+  if (value !== 'groups' && value !== 'tokens' && value !== 'edit' && value !== 'accounts') return
+  if (value === 'accounts' || value === 'tokens' || panel.value === 'accounts') accountId.value = manager.value?.selectedId ?? ''
   panel.value = value
 }
 function jumpTo(value: 'groups' | 'accounts') {
@@ -113,7 +115,7 @@ function saved(metadata: CatalogMetadata) {
 
 <template>
   <Dialog :open="true" @update:open="open => { if (!open) close() }">
-    <DialogContent class="site-dialog max-h-[94dvh] w-[min(96vw,41rem)] min-w-0 overflow-hidden rounded-xl [overflow-wrap:anywhere]"
+    <DialogContent class="site-dialog max-h-[94dvh] w-[min(96vw,72rem)] min-w-0 overflow-hidden rounded-xl [overflow-wrap:anywhere]"
       @close-auto-focus="(event: Event) => event.preventDefault()" @escape-key-down="(event: KeyboardEvent) => { if (busy) event.preventDefault() }">
       <header class="flex shrink-0 items-center gap-3 px-4 py-3 sm:px-5">
         <SiteIcon :site-id="site.id" :name="name" />
@@ -126,19 +128,29 @@ function saved(metadata: CatalogMetadata) {
       <Tabs :model-value="panel" class="flex min-h-0 flex-col" :inert="!!pending || refreshing" @update:model-value="switchPanel">
         <TabsList aria-label="站点操作" class="shrink-0 rounded-none border-b bg-card px-2 py-0 [&_[role=tab]]:rounded-none [&_[role=tab]]:border-b-2 [&_[role=tab]]:border-transparent [&_[role=tab]]:px-2 [&_[aria-selected=true]]:border-primary [&_[aria-selected=true]]:text-primary [&_[aria-selected=true]]:shadow-none">
           <TabsTrigger value="groups" :disabled="busy">分组</TabsTrigger>
+          <TabsTrigger v-if="admin" value="tokens" :disabled="busy">令牌</TabsTrigger>
           <TabsTrigger v-if="admin" value="accounts" :disabled="busy">账号与接入</TabsTrigger>
           <TabsTrigger v-if="admin" value="edit" :disabled="busy">编辑资料</TabsTrigger>
         </TabsList>
         <div ref="content" class="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5">
-          <TabsContent value="groups" class="space-y-3">
-            <label v-if="accounts?.length" class="flex min-w-0 items-center gap-2 text-sm">账号
+          <div v-if="admin && (panel === 'groups' || panel === 'tokens')" class="mb-3">
+            <p v-if="manager?.error" class="text-xs text-destructive" role="alert">账号列表读取失败，可在「账号与接入」中重试。</p>
+            <p v-else-if="!accounts || manager?.loading" role="status" class="text-sm">正在读取账号…</p>
+            <label v-else-if="accounts.length" class="flex min-w-0 items-center gap-2 text-sm">账号
               <select :value="accountId" :disabled="manager?.loading" class="h-10 min-w-0 flex-1 rounded-md border bg-background px-2" @change="filterAccount">
-                <option value="">站点目录（全部分组）</option>
+                <option v-if="panel === 'groups'" value="">站点目录（全部分组）</option>
+                <option v-else disabled value="">选择账号查看历史记录</option>
                 <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.display_name }} · {{ account.id }}</option>
               </select>
             </label>
-            <p v-else-if="manager?.error" class="text-xs text-destructive">账号列表读取失败，可在「账号与接入」中重试。</p>
-            <SiteGroupBrowser :key="accountId" :site="site" :account-id="accountId" @detail="id => request(() => emit('detail', id))" />
+            <p v-else-if="panel === 'tokens'" class="text-sm">尚未接入账号，无法关联令牌历史。</p>
+          </div>
+          <TabsContent value="groups" class="space-y-3">
+            <SiteGroupBrowser v-if="panel === 'groups' && (!accountId || (currentAccount && !manager?.error && !manager?.loading))" :key="accountId" :site="site" :account-id="accountId" @detail="id => request(() => emit('detail', id))" />
+          </TabsContent>
+          <TabsContent v-if="admin" value="tokens">
+            <SiteTokenHistory v-if="panel === 'tokens' && currentAccount && !manager?.loading && !manager?.error"
+              :key="accountId" :site-id="site.id" :account-id="accountId" :configured="currentAccount.configured" />
           </TabsContent>
           <TabsContent v-if="admin" value="accounts" force-mount class="data-[state=inactive]:hidden">
             <SiteAccountManager ref="manager" embedded :active="panel === 'accounts'" :site-id="site.id" :site-name="name"

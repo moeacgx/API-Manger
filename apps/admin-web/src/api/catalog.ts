@@ -176,6 +176,8 @@ export interface GroupCatalogSourceReference {
 }
 
 export interface GroupCatalogRow {
+  section_key?: string
+  lowest_quote?: { model_key: string; checked_at: string; effective_multiplier: string } | null
   row_id: string
   record_kind: 'catalog_group' | 'account_group' | 'public_reference'
   site_id: string | null
@@ -320,6 +322,7 @@ export interface GroupModelVendorReceipt {
 }
 
 export interface GroupCatalogQuery {
+  section?: string
   scope?: 'all' | CollectionState
   site_id?: string
   account_id?: string
@@ -336,6 +339,7 @@ export interface GroupCatalogQuery {
 }
 
 export interface GroupCatalogResult {
+  sections?: { key: string; name: string; count: number }[]
   items: GroupCatalogRow[]
   total: number
   page: number
@@ -518,6 +522,7 @@ export function fetchGroupCatalog(
   options: CatalogRequestOptions = {},
 ): Promise<GroupCatalogResult> {
   const suffix = buildQuery({
+    section: query.section,
     scope: query.scope ?? 'all',
     site_id: query.site_id,
     account_id: query.account_id,
@@ -577,6 +582,28 @@ export function saveModelVendorRule(
   options: CatalogRequestOptions = {},
 ): Promise<ModelVendorRuleRecord> {
   return request<ModelVendorRuleRecord>('/model-vendor-rules', { method: 'PUT', body: input, ...options })
+}
+
+export interface TokenHistory {
+  site_id: string
+  account_id: string
+  mapped: boolean
+  page: number
+  limit: number
+  total: number
+  items: {
+    exported_at: string
+    enabled_at_export: boolean
+    recorded_group_name: string | null
+    linked_groups: string[]
+    main_model: string | null
+    selected_models: string[]
+  }[]
+}
+
+export function fetchTokenHistory(site: string, account: string, page: number, limit: number, options: CatalogRequestOptions = {}) {
+  const path = `/sites/${encodeURIComponent(site)}/accounts/${encodeURIComponent(account)}/token-history`
+  return request<TokenHistory>(path + buildQuery({ page, limit }), options)
 }
 
 export function fetchSiteAccounts(siteId: string, options: CatalogRequestOptions = {}): Promise<SiteAccounts> {

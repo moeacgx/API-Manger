@@ -422,6 +422,7 @@ fn router_configured(
         .route("/api/v1/catalog/sites", get(sites).post(create_site))
         .route("/api/v1/catalog/imported-channels", get(imported_channels))
         .route("/api/v1/catalog/sites/{id}/accounts", get(site_accounts).post(add_account))
+        .route("/api/v1/catalog/sites/{id}/accounts/{account_id}/token-history", get(token_history))
         .route("/api/v1/catalog/sites/{id}/accounts/{account_id}/resolve-legacy", post(resolve_legacy_account))
         .route("/api/v1/catalog/sites/{id}/accounts/{account_id}", put(rename_account))
         .route("/api/v1/catalog/sites/{id}/accounts/{account_id}/groups/manual", post(account_group))
@@ -901,6 +902,14 @@ async fn site_accounts(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.site_accounts(&id).await?))
+}
+
+async fn token_history(
+    Extension(state): Extension<AppState>,
+    Path((id, account_id)): Path<(String, String)>,
+    Query(query): Query<api_manger_catalog::TokenHistoryQuery>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.token_history(&id, &account_id, query).await?))
 }
 
 async fn add_account(

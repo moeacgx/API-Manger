@@ -9,6 +9,7 @@ pub struct GroupCatalogQuery {
     pub scope: Option<String>,
     pub site_id: Option<String>,
     pub account_id: Option<String>,
+    pub section: Option<String>,
     pub q: Option<String>,
     pub vendor: Option<String>,
     pub platform: Option<String>,
@@ -28,6 +29,15 @@ impl Catalog {
         let page = i64::from(query.page.unwrap_or(1));
         let limit = i64::from(query.limit.unwrap_or(25));
         if page < 1
+            || query.section.as_ref().is_some_and(|section| {
+                query.site_id.as_deref().is_none_or(str::is_empty)
+                    || section.len() > 72
+                    || !(matches!(section.as_str(), "all" | "mixed" | "unknown") || section.starts_with("vendor:"))
+                    || query.scope.as_deref().unwrap_or("all") != "all"
+                    || query.sort.as_deref().unwrap_or("group") != "group"
+                    || query.model_key.is_some() || query.vendor.is_some() || query.platform.is_some()
+                    || query.category_key.is_some() || query.tag_key.is_some() || query.classification_state.is_some()
+            })
             || !(1..=100).contains(&limit)
             || query.q.as_ref().is_some_and(|v| v.len() > 200)
             || query.vendor.as_ref().is_some_and(|v| v.len() > 128)
@@ -93,6 +103,7 @@ impl Catalog {
             .bind(&query.account_id)
             .bind(page)
             .bind(&query.classification_state)
+            .bind(&query.section)
             .fetch_one(&mut *tx)
             .await?;
         if let Some(identity) = &self.identity {

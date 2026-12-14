@@ -17,6 +17,13 @@ pub struct LegacyAccountResolve {
     pub expected_account_version: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenHistoryQuery {
+    pub page: Option<u32>,
+    pub limit: Option<u32>,
+}
+
 impl Catalog {
     async fn account_site(&self, conn: &mut PgConnection, site: &str, write: bool) -> Result<i64, Error> {
         let identity = self.identity.as_ref().ok_or(Error::Unauthenticated)?;
@@ -51,6 +58,25 @@ impl Catalog {
             LEFT JOIN catalog_site_api_connections c ON c.site_id=a.site_id AND c.account_id=a.id
             WHERE a.site_id=$1 AND (a.actor_id IS NULL OR a.actor_id=$2)
         "#).bind(site).bind(actor).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub async fn token_history(&self, site: &str, account: &str, query: TokenHistoryQuery) -> Result<Value, Error> {
+        let page = i64::from(query.page.unwrap_or(1));
+        let limit = i64::from(query.limit.unwrap_or(10));
+        if page == 0 || !(1..=50).contains(&limit) || account.is_empty() || account.len() > 512 {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout='4s'").execute(&mut *tx).await?;
+        let actor = self.account_site(&mut tx, site, false).await?;
+        let result = sqlx::query_scalar::<_, Value>(include_str!("token_history.sql"))
+            .bind(site).bind(account).bind(actor).bind(page).bind(limit)
+            .fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
+        if self.account_site(&mut tx, site, false).await? != actor {
+            return Err(Error::Unauthenticated);
+        }
         tx.commit().await?;
         Ok(result)
     }

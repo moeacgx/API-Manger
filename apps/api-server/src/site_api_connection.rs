@@ -290,7 +290,9 @@ impl Draft {
         };
         if !(0..MAX_VERSION).contains(&self.expected_version)
             || !visible(&self.secret, 2048)
-            || self.account_id.as_ref().is_some_and(|id| id.is_empty() || id.len()>200 || id.chars().any(char::is_control))
+            || self.account_id.as_ref().is_some_and(|id| {
+                id.is_empty() || id.len() > 200 || id.chars().any(char::is_control)
+            })
         {
             return Err(Failure::Invalid);
         }
@@ -403,10 +405,19 @@ fn field(target: &mut Vec<u8>, value: &str) {
     target.extend_from_slice(value.as_bytes());
 }
 
-fn connection_aad(site_id: &str, account_scope: &str, url: &Url, method: MethodKind, version: i64) -> Vec<u8> {
+fn connection_aad(
+    site_id: &str,
+    account_scope: &str,
+    url: &Url,
+    method: MethodKind,
+    version: i64,
+) -> Vec<u8> {
     let mut aad = b"connection\0".to_vec();
     field(&mut aad, site_id);
-    if !account_scope.is_empty() { field(&mut aad, "account"); field(&mut aad, account_scope); }
+    if !account_scope.is_empty() {
+        field(&mut aad, "account");
+        field(&mut aad, account_scope);
+    }
     field(&mut aad, url.as_str());
     field(&mut aad, method.as_str());
     aad.extend_from_slice(&version.to_be_bytes());
@@ -507,7 +518,9 @@ fn seal(
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AccountScopeQuery { account_id: Option<String> }
+struct AccountScopeQuery {
+    account_id: Option<String>,
+}
 
 async fn read(
     State(service): State<Service>,
@@ -518,7 +531,9 @@ async fn read(
     let mut tx = store::begin(&service.pool).await?;
     let actor = administrator(&session.identity, &mut tx).await?;
     store::site(&mut tx, &site_id, false).await?;
-    if let Some(account_id)=scope.account_id.as_deref() { store::verify_visible_account(&mut tx,&site_id,account_id,actor.id).await?; }
+    if let Some(account_id) = scope.account_id.as_deref() {
+        store::verify_visible_account(&mut tx, &site_id, account_id, actor.id).await?;
+    }
     let response = store::view(&mut tx, site_id, scope.account_id, service.keys.is_some()).await?;
     tx.commit().await?;
     Ok(Json(response))
@@ -532,7 +547,9 @@ async fn test(
     body: Result<Json<Draft>, JsonRejection>,
 ) -> Result<Response, Failure> {
     let Json(draft) = body.map_err(|_| Failure::Invalid)?;
-    if scope.account_id != draft.account_id { return Err(Failure::Invalid); }
+    if scope.account_id != draft.account_id {
+        return Err(Failure::Invalid);
+    }
     let url = draft.validate()?;
     let account_scope = draft.account_id.as_deref().unwrap_or("");
     let grant = service
@@ -567,7 +584,9 @@ async fn test(
     let mut tx = store::begin(&service.pool).await?;
     let actor = administrator(&session.identity, &mut tx).await?;
     store::site(&mut tx, &site_id, false).await?;
-    if !account_scope.is_empty() { store::verify_visible_account(&mut tx,&site_id,account_scope,actor.id).await?; }
+    if !account_scope.is_empty() {
+        store::verify_visible_account(&mut tx, &site_id, account_scope, actor.id).await?;
+    }
     let current = store::check(&mut tx, &site_id, account_scope, &url, &draft).await?;
     if current != grant {
         return Err(Failure::Unavailable);
@@ -614,7 +633,9 @@ impl Service {
         let mut tx = store::begin(&self.pool).await?;
         let actor = administrator(&session.identity, &mut tx).await?;
         store::site(&mut tx, site_id, false).await?;
-        if !account_id.is_empty() { store::verify_visible_account(&mut tx,site_id,account_id,actor.id).await?; }
+        if !account_id.is_empty() {
+            store::verify_visible_account(&mut tx, site_id, account_id, actor.id).await?;
+        }
         if self.keys.is_none() {
             return Err(Failure::Unavailable);
         }
@@ -643,7 +664,9 @@ async fn save(
         secret,
         proof,
     }) = body.map_err(|_| Failure::Invalid)?;
-    if scope.account_id != account_id { return Err(Failure::Invalid); }
+    if scope.account_id != account_id {
+        return Err(Failure::Invalid);
+    }
     let draft = Draft {
         account_id,
         expected_version,
@@ -657,7 +680,9 @@ async fn save(
     let mut tx = store::begin(&service.pool).await?;
     let actor = administrator(&session.identity, &mut tx).await?;
     store::site(&mut tx, &site_id, true).await?;
-    if !account_scope.is_empty() { store::verify_visible_account(&mut tx,&site_id,account_scope,actor.id).await?; }
+    if !account_scope.is_empty() {
+        store::verify_visible_account(&mut tx, &site_id, account_scope, actor.id).await?;
+    }
     let keys = service.keys.as_ref().ok_or(Failure::Unavailable)?;
     let grant = store::check_for_save(&mut tx, &site_id, account_scope, &url, &draft).await?;
     let now = store::now(&mut tx).await?;
@@ -686,7 +711,16 @@ async fn save(
         &sealed,
     )
     .await?;
-    store::audit(&mut tx, actor.id, &site_id, account_scope, "save", "committed", version).await?;
+    store::audit(
+        &mut tx,
+        actor.id,
+        &site_id,
+        account_scope,
+        "save",
+        "committed",
+        version,
+    )
+    .await?;
     session.identity.activity(&mut tx).await?;
     let response = store::view(&mut tx, site_id, draft.account_id, true).await?;
     tx.commit().await?;

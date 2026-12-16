@@ -10,13 +10,19 @@ impl Catalog {
         };
         let mut conn = self.pool.acquire().await?;
         let mut auth = sqlx::Connection::begin(&mut *conn).await?;
-        sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *auth).await?;
+        sqlx::query("SET LOCAL lock_timeout='1s'")
+            .execute(&mut *auth)
+            .await?;
         let actor = identity.installation(&mut auth, false).await?;
         auth.commit().await?;
 
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
-        sqlx::query("SET LOCAL statement_timeout='4s'").execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL lock_timeout='1s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout='4s'")
+            .execute(&mut *tx)
+            .await?;
         let statement = format!(
             "WITH viewer AS (SELECT $1::bigint AS actor_id,$2::text AS site_id), {}, {}",
             include_str!("archived_groups.sql"),
@@ -41,7 +47,10 @@ impl Catalog {
             "#
         );
         let result = sqlx::query_scalar::<_, Value>(&statement)
-            .bind(actor.id).bind(site).fetch_one(&mut *tx).await?;
+            .bind(actor.id)
+            .bind(site)
+            .fetch_one(&mut *tx)
+            .await?;
         if identity.installation(&mut tx, false).await?.id != actor.id {
             return Err(Error::Unauthenticated);
         }

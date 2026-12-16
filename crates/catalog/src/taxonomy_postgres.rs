@@ -403,13 +403,25 @@ impl Catalog {
         tx.commit().await?;
         Ok(result)
     }
-    pub(crate) async fn check_group_owner(conn: &mut PgConnection, id: &str, actor: i64) -> Result<(), TaxonomyError> {
-        let denied: bool = sqlx::query_scalar(r#"SELECT EXISTS(
+    pub(crate) async fn check_group_owner(
+        conn: &mut PgConnection,
+        id: &str,
+        actor: i64,
+    ) -> Result<(), TaxonomyError> {
+        let denied: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS(
             SELECT FROM catalog_account_groups ag
             LEFT JOIN catalog_account_directory a ON a.id=ag.account_id AND a.site_id=ag.site_id
             WHERE ag.group_id=$1 AND (a.id IS NULL OR (a.actor_id IS NOT NULL AND a.actor_id<>$2))
-        )"#).bind(id).bind(actor).fetch_one(conn).await?;
-        if denied { return Err(TaxonomyError::Forbidden); }
+        )"#,
+        )
+        .bind(id)
+        .bind(actor)
+        .fetch_one(conn)
+        .await?;
+        if denied {
+            return Err(TaxonomyError::Forbidden);
+        }
         Ok(())
     }
 
@@ -422,45 +434,87 @@ impl Catalog {
         expected_policy_version: i64,
     ) -> Result<RuleMatchResult, TaxonomyError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
-        self.authorize_taxonomy(&mut tx, true, fixture_audit()).await?;
-        let actor_id = self.identity.as_ref().ok_or(TaxonomyError::Unauthenticated)?.lock(&mut tx).await?.id;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
+        self.authorize_taxonomy(&mut tx, true, fixture_audit())
+            .await?;
+        let actor_id = self
+            .identity
+            .as_ref()
+            .ok_or(TaxonomyError::Unauthenticated)?
+            .lock(&mut tx)
+            .await?
+            .id;
         sqlx::query("SELECT version FROM catalog_taxonomy_policy WHERE singleton FOR SHARE")
-            .fetch_one(&mut *tx).await?;
+            .fetch_one(&mut *tx)
+            .await?;
         let site_id: String = sqlx::query_scalar("SELECT site_id FROM catalog_groups WHERE id=$1")
-            .bind(group_id).fetch_optional(&mut *tx).await?.ok_or(TaxonomyError::NotFound)?;
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(TaxonomyError::NotFound)?;
         sqlx::query("SELECT id FROM catalog_sites WHERE id=$1 FOR SHARE")
-            .bind(&site_id).fetch_one(&mut *tx).await?;
+            .bind(&site_id)
+            .fetch_one(&mut *tx)
+            .await?;
         sqlx::query("SELECT id FROM catalog_groups WHERE id=$1 FOR UPDATE")
-            .bind(group_id).fetch_one(&mut *tx).await?;
+            .bind(group_id)
+            .fetch_one(&mut *tx)
+            .await?;
         Self::check_group_owner(&mut tx, group_id, actor_id).await?;
         let mut context = context(&mut tx, group_id).await?;
         // Never match serialized site-wide snapshot fields or unrelated sibling models.
-        context.evidence.retain(|e| matches!(e.kind, EvidenceKind::Model | EvidenceKind::GroupDescription));
+        context
+            .evidence
+            .retain(|e| matches!(e.kind, EvidenceKind::Model | EvidenceKind::GroupDescription));
         let facts: Value = sqlx::query_scalar("SELECT catalog_purpose_facts($1)")
-            .bind(group_id).fetch_one(&mut *tx).await?;
+            .bind(group_id)
+            .fetch_one(&mut *tx)
+            .await?;
         for field in ["group", "alias", "site"] {
             if let Some(text) = facts[field].as_str().filter(|s| !s.trim().is_empty()) {
                 context.evidence.push(Evidence {
                     key: format!("{field}:{group_id}"),
-                    kind: if field == "group" { EvidenceKind::GroupName } else { EvidenceKind::SupplierClaim },
-                    text: text.to_owned(), provenance: field.into(),
+                    kind: if field == "group" {
+                        EvidenceKind::GroupName
+                    } else {
+                        EvidenceKind::SupplierClaim
+                    },
+                    text: text.to_owned(),
+                    provenance: field.into(),
                 });
             }
         }
-        if context.evidence.len() > MAX_EVIDENCE || serde_json::to_vec(&context.evidence)
-            .map_err(|_| TaxonomyError::Unavailable)?.len() > MAX_CONTEXT_BYTES {
+        if context.evidence.len() > MAX_EVIDENCE
+            || serde_json::to_vec(&context.evidence)
+                .map_err(|_| TaxonomyError::Unavailable)?
+                .len()
+                > MAX_CONTEXT_BYTES
+        {
             return Err(invalid("本组证据过多，无法完整匹配"));
         }
-        if context.group_version != expected_group_version || context.policy.version != expected_policy_version {
+        if context.group_version != expected_group_version
+            || context.policy.version != expected_policy_version
+        {
             return Err(TaxonomyError::Stale);
         }
         let decisions = match_local_purpose_rules(&context)?;
         let suggestion_state = if decisions.is_empty()
-            || decisions.iter().any(|decision| decision.verdict != Verdict::NoMatch)
-        { "needs_review" } else { "uncategorized" };
-        let input_digest: String = sqlx::query_scalar("SELECT catalog_taxonomy_input_digest($1,$2)")
-            .bind(group_id).bind(&site_id).fetch_one(&mut *tx).await?;
+            || decisions
+                .iter()
+                .any(|decision| decision.verdict != Verdict::NoMatch)
+        {
+            "needs_review"
+        } else {
+            "uncategorized"
+        };
+        let input_digest: String =
+            sqlx::query_scalar("SELECT catalog_taxonomy_input_digest($1,$2)")
+                .bind(group_id)
+                .bind(&site_id)
+                .fetch_one(&mut *tx)
+                .await?;
         for decision in &decisions {
             sqlx::query("INSERT INTO catalog_group_rule_matches(group_id,rule_kind,rule_key,group_version,policy_version,rule_version,input_digest,verdict,reason,evidence,actor_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
                 .bind(group_id)

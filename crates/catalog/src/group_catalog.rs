@@ -32,18 +32,26 @@ impl Catalog {
             || query.section.as_ref().is_some_and(|section| {
                 query.site_id.as_deref().is_none_or(str::is_empty)
                     || section.len() > 72
-                    || !(matches!(section.as_str(), "all" | "mixed" | "unknown") || section.starts_with("vendor:"))
+                    || !(matches!(section.as_str(), "all" | "mixed" | "unknown")
+                        || section.starts_with("vendor:"))
                     || query.scope.as_deref().unwrap_or("all") != "all"
                     || query.sort.as_deref().unwrap_or("group") != "group"
-                    || query.model_key.is_some() || query.vendor.is_some() || query.platform.is_some()
-                    || query.category_key.is_some() || query.tag_key.is_some() || query.classification_state.is_some()
+                    || query.model_key.is_some()
+                    || query.vendor.is_some()
+                    || query.platform.is_some()
+                    || query.category_key.is_some()
+                    || query.tag_key.is_some()
+                    || query.classification_state.is_some()
             })
             || !(1..=100).contains(&limit)
             || query.q.as_ref().is_some_and(|v| v.len() > 200)
             || query.vendor.as_ref().is_some_and(|v| v.len() > 128)
             || query.platform.as_ref().is_some_and(|v| v.len() > 128)
             || query.category_key.as_ref().is_some_and(|v| v.len() > 64)
-            || query.classification_state.as_deref().is_some_and(|v| !matches!(v, "confirmed" | "needs_review" | "uncategorized"))
+            || query
+                .classification_state
+                .as_deref()
+                .is_some_and(|v| !matches!(v, "confirmed" | "needs_review" | "uncategorized"))
             || query.site_id.as_ref().is_some_and(|v| v.len() > 200)
             || query.account_id.as_ref().is_some_and(|v| v.len() > 512)
             || query.tag_key.as_ref().is_some_and(|v| v.len() > 64)
@@ -65,7 +73,9 @@ impl Catalog {
         let mut conn = self.pool.acquire().await?;
         let actor_id = if let Some(identity) = &self.identity {
             let mut auth = sqlx::Connection::begin(&mut *conn).await?;
-            sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *auth).await?;
+            sqlx::query("SET LOCAL lock_timeout='1s'")
+                .execute(&mut *auth)
+                .await?;
             let id = identity.installation(&mut auth, false).await?.id;
             auth.commit().await?;
             Some(id)
@@ -80,12 +90,17 @@ impl Catalog {
             .map(str::to_lowercase)
             .collect::<Vec<_>>();
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
-        sqlx::query("SET LOCAL statement_timeout='4s'").execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL lock_timeout='1s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout='4s'")
+            .execute(&mut *tx)
+            .await?;
         let statement = format!(
             "WITH viewer AS (SELECT $11::bigint AS actor_id,$12::text AS site_id), {}, {}, {}",
             crate::postgres::SITE_COLLECTION,
-            include_str!("archived_groups.sql"), include_str!("group_catalog.sql")
+            include_str!("archived_groups.sql"),
+            include_str!("group_catalog.sql")
         );
         let result: Value = sqlx::query_scalar(&statement)
             .bind(query.scope.as_deref().unwrap_or("all"))

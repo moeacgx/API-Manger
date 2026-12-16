@@ -103,13 +103,23 @@ async fn import(
     let existing_group_rows:Vec<(String,String,String)>=sqlx::query_as(
         "SELECT a.channel_id,g.upstream_key,g.group_id FROM catalog_account_directory a JOIN catalog_account_groups g ON g.account_id=a.id WHERE a.source_instance=$1 AND (a.actor_id IS NULL OR a.actor_id=$2) ORDER BY a.channel_id,g.upstream_key COLLATE \"C\"",
     ).bind(&s.source_instance).bind(owner.0).fetch_all(&mut *conn).await.map_err(db)?;
-    let existing_groups:BTreeMap<(String,String),String>=existing_group_rows.iter()
-        .map(|(channel,key,group)|(channel.clone(),key.clone(),group.clone())).map(|(c,k,g)|((c,k),g)).collect();
+    let existing_groups: BTreeMap<(String, String), String> = existing_group_rows
+        .iter()
+        .map(|(channel, key, group)| (channel.clone(), key.clone(), group.clone()))
+        .map(|(c, k, g)| ((c, k), g))
+        .collect();
     let existing_line_rows:Vec<(String,String,String,String)>=sqlx::query_as(
         "SELECT a.channel_id,ag.upstream_key,l.model_key,l.id FROM catalog_account_directory a JOIN catalog_account_groups ag ON ag.account_id=a.id JOIN catalog_lines l ON l.group_id=ag.group_id WHERE a.source_instance=$1 AND (a.actor_id IS NULL OR a.actor_id=$2) ORDER BY a.channel_id,ag.upstream_key COLLATE \"C\",l.model_key COLLATE \"C\"",
     ).bind(&s.source_instance).bind(owner.0).fetch_all(&mut *conn).await.map_err(db)?;
-    let existing_lines:BTreeMap<(String,String,String),String>=existing_line_rows.iter()
-        .map(|(channel,group,model,line)|((channel.clone(),group.clone(),model.clone()),line.clone())).collect();
+    let existing_lines: BTreeMap<(String, String, String), String> = existing_line_rows
+        .iter()
+        .map(|(channel, group, model, line)| {
+            (
+                (channel.clone(), group.clone(), model.clone()),
+                line.clone(),
+            )
+        })
+        .collect();
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *conn)
         .await

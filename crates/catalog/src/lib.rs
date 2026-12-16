@@ -1,16 +1,16 @@
 //! 渠道目录公开应用入口；HTTP 只做鉴权、解析和状态码映射。
-pub mod domain;
 mod accounts;
 mod apw_read;
+pub mod domain;
 pub use accounts::*;
-mod manual_create;
-mod metadata;
 mod group_catalog;
 mod group_raw_multipliers;
+mod manual_create;
+mod metadata;
 pub use group_catalog::*;
 mod vendor_attribution;
-pub use vendor_attribution::*;
 pub use manual_create::*;
+pub use vendor_attribution::*;
 #[cfg(feature = "isolated-migration")]
 pub mod migration;
 mod postgres;

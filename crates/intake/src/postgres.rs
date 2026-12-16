@@ -119,57 +119,105 @@ async fn register_plan(conn: &mut PgConnection, plan: &Plan) -> Result<(), Error
 
 impl Intake {
     pub async fn preflight_actor(&self, conn: &mut PgConnection) -> Result<i64, Error> {
-        let actor = self.identity.as_ref().ok_or(Error::Unauthenticated)?.installation(conn,false).await?;
-        if actor.role != api_manger_access::Role::Administrator { return Err(Error::Forbidden); }
+        let actor = self
+            .identity
+            .as_ref()
+            .ok_or(Error::Unauthenticated)?
+            .installation(conn, false)
+            .await?;
+        if actor.role != api_manger_access::Role::Administrator {
+            return Err(Error::Forbidden);
+        }
         Ok(actor.id)
     }
 
-    pub async fn trial_reviewer(&self, conn: &mut PgConnection, instance: i64) -> Result<i64, Error> {
+    pub async fn trial_reviewer(
+        &self,
+        conn: &mut PgConnection,
+        instance: i64,
+    ) -> Result<i64, Error> {
         let identity = self.identity.as_ref().ok_or(Error::Unauthenticated)?;
-        let actor = identity.installation(conn,true).await?;
-        identity.instance(conn,instance,Permission::ApproveBind).await?;
-        identity.instance(conn,instance,Permission::Configure).await?;
+        let actor = identity.installation(conn, true).await?;
+        identity
+            .instance(conn, instance, Permission::ApproveBind)
+            .await?;
+        identity
+            .instance(conn, instance, Permission::Configure)
+            .await?;
         Ok(actor.id)
     }
 
     pub async fn trial_actor(&self) -> Result<i64, Error> {
         let mut tx = self.transaction(false).await?;
-        let actor = self.identity.as_ref().ok_or(Error::Unauthenticated)?.lock(&mut tx).await?;
-        if actor.role != api_manger_access::Role::Administrator { return Err(Error::Forbidden); }
+        let actor = self
+            .identity
+            .as_ref()
+            .ok_or(Error::Unauthenticated)?
+            .lock(&mut tx)
+            .await?;
+        if actor.role != api_manger_access::Role::Administrator {
+            return Err(Error::Forbidden);
+        }
         Ok(actor.id)
     }
 
     /// Re-evaluate the selected line under the same locks as the quality operation.
-    pub async fn trial_facts(&self, conn: &mut PgConnection, id: &str, version: i64, line: &str)
-        -> Result<Value, Error> {
-        let actor = self.identity.as_ref().ok_or(Error::Unauthenticated)?.installation(conn,true).await?;
-        lock_rules(conn,false).await?;
-        self.rule_scope(conn,id,version,Permission::Configure).await?;
-        Self::review_facts(conn,id,version,line,actor.id).await
+    pub async fn trial_facts(
+        &self,
+        conn: &mut PgConnection,
+        id: &str,
+        version: i64,
+        line: &str,
+    ) -> Result<Value, Error> {
+        let actor = self
+            .identity
+            .as_ref()
+            .ok_or(Error::Unauthenticated)?
+            .installation(conn, true)
+            .await?;
+        lock_rules(conn, false).await?;
+        self.rule_scope(conn, id, version, Permission::Configure)
+            .await?;
+        Self::review_facts(conn, id, version, line, actor.id).await
     }
 
-    pub async fn review_facts(conn: &mut PgConnection,id: &str,version: i64,line: &str,owner: i64)
-        -> Result<Value,Error> {
-        lock_rules(conn,false).await?;
+    pub async fn review_facts(
+        conn: &mut PgConnection,
+        id: &str,
+        version: i64,
+        line: &str,
+        owner: i64,
+    ) -> Result<Value, Error> {
+        lock_rules(conn, false).await?;
         let rules = rules_on(conn).await?;
-        let rule = find_rule(&rules,id)?;
-        if rule.version != version || !rule.spec.enabled { return Err(Error::Conflict); }
+        let rule = find_rule(&rules, id)?;
+        if rule.version != version || !rule.spec.enabled {
+            return Err(Error::Conflict);
+        }
         let allowed = sqlx::query_scalar::<_,i64>("SELECT u.id FROM intake_rule_scopes sc JOIN access_instances i ON i.id=sc.instance_id AND i.enabled JOIN access_instance_targets t ON t.instance_id=i.id AND t.stable_key=$4 JOIN access_grants p ON p.instance_id=i.id AND p.permission='configure' JOIN access_users u ON u.id=p.actor_id AND u.enabled AND u.role='administrator' WHERE sc.rule_id=$1 AND sc.rule_version=$2 AND u.id=$3 FOR SHARE OF u,i,p,t")
             .bind(id).bind(version).bind(owner).bind(&rule.spec.target.instance_id).fetch_optional(&mut *conn).await?;
-        if allowed.is_none() { return Err(Error::Forbidden); }
-        Catalog::lock_intake_line(conn,line).await?;
-        let candidate = Catalog::intake_candidate_on(conn,line).await?.ok_or(Error::NotFound)?;
-        let origin = Catalog::trial_origin(conn,line,owner).await?;
-        let now = sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(&mut *conn).await?;
-        let item = preview_item(&rule,&rules,candidate,now)?;
+        if allowed.is_none() {
+            return Err(Error::Forbidden);
+        }
+        Catalog::lock_intake_line(conn, line).await?;
+        let candidate = Catalog::intake_candidate_on(conn, line)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let origin = Catalog::trial_origin(conn, line, owner).await?;
+        let now = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
+        let item = preview_item(&rule, &rules, candidate, now)?;
         if !item.eligible || item.suggested_only || item.candidate.quote_id.is_none() {
             return Ok(json!({"blocked":item.reasons}));
         }
         let c = item.candidate;
-        Ok(json!({"actor":owner,"target":rule.spec.target,"origin":origin,
+        Ok(
+            json!({"actor":owner,"target":rule.spec.target,"origin":origin,
             "site":c.site_id,"group":c.group_id,"model":c.model_key,"line":line,
             "versions":[c.site_version,c.group_version,c.line_version],"quote":c.quote_id,
-            "price":item.effective_multiplier,"tags":c.confirmed_tags}))
+            "price":item.effective_multiplier,"tags":c.confirmed_tags}),
+        )
     }
 
     pub fn new(pool: PgPool) -> Self {
@@ -396,7 +444,8 @@ impl Intake {
                     e
                 }
             })?;
-            self.rule_scope(&mut tx, &rule.id, rule.version, Permission::Configure).await?;
+            self.rule_scope(&mut tx, &rule.id, rule.version, Permission::Configure)
+                .await?;
             let actor = match &self.identity {
                 Some(identity) => Some(identity.lock(&mut tx).await?.id),
                 None => None,
@@ -417,17 +466,23 @@ impl Intake {
                 if candidates.is_empty() {
                     break;
                 }
-                let groups = candidates.iter().map(|c| c.group_id.clone()).collect::<Vec<_>>();
+                let groups = candidates
+                    .iter()
+                    .map(|c| c.group_id.clone())
+                    .collect::<Vec<_>>();
                 let origins = Catalog::intake_origins(&mut tx, &groups, actor).await?;
                 for candidate in candidates {
                     cursor = Some((candidate.group_id.clone(), candidate.line_id.clone()));
                     let mut item = preview_item(&rule, &rules, candidate, now)?;
-                    let Some((account, key, name)) = origins.get(&item.candidate.group_id) else { continue; };
+                    let Some((account, key, name)) = origins.get(&item.candidate.group_id) else {
+                        continue;
+                    };
                     item.account_id = account.clone();
                     item.upstream_key = Some(key.clone());
                     item.candidate.group_name.clone_from(name);
                     let count = item.conflicts.len();
-                    item.conflicts.retain(|id| visible.iter().any(|r| &r.id == id));
+                    item.conflicts
+                        .retain(|id| visible.iter().any(|r| &r.id == id));
                     item.hidden_conflict = count != item.conflicts.len();
                     for peer in visible.iter().filter(|r| item.conflicts.contains(&r.id)) {
                         if !item.targets.contains(&peer.spec.target) {

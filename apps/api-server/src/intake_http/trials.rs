@@ -15,12 +15,16 @@ pub(super) struct Start {
 }
 
 impl From<sqlx::Error> for IntakeHttpError {
-    fn from(e: sqlx::Error) -> Self { Self(e.into()) }
+    fn from(e: sqlx::Error) -> Self {
+        Self(e.into())
+    }
 }
 
-pub(super) async fn start(Extension(s): Extension<AppState>, Json(i): Json<Start>)
-    -> Result<Json<Value>,IntakeHttpError> {
-    submit(&s,i,None).await
+pub(super) async fn start(
+    Extension(s): Extension<AppState>,
+    Json(i): Json<Start>,
+) -> Result<Json<Value>, IntakeHttpError> {
+    submit(&s, i, None).await
 }
 
 #[derive(serde::Deserialize)]
@@ -31,9 +35,14 @@ pub(super) struct Batch {
     items: Vec<Value>,
 }
 
-pub(super) async fn batch(Extension(s): Extension<AppState>, Json(batch): Json<Batch>)
-    -> Result<Json<Value>,IntakeHttpError> {
-    if !(1..=16).contains(&batch.items.len()) || batch.account_id.is_empty() || batch.group_id.is_empty() {
+pub(super) async fn batch(
+    Extension(s): Extension<AppState>,
+    Json(batch): Json<Batch>,
+) -> Result<Json<Value>, IntakeHttpError> {
+    if !(1..=16).contains(&batch.items.len())
+        || batch.account_id.is_empty()
+        || batch.group_id.is_empty()
+    {
         return Err(IntakeError::Invalid.into());
     }
     s.intake.trial_actor().await?;
@@ -42,15 +51,19 @@ pub(super) async fn batch(Extension(s): Extension<AppState>, Json(batch): Json<B
     let mut seen = std::collections::BTreeSet::new();
     for raw in batch.items {
         let Ok(i) = serde_json::from_value::<Start>(raw) else {
-            results.push(json!({"blocked":"invalid_input"})); continue;
+            results.push(json!({"blocked":"invalid_input"}));
+            continue;
         };
-        let key = (i.rule_id.clone(),i.rule_version);
+        let key = (i.rule_id.clone(), i.rule_version);
         if scope.get_or_insert(key.clone()) != &key || !seen.insert(i.line_id.clone()) {
-            results.push(json!({"blocked":"duplicate_or_scope"})); continue;
+            results.push(json!({"blocked":"duplicate_or_scope"}));
+            continue;
         }
-        let result = match submit(&s,i,Some((&batch.account_id,&batch.group_id))).await {
+        let result = match submit(&s, i, Some((&batch.account_id, &batch.group_id))).await {
             Ok(Json(value)) => value,
-            Err(IntakeHttpError(IntakeError::Forbidden)) => json!({"blocked":"trial_not_authorized"}),
+            Err(IntakeHttpError(IntakeError::Forbidden)) => {
+                json!({"blocked":"trial_not_authorized"})
+            }
             Err(IntakeHttpError(IntakeError::Unavailable)) => json!({"blocked":"result_unknown"}),
             Err(_) => json!({"blocked":"facts_changed"}),
         };
@@ -59,31 +72,61 @@ pub(super) async fn batch(Extension(s): Extension<AppState>, Json(batch): Json<B
     Ok(Json(json!({"items":results})))
 }
 
-async fn submit(s: &AppState,i: Start,scope: Option<(&str,&str)>)
-    -> Result<Json<Value>,IntakeHttpError> {
-    if !(0..=604800).contains(&i.observation_seconds) || i.plan_version<1 || i.plan_key.len()>64 {
+async fn submit(
+    s: &AppState,
+    i: Start,
+    scope: Option<(&str, &str)>,
+) -> Result<Json<Value>, IntakeHttpError> {
+    if !(0..=604800).contains(&i.observation_seconds) || i.plan_version < 1 || i.plan_key.len() > 64
+    {
         return Err(IntakeError::Invalid.into());
     }
     let mut tx = s.pool.begin().await?;
-    sqlx::query("SET LOCAL lock_timeout='3s'").execute(&mut *tx).await?;
+    sqlx::query("SET LOCAL lock_timeout='3s'")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,239))")
-        .bind(&i.line_id).execute(&mut *tx).await?;
-    let facts = s.intake.trial_facts(&mut tx,&i.rule_id,i.rule_version,&i.line_id).await?;
-    if facts.get("blocked").is_some() { return Ok(Json(facts)); }
-    if scope.is_some_and(|(a,g)| facts["origin"]["account"]!=a || facts["group"]!=g) {
+        .bind(&i.line_id)
+        .execute(&mut *tx)
+        .await?;
+    let facts = s
+        .intake
+        .trial_facts(&mut tx, &i.rule_id, i.rule_version, &i.line_id)
+        .await?;
+    if facts.get("blocked").is_some() {
+        return Ok(Json(facts));
+    }
+    if scope.is_some_and(|(a, g)| facts["origin"]["account"] != a || facts["group"] != g) {
         return Err(IntakeError::Forbidden.into());
     }
-    if facts["quote"].as_str()!=Some(i.quote_id.as_str()) { return Err(IntakeError::Conflict.into()); }
+    if facts["quote"].as_str() != Some(i.quote_id.as_str()) {
+        return Err(IntakeError::Conflict.into());
+    }
     let prior: Option<String> = sqlx::query_scalar("SELECT job_id FROM intake_trials WHERE line_id=$1 AND target=$2 AND plan_key=$3 AND plan_version=$4 AND actor_id=$5")
         .bind(&i.line_id).bind(&facts["target"]).bind(&i.plan_key).bind(i.plan_version).bind(facts["actor"].as_i64()).fetch_optional(&mut *tx).await?;
-    if let Some(job) = prior { return Ok(Json(json!({"job_id":job,"reused":true}))); }
+    if let Some(job) = prior {
+        return Ok(Json(json!({"job_id":job,"reused":true})));
+    }
     let busy: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM quality_jobs WHERE line_id=$1 AND status IN ('queued','running','unknown'))")
         .bind(&i.line_id).fetch_one(&mut *tx).await?;
-    if busy { return Ok(Json(json!({"blocked":"prior_unresolved"}))); }
-    let result = s.quality.intake_trial(&mut tx,&i.plan_key,i.plan_version,&i.line_id,
-        facts["group"].as_str().ok_or(IntakeError::Invalid)?,facts["model"].as_str().ok_or(IntakeError::Invalid)?)
-        .await.map_err(|_| IntakeError::Conflict)?;
-    if result.get("blocked").is_some() { return Ok(Json(result)); }
+    if busy {
+        return Ok(Json(json!({"blocked":"prior_unresolved"})));
+    }
+    let result = s
+        .quality
+        .intake_trial(
+            &mut tx,
+            &i.plan_key,
+            i.plan_version,
+            &i.line_id,
+            facts["group"].as_str().ok_or(IntakeError::Invalid)?,
+            facts["model"].as_str().ok_or(IntakeError::Invalid)?,
+        )
+        .await
+        .map_err(|_| IntakeError::Conflict)?;
+    if result.get("blocked").is_some() {
+        return Ok(Json(result));
+    }
     sqlx::query("INSERT INTO intake_trials(job_id,rule_id,rule_version,actor_id,line_id,account_id,plan_key,plan_version,target,facts,observation_seconds) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
         .bind(result["job_id"].as_str()).bind(i.rule_id).bind(i.rule_version).bind(facts["actor"].as_i64())
         .bind(i.line_id).bind(facts["origin"]["account"].as_str()).bind(i.plan_key).bind(i.plan_version)
@@ -93,12 +136,20 @@ async fn submit(s: &AppState,i: Start,scope: Option<(&str,&str)>)
 }
 
 #[derive(serde::Deserialize)]
-pub(super) struct Filter { page: Option<u32>, stage: Option<String> }
+pub(super) struct Filter {
+    page: Option<u32>,
+    stage: Option<String>,
+}
 
-pub(super) async fn list(Extension(s): Extension<AppState>, Query(filter): Query<Filter>) -> Result<Json<Value>,IntakeHttpError> {
+pub(super) async fn list(
+    Extension(s): Extension<AppState>,
+    Query(filter): Query<Filter>,
+) -> Result<Json<Value>, IntakeHttpError> {
     let actor = s.intake.trial_actor().await?;
     let page = filter.page.unwrap_or(1);
-    if page==0 { return Err(IntakeError::Invalid.into()); }
+    if page == 0 {
+        return Err(IntakeError::Invalid.into());
+    }
     let value: Value = sqlx::query_scalar(r#"WITH visible AS (
         SELECT t.*,j.reason,d.decision,d.reason AS decision_reason,d.decided_at,d.actor_id AS reviewer,
           EXISTS(SELECT FROM access_grants ap WHERE ap.instance_id=sc.instance_id AND ap.actor_id=t.actor_id AND ap.permission='approve_bind') AS can_decide,
@@ -133,11 +184,16 @@ pub(super) async fn list(Extension(s): Extension<AppState>, Query(filter): Query
     Ok(Json(value))
 }
 
-pub(super) async fn stop(Extension(s): Extension<AppState>, Path(id): Path<String>) -> Result<Json<Value>,IntakeHttpError> {
+pub(super) async fn stop(
+    Extension(s): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, IntakeHttpError> {
     let actor = s.intake.trial_actor().await?;
     let count = sqlx::query("UPDATE intake_trials t SET stopped_at=COALESCE(stopped_at,clock_timestamp()),stage='stopped',stage_reason='manual_stop' WHERE job_id=$1 AND actor_id=$2 AND NOT EXISTS(SELECT FROM intake_trial_decisions d WHERE d.job_id=t.job_id AND d.decision='reject') AND EXISTS(SELECT FROM intake_rule_scopes sc JOIN access_grants p ON p.instance_id=sc.instance_id AND p.actor_id=$2 AND p.permission='configure' WHERE sc.rule_id=t.rule_id AND sc.rule_version=t.rule_version)")
         .bind(&id).bind(actor).execute(&s.pool).await?.rows_affected();
-    if count!=1 { return Err(IntakeError::NotFound.into()); }
+    if count != 1 {
+        return Err(IntakeError::NotFound.into());
+    }
     Ok(Json(json!({"job_id":id,"state":"stopped"})))
 }
 
@@ -149,43 +205,79 @@ pub(super) struct DecisionInput {
     reason: String,
 }
 
-pub(super) async fn decide(Extension(s): Extension<AppState>, Path(id): Path<String>, Json(input): Json<DecisionInput>)
-    -> Result<Json<Value>, IntakeHttpError> {
+pub(super) async fn decide(
+    Extension(s): Extension<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<DecisionInput>,
+) -> Result<Json<Value>, IntakeHttpError> {
     let reason = input.reason.trim();
-    if !matches!(input.decision.as_str(), "approve" | "reject") || input.expected_version < 1
-        || (input.decision == "reject" && reason.is_empty()) || reason.len() > 1000
-        || reason.chars().any(char::is_control) { return Err(IntakeError::Invalid.into()); }
+    if !matches!(input.decision.as_str(), "approve" | "reject")
+        || input.expected_version < 1
+        || (input.decision == "reject" && reason.is_empty())
+        || reason.len() > 1000
+        || reason.chars().any(char::is_control)
+    {
+        return Err(IntakeError::Invalid.into());
+    }
     let mut tx = s.pool.begin().await?;
-    sqlx::query("SET LOCAL lock_timeout='3s'").execute(&mut *tx).await?;
-    let row = sqlx::query(r#"SELECT t.*,sc.instance_id FROM intake_trials t
+    sqlx::query("SET LOCAL lock_timeout='3s'")
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query(
+        r#"SELECT t.*,sc.instance_id FROM intake_trials t
         JOIN intake_rule_scopes sc ON sc.rule_id=t.rule_id AND sc.rule_version=t.rule_version
-        WHERE t.job_id=$1 FOR UPDATE OF t"#).bind(&id).fetch_optional(&mut *tx).await?.ok_or(IntakeError::Forbidden)?;
+        WHERE t.job_id=$1 FOR UPDATE OF t"#,
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(IntakeError::Forbidden)?;
     let instance: i64 = row.try_get("instance_id")?;
-    let actor = s.intake.trial_reviewer(&mut tx,instance).await?;
-    if actor != row.try_get::<i64,_>("actor_id")? { return Err(IntakeError::Forbidden.into()); }
+    let actor = s.intake.trial_reviewer(&mut tx, instance).await?;
+    if actor != row.try_get::<i64, _>("actor_id")? {
+        return Err(IntakeError::Forbidden.into());
+    }
     let version: i64 = row.try_get("review_version")?;
-    if input.expected_version != version || row.try_get::<&str,_>("stage")? != "pending_review" {
+    if input.expected_version != version || row.try_get::<&str, _>("stage")? != "pending_review" {
         return Err(IntakeError::Conflict.into());
     }
-    let prior: Option<(String,String,i64)> = sqlx::query_as("SELECT decision,reason,review_version FROM intake_trial_decisions WHERE job_id=$1")
-        .bind(&id).fetch_optional(&mut *tx).await?;
-    if let Some((choice,text,original)) = prior {
-        if choice!=input.decision || text!=reason || original!=version { return Err(IntakeError::Conflict.into()); }
+    let prior: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT decision,reason,review_version FROM intake_trial_decisions WHERE job_id=$1",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((choice, text, original)) = prior {
+        if choice != input.decision || text != reason || original != version {
+            return Err(IntakeError::Conflict.into());
+        }
         return Ok(Json(json!({"job_id":id,"replayed":true})));
     }
     let facts: Value = row.try_get("facts")?;
-    let current = api_manger_intake::Intake::review_facts(&mut tx,row.try_get("rule_id")?,row.try_get("rule_version")?,
-        row.try_get("line_id")?,actor).await.map_err(|_| IntakeError::Conflict)?;
-    if current != facts || facts["target"] != row.try_get::<Value,_>("target")?
-        || facts["origin"]["account"].as_str()!=Some(row.try_get::<&str,_>("account_id")?) {
+    let current = api_manger_intake::Intake::review_facts(
+        &mut tx,
+        row.try_get("rule_id")?,
+        row.try_get("rule_version")?,
+        row.try_get("line_id")?,
+        actor,
+    )
+    .await
+    .map_err(|_| IntakeError::Conflict)?;
+    if current != facts
+        || facts["target"] != row.try_get::<Value, _>("target")?
+        || facts["origin"]["account"].as_str() != Some(row.try_get::<&str, _>("account_id")?)
+    {
         return Err(IntakeError::Conflict.into());
     }
-    let proof = api_manger_quality_jobs::QualityJobs::intake_evidence(&mut tx,&id,actor).await
+    let proof = api_manger_quality_jobs::QualityJobs::intake_evidence(&mut tx, &id, actor)
+        .await
         .map_err(|_| IntakeError::Conflict)?;
     let candidate = &proof["candidate"];
-    if proof["status"]!="pending_confirmation" || candidate["job_id"]!=id.as_str()
-        || candidate["evidence_ids"]!=row.try_get::<Value,_>("evidence_ids")?
-        || candidate["snapshot"]["binding"]["expected_model"]!=facts["model"] {
+    if proof["status"] != "pending_confirmation"
+        || candidate["job_id"] != id.as_str()
+        || candidate["evidence_ids"] != row.try_get::<Value, _>("evidence_ids")?
+        || candidate["snapshot"]["binding"]["expected_model"] != facts["model"]
+    {
         return Err(IntakeError::Conflict.into());
     }
     // Only the server snapshot enters the append-only ledger. Check deadlines after lock waits.
@@ -204,7 +296,9 @@ pub(super) async fn decide(Extension(s): Extension<AppState>, Path(id): Path<Str
           AND j.status='completed' AND j.reason='rounds_completed' AND NOT EXISTS(SELECT FROM quality_jobs n
             WHERE n.line_id=j.line_id AND n.plan_key=j.plan_key AND n.created_at>=j.created_at AND n.id<>j.id)"#)
         .bind(&id).bind(instance).bind(&input.decision).bind(reason).execute(&mut *tx).await?;
-    if inserted.rows_affected()!=1 { return Err(IntakeError::Conflict.into()); }
+    if inserted.rows_affected() != 1 {
+        return Err(IntakeError::Conflict.into());
+    }
     tx.commit().await?;
     Ok(Json(json!({"job_id":id,"replayed":false})))
 }

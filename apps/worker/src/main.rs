@@ -47,7 +47,12 @@ async fn run() -> Result<(), &'static str> {
     let binding_worker = run_binding_worker(&binding_queue, binding_shutdown);
     let quality_shutdown = shutdowns.next().expect("质量退出信号");
     let review_shutdown = shutdowns.next().expect("中转复核退出信号");
-    tokio::join!(test_worker, binding_worker, quality.run(quality_shutdown), trial_review::run(&pool,review_shutdown));
+    tokio::join!(
+        test_worker,
+        binding_worker,
+        quality.run(quality_shutdown),
+        trial_review::run(&pool, review_shutdown)
+    );
     close_pool(&pool).await?;
     println!("Worker 已停止");
     Ok(())

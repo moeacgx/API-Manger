@@ -421,13 +421,31 @@ fn router_configured(
         .merge(discovery)
         .route("/api/v1/catalog/sites", get(sites).post(create_site))
         .route("/api/v1/catalog/imported-channels", get(imported_channels))
-        .route("/api/v1/catalog/sites/{id}/accounts", get(site_accounts).post(add_account))
-        .route("/api/v1/catalog/sites/{id}/accounts/{account_id}/token-history", get(token_history))
-        .route("/api/v1/catalog/sites/{id}/accounts/{account_id}/resolve-legacy", post(resolve_legacy_account))
-        .route("/api/v1/catalog/sites/{id}/accounts/{account_id}", put(rename_account))
-        .route("/api/v1/catalog/sites/{id}/accounts/{account_id}/groups/manual", post(account_group))
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts",
+            get(site_accounts).post(add_account),
+        )
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts/{account_id}/token-history",
+            get(token_history),
+        )
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts/{account_id}/resolve-legacy",
+            post(resolve_legacy_account),
+        )
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts/{account_id}",
+            put(rename_account),
+        )
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts/{account_id}/groups/manual",
+            post(account_group),
+        )
         .route("/api/v1/catalog/model-vendors", put(set_model_vendor))
-        .route("/api/v1/catalog/model-vendor-rules", get(model_vendor_rule).put(save_model_vendor_rule))
+        .route(
+            "/api/v1/catalog/model-vendor-rules",
+            get(model_vendor_rule).put(save_model_vendor_rule),
+        )
         .route("/api/v1/catalog/groups/ranking", get(group_ranking))
         .route("/api/v1/catalog/vendors", get(vendors).post(create_vendor))
         .route(
@@ -838,8 +856,14 @@ async fn require_admin(
     }
     .await;
     if let Err(error) = result {
-        if error == api_manger_access::Error::Unavailable && request.uri().path() == "/api/v1/catalog/sites" {
-            return auth_error(StatusCode::SERVICE_UNAVAILABLE, "site_session_unavailable", "站点目录会话校验暂不可用");
+        if error == api_manger_access::Error::Unavailable
+            && request.uri().path() == "/api/v1/catalog/sites"
+        {
+            return auth_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "site_session_unavailable",
+                "站点目录会话校验暂不可用",
+            );
         }
         return auth::HttpError(error).into_response();
     }
@@ -909,7 +933,9 @@ async fn token_history(
     Path((id, account_id)): Path<(String, String)>,
     Query(query): Query<api_manger_catalog::TokenHistoryQuery>,
 ) -> Result<impl IntoResponse, HttpError> {
-    Ok(Json(state.catalog.token_history(&id, &account_id, query).await?))
+    Ok(Json(
+        state.catalog.token_history(&id, &account_id, query).await?,
+    ))
 }
 
 async fn add_account(
@@ -918,15 +944,23 @@ async fn add_account(
     Json(input): Json<api_manger_catalog::AccountEdit>,
 ) -> Result<impl IntoResponse, HttpError> {
     let account_id = String::new();
-    Ok((StatusCode::CREATED, Json(state.catalog.edit_account(&id, account_id, input).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(state.catalog.edit_account(&id, account_id, input).await?),
+    ))
 }
 
 async fn resolve_legacy_account(
     Extension(state): Extension<AppState>,
-    Path((id, account_id)): Path<(String,String)>,
+    Path((id, account_id)): Path<(String, String)>,
     Json(input): Json<api_manger_catalog::LegacyAccountResolve>,
 ) -> Result<impl IntoResponse, HttpError> {
-    Ok(Json(state.catalog.resolve_legacy_account(&id,&account_id,input.expected_account_version).await?))
+    Ok(Json(
+        state
+            .catalog
+            .resolve_legacy_account(&id, &account_id, input.expected_account_version)
+            .await?,
+    ))
 }
 
 async fn rename_account(
@@ -934,7 +968,9 @@ async fn rename_account(
     Path((id, account_id)): Path<(String, String)>,
     Json(input): Json<api_manger_catalog::AccountEdit>,
 ) -> Result<impl IntoResponse, HttpError> {
-    Ok(Json(state.catalog.edit_account(&id, account_id, input).await?))
+    Ok(Json(
+        state.catalog.edit_account(&id, account_id, input).await?,
+    ))
 }
 
 async fn account_group(
@@ -942,7 +978,10 @@ async fn account_group(
     Path((id, account_id)): Path<(String, String)>,
     Json(input): Json<api_manger_catalog::ManualCreate>,
 ) -> Result<impl IntoResponse, HttpError> {
-    let result = state.catalog.create_account_group(&id, &account_id, &input).await?;
+    let result = state
+        .catalog
+        .create_account_group(&id, &account_id, &input)
+        .await?;
     Ok((StatusCode::CREATED, Json(result)))
 }
 
@@ -977,16 +1016,17 @@ async fn group_ranking(
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.group_catalog(&q).await?))
 }
-async fn vendors(
-    Extension(state): Extension<AppState>,
-) -> Result<impl IntoResponse, HttpError> {
+async fn vendors(Extension(state): Extension<AppState>) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.vendors().await?))
 }
 async fn create_vendor(
     Extension(state): Extension<AppState>,
     Json(input): Json<CreateVendor>,
 ) -> Result<impl IntoResponse, HttpError> {
-    Ok((StatusCode::CREATED, Json(state.catalog.create_vendor(input).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(state.catalog.create_vendor(input).await?),
+    ))
 }
 async fn group_vendor_attributions(
     Extension(state): Extension<AppState>,
@@ -999,7 +1039,9 @@ async fn save_group_vendor_attribution(
     Path(id): Path<String>,
     Json(input): Json<SaveGroupModelVendor>,
 ) -> Result<impl IntoResponse, HttpError> {
-    Ok(Json(state.catalog.save_group_model_vendor(&id, input).await?))
+    Ok(Json(
+        state.catalog.save_group_model_vendor(&id, input).await?,
+    ))
 }
 async fn site_detail(
     Extension(state): Extension<AppState>,

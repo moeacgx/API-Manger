@@ -81,12 +81,18 @@ impl Snapshot {
             };
             let stable = format!(
                 "apw_{}",
-                hash(json!([self.source_instance,g.channel_id,g.id]).to_string().as_bytes())
+                hash(
+                    json!([self.source_instance, g.channel_id, g.id])
+                        .to_string()
+                        .as_bytes()
+                )
             );
             let channel = channels[&g.channel_id];
             let upstream_key = g.id.clone();
             let existing_id = existing_groups.get(&(g.channel_id.clone(), upstream_key.clone()));
-            let id = existing_id.cloned().unwrap_or_else(|| target(batch, "group", &stable, ""));
+            let id = existing_id
+                .cloned()
+                .unwrap_or_else(|| target(batch, "group", &stable, ""));
             let created = existing_id.is_none();
             let name = format!("#{} {} · {}", channel.id, channel.name, g.name);
             let name: String = name.chars().take(80).collect();
@@ -98,7 +104,9 @@ impl Snapshot {
             }
             groups.insert(&g.id, id.clone());
             targets.insert(("group_rates", i), (id.clone(), created));
-            if created { out.groups.push(row); }
+            if created {
+                out.groups.push(row);
+            }
         }
         let reviews: BTreeMap<_, _> = self
             .quote_reviews
@@ -110,12 +118,29 @@ impl Snapshot {
             let Some(group) = groups.get(&l.group_rate_id) else {
                 continue;
             };
-            let rate = self.group_rates.iter().find(|candidate| candidate.id == l.group_rate_id).ok_or("model_link_group")?;
+            let rate = self
+                .group_rates
+                .iter()
+                .find(|candidate| candidate.id == l.group_rate_id)
+                .ok_or("model_link_group")?;
             let upstream_key = rate.id.clone();
-            let id = existing_lines.get(&(rate.channel_id.clone(),upstream_key.clone(),l.model_key.clone()))
-                .cloned().unwrap_or_else(|| target(batch, "line", group, &l.model_key));
-            let created = !existing_lines.contains_key(&(rate.channel_id.clone(),upstream_key,l.model_key.clone()));
-            if created { out.lines.push(json!({"id":id,"group_id":group,"model_key":l.model_key})); }
+            let id = existing_lines
+                .get(&(
+                    rate.channel_id.clone(),
+                    upstream_key.clone(),
+                    l.model_key.clone(),
+                ))
+                .cloned()
+                .unwrap_or_else(|| target(batch, "line", group, &l.model_key));
+            let created = !existing_lines.contains_key(&(
+                rate.channel_id.clone(),
+                upstream_key,
+                l.model_key.clone(),
+            ));
+            if created {
+                out.lines
+                    .push(json!({"id":id,"group_id":group,"model_key":l.model_key}));
+            }
             if let Some((j, q)) = reviews.get(&(&l.group_rate_id, &l.model_key)) {
                 let quote_id = target(batch, "quote", &id, "");
                 let mut quote = json!(q);

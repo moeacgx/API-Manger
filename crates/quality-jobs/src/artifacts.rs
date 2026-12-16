@@ -428,7 +428,10 @@ impl QualityJobs {
         let row = sqlx::query("SELECT content FROM quality_artifacts WHERE job_id=$1 AND round=$2 AND sample_key=$3 AND instance_id=$4 AND binding=$5 AND state='stored' AND expires_at>clock_timestamp() AND media_type='image/png'")
             .bind(job).bind(round).bind(sample_id).bind(snapshot.instance_id).bind(encode(&snapshot.binding)?)
             .fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
-        let result = ArtifactDownload { content: Zeroizing::new(row.try_get("content")?), png: true };
+        let result = ArtifactDownload {
+            content: Zeroizing::new(row.try_get("content")?),
+            png: true,
+        };
         self.revalidate_artifact_read_session(&mut tx).await?;
         tx.commit().await?;
         Ok(result)

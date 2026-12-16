@@ -231,8 +231,16 @@ fn site(row: &PgRow, admin: bool) -> Result<Site, Error> {
         },
         authorization_state: row.try_get("authorization_state")?,
         group_count: row.try_get("group_count")?,
-        account_count: if admin { Some(row.try_get("account_count")?) } else { None },
-        configured_count: if admin { Some(row.try_get("configured_count")?) } else { None },
+        account_count: if admin {
+            Some(row.try_get("account_count")?)
+        } else {
+            None
+        },
+        configured_count: if admin {
+            Some(row.try_get("configured_count")?)
+        } else {
+            None
+        },
         review_required: row.try_get("review_required")?,
         version: row.try_get("version")?,
     })
@@ -291,7 +299,9 @@ impl Catalog {
             identity: Some(identity),
         }
     }
-    pub(crate) async fn write_transaction(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
+    pub(crate) async fn write_transaction(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL lock_timeout='2s'")
             .execute(&mut *tx)
@@ -353,12 +363,19 @@ impl Catalog {
     }
 
     async fn directory_viewer(&self) -> Result<(Option<i64>, bool), Error> {
-        let Some(identity) = &self.identity else { return Ok((None, false)) };
+        let Some(identity) = &self.identity else {
+            return Ok((None, false));
+        };
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL lock_timeout='1s'")
+            .execute(&mut *tx)
+            .await?;
         let actor = identity.installation(&mut tx, false).await?;
         tx.commit().await?;
-        Ok((Some(actor.id), actor.role == api_manger_access::Role::Administrator))
+        Ok((
+            Some(actor.id),
+            actor.role == api_manger_access::Role::Administrator,
+        ))
     }
 
     pub async fn site(&self, id: &str) -> Result<Site, Error> {
@@ -397,8 +414,12 @@ impl Catalog {
         .fetch_all(&self.pool)
         .await?;
         let total: i64 = rows.first().ok_or(Error::Unavailable)?.try_get("total")?;
-        let items = if total <= offset { vec![] } else {
-            rows.iter().map(|row| site(row, admin)).collect::<Result<_, _>>()?
+        let items = if total <= offset {
+            vec![]
+        } else {
+            rows.iter()
+                .map(|row| site(row, admin))
+                .collect::<Result<_, _>>()?
         };
         Ok(Page {
             items,
@@ -440,7 +461,9 @@ impl Catalog {
     pub async fn collect_site(&self, id: &str) -> Result<Site, Error> {
         // Compatibility endpoint: a public record alone cannot collect a site.
         let current = self.site(id).await?;
-        if current.collection_state != "collected" { return Err(Error::Conflict); }
+        if current.collection_state != "collected" {
+            return Err(Error::Conflict);
+        }
         Ok(current)
     }
 
@@ -717,7 +740,11 @@ impl Catalog {
                 .execute(&mut *tx)
                 .await?;
         }
-        let state = if input.category_key.as_deref().is_some_and(|key| key != "other") {
+        let state = if input
+            .category_key
+            .as_deref()
+            .is_some_and(|key| key != "other")
+        {
             "confirmed"
         } else {
             "needs_review"
@@ -849,7 +876,11 @@ impl Catalog {
     }
 
     /// 稳定键集扫描，数据库最多返回 limit 条；scope 固定创建执行时已提交的线路集合。
-    pub async fn trial_origin(conn: &mut sqlx::PgConnection, line: &str, actor: i64) -> Result<Value,Error> {
+    pub async fn trial_origin(
+        conn: &mut sqlx::PgConnection,
+        line: &str,
+        actor: i64,
+    ) -> Result<Value, Error> {
         let origin = sqlx::query_scalar::<_,Value>(r#"
             SELECT jsonb_build_object('account',a.id,'upstream',ag.upstream_key,
                 'connection',c.version,'grant',perm.generation,'vendor',v.key,'vendor_version',mv.version)
@@ -867,17 +898,28 @@ impl Catalog {
     }
 
     pub async fn intake_origins(
-        conn: &mut sqlx::PgConnection, groups: &[String], actor: Option<i64>,
-    ) -> Result<std::collections::BTreeMap<String,(Option<String>,String,String)>, Error> {
-        let rows: Vec<(String,Option<String>,String,String)> = sqlx::query_as(r#"
+        conn: &mut sqlx::PgConnection,
+        groups: &[String],
+        actor: Option<i64>,
+    ) -> Result<std::collections::BTreeMap<String, (Option<String>, String, String)>, Error> {
+        let rows: Vec<(String, Option<String>, String, String)> = sqlx::query_as(
+            r#"
             SELECT g.id,ag.account_id,COALESCE(ag.upstream_key,g.upstream_key),
                    COALESCE(catalog_purpose_facts(g.id)->>'group',g.name)
             FROM catalog_groups g LEFT JOIN catalog_account_groups ag ON ag.group_id=g.id
             LEFT JOIN catalog_account_directory a ON a.id=ag.account_id AND a.site_id=g.site_id
             WHERE g.id=ANY($1) AND (ag.account_id IS NULL OR
                 (a.id IS NOT NULL AND (a.actor_id IS NULL OR a.actor_id=$2)))
-        "#).bind(groups).bind(actor).fetch_all(conn).await?;
-        Ok(rows.into_iter().map(|(id,a,k,n)| (id,(a,k,n))).collect())
+        "#,
+        )
+        .bind(groups)
+        .bind(actor)
+        .fetch_all(conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, a, k, n)| (id, (a, k, n)))
+            .collect())
     }
 
     pub async fn intake_page_on(
@@ -1022,28 +1064,42 @@ impl Catalog {
         let groups=sqlx::query("SELECT id,name,description,listed,category_key,version FROM catalog_groups WHERE site_id=$1 ORDER BY name,id").bind(id).fetch_all(&self.pool).await?;
         // Fetch each detail collection once for the site, including groups that
         // have no lines. The suggestion limit remains per group.
-        let bucket = |rows: Vec<PgRow>| -> Result<std::collections::BTreeMap<String, Vec<PgRow>>, Error> {
-            let mut result = std::collections::BTreeMap::<String, Vec<PgRow>>::new();
-            for row in rows {
-                result.entry(row.try_get("group_id")?).or_default().push(row);
-            }
-            Ok(result)
-        };
+        let bucket =
+            |rows: Vec<PgRow>| -> Result<std::collections::BTreeMap<String, Vec<PgRow>>, Error> {
+                let mut result = std::collections::BTreeMap::<String, Vec<PgRow>>::new();
+                for row in rows {
+                    result
+                        .entry(row.try_get("group_id")?)
+                        .or_default()
+                        .push(row);
+                }
+                Ok(result)
+            };
         let mut tags_by_group = bucket(sqlx::query(
             "SELECT t.group_id,t.tag_key FROM catalog_group_tags t JOIN catalog_groups g ON g.id=t.group_id WHERE g.site_id=$1 ORDER BY t.group_id,t.tag_key"
         ).bind(id).fetch_all(&self.pool).await?)?;
         let detail_lines = LINE_SELECT.replace("s.collected,", "$2::boolean AS collected,");
-        let mut lines_by_group = bucket(sqlx::query(&format!(
-            "{detail_lines} WHERE s.id=$1 ORDER BY g.id,l.model_name,l.id"
-        )).bind(id).bind(site.collection_state == "collected").fetch_all(&self.pool).await?)?;
+        let mut lines_by_group = bucket(
+            sqlx::query(&format!(
+                "{detail_lines} WHERE s.id=$1 ORDER BY g.id,l.model_name,l.id"
+            ))
+            .bind(id)
+            .bind(site.collection_state == "collected")
+            .fetch_all(&self.pool)
+            .await?,
+        )?;
         let mut suggestions_by_group = bucket(sqlx::query(
             "SELECT g.id AS group_id,s.* FROM catalog_groups g CROSS JOIN LATERAL (SELECT s.id AS suggestion_id,s.tag_key,s.verdict,s.confidence,s.reason,s.evidence,s.created_at,s.analysis_id,s.evidence_keys,s.rule_version,EXISTS(SELECT 1 FROM catalog_current_suggestions c WHERE c.id=s.id) current_for_trial FROM catalog_suggestions s WHERE s.group_id=g.id ORDER BY s.created_at DESC,s.id DESC LIMIT 100) s WHERE g.site_id=$1 ORDER BY g.id,s.created_at DESC,s.suggestion_id DESC"
         ).bind(id).fetch_all(&self.pool).await?)?;
         let mut data = Vec::new();
         for group in groups {
             let gid: String = group.try_get("id")?;
-            let tags = tags_by_group.remove(&gid).unwrap_or_default().iter()
-                .map(|row| row.try_get::<String, _>("tag_key")).collect::<Result<Vec<_>, _>>()?;
+            let tags = tags_by_group
+                .remove(&gid)
+                .unwrap_or_default()
+                .iter()
+                .map(|row| row.try_get::<String, _>("tag_key"))
+                .collect::<Result<Vec<_>, _>>()?;
             let lines = lines_by_group.remove(&gid).unwrap_or_default();
             let suggestions = suggestions_by_group.remove(&gid).unwrap_or_default();
             data.push(json!({"id":gid,"version":group.try_get::<i64,_>("version")?,"name":group.try_get::<String,_>("name")?,"description":group.try_get::<String,_>("description")?,"listed":group.try_get::<bool,_>("listed")?,"category_key":group.try_get::<Option<String>,_>("category_key")?,"confirmed_tag_keys":tags,"suggested_tag_keys":suggestions.iter().map(|r|json!({"key":r.get::<String,_>("tag_key"),"verdict":r.get::<String,_>("verdict"),"confidence":r.get::<i16,_>("confidence"),"reason":r.get::<String,_>("reason"),"analysis_id":r.get::<Option<String>,_>("analysis_id"),"evidence_keys":r.get::<Option<Value>,_>("evidence_keys"),"current_for_trial":r.get::<bool,_>("current_for_trial"),"record_kind":"candidate_suggestion","evidence":if self.identity.is_some(){"按稳定证据键读取".to_owned()}else{r.get::<String,_>("evidence")},"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>(),"lines":lines.iter().map(|r|line(r,Utc::now())).collect::<Result<Vec<_>,_>>()?}));
@@ -1269,9 +1325,14 @@ fn intake_select() -> String {
 }
 fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error> {
     let mut quote = quote_input(row)?;
-    if !row.try_get::<Option<bool>, _>("rank_ready")?.unwrap_or(false)
-        || row.try_get::<Option<String>, _>("rank_multiplier")?.is_none()
-        || quote.validate(Utc::now()).is_err() {
+    if !row
+        .try_get::<Option<bool>, _>("rank_ready")?
+        .unwrap_or(false)
+        || row
+            .try_get::<Option<String>, _>("rank_multiplier")?
+            .is_none()
+        || quote.validate(Utc::now()).is_err()
+    {
         quote.checked_at = None;
     }
     Ok(crate::domain::IntakeCandidate {
@@ -1283,9 +1344,11 @@ fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error
         model_key: row.try_get("model_key")?,
         collected: row.try_get("collected")?,
         review_required: row.try_get("review_required")?,
-        authorization_state: if row.try_get::<bool,_>("account_allowed")? {
+        authorization_state: if row.try_get::<bool, _>("account_allowed")? {
             row.try_get("authorization_state")?
-        } else { "account_unauthorized".into() },
+        } else {
+            "account_unauthorized".into()
+        },
         group_listed: row.try_get("group_listed")?,
         listed: row.try_get("listed")?,
         site_version: row.try_get("site_version")?,

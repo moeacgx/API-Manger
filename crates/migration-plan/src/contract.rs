@@ -123,7 +123,9 @@ fn reviewed_spec<'de, D: serde::Deserializer<'de>>(
 ) -> Result<api_manger_intake::domain::RuleSpec, D::Error> {
     let spec = api_manger_intake::domain::RuleSpec::deserialize(deserializer)?;
     if spec.max_multiplier.is_none() {
-        return Err(serde::de::Error::custom("reviewed rules require an explicit multiplier cap"));
+        return Err(serde::de::Error::custom(
+            "reviewed rules require an explicit multiplier cap",
+        ));
     }
     Ok(spec)
 }

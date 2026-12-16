@@ -66,7 +66,11 @@ pub struct RuleSpec {
     pub match_mode: MatchMode,
     #[serde(default)]
     pub allow_suggested_tags: bool,
-    #[serde(default, deserialize_with = "bound", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "bound",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_multiplier: Option<Decimal>,
     #[serde(default, deserialize_with = "bound")]
     pub max_multiplier: Option<Decimal>,
@@ -74,14 +78,22 @@ pub struct RuleSpec {
     pub target: Target,
 }
 fn bound<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Decimal>, D::Error> {
-    Option::<String>::deserialize(d)?.map(|text| {
-        let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
-        if !(1..=12).contains(&whole.len()) || fraction.len() > 12 || text.ends_with('.')
-            || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
-            return Err(serde::de::Error::custom("invalid decimal bound"));
-        }
-        Decimal::from_str_exact(&text).map_err(serde::de::Error::custom)
-    }).transpose()
+    Option::<String>::deserialize(d)?
+        .map(|text| {
+            let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+            if !(1..=12).contains(&whole.len())
+                || fraction.len() > 12
+                || text.ends_with('.')
+                || !whole
+                    .bytes()
+                    .chain(fraction.bytes())
+                    .all(|b| b.is_ascii_digit())
+            {
+                return Err(serde::de::Error::custom("invalid decimal bound"));
+            }
+            Decimal::from_str_exact(&text).map_err(serde::de::Error::custom)
+        })
+        .transpose()
 }
 
 impl RuleSpec {
@@ -92,9 +104,14 @@ impl RuleSpec {
 
     pub fn validate(&self) -> Result<(), Error> {
         self.plan.validate()?;
-        if let Some(max) = self.max_multiplier { validate_max(max)?; }
+        if let Some(max) = self.max_multiplier {
+            validate_max(max)?;
+        }
         if let Some(min) = self.min_multiplier {
-            if min < Decimal::ZERO || min.scale() > 12 || self.max_multiplier.is_some_and(|m| m < min) {
+            if min < Decimal::ZERO
+                || min.scale() > 12
+                || self.max_multiplier.is_some_and(|m| m < min)
+            {
                 return Err(Error::Invalid);
             }
         }
@@ -188,15 +205,21 @@ pub fn preview_item(
         &[],
     );
     let mut reasons: Vec<String> = eligibility.reasons.iter().map(|s| (*s).into()).collect();
-    if candidate.authorization_state == "account_unauthorized" { reasons.push("account_unauthorized".into()); }
+    if candidate.authorization_state == "account_unauthorized" {
+        reasons.push("account_unauthorized".into());
+    }
     if !matched {
         reasons.push("tags_not_matched".into());
     }
     if !rule.spec.enabled || rule.deleted {
         reasons.push("rule_disabled".into());
     }
-    if matched && !confirmed { reasons.push("suggestion_unconfirmed".into()); }
-    if below_floor(rule, &candidate, now) { reasons.push("multiplier_below_min".into()); }
+    if matched && !confirmed {
+        reasons.push("suggestion_unconfirmed".into());
+    }
+    if below_floor(rule, &candidate, now) {
+        reasons.push("multiplier_below_min".into());
+    }
     let conflicts = conflicts_at(rule, rules, &candidate, now);
     if !conflicts.is_empty() {
         reasons.push("target_conflict".into());
@@ -244,7 +267,9 @@ pub fn admission_at(
         if !rule_matches(rule, candidate) {
             reasons.push("tags_not_matched".into());
         }
-        if below_floor(rule, candidate, now) { reasons.push("multiplier_below_min".into()); }
+        if below_floor(rule, candidate, now) {
+            reasons.push("multiplier_below_min".into());
+        }
         conflict_ids = conflicts_at(rule, rules, candidate, now);
         if !conflict_ids.is_empty() {
             reasons.push("target_conflict".into());
@@ -263,16 +288,43 @@ pub fn admission_at(
 }
 
 fn below_floor(rule: &Rule, candidate: &IntakeCandidate, now: DateTime<Utc>) -> bool {
-    rule.spec.min_multiplier.is_some_and(|min| candidate.quote.evaluate(now).effective_multiplier
-        .and_then(|s| s.parse::<Decimal>().ok()).is_some_and(|v| v < min))
+    rule.spec.min_multiplier.is_some_and(|min| {
+        candidate
+            .quote
+            .evaluate(now)
+            .effective_multiplier
+            .and_then(|s| s.parse::<Decimal>().ok())
+            .is_some_and(|v| v < min)
+    })
 }
 
-fn conflicts_at(rule: &Rule, rules: &[Rule], candidate: &IntakeCandidate, now: DateTime<Utc>) -> Vec<String> {
-    let Some(price) = candidate.quote.evaluate(now).effective_multiplier.and_then(|v| v.parse::<Decimal>().ok()) else { return vec![]; };
-    let applies = |r: &Rule| r.spec.enabled && !r.deleted
-        && r.spec.min_multiplier.is_none_or(|min| price >= min)
-        && r.spec.max_multiplier.is_none_or(|max| price <= max)
-        && matches_tags(&r.spec.tag_keys, r.spec.match_mode, false, &candidate.confirmed_tags, &[]);
+fn conflicts_at(
+    rule: &Rule,
+    rules: &[Rule],
+    candidate: &IntakeCandidate,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let Some(price) = candidate
+        .quote
+        .evaluate(now)
+        .effective_multiplier
+        .and_then(|v| v.parse::<Decimal>().ok())
+    else {
+        return vec![];
+    };
+    let applies = |r: &Rule| {
+        r.spec.enabled
+            && !r.deleted
+            && r.spec.min_multiplier.is_none_or(|min| price >= min)
+            && r.spec.max_multiplier.is_none_or(|max| price <= max)
+            && matches_tags(
+                &r.spec.tag_keys,
+                r.spec.match_mode,
+                false,
+                &candidate.confirmed_tags,
+                &[],
+            )
+    };
     if !applies(rule) {
         return vec![];
     }
@@ -382,7 +434,9 @@ pub fn revalidate(
                 if !rule_matches(current, candidate) {
                     reasons.push("tags_not_matched".into());
                 }
-                if below_floor(current, candidate, now) { reasons.push("multiplier_below_min".into()); }
+                if below_floor(current, candidate, now) {
+                    reasons.push("multiplier_below_min".into());
+                }
                 conflict_ids = conflicts_at(current, rules, candidate, now);
                 if !conflict_ids.is_empty() {
                     reasons.push("target_conflict".into());

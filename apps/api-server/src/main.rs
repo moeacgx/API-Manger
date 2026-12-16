@@ -112,7 +112,10 @@ async fn run() -> Result<(), &'static str> {
     let activation_pool = pool.clone();
     let root = std::env::var_os("ADMIN_WEB_ROOT");
     let prepared = startup::prepare(
-        knowledge.install(model.install(consultation.install(router, pool.clone()), pool.clone()), pool.clone()),
+        knowledge.install(
+            model.install(consultation.install(router, pool.clone()), pool.clone()),
+            pool.clone(),
+        ),
         root.as_deref().map(std::path::Path::new),
         move || {
             let pool = activation_pool.clone();

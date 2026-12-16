@@ -68,7 +68,9 @@ async fn install(
     }
     site(tx, &input.site_id, true).await.map_err(|_| INVALID)?;
     if let Some(account_id) = input.account_id.as_deref() {
-        verify_account(tx, &input.site_id, account_id).await.map_err(|_| INVALID)?;
+        verify_account(tx, &input.site_id, account_id)
+            .await
+            .map_err(|_| INVALID)?;
     }
     let time = now(tx).await.map_err(|_| INVALID)?;
     if !(time + 1..=time + MAX_INSTALLATION_DAYS * 86400).contains(&input.expires_at.timestamp()) {
@@ -99,7 +101,9 @@ pub async fn revoke_grant(
     let mut tx = begin(pool).await.map_err(|_| INVALID)?;
     site(&mut tx, site_id, true).await.map_err(|_| INVALID)?;
     if let Some(account_id) = account_id.as_deref() {
-        verify_account(&mut tx, site_id, account_id).await.map_err(|_| INVALID)?;
+        verify_account(&mut tx, site_id, account_id)
+            .await
+            .map_err(|_| INVALID)?;
     }
     let changed = sqlx::query("UPDATE catalog_site_api_grants SET enabled=false,generation=nextval('catalog_site_api_grant_generation') WHERE site_id=$1 AND account_id IS NOT DISTINCT FROM $2 AND api_base_url=$3 AND method=$4 AND enabled")
         .bind(site_id).bind(account_id).bind(base.as_str()).bind(method).execute(&mut *tx).await.map_err(|_| INVALID)?;
@@ -148,8 +152,10 @@ pub async fn revoke_account_grant(
     const INVALID: &str = "站点账号 API 连接许可不可用";
     let base = normalize_url(api_base_url).map_err(|_| INVALID)?;
     let mut tx = begin(pool).await.map_err(|_| INVALID)?;
-    site(&mut tx,site_id,true).await.map_err(|_| INVALID)?;
-    verify_account(&mut tx,site_id,account_id).await.map_err(|_| INVALID)?;
+    site(&mut tx, site_id, true).await.map_err(|_| INVALID)?;
+    verify_account(&mut tx, site_id, account_id)
+        .await
+        .map_err(|_| INVALID)?;
     sqlx::query("UPDATE catalog_site_api_grants SET enabled=false,generation=nextval('catalog_site_api_grant_generation') WHERE site_id=$1 AND account_id=$2 AND api_base_url=$3 AND method=$4 AND enabled")
         .bind(site_id).bind(account_id).bind(base.as_str()).bind(method).execute(&mut *tx).await.map_err(|_| INVALID)?;
     tx.commit().await.map_err(|_| INVALID)
@@ -206,7 +212,9 @@ pub(super) async fn view(
     account_id: Option<String>,
     enabled: bool,
 ) -> Result<View, Failure> {
-    if let Some(account) = account_id.as_deref() { verify_account(tx,&site_id,account).await?; }
+    if let Some(account) = account_id.as_deref() {
+        verify_account(tx, &site_id, account).await?;
+    }
     let stored = sqlx::query_as::<_, Stored>("SELECT version,api_base_url,method,verified_at FROM catalog_site_api_connections WHERE site_id=$1 AND account_id IS NOT DISTINCT FROM $2 AND (($2::text IS NULL AND envelope_scope='legacy_site') OR ($2::text IS NOT NULL AND envelope_scope IN ('account','legacy_site')))")
         .bind(&site_id).bind(&account_id).fetch_optional(&mut **tx).await?;
     let mut methods = Vec::<Capability>::new();

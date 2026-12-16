@@ -247,40 +247,69 @@ impl QualityJobs {
         Ok(json!({"items":items,"next_after":next,"limit":100}))
     }
     /// An intake click authorizes only the named line, never siblings or a periodic run.
-    pub async fn intake_trial(&self, conn: &mut PgConnection, key: &str, version: i64,
-        line: &str, group: &str, model: &str) -> Result<Value,Error> {
-        let actor = self.actor(conn,true).await?;
-        self.scope(conn,key,version,true).await?;
-        let (current,spec) = lock_plan(conn,key).await?;
-        if current != version || !spec.enabled || spec.periodic_seconds.is_some() || spec.rounds < 2
-            || spec.selections.len()!=1 || spec.selections[0].line_id!=line || spec.selections[0].group_id!=group {
+    pub async fn intake_trial(
+        &self,
+        conn: &mut PgConnection,
+        key: &str,
+        version: i64,
+        line: &str,
+        group: &str,
+        model: &str,
+    ) -> Result<Value, Error> {
+        let actor = self.actor(conn, true).await?;
+        self.scope(conn, key, version, true).await?;
+        let (current, spec) = lock_plan(conn, key).await?;
+        if current != version
+            || !spec.enabled
+            || spec.periodic_seconds.is_some()
+            || spec.rounds < 2
+            || spec.selections.len() != 1
+            || spec.selections[0].line_id != line
+            || spec.selections[0].group_id != group
+        {
             return Ok(json!({"blocked":"plan_scope_changed"}));
         }
-        let Some(target) = load_target(conn,line).await? else {
+        let Some(target) = load_target(conn, line).await? else {
             return Ok(json!({"blocked":"target_not_registered"}));
         };
-        if target.source != Source::AuthorizedTrial || target.binding.expected_model!=model
-            || target.binding.group_id!=group || !snapshot_in_scope(conn,key,version,line,&target).await?
-            || !crate::worker::worker_authority(conn,actor,target.instance_id).await?
-            || !crate::worker::credential_authority(conn,actor,&target).await? {
+        if target.source != Source::AuthorizedTrial
+            || target.binding.expected_model != model
+            || target.binding.group_id != group
+            || !snapshot_in_scope(conn, key, version, line, &target).await?
+            || !crate::worker::worker_authority(conn, actor, target.instance_id).await?
+            || !crate::worker::credential_authority(conn, actor, &target).await?
+        {
             return Ok(json!({"blocked":"trial_not_authorized"}));
         }
-        if let Some(reason) = current_target(conn,&target,false).await? {
+        if let Some(reason) = current_target(conn, &target, false).await? {
             return Ok(json!({"blocked":reason}));
         }
-        let operation_key = format!("intake:{}",version);
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM quality_operations WHERE plan_key=$1 AND operation_key=$2)")
-            .bind(key).bind(&operation_key).fetch_one(&mut *conn).await?;
-        if exists { return Err(Error::Conflict); }
-        let op = enqueue_on(conn,key,version,&spec,&operation_key,actor,false).await?;
-        audit(conn,actor,key,version,"enqueue",&op).await?;
-        let job: String = sqlx::query_scalar("SELECT id FROM quality_jobs WHERE operation_id=$1 AND line_id=$2")
-            .bind(op).bind(line).fetch_one(conn).await?;
+        let operation_key = format!("intake:{}", version);
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM quality_operations WHERE plan_key=$1 AND operation_key=$2)",
+        )
+        .bind(key)
+        .bind(&operation_key)
+        .fetch_one(&mut *conn)
+        .await?;
+        if exists {
+            return Err(Error::Conflict);
+        }
+        let op = enqueue_on(conn, key, version, &spec, &operation_key, actor, false).await?;
+        audit(conn, actor, key, version, "enqueue", &op).await?;
+        let job: String =
+            sqlx::query_scalar("SELECT id FROM quality_jobs WHERE operation_id=$1 AND line_id=$2")
+                .bind(op)
+                .bind(line)
+                .fetch_one(conn)
+                .await?;
         Ok(json!({"job_id":job}))
     }
 
     pub async fn enqueue(&self, key: &str, input: Enqueue) -> Result<Value, Error> {
-        if input.operation_key.starts_with("intake:") { return Err(Error::Invalid); }
+        if input.operation_key.starts_with("intake:") {
+            return Err(Error::Invalid);
+        }
         if !text(&input.operation_key) || input.operation_key.starts_with("periodic:") {
             return Err(Error::Invalid);
         }
@@ -456,19 +485,29 @@ impl QualityJobs {
     pub async fn candidate_for_approval(&self, id: &str) -> Result<Value, Error> {
         let mut tx = transaction(&self.pool).await?;
         self.actor(&mut tx, false).await?;
-        let result = Self::review_candidate(&mut tx,id,Some(self)).await?;
+        let result = Self::review_candidate(&mut tx, id, Some(self)).await?;
         tx.commit().await?;
         Ok(result)
     }
 
-    pub async fn intake_evidence(conn: &mut PgConnection,id: &str,owner: i64) -> Result<Value,Error> {
+    pub async fn intake_evidence(
+        conn: &mut PgConnection,
+        id: &str,
+        owner: i64,
+    ) -> Result<Value, Error> {
         let owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM intake_trials t JOIN quality_jobs j ON j.id=t.job_id AND j.line_id=t.line_id AND j.plan_key=t.plan_key AND j.plan_version=t.plan_version JOIN quality_operations o ON o.id=j.operation_id AND o.actor_id=t.actor_id WHERE t.job_id=$1 AND t.actor_id=$2 AND t.stopped_at IS NULL AND j.status='completed' AND j.reason='rounds_completed' AND NOT EXISTS(SELECT FROM quality_jobs newer WHERE newer.line_id=j.line_id AND newer.plan_key=j.plan_key AND newer.created_at>=j.created_at AND newer.id<>j.id))")
             .bind(id).bind(owner).fetch_one(&mut *conn).await?;
-        if !owned { return Err(Error::Forbidden); }
-        Self::review_candidate(conn,id,None).await
+        if !owned {
+            return Err(Error::Forbidden);
+        }
+        Self::review_candidate(conn, id, None).await
     }
 
-    async fn review_candidate(mut tx: &mut PgConnection,id: &str,reader: Option<&Self>) -> Result<Value,Error> {
+    async fn review_candidate(
+        mut tx: &mut PgConnection,
+        id: &str,
+        reader: Option<&Self>,
+    ) -> Result<Value, Error> {
         let row = sqlx::query("SELECT * FROM quality_jobs WHERE id=$1")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -476,7 +515,9 @@ impl QualityJobs {
             .ok_or(Error::NotFound)?;
         let key: String = row.try_get("plan_key")?;
         let version: i64 = row.try_get("plan_version")?;
-        if let Some(service) = reader { service.scope(&mut tx, &key, version, false).await?; }
+        if let Some(service) = reader {
+            service.scope(&mut tx, &key, version, false).await?;
+        }
         let snapshot = scoped_snapshot(
             &mut tx,
             &key,

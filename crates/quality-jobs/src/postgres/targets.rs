@@ -3,7 +3,9 @@ use super::*;
 
 impl QualityJobs {
     pub async fn search_targets(&self, q: &str, page: i64) -> Result<Value, Error> {
-        if q.len() > 200 || !(1..=10000).contains(&page) { return Err(Error::Invalid); }
+        if q.len() > 200 || !(1..=10000).contains(&page) {
+            return Err(Error::Invalid);
+        }
         let mut tx = transaction(&self.pool).await?;
         let actor = self.actor(&mut tx, false).await?;
         let rows = sqlx::query(
@@ -46,8 +48,11 @@ impl QualityJobs {
         let actor = self.actor(&mut tx, false).await?;
         let target = load_target(&mut tx, line).await?;
         if let Some(instance) = target.as_ref().and_then(|t| t.instance_id) {
-            self.identity.as_ref().ok_or(Error::Unauthenticated)?
-                .instance(&mut tx, instance, Permission::Read).await?;
+            self.identity
+                .as_ref()
+                .ok_or(Error::Unauthenticated)?
+                .instance(&mut tx, instance, Permission::Read)
+                .await?;
         }
         let row = sqlx::query(
             "SELECT l.group_id,l.model_key,l.model_name,l.listed,g.name AS group_name,
@@ -60,23 +65,33 @@ impl QualityJobs {
         ).bind(line).bind(actor).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
         let mut reason = Some("target_not_registered");
         if let Some(snapshot) = &target {
-            reason = if !crate::worker::worker_authority(&mut tx, actor, snapshot.instance_id).await? {
-                Some("configure_forbidden")
-            } else if !crate::worker::credential_authority(&mut tx, actor, snapshot).await? {
-                Some("credential_unavailable")
-            } else {
-                current_target(&mut tx, snapshot, false).await?
-            };
+            reason =
+                if !crate::worker::worker_authority(&mut tx, actor, snapshot.instance_id).await? {
+                    Some("configure_forbidden")
+                } else if !crate::worker::credential_authority(&mut tx, actor, snapshot).await? {
+                    Some("credential_unavailable")
+                } else {
+                    current_target(&mut tx, snapshot, false).await?
+                };
             if reason.is_none() {
                 let unknown_query = format!(
                     "SELECT EXISTS(SELECT FROM quality_jobs j WHERE j.line_id=$1 AND j.target_version=$2 AND (j.status='unknown' OR (j.status NOT IN ('queued','running') AND {UNACCOUNTED_INTENT})))"
                 );
                 let unknown: bool = sqlx::query_scalar(&unknown_query)
-                    .bind(line).bind(snapshot.registration_version).fetch_one(&mut *tx).await?;
+                    .bind(line)
+                    .bind(snapshot.registration_version)
+                    .fetch_one(&mut *tx)
+                    .await?;
                 let busy: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT FROM quality_jobs WHERE line_id=$1 AND status IN ('queued','running'))"
                 ).bind(line).fetch_one(&mut *tx).await?;
-                reason = if unknown { Some("prior_unknown") } else if busy { Some("target_busy") } else { None };
+                reason = if unknown {
+                    Some("prior_unknown")
+                } else if busy {
+                    Some("target_busy")
+                } else {
+                    None
+                };
             }
         }
         // The scheduler owns exact plan/version approval and adapter registration.

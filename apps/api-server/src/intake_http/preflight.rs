@@ -11,16 +11,28 @@ pub(super) struct Filter {
 
 // Pin the decision, directory and quality evidence to one snapshot. Existing
 // review services take row locks, so roll back even on the successful read path.
-pub(super) async fn list(Extension(s): Extension<AppState>, Query(q): Query<Filter>)
-    -> Result<impl IntoResponse, IntakeHttpError> {
+pub(super) async fn list(
+    Extension(s): Extension<AppState>,
+    Query(q): Query<Filter>,
+) -> Result<impl IntoResponse, IntakeHttpError> {
     let page = q.page.unwrap_or(1);
-    if page == 0 || q.job.as_ref().is_some_and(|id| id.is_empty() || id.len()>128) {
+    if page == 0
+        || q.job
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 128)
+    {
         return Err(IntakeError::Invalid.into());
     }
     let mut tx = s.pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
-    sqlx::query("SET LOCAL lock_timeout='2s'").execute(&mut *tx).await?;
-    sqlx::query("SET LOCAL statement_timeout='5s'").execute(&mut *tx).await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout='2s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout='5s'")
+        .execute(&mut *tx)
+        .await?;
     let actor = s.intake.preflight_actor(&mut tx).await?;
     let rows = sqlx::query(r#"WITH allowed AS (
         SELECT t.*,d.decision,d.snapshot,d.review_version AS approved_version,d.decided_at,
@@ -54,7 +66,11 @@ pub(super) async fn list(Extension(s): Extension<AppState>, Query(q): Query<Filt
             WHERE ps.plan_key=t.plan_key AND ps.version=t.plan_version AND ps.line_id=t.line_id)
     ) SELECT *,count(*) OVER() AS total FROM allowed ORDER BY account_id,facts->>'group',target,job_id LIMIT 20 OFFSET $3"#)
         .bind(actor).bind(&q.job).bind(i64::from(page-1)*20).fetch_all(&mut *tx).await?;
-    let total = rows.first().map(|r| r.try_get::<i64,_>("total")).transpose()?.unwrap_or(0);
+    let total = rows
+        .first()
+        .map(|r| r.try_get::<i64, _>("total"))
+        .transpose()?
+        .unwrap_or(0);
     let mut items = Vec::new();
     for row in rows {
         let job: &str = row.try_get("job_id")?;
@@ -66,54 +82,111 @@ pub(super) async fn list(Extension(s): Extension<AppState>, Query(q): Query<Filt
         let ids: Option<Value> = row.try_get("evidence_ids")?;
         let intent: Option<String> = row.try_get("intent")?;
         let mut reasons = Vec::<String>::new();
-        if row.try_get::<&str,_>("decision")? != "approve" { reasons.push("已驳回".into()); }
-        if row.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("stopped_at")?.is_some() { reasons.push("人工停止，禁止推进".into()); }
-        if row.try_get::<&str,_>("stage")? != "pending_review" || row.try_get::<i64,_>("approved_version")? != row.try_get::<i64,_>("review_version")? {
+        if row.try_get::<&str, _>("decision")? != "approve" {
+            reasons.push("已驳回".into());
+        }
+        if row
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("stopped_at")?
+            .is_some()
+        {
+            reasons.push("人工停止，禁止推进".into());
+        }
+        if row.try_get::<&str, _>("stage")? != "pending_review"
+            || row.try_get::<i64, _>("approved_version")?
+                != row.try_get::<i64, _>("review_version")?
+        {
             reasons.push("审批对应的待审版本已失效".into());
         }
-        if row.try_get::<Option<bool>,_>("timely")? != Some(true)
-            || row.try_get::<Option<bool>,_>("same_window")? != Some(true)
-            || row.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("last_round")? != row.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("observation_start")? {
+        if row.try_get::<Option<bool>, _>("timely")? != Some(true)
+            || row.try_get::<Option<bool>, _>("same_window")? != Some(true)
+            || row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_round")?
+                != row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("observation_start")?
+        {
             reasons.push("观察期限或后台复核时效不符".into());
         }
-        if saved["facts"]!=facts || saved["target"]!=target || facts["target"]!=target
-            || saved["rule"]!=row.try_get::<&str,_>("rule_id")? || saved["rule_version"]!=version
-            || saved["plan"]!=row.try_get::<&str,_>("plan_key")? || saved["plan_version"]!=row.try_get::<i64,_>("plan_version")?
-            || saved["target_version"].as_i64()!=row.try_get::<Option<i64>,_>("target_version")?
-            || facts["origin"]["account"]!=row.try_get::<&str,_>("account_id")? || facts["line"]!=line
-            || facts["model"]!=row.try_get::<&str,_>("model_key")? || facts["group"]!=row.try_get::<&str,_>("current_group")? {
+        if saved["facts"] != facts
+            || saved["target"] != target
+            || facts["target"] != target
+            || saved["rule"] != row.try_get::<&str, _>("rule_id")?
+            || saved["rule_version"] != version
+            || saved["plan"] != row.try_get::<&str, _>("plan_key")?
+            || saved["plan_version"] != row.try_get::<i64, _>("plan_version")?
+            || saved["target_version"].as_i64()
+                != row.try_get::<Option<i64>, _>("target_version")?
+            || facts["origin"]["account"] != row.try_get::<&str, _>("account_id")?
+            || facts["line"] != line
+            || facts["model"] != row.try_get::<&str, _>("model_key")?
+            || facts["group"] != row.try_get::<&str, _>("current_group")?
+        {
             reasons.push("审批快照与账号组、模型或方案不一致".into());
         }
-        if row.try_get::<Value,_>("current_target")? != target { reasons.push("当前规则目标已变更".into()); }
-        if row.try_get::<i64,_>("current_version")? != version { reasons.push("规则版本已变化".into()); }
+        if row.try_get::<Value, _>("current_target")? != target {
+            reasons.push("当前规则目标已变更".into());
+        }
+        if row.try_get::<i64, _>("current_version")? != version {
+            reasons.push("规则版本已变化".into());
+        }
         let quote: Option<String> = row.try_get("current_quote_id")?;
-        if quote.as_deref() != facts["quote"].as_str() { reasons.push("报价已变更".into()); }
+        if quote.as_deref() != facts["quote"].as_str() {
+            reasons.push("报价已变更".into());
+        }
         if reasons.is_empty() {
-            match api_manger_intake::Intake::review_facts(&mut tx,row.try_get("rule_id")?,version,line,actor).await {
-                Ok(v) if v==facts => (),
+            match api_manger_intake::Intake::review_facts(
+                &mut tx,
+                row.try_get("rule_id")?,
+                version,
+                line,
+                actor,
+            )
+            .await
+            {
+                Ok(v) if v == facts => (),
                 Ok(v) => {
                     if let Some(blocks) = v["blocked"].as_array() {
                         reasons.extend(blocks.iter().filter_map(Value::as_str).map(str::to_owned));
                     }
-                    if reasons.is_empty() { reasons.push("账号授权、厂商、标签或折算报价变化".into()); }
+                    if reasons.is_empty() {
+                        reasons.push("账号授权、厂商、标签或折算报价变化".into());
+                    }
                 }
                 Err(IntakeError::Unavailable) => return Err(IntakeError::Unavailable.into()),
                 Err(_) => reasons.push("规则、账号许可或归属已失效".into()),
             }
-            match api_manger_quality_jobs::QualityJobs::intake_evidence(&mut tx,job,actor).await {
-                Ok(v) if v["status"]=="pending_confirmation" && v["candidate"]["job_id"]==job
-                    && ids.as_ref()==Some(&v["candidate"]["evidence_ids"]) && ids.as_ref()==Some(&saved["evidence_ids"])
-                    && v["candidate"]["snapshot"]["binding"]["expected_model"]==facts["model"] => (),
-                Err(api_manger_quality_jobs::Error::Unavailable) => return Err(IntakeError::Unavailable.into()),
+            match api_manger_quality_jobs::QualityJobs::intake_evidence(&mut tx, job, actor).await {
+                Ok(v)
+                    if v["status"] == "pending_confirmation"
+                        && v["candidate"]["job_id"] == job
+                        && ids.as_ref() == Some(&v["candidate"]["evidence_ids"])
+                        && ids.as_ref() == Some(&saved["evidence_ids"])
+                        && v["candidate"]["snapshot"]["binding"]["expected_model"]
+                            == facts["model"] =>
+                {
+                    ()
+                }
+                Err(api_manger_quality_jobs::Error::Unavailable) => {
+                    return Err(IntakeError::Unavailable.into());
+                }
                 _ => reasons.push("正式轮次、执行授权或方案证据失效".into()),
             }
         }
-        let state = if reasons.iter().any(|s| s=="target_conflict") || intent.as_deref()==Some("conflict") { "conflict" }
-            else if !reasons.is_empty() { "invalid" } else if intent.is_some() { "unverified" } else { "proposed" };
+        let state = if reasons.iter().any(|s| s == "target_conflict")
+            || intent.as_deref() == Some("conflict")
+        {
+            "conflict"
+        } else if !reasons.is_empty() {
+            "invalid"
+        } else if intent.is_some() {
+            "unverified"
+        } else {
+            "proposed"
+        };
         items.push(json!({"job":job,"account":facts["origin"]["account"],"group":facts["group"],"upstream":facts["origin"]["upstream"],
             "model":facts["model"],"line":line,"target":target,"price":facts["price"],"state":state,"reasons":reasons,
             "owner":"unknown","dispatchable":false,"rounds":ids,"decision":row.try_get::<&str,_>("decision")?}));
     }
     tx.rollback().await?;
-    Ok(([("cache-control","no-store")],Json(json!({"items":items,"total":total,"trusted_readback":false}))))
+    Ok((
+        [("cache-control", "no-store")],
+        Json(json!({"items":items,"total":total,"trusted_readback":false})),
+    ))
 }

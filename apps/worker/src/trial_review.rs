@@ -4,7 +4,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Row};
 use std::{future::Future, time::Duration};
 
-pub(super) async fn run(pool: &PgPool, shutdown: impl Future<Output=()>) {
+pub(super) async fn run(pool: &PgPool, shutdown: impl Future<Output = ()>) {
     tokio::pin!(shutdown);
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -27,9 +27,11 @@ pub(super) async fn run(pool: &PgPool, shutdown: impl Future<Output=()>) {
 }
 
 // The row lock is the entire claim. Losing the transaction never leaves a transferable lease.
-async fn step(pool: &PgPool) -> Result<bool,sqlx::Error> {
+async fn step(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL lock_timeout='2s'").execute(&mut *tx).await?;
+    sqlx::query("SET LOCAL lock_timeout='2s'")
+        .execute(&mut *tx)
+        .await?;
     let Some(row) = sqlx::query(r#"SELECT t.*,j.status,j.reason FROM intake_trials t
         JOIN quality_jobs j ON j.id=t.job_id WHERE t.stopped_at IS NULL
         AND NOT EXISTS(SELECT FROM intake_trial_decisions d WHERE d.job_id=t.job_id AND d.decision='reject')
@@ -38,26 +40,45 @@ async fn step(pool: &PgPool) -> Result<bool,sqlx::Error> {
         .fetch_optional(&mut *tx).await? else { return Ok(false) };
     let job: &str = row.try_get("job_id")?;
     // A decision may have committed between the claim snapshot and the row lock.
-    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM intake_trial_decisions WHERE job_id=$1 AND decision='reject')")
-        .bind(job).fetch_one(&mut *tx).await? { return Ok(true); }
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM intake_trial_decisions WHERE job_id=$1 AND decision='reject')",
+    )
+    .bind(job)
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Ok(true);
+    }
     let actor = row.try_get("actor_id")?;
     let facts: Value = row.try_get("facts")?;
     let mut stage = "blocked";
     let mut reason: String = row.try_get("reason")?;
     let mut ids = Value::Null;
-    if row.try_get::<&str,_>("status")? == "completed" && reason == "checks_not_passed" {
+    if row.try_get::<&str, _>("status")? == "completed" && reason == "checks_not_passed" {
         stage = "failed";
     } else if reason == "rounds_completed" {
-        let current = Intake::review_facts(&mut tx,row.try_get("rule_id")?,row.try_get("rule_version")?,row.try_get("line_id")?,actor).await;
-        if !current.is_ok_and(|v| v==facts) {
+        let current = Intake::review_facts(
+            &mut tx,
+            row.try_get("rule_id")?,
+            row.try_get("rule_version")?,
+            row.try_get("line_id")?,
+            actor,
+        )
+        .await;
+        if !current.is_ok_and(|v| v == facts) {
             reason = "facts_changed".into();
-        } else if let Ok(proof) = QualityJobs::intake_evidence(&mut tx,job,actor).await {
-            reason = proof["status"].as_str().unwrap_or("evidence_invalid").to_owned();
-            if reason=="pending_confirmation" && proof["candidate"]["job_id"]==job {
+        } else if let Ok(proof) = QualityJobs::intake_evidence(&mut tx, job, actor).await {
+            reason = proof["status"]
+                .as_str()
+                .unwrap_or("evidence_invalid")
+                .to_owned();
+            if reason == "pending_confirmation" && proof["candidate"]["job_id"] == job {
                 ids = proof["candidate"]["evidence_ids"].clone();
                 stage = "observing";
             }
-        } else { reason = "evidence_invalid".into(); }
+        } else {
+            reason = "evidence_invalid".into();
+        }
     }
     sqlx::query(r#"WITH timing AS (
         SELECT max(recorded_at) AS started FROM quality_rounds WHERE job_id=$1 AND source='authorized_trial'

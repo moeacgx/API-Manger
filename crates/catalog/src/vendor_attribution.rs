@@ -1,8 +1,11 @@
-use crate::{Catalog, Error, domain::{valid_key, valid_name, validate_source_url}};
+use crate::{
+    Catalog, Error,
+    domain::{valid_key, valid_name, validate_source_url},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 use url::Url;
 
 fn safe_evidence_url(raw: &str) -> Result<String, Error> {
@@ -60,13 +63,23 @@ pub struct VendorRecord {
 impl Catalog {
     pub async fn model_vendor_rule(&self, query: &ModelVendorRuleQuery) -> Result<Value, Error> {
         if !matches!(query.namespace.as_str(), "model_key" | "public_name")
-            || query.identifier.is_empty() || query.identifier.len()>200
-            || query.identifier.trim()!=query.identifier || query.identifier.chars().any(char::is_control)
-        { return Err(Error::Invalid); }
+            || query.identifier.is_empty()
+            || query.identifier.len() > 200
+            || query.identifier.trim() != query.identifier
+            || query.identifier.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid);
+        }
         let row = sqlx::query("SELECT r.namespace,r.identifier,r.version,r.vendor_key,v.name vendor_name,r.evidence_url FROM catalog_latest_model_vendor r LEFT JOIN catalog_vendors v ON v.key=r.vendor_key WHERE r.namespace=$1 AND r.identifier=$2")
             .bind(&query.namespace).bind(&query.identifier).fetch_optional(&self.pool).await?;
-        let Some(row)=row else { return Ok(json!({"namespace":query.namespace,"identifier":query.identifier,"version":0,"vendor_key":null,"vendor_name":null,"evidence_url":null,"state":"needs_review"})); };
-        Ok(json!({"namespace":row.try_get::<String,_>("namespace")?,"identifier":row.try_get::<String,_>("identifier")?,"version":row.try_get::<i64,_>("version")?,"vendor_key":row.try_get::<Option<String>,_>("vendor_key")?,"vendor_name":row.try_get::<Option<String>,_>("vendor_name")?,"evidence_url":row.try_get::<Option<String>,_>("evidence_url")?,"state":if row.try_get::<Option<String>,_>("vendor_key")?.is_some(){"confirmed"}else{"needs_review"}}))
+        let Some(row) = row else {
+            return Ok(
+                json!({"namespace":query.namespace,"identifier":query.identifier,"version":0,"vendor_key":null,"vendor_name":null,"evidence_url":null,"state":"needs_review"}),
+            );
+        };
+        Ok(
+            json!({"namespace":row.try_get::<String,_>("namespace")?,"identifier":row.try_get::<String,_>("identifier")?,"version":row.try_get::<i64,_>("version")?,"vendor_key":row.try_get::<Option<String>,_>("vendor_key")?,"vendor_name":row.try_get::<Option<String>,_>("vendor_name")?,"evidence_url":row.try_get::<Option<String>,_>("evidence_url")?,"state":if row.try_get::<Option<String>,_>("vendor_key")?.is_some(){"confirmed"}else{"needs_review"}}),
+        )
     }
 
     pub async fn vendors(&self) -> Result<Value, Error> {
@@ -143,7 +156,9 @@ impl Catalog {
         .bind(group_id)
         .fetch_all(&mut *conn)
         .await?;
-        Ok(json!({"site_id":site_id,"group_id":group_id,"group_version":group_version,"items":items}))
+        Ok(
+            json!({"site_id":site_id,"group_id":group_id,"group_version":group_version,"items":items}),
+        )
     }
 
     pub async fn save_group_model_vendor(
@@ -182,13 +197,12 @@ impl Catalog {
             .ok_or(Error::Unauthenticated)?
             .installation(&mut tx, true)
             .await?;
-        let current_group: (String, i64) = sqlx::query_as(
-            "SELECT site_id,version FROM catalog_groups WHERE id=$1 FOR UPDATE",
-        )
-        .bind(group_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::NotFound)?;
+        let current_group: (String, i64) =
+            sqlx::query_as("SELECT site_id,version FROM catalog_groups WHERE id=$1 FOR UPDATE")
+                .bind(group_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::NotFound)?;
         if current_group.1 != input.expected_group_version {
             return Err(Error::Conflict);
         }
@@ -203,13 +217,12 @@ impl Catalog {
             return Err(Error::NotFound);
         }
         if let Some(vendor_key) = &input.vendor_key {
-            let active: bool = sqlx::query_scalar(
-                "SELECT active FROM catalog_vendors WHERE key=$1 FOR SHARE",
-            )
-            .bind(vendor_key)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::NotFound)?;
+            let active: bool =
+                sqlx::query_scalar("SELECT active FROM catalog_vendors WHERE key=$1 FOR SHARE")
+                    .bind(vendor_key)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(Error::NotFound)?;
             if !active {
                 return Err(Error::Invalid);
             }
@@ -249,12 +262,8 @@ impl Catalog {
         .bind(actor.id)
         .execute(&mut *tx)
         .await?;
-        self.audit_write(
-            &mut tx,
-            group_id,
-            Some(next_attribution_version),
-        )
-        .await?;
+        self.audit_write(&mut tx, group_id, Some(next_attribution_version))
+            .await?;
         let result = json!({
             "group_id":group_id,
             "site_id":current_group.0,
@@ -280,30 +289,52 @@ impl Catalog {
         {
             return Err(Error::Invalid);
         }
-        let evidence = input.evidence_url.as_deref().map(safe_evidence_url).transpose()?;
+        let evidence = input
+            .evidence_url
+            .as_deref()
+            .map(safe_evidence_url)
+            .transpose()?;
         if input.vendor_key.is_some() != evidence.is_some() {
             return Err(Error::Invalid);
         }
         let mut tx = self.write_transaction().await?;
-        let actor = self.identity.as_ref().ok_or(Error::Unauthenticated)?
-            .installation(&mut tx,true).await?;
-        if let Some(key)=&input.vendor_key {
-            let active: bool=sqlx::query_scalar("SELECT active FROM catalog_vendors WHERE key=$1 FOR SHARE")
-                .bind(key).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
-            if !active { return Err(Error::Invalid); }
+        let actor = self
+            .identity
+            .as_ref()
+            .ok_or(Error::Unauthenticated)?
+            .installation(&mut tx, true)
+            .await?;
+        if let Some(key) = &input.vendor_key {
+            let active: bool =
+                sqlx::query_scalar("SELECT active FROM catalog_vendors WHERE key=$1 FOR SHARE")
+                    .bind(key)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(Error::NotFound)?;
+            if !active {
+                return Err(Error::Invalid);
+            }
         }
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2,0))")
-            .bind(&input.namespace).bind(&input.identifier).execute(&mut *tx).await?;
+            .bind(&input.namespace)
+            .bind(&input.identifier)
+            .execute(&mut *tx)
+            .await?;
         let current: i64 = sqlx::query_scalar("SELECT coalesce(max(version),0) FROM catalog_model_vendor_rules WHERE namespace=$1 AND identifier=$2")
             .bind(&input.namespace).bind(&input.identifier).fetch_one(&mut *tx).await?;
-        if current != input.expected_version { return Err(Error::Conflict); }
-        let version=current+1;
+        if current != input.expected_version {
+            return Err(Error::Conflict);
+        }
+        let version = current + 1;
         sqlx::query("INSERT INTO catalog_model_vendor_rules(namespace,identifier,version,vendor_key,evidence_url,actor_id) VALUES($1,$2,$3,$4,$5,$6)")
             .bind(&input.namespace).bind(&input.identifier).bind(version).bind(&input.vendor_key).bind(&evidence).bind(actor.id).execute(&mut *tx).await?;
-        let digest=Sha256::digest(format!("{}\0{}",input.namespace,input.identifier).as_bytes());
-        let resource=format!("vendor-rule-{:x}",digest);
-        self.audit_write(&mut tx,&resource,Some(version)).await?;
+        let digest =
+            Sha256::digest(format!("{}\0{}", input.namespace, input.identifier).as_bytes());
+        let resource = format!("vendor-rule-{:x}", digest);
+        self.audit_write(&mut tx, &resource, Some(version)).await?;
         tx.commit().await?;
-        Ok(json!({"namespace":input.namespace,"identifier":input.identifier,"version":version,"vendor_key":input.vendor_key,"state":if input.vendor_key.is_some(){"confirmed"}else{"needs_review"},"evidence_url":evidence}))
+        Ok(
+            json!({"namespace":input.namespace,"identifier":input.identifier,"version":version,"vendor_key":input.vendor_key,"state":if input.vendor_key.is_some(){"confirmed"}else{"needs_review"},"evidence_url":evidence}),
+        )
     }
 }

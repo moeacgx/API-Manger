@@ -106,9 +106,13 @@ where
                     activation_gate.0.store(true, Ordering::Release);
                     break;
                 }
-                Ok(Err(())) if attempts == 1 || attempts % 30 == 0 => eprintln!("API 启动检查仍未通过：来源激活失败"),
-                Err(_) if attempts == 1 || attempts % 30 == 0 => eprintln!("API 启动检查仍未通过：来源激活超时"),
-                _ => {},
+                Ok(Err(())) if attempts == 1 || attempts % 30 == 0 => {
+                    eprintln!("API 启动检查仍未通过：来源激活失败")
+                }
+                Err(_) if attempts == 1 || attempts % 30 == 0 => {
+                    eprintln!("API 启动检查仍未通过：来源激活超时")
+                }
+                _ => {}
             }
             tokio::time::sleep(retry_delay).await;
         }

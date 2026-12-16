@@ -23,7 +23,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/catalog/taxonomy/template", put(update_template))
         .route("/api/v1/catalog/taxonomy/history", get(history))
         .route("/api/v1/catalog/groups/{id}/taxonomy/preview", get(preview))
-        .route("/api/v1/catalog/groups/{id}/taxonomy/matches", post(match_rules))
+        .route(
+            "/api/v1/catalog/groups/{id}/taxonomy/matches",
+            post(match_rules),
+        )
         .route(
             "/api/v1/catalog/groups/{id}/taxonomy/analyses",
             get(analyses).post(analyze),
@@ -215,11 +218,15 @@ async fn match_rules(
     Path(id): Path<String>,
     Json(input): Json<MatchRules>,
 ) -> Result<Json<RuleMatchResult>, TaxonomyHttpError> {
-    Ok(Json(s.catalog.match_local_purpose(
-        &id,
-        input.expected_group_version,
-        input.expected_policy_version,
-    ).await?))
+    Ok(Json(
+        s.catalog
+            .match_local_purpose(
+                &id,
+                input.expected_group_version,
+                input.expected_policy_version,
+            )
+            .await?,
+    ))
 }
 async fn analyses(
     Extension(s): Extension<AppState>,

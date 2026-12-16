@@ -947,10 +947,8 @@ async fn revocation_after_response_keeps_intent_and_reservation_but_writes_no_ar
 
 #[tokio::test]
 async fn permit_expiring_while_artifact_response_is_in_flight_does_not_write_metadata() {
-    let (f, vault, mut claim, reference) =
+    let (f, vault, claim, reference) =
         setup_with_checks(false, Some(vec![html_artifact_check()])).await;
-    claim.spec.request_timeout_seconds = 10;
-    claim.spec.round_timeout_seconds = 10;
     let independent = Arc::new(TrustedInstallation::new(independent_pool(&f).await));
     let (base, count, _, server) =
         artifact_endpoint(Some(independent), Duration::from_secs(5)).await;

@@ -177,7 +177,8 @@ describe('TrafficHistoryPage', () => {
     // 页面没有任何写控件。
     expect(wrapper.findAll('form')).toHaveLength(0)
     expect(wrapper.findAll('input, textarea, select')).toHaveLength(0)
-    expect(wrapper.text()).toContain('第一页摘要')
+    expect(wrapper.text()).toContain('首条窗口')
+    expect(wrapper.text()).toContain('记录 ID 1 · 尝试 12')
     wrapper.unmount()
   })
 

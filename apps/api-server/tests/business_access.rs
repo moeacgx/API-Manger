@@ -328,6 +328,12 @@ async fn business_access_body(pool: &PgPool, case: Option<approval_lock_leases::
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let site_id = site["id"].as_str().unwrap();
+    let collect_path = format!("/api/v1/catalog/sites/{site_id}/collect");
+    assert_eq!(
+        call(&app, "POST", &collect_path, Some(&admin_cookie), origin, Value::Null).await.0,
+        StatusCode::CONFLICT
+    );
+    Catalog::new(pool.clone()).fixture_connect(site_id).await.unwrap();
     let (status, collected_site) = call(
         &app,
         "POST",
@@ -338,10 +344,8 @@ async fn business_access_body(pool: &PgPool, case: Option<approval_lock_leases::
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        collected_site["version"],
-        site["version"].as_i64().unwrap() + 1
-    );
+    assert_eq!(collected_site["collection_state"], "collected");
+    assert_eq!(collected_site["version"], site["version"]);
     assert_eq!(collected_site["authorization_state"], "unconfigured");
     let before = fingerprint(&pool).await;
     let (group_cookie, group_status) = if cfg!(feature = "m1-path-fixture") {
@@ -516,6 +520,7 @@ async fn business_access_body(pool: &PgPool, case: Option<approval_lock_leases::
         })
         .await
         .unwrap();
+    catalog.fixture_connect(&seeded.id).await.unwrap();
     catalog.fixture_authorize(&seeded.id).await.unwrap();
     let group = catalog
         .insert_group(&seeded.id, "fixture", "合成分组", "", true)
@@ -1381,14 +1386,14 @@ async fn business_access_body(pool: &PgPool, case: Option<approval_lock_leases::
         call(
             &app,
             "POST",
-            &format!("/api/v1/catalog/sites/{site_id}/collect"),
+            "/api/v1/catalog/sites",
             Some(&admin_cookie),
             origin,
-            Value::Null
+            json!({"name":"续期写入","entry_url":"https://activity.example.test"})
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::CREATED
     );
     let refreshed:bool=sqlx::query_scalar("SELECT last_seen_at>clock_timestamp()-interval '1 minute' AND created_at=$2 FROM access_sessions WHERE actor_id=$1").bind(admin).bind(created).fetch_one(&pool).await.unwrap();
     assert!(refreshed);

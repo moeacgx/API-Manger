@@ -123,6 +123,23 @@ fn no_cartesian_join_and_no_implicit_quote() {
         .unwrap();
     assert_eq!(p.lines.len(), 1);
     assert!(p.quotes.is_empty());
+    let reused = s
+        .project(
+            "next",
+            &BTreeMap::from([("https://relay.example".into(), "existing-site".into())]),
+            &BTreeMap::from([
+                (("10".into(), "101".into()), "group-account-10".into()),
+                (("11".into(), "101".into()), "group-account-11".into()),
+            ]),
+            &BTreeMap::from([
+                (("10".into(), "101".into(), "m".into()), "line-account-10".into()),
+                (("11".into(), "101".into(), "m".into()), "line-account-11".into()),
+            ]),
+            Utc::now(),
+        )
+        .unwrap();
+    assert!(reused.lines.is_empty());
+    assert_eq!(reused.quotes[0]["line_id"], "line-account-10");
     v["model_links"][0]["group_rate_id"] = json!("102");
     assert!(parse(v.to_string().as_bytes()).is_err());
     v["model_links"][0]["channel_id"] = json!("11");

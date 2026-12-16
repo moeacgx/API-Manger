@@ -132,8 +132,14 @@ fn no_cartesian_join_and_no_implicit_quote() {
                 (("11".into(), "101".into()), "group-account-11".into()),
             ]),
             &BTreeMap::from([
-                (("10".into(), "101".into(), "m".into()), "line-account-10".into()),
-                (("11".into(), "101".into(), "m".into()), "line-account-11".into()),
+                (
+                    ("10".into(), "101".into(), "m".into()),
+                    "line-account-10".into(),
+                ),
+                (
+                    ("11".into(), "101".into(), "m".into()),
+                    "line-account-11".into(),
+                ),
             ]),
             Utc::now(),
         )

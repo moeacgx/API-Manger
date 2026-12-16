@@ -106,10 +106,10 @@ where
                     activation_gate.0.store(true, Ordering::Release);
                     break;
                 }
-                Ok(Err(())) if attempts == 1 || attempts % 30 == 0 => {
+                Ok(Err(())) if attempts == 1 || attempts.is_multiple_of(30) => {
                     eprintln!("API 启动检查仍未通过：来源激活失败")
                 }
-                Err(_) if attempts == 1 || attempts % 30 == 0 => {
+                Err(_) if attempts == 1 || attempts.is_multiple_of(30) => {
                     eprintln!("API 启动检查仍未通过：来源激活超时")
                 }
                 _ => {}

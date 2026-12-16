@@ -42,6 +42,9 @@ const props = defineProps<{
   api?: UseCatalogMetadataOptions['api']
   /** 「API 连接」页签的注入点；生产里使用同源客户端。 */
   connectionApi?: SiteConnectionApi
+  accountId?: string | null
+  /** 站点操作弹窗已有标题、关闭和焦点范围，只嵌入资料表单。 */
+  embedded?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -79,11 +82,15 @@ const {
 } = useCatalogMetadata({ api: props.api })
 
 const kind = computed(() => props.target?.kind ?? 'site')
+const dirty = computed(() => !!record.value && (
+  draftName.value !== record.value.display_name || draftIconMode.value !== 'keep' || fileReading.value
+))
+defineExpose({ saving, dirty })
 
 // 站点编辑打开时默认停在「API 连接」，与已确认的预览一致；
 // 分组与模型线路没有页签，始终显示唯一的资料表单。
 function defaultTabFor(targetKind: CatalogMetadata['kind']): 'profile' | 'api' {
-  return targetKind === 'site' ? 'api' : 'profile'
+  return targetKind === 'site' && props.accountId ? 'api' : 'profile'
 }
 
 const activeTab = ref<'profile' | 'api'>(defaultTabFor(kind.value))
@@ -102,7 +109,9 @@ const title = computed(() => {
 const description = computed(() => {
   switch (kind.value) {
     case 'site':
-      return '站点资料页签只修改展示名称和图标；API 连接页签管理这个站点自己的上游连接。入口身份复核、收录、授权、上架与试测各自独立。'
+      return props.accountId
+        ? '站点资料只修改公共展示名称和图标；API 连接严格限于当前账号。'
+        : '站点资料只修改公共展示名称和图标。请从站点账号管理中选择账号后编辑其连接；不会使用站点级连接替代账号连接。'
     case 'group':
       return '只修改分组展示名称。所属站点、确认标签与上架状态各自管理。'
     case 'line':
@@ -232,15 +241,16 @@ function onIconMode(mode: IconDraftMode) {
 </script>
 
 <template>
-  <Dialog :open="open" @update:open="onUpdateOpen">
-    <DialogContent
-      class="w-[min(94vw,34rem)]"
+  <component :is="embedded ? 'div' : Dialog" :open="embedded ? undefined : open" @update:open="onUpdateOpen">
+    <component
+      :is="embedded ? 'div' : DialogContent"
+      :class="embedded ? 'min-w-0' : 'w-[min(94vw,34rem)]'"
       @escape-key-down="onEscapeKeyDown"
       @pointer-down-outside="onOutsideInteraction"
       @interact-outside="onOutsideInteraction"
     >
-      <div class="space-y-4 p-4 sm:p-5">
-        <div class="flex items-start justify-between gap-3">
+      <div class="space-y-4" :class="embedded ? '' : 'p-4 sm:p-5'">
+        <div v-if="!embedded" class="flex items-start justify-between gap-3">
           <div class="min-w-0">
             <DialogTitle class="break-words">{{ title }}</DialogTitle>
             <DialogDescription class="mt-1 text-sm break-words">
@@ -279,9 +289,9 @@ function onIconMode(mode: IconDraftMode) {
 
         <template v-else-if="record">
           <Tabs v-model="activeTab" class="space-y-4">
-            <TabsList v-if="kind === 'site'" aria-label="站点编辑类别">
+            <TabsList v-if="kind === 'site' && !embedded" aria-label="站点编辑类别">
               <TabsTrigger value="profile">站点资料</TabsTrigger>
-              <TabsTrigger value="api">API 连接</TabsTrigger>
+              <TabsTrigger v-if="accountId" value="api">API 连接</TabsTrigger>
             </TabsList>
             <TabsContent
               value="profile"
@@ -538,7 +548,7 @@ function onIconMode(mode: IconDraftMode) {
           </p>
 
           <div class="flex flex-wrap justify-end gap-2">
-            <DialogClose as-child>
+            <DialogClose v-if="!embedded" as-child>
               <Button type="button" variant="ghost" :disabled="saving">取消</Button>
             </DialogClose>
             <Button
@@ -557,12 +567,12 @@ function onIconMode(mode: IconDraftMode) {
           </div>
           </form>
             </TabsContent>
-            <TabsContent v-if="kind === 'site'" value="api" class="space-y-4">
-              <SiteApiConnectionPanel :site-id="record.id" :api="connectionApi" />
+            <TabsContent v-if="kind === 'site' && accountId" value="api" class="space-y-4">
+              <SiteApiConnectionPanel :key="JSON.stringify([record.id, accountId])" :site-id="record.id" :account-id="accountId" :api="connectionApi" />
             </TabsContent>
           </Tabs>
         </template>
       </div>
-    </DialogContent>
-  </Dialog>
+    </component>
+  </component>
 </template>

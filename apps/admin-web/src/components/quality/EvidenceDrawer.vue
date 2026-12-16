@@ -15,6 +15,7 @@ import {
   type OutputSpeed,
 } from '@/lib/quality-speed'
 import type { ComparisonDrawerItem } from '@/lib/quality-comparison'
+import { readEvidenceCatalog } from '@/lib/quality-card'
 import {
   formatFingerprintProbability,
   formatFingerprintScore,
@@ -58,6 +59,22 @@ const source = computed(() =>
   props.item && props.item.source !== null ? sourceCopy(props.item.source) : null,
 )
 const outcome = computed(() => (props.item ? outcomeCopy(props.item.outcome) : null))
+
+const availability = computed(() => {
+  const current = props.item
+  const check = current?.evidence?.checks.find(entry => entry.kind === 'availability')
+  if (!current?.evidence || !check) return null
+  // 对比下钻没有授权快照。历史归属仅取本条可见记录，不能用当前选中对象补全。
+  const catalog = current.snapshot !== null ? readEvidenceCatalog(current) : null
+  const attempts = check.samples.filter(sample => sample.request_attempted)
+  const statuses = new Set(attempts.map(sample => sample.http_status).filter(code => code !== null))
+  return {
+    catalog: catalog?.groupId === current.evidence.binding.group_id ? catalog : null,
+    samples: check.samples.length,
+    attempts: attempts.length,
+    statuses: [...statuses].join('、'),
+  }
+})
 
 const artifactChecks = computed<CheckEvidence[]>(() =>
   (evidence.value?.checks ?? []).filter((check) =>
@@ -165,7 +182,7 @@ function shortHash(value: string | null): string {
             <dd>{{ formatTimestamp(item.recorded_at) }}</dd>
           </div>
           <div>
-            <dt class="text-xs font-medium text-muted-foreground">线路</dt>
+            <dt class="text-xs font-medium text-muted-foreground">线路（页面显示名）</dt>
             <dd class="break-all">
               {{ lineName || evidence.binding.request_model || item.line_id }}
               <span class="block font-mono text-xs text-muted-foreground">{{ item.line_id }}</span>
@@ -192,24 +209,44 @@ function shortHash(value: string | null): string {
         </dl>
 
         <section aria-labelledby="evidence-binding" class="space-y-2">
-          <h3 id="evidence-binding" class="text-sm font-semibold">绑定与时间</h3>
+          <h3 id="evidence-binding" class="text-sm font-semibold">{{ availability ? '可用性 · 请求排障' : '绑定与时间' }}</h3>
           <dl class="grid gap-1 rounded-md border bg-muted/30 p-3 text-xs sm:grid-cols-2">
+            <template v-if="availability">
+              <div>
+                <dt class="text-muted-foreground">站点（目录归属）</dt>
+                <dd class="break-all">{{ availability.catalog?.siteName ?? '未提供' }}</dd>
+              </div>
+              <div>
+                <dt class="text-muted-foreground">上游分组（目录归属）</dt>
+                <dd class="break-all">{{ availability.catalog?.groupName ?? '未提供' }}</dd>
+              </div>
+            </template>
             <div>
-              <dt class="text-muted-foreground">请求模型</dt>
-              <dd class="font-mono break-all">{{ evidence.binding.request_model }}</dd>
+              <dt class="text-muted-foreground">请求模型（绑定配置）</dt>
+              <dd class="font-mono break-all">{{ evidence.binding.request_model || '未记录' }}</dd>
             </div>
             <div>
-              <dt class="text-muted-foreground">期望标准模型</dt>
-              <dd class="font-mono break-all">{{ evidence.binding.expected_model }}</dd>
+              <dt class="text-muted-foreground">期望标准模型（绑定配置）</dt>
+              <dd class="font-mono break-all">{{ evidence.binding.expected_model || '未记录' }}</dd>
             </div>
             <div>
               <dt class="text-muted-foreground">映射版本</dt>
-              <dd class="font-mono">{{ evidence.binding.mapping_version }}</dd>
+              <dd class="font-mono break-all">{{ evidence.binding.mapping_version || '未记录' }}</dd>
             </div>
             <div>
-              <dt class="text-muted-foreground">分组</dt>
+              <dt class="text-muted-foreground">分组 ID</dt>
               <dd class="font-mono break-all">{{ evidence.binding.group_id }}</dd>
             </div>
+            <template v-if="availability">
+              <div>
+                <dt class="text-muted-foreground">尝试请求的样本 / 总样本</dt>
+                <dd class="tabular-nums">{{ availability.samples ? `${availability.attempts} / ${availability.samples}` : '无样本' }}</dd>
+              </div>
+              <div>
+                <dt class="text-muted-foreground">样本记录的 HTTP 状态码</dt>
+                <dd class="break-words tabular-nums">{{ availability.statuses || '未记录' }}</dd>
+              </div>
+            </template>
             <div>
               <dt class="text-muted-foreground">开始</dt>
               <dd>{{ formatEpochMs(evidence.started_at_ms) }}</dd>
@@ -227,6 +264,9 @@ function shortHash(value: string | null): string {
               <dd class="font-mono tabular-nums">{{ item.id }} · 任务 {{ item.job_id }}</dd>
             </div>
           </dl>
+          <p v-if="availability" class="text-xs leading-relaxed text-muted-foreground">
+            本轮证据未记录所用账号、实际发出的模型名、响应模型名或参数转换过程。仅凭绑定配置和 HTTP 状态无法判断是否改写了请求，也无法验证模型身份。
+          </p>
         </section>
 
         <section aria-labelledby="evidence-checks" class="space-y-3">

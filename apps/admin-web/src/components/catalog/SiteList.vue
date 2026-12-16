@@ -26,14 +26,18 @@ import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import {
   authorizationStatus,
   collectionStatus,
+  groupRawSources,
   listingCounts,
   quotePrimary,
   rankLines,
+  siteEntryText,
 } from '@/lib/catalog-format'
 import type { FavoriteStatus } from '@/composables/useFavorites'
 import FavoriteButton from './FavoriteButton.vue'
 import SiteIcon from './SiteIcon.vue'
 import StatusBadge from './StatusBadge.vue'
+import GroupRawMultiplier from './GroupRawMultiplier.vue'
+import GroupRawSources from './GroupRawSources.vue'
 
 // 站点列表 + 站点详情：主从两栏，左边选站点，右边看当前站点的授权、分组与线路。
 // 列表只用 GET /catalog/sites 已有的摘要；选中某个站点才按站点 ID 读取一次同源详情
@@ -42,7 +46,7 @@ import StatusBadge from './StatusBadge.vue'
 
 const props = defineProps<{
   state: ListState<SiteSummary>
-  tab: Extract<CatalogTab, 'collected' | 'uncollected'>
+  tab: Exclude<CatalogTab, 'models'>
   hasFilters: boolean
   busy?: boolean
   collectingId?: string | null
@@ -54,6 +58,7 @@ const props = defineProps<{
    * 这里不承载写权限，分类、来源与资料编辑仍在站点详情抽屉里按管理员门禁。
    */
   role?: string | null
+  canEditSite?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -61,6 +66,8 @@ const emit = defineEmits<{
   collect: [id: string]
   'favorite-add': [id: string]
   'favorite-remove': [id: string]
+  'manage-accounts': [id: string]
+  'edit-site': [id: string]
   'add-site': []
   'clear-filters': []
   retry: []
@@ -84,15 +91,13 @@ let detailSequence = 0
 const showDetailPane = computed(() => mobilePane.value && selectedId.value !== null)
 const canManageTaxonomy = computed(() => props.role === 'administrator')
 
-function hostnameOf(url: string): string {
-  try {
-    return new URL(url).hostname
-  } catch {
-    return url
-  }
-}
-
 function errorCopy() {
+  const error = props.state.error
+  if (error instanceof CatalogApiError && error.status === 503) {
+    if (error.code === 'site_startup_pending') return { title: '目录尚未就绪', detail: '服务正在检查来源登记，请稍后重试。持续出现时请检查 API 启动状态。' }
+    if (error.code === 'site_session_unavailable') return { title: '暂时无法核对登录会话', detail: '请重试。持续出现时请检查数据库连接池和会话锁等待。' }
+    return { title: '站点列表暂不可用', detail: '请重试。持续出现时请提供出错时间和 HTTP 503 状态，便于核对服务和网关。' }
+  }
   return describeCatalogError(props.state.error)
 }
 
@@ -122,6 +127,7 @@ async function loadDetail(id: string) {
     const detail = await catalogApi.fetchSite(id, { signal: controller.signal })
     // 站点已换、详情被收起或角色变了：这次结果作废，不写回右侧。
     if (seq !== detailSequence) return
+    if (detail.site?.id !== id) throw new CatalogApiError('invalid_response')
     pane.value = { phase: 'ready', id, detail }
   } catch (error) {
     if (seq !== detailSequence) return
@@ -143,14 +149,11 @@ function backToList() {
 }
 
 // 角色变更：在途响应一律作废，避免旧角色的读取结果落在新角色下；
-// 已显示的详情是只读事实，保留不动，也不因角色变化自动重新请求。
+// 详情含账号归档投影，角色变化后清空，等待同源后端重新授权读取。
 watch(
   () => props.role,
   () => {
-    detailController?.abort()
-    detailController = null
-    detailSequence++
-    if (pane.value.phase === 'loading') pane.value = { phase: 'idle' }
+    resetPane()
   },
 )
 
@@ -175,6 +178,7 @@ const paneGroups = computed<GroupInfo[]>(() =>
   pane.value.phase === 'ready' ? pane.value.detail.groups : [],
 )
 const paneListing = computed(() => listingCounts(paneGroups.value.flatMap((group) => group.lines)))
+const rawSources = computed(() => groupRawSources(paneGroups.value))
 
 /** 站点内最低可比倍率；没有可比报价时留空，不补 0。 */
 const paneMin = computed(() => {
@@ -215,7 +219,7 @@ function paneErrorCopy() {
       class="flex items-center gap-2 rounded-lg border bg-card p-4 text-sm text-muted-foreground"
     >
       <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-      {{ tab === 'collected' ? '正在载入已收录站点…' : '正在载入未收录站点…' }}
+      {{ tab === 'all' ? '正在载入全部站点…' : tab === 'collected' ? '正在载入已收录站点…' : '正在载入未收录站点…' }}
     </div>
 
     <Alert v-else-if="state.phase === 'error'" variant="destructive">
@@ -234,15 +238,15 @@ function paneErrorCopy() {
       class="rounded-lg border border-dashed bg-card p-8 text-center"
     >
       <p class="font-medium text-foreground">
-        {{ tab === 'collected' ? '还没有已收录站点' : '还没有发现未收录站点' }}
+        {{ tab === 'all' ? '暂无站点' : tab === 'collected' ? '还没有已收录站点' : '还没有发现未收录站点' }}
       </p>
       <p class="mx-auto mt-1 max-w-prose text-sm text-muted-foreground">
         {{
           hasFilters
             ? '当前搜索没有命中记录，可以换个关键词或清除筛选。'
             : tab === 'collected'
-              ? '添加站点后，它会出现在这里；收录不代表已授权接入。'
-              : '公开发现或手动录入的候选站点会出现在这里，收录前不会进入试测或下游。'
+              ? '请在未收录站点中选择账号并保存登录信息。'
+              : '公开发现或手动登记的站点可以在这里查看。'
         }}
       </p>
       <div class="mt-4 flex flex-wrap justify-center gap-2">
@@ -266,10 +270,10 @@ function paneErrorCopy() {
           <div class="flex items-baseline justify-between gap-2 px-1 pb-2">
             <h3 class="text-xs font-semibold text-foreground">
               站点库
-              <span class="font-normal tabular-nums text-muted-foreground">{{ state.items.length }}</span>
+              <span class="font-normal tabular-nums text-muted-foreground">本页 {{ state.items.length }} / 共 {{ state.total }}</span>
             </h3>
             <span class="text-[11px] text-muted-foreground">
-              {{ tab === 'collected' ? '已收录' : '未收录' }}
+              {{ tab === 'all' ? '全部' : tab === 'collected' ? '已收录' : '未收录' }}
             </span>
           </div>
 
@@ -294,7 +298,7 @@ function paneErrorCopy() {
                       {{ site.name }}
                     </span>
                     <span class="block text-[11px] break-all text-muted-foreground">
-                      {{ hostnameOf(site.entry_url) }} · {{ site.group_count }} 个分组
+                      {{ siteEntryText(site.entry_url, true) }} · {{ site.group_count }} 个分组
                     </span>
                     <span class="mt-1 flex flex-wrap items-center gap-1.5">
                       <StatusBadge
@@ -333,8 +337,10 @@ function paneErrorCopy() {
                     @remove="emit('favorite-remove', site.id)"
                   />
                   <Button variant="outline" size="sm" @click="emit('open', site.id)">打开分组</Button>
+                  <Button v-if="site.collection_state === 'collected' && canEditSite" variant="outline" size="sm" @click="emit('edit-site', site.id)">编辑资料</Button>
+                  <Button v-if="site.collection_state === 'collected' && canManageTaxonomy" variant="outline" size="sm" @click="emit('manage-accounts', site.id)">账号 / 接入</Button>
                   <Button
-                    v-if="tab === 'uncollected'"
+                    v-if="site.collection_state === 'uncollected' && canManageTaxonomy"
                     size="sm"
                     :disabled="busy || collectingId === site.id"
                     @click="emit('collect', site.id)"
@@ -345,7 +351,7 @@ function paneErrorCopy() {
                       aria-hidden="true"
                     />
                     <Plus v-else aria-hidden="true" />
-                    {{ collectingId === site.id ? '收录中' : '收录' }}
+                    配置登录并收录
                   </Button>
                 </div>
               </div>
@@ -355,7 +361,7 @@ function paneErrorCopy() {
           <p class="mt-2 px-1 text-[11px] text-muted-foreground">
             {{
               tab === 'uncollected'
-                ? '收录只保存基础资料与公开快照，不授权、不上架、不提交试测。'
+                ? '至少一个可见账号已保存登录信息即为已收录。'
                 : '选中站点后右侧才读取该站点详情。'
             }}
           </p>
@@ -377,7 +383,7 @@ function paneErrorCopy() {
                     {{ selectedSummary.name }}
                   </h3>
                   <p class="text-[11px] break-all text-muted-foreground">
-                    {{ hostnameOf(selectedSummary.entry_url) }}
+                    {{ siteEntryText(selectedSummary.entry_url, true) }}
                   </p>
                   <div class="mt-1 flex flex-wrap items-center gap-1.5">
                     <StatusBadge :tone="collectionStatus(selectedSummary.collection_state).tone">
@@ -412,7 +418,7 @@ function paneErrorCopy() {
                   打开分组
                 </Button>
                 <Button
-                  v-if="tab === 'uncollected'"
+                  v-if="selectedSummary.collection_state === 'uncollected' && canManageTaxonomy"
                   size="sm"
                   :disabled="busy || collectingId === selectedSummary.id"
                   @click="emit('collect', selectedSummary.id)"
@@ -423,12 +429,12 @@ function paneErrorCopy() {
                     aria-hidden="true"
                   />
                   <Plus v-else aria-hidden="true" />
-                  {{ collectingId === selectedSummary.id ? '收录中' : '收录' }}
+                  配置登录并收录
                 </Button>
               </div>
             </div>
             <p class="text-[11px] text-muted-foreground">
-              收录不授权，授权也不代表线路已上架；收藏只属于当前账号。
+              登录信息决定收录。收藏只属于当前用户，上架和授权需单独核对。
             </p>
           </div>
 
@@ -484,7 +490,7 @@ function paneErrorCopy() {
                     <dt class="text-muted-foreground">最低可比倍率</dt>
                     <dd class="tabular-nums">{{ paneMin ?? '暂无可比报价' }}</dd>
                     <dt class="text-muted-foreground">入口</dt>
-                    <dd class="break-all">{{ selectedSummary.entry_url }}</dd>
+                    <dd class="break-all">{{ siteEntryText(selectedSummary.entry_url) }}</dd>
                   </dl>
                   <p class="mt-1.5 text-[11px] text-muted-foreground">
                     这些值来自该站点的目录详情；没有的字段显示待核对，不补官方参考价或监测数据。
@@ -499,6 +505,7 @@ function paneErrorCopy() {
                     <span class="text-[11px] text-muted-foreground">原站名称保持原样</span>
                   </div>
 
+                  <GroupRawSources :sources="rawSources" />
                   <ul v-if="paneGroups.length" class="mt-2 space-y-2">
                     <li
                       v-for="group in paneGroups"
@@ -527,7 +534,8 @@ function paneErrorCopy() {
                           </span>
                         </div>
                       </div>
-                      <p class="mt-0.5 text-[10px] text-muted-foreground">
+                      <GroupRawMultiplier :group="group" :sources="rawSources" />
+                      <p v-if="group.lines.length" class="mt-0.5 text-[10px] text-muted-foreground">
                         <template v-if="groupMin(group)">最低 {{ groupMin(group) }}</template>
                         <template v-else>暂无可比报价</template>
                       </p>
@@ -550,7 +558,6 @@ function paneErrorCopy() {
                           </span>
                         </li>
                       </ul>
-                      <p v-else class="mt-1 text-[11px] text-muted-foreground">没有模型线路。</p>
                     </li>
                   </ul>
                   <p v-else class="mt-2 text-sm text-muted-foreground">这个站点还没有分组记录。</p>

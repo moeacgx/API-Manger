@@ -97,14 +97,22 @@ where
     }
     let activation_gate = gate.clone();
     let task = tokio::spawn(async move {
+        let mut attempts = 0_u64;
         loop {
+            attempts = attempts.saturating_add(1);
             // 不跳过空来源；同一个完整事务串行重试，只有 commit 后返回成功才开门。
-            if matches!(
-                tokio::time::timeout(attempt_timeout, activate()).await,
-                Ok(Ok(()))
-            ) {
-                activation_gate.0.store(true, Ordering::Release);
-                break;
+            match tokio::time::timeout(attempt_timeout, activate()).await {
+                Ok(Ok(())) => {
+                    activation_gate.0.store(true, Ordering::Release);
+                    break;
+                }
+                Ok(Err(())) if attempts == 1 || attempts.is_multiple_of(30) => {
+                    eprintln!("API 启动检查仍未通过：来源激活失败")
+                }
+                Err(_) if attempts == 1 || attempts.is_multiple_of(30) => {
+                    eprintln!("API 启动检查仍未通过：来源激活超时")
+                }
+                _ => {}
             }
             tokio::time::sleep(retry_delay).await;
         }
@@ -144,12 +152,16 @@ fn unavailable(path: &str, method: &Method) -> Response {
         json!({"error":{"code":"finance_unavailable","message":"财务数据暂不可用"}})
     } else if path.starts_with("/api/v1/traffic/") {
         json!({"error":{"code":"traffic_history_unavailable"}})
+    } else if path == "/api/v1/catalog/sites" {
+        json!({"error":{"code":"site_startup_pending","message":"站点目录启动检查尚未完成"}})
     } else if path.starts_with("/api/v1/catalog/sites/")
         && (path.ends_with("/api-connection") || path.ends_with("/api-connection/test"))
     {
         json!({"error":{"code":"connection_unavailable","message":"站点 API 连接暂不可用"}})
     } else if path.starts_with("/api/v1/ops/knowledge/") {
         json!({"error":{"code":"knowledge_unavailable","message":"知识操作未完成，请核对会话、权限、登记或版本"}})
+    } else if path.starts_with("/api/v1/ops/agent/model-connection") {
+        json!({"error":{"code":"agent_model_connection_unavailable"}})
     } else if path.starts_with("/api/v1/ops/agent/") {
         json!({"error":{"code":"agent_unavailable","message":"运营助手暂不可用"}})
     } else if path == "/api/v1/ops/targets" || path == "/api/v1/ops/consultation" {

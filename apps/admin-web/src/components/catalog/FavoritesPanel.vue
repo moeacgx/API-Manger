@@ -5,7 +5,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import type { useFavorites } from '@/composables/useFavorites'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
-import { collectionStatus, formatTimestamp } from '@/lib/catalog-format'
+import { collectionStatus, formatTimestamp, siteEntryText } from '@/lib/catalog-format'
 import FavoriteButton from './FavoriteButton.vue'
 import SiteIcon from './SiteIcon.vue'
 import StatusBadge from './StatusBadge.vue'
@@ -18,13 +18,6 @@ const emit = defineEmits<{ open: [id: string] }>()
 const list = computed(() => props.favorites.list.value)
 const failure = computed(() => (list.value.phase === 'error' ? describeCatalogError(list.value.error) : null))
 
-function hostOf(url: string): string {
-  try {
-    return new URL(url).hostname
-  } catch {
-    return url
-  }
-}
 </script>
 
 <template>
@@ -62,7 +55,7 @@ function hostOf(url: string): string {
           <SiteIcon :site-id='item.site_id' :name='item.name' />
           <div class='min-w-0'>
             <p class='text-sm font-medium break-words text-foreground'>{{ item.name }}</p>
-            <p class='text-xs break-all text-muted-foreground'>{{ hostOf(item.entry_url) }} · 收藏于 {{ formatTimestamp(item.created_at) }}</p>
+            <p class='text-xs break-all text-muted-foreground'>{{ siteEntryText(item.entry_url, true) }} · 收藏于 {{ formatTimestamp(item.created_at) }}</p>
             <StatusBadge class='mt-1' :tone='collectionStatus(item.collected ? "collected" : "uncollected").tone' :icon='item.collected ? Database : Globe'>
               {{ collectionStatus(item.collected ? 'collected' : 'uncollected').text }}
             </StatusBadge>

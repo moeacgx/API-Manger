@@ -29,7 +29,10 @@ import { FLAG_COPY, INTENT_LABEL, PROVIDER_COPY, describeConsultationError } fro
 // - 回合只在当前登录/目标的内存中；目标切换、离开页面（KeepAlive 停用）、退出与 401/403/409 后清除。
 // - 没有审批、回退或路由操作；聊天本身不写入任何东西。
 
-const props = withDefaults(defineProps<{ api?: ConsultationApi; autoLoad?: boolean }>(), { autoLoad: true })
+const props = withDefaults(defineProps<{ api?: ConsultationApi; autoLoad?: boolean; defaultModel?: string | null }>(), {
+  autoLoad: true,
+  defaultModel: null,
+})
 
 const c = useConsultation({ api: props.api, autoLoad: props.autoLoad })
 const { targets, chat } = c
@@ -186,6 +189,14 @@ watch(
           </p>
           <div class="min-w-0 space-y-2">
             <p class="text-sm leading-relaxed" data-testid="assistant-explanation">{{ turn.result.explanation }}</p>
+            <div
+              v-if="turn.result.modelExplanation"
+              class="rounded-lg border-l-2 border-primary/40 bg-muted/40 px-3 py-2"
+              data-testid="assistant-model-explanation"
+            >
+              <p class="mb-1 text-[11px] text-muted-foreground">模型补充说明 · 不是系统证据，不会触发任何操作</p>
+              <p class="text-sm leading-relaxed break-words whitespace-pre-wrap">{{ turn.result.modelExplanation }}</p>
+            </div>
             <div v-if="turn.result.status !== 'explained' || turn.result.flags.length > 0" class="flex flex-wrap items-center gap-1.5">
               <Badge v-if="turn.result.status !== 'explained'" variant="warning">待人工复核</Badge>
               <Badge v-for="flag in turn.result.flags" :key="flag" variant="warning">{{ FLAG_COPY[flag].label }}</Badge>
@@ -271,6 +282,15 @@ watch(
           :aria-describedby="invalidHint ? 'assistant-question-hint' : undefined"
           @keydown.enter="onEnter"
         />
+        <Badge
+          v-if="props.defaultModel"
+          variant="neutral"
+          class="mb-2 max-w-40 shrink-0 truncate"
+          :title="props.defaultModel"
+          data-testid="assistant-default-model"
+        >
+          {{ props.defaultModel }}
+        </Badge>
         <Button
           type="submit"
           size="sm"

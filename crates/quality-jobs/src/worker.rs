@@ -189,6 +189,27 @@ impl QualityJobs {
     ) -> Result<bool, Error> {
         let tx = conn;
         // 顺序与 #29 会话写命令一致：用户 → 实例 → 授权 → 计划 → 任务。
+        let trial_current: bool = sqlx::query_scalar(r#"
+            SELECT NOT EXISTS (SELECT FROM intake_trials t WHERE t.job_id=$1 AND NOT EXISTS (
+                SELECT FROM intake_rules r JOIN intake_rule_versions rv ON rv.rule_id=r.id AND rv.version=r.current_version
+                JOIN intake_rule_scopes sc ON sc.rule_id=r.id AND sc.rule_version=r.current_version
+                JOIN access_grants gr ON gr.actor_id=t.actor_id AND gr.instance_id=sc.instance_id AND gr.permission='configure'
+                JOIN access_instances inst ON inst.id=sc.instance_id AND inst.enabled
+                JOIN catalog_lines l ON l.id=t.line_id AND l.group_id=t.facts->>'group'
+                JOIN catalog_account_groups ag ON ag.group_id=l.group_id AND ag.account_id=t.account_id
+                JOIN catalog_account_directory a ON a.id=ag.account_id AND a.site_id=ag.site_id
+                JOIN catalog_site_api_connections c ON c.site_id=a.site_id AND c.account_id=a.id AND c.envelope_scope='account'
+                JOIN catalog_site_api_grants p ON p.site_id=c.site_id AND p.account_id=c.account_id
+                    AND p.api_base_url=c.api_base_url AND p.method=c.method
+                JOIN catalog_group_model_vendors mv ON mv.group_id=l.group_id AND mv.model_key=l.model_key
+                JOIN catalog_vendors v ON v.key=mv.vendor_key AND v.active
+                WHERE r.id=t.rule_id AND r.current_version=t.rule_version AND NOT rv.deleted
+                  AND rv.spec->>'enabled'='true' AND t.stopped_at IS NULL AND t.actor_id=$2
+                  AND (a.actor_id IS NULL OR a.actor_id=t.actor_id) AND p.enabled AND p.expires_at>clock_timestamp()
+                  AND c.version::text=t.facts#>>'{origin,connection}' AND p.generation::text=t.facts#>>'{origin,grant}'
+                  AND mv.state='confirmed' AND mv.version::text=t.facts#>>'{origin,vendor_version}'
+                  AND v.key=t.facts#>>'{origin,vendor}' AND l.model_key=t.facts->>'model'
+            ))"#).bind(&claim.id).bind(claim.actor).fetch_one(&mut *tx).await?;
         let authority = worker_authority(tx, claim.actor, claim.snapshot.instance_id).await?
             && credential_authority(tx, claim.actor, &claim.snapshot).await?;
         #[cfg(feature = "trusted-model-test")]
@@ -233,6 +254,8 @@ impl QualityJobs {
             .await?
             {
                 Some("scope_changed")
+            } else if !trial_current {
+                Some("intake_scope_changed")
             } else if !authority {
                 Some("scope_revoked")
             } else if version != claim.version || !spec.enabled {

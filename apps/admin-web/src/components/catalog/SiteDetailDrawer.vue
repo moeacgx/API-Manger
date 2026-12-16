@@ -30,6 +30,7 @@ import {
   collectionStatus,
   formatRawValue,
   formatTimestamp,
+  groupRawSources,
   listingCounts,
 } from '@/lib/catalog-format'
 import { upstreamReferencePrices } from '@/lib/upstream-price'
@@ -40,6 +41,8 @@ import StatusBadge from './StatusBadge.vue'
 import FavoriteButton from './FavoriteButton.vue'
 import GroupAnalysisPanel from './GroupAnalysisPanel.vue'
 import GroupLinesPanel from './GroupLinesPanel.vue'
+import GroupRawMultiplier from './GroupRawMultiplier.vue'
+import GroupRawSources from './GroupRawSources.vue'
 import GroupTaxonomyPreview from './GroupTaxonomyPreview.vue'
 import SiteIcon from './SiteIcon.vue'
 import LowRatePanel from './LowRatePanel.vue'
@@ -74,6 +77,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  'manage-accounts': [target: { siteId: string; siteName: string }]
   close: []
   'show-model': [key: string]
   'back-to-site': []
@@ -91,6 +95,7 @@ const emit = defineEmits<{
   'favorite-add': [id: string]
   'favorite-remove': [id: string]
   'manual-intake': [line: ModelLine]
+  'open-quality': [modelKey: string]
   /** 结构化导入成功：目录需要重新读取当前站点与列表。 */
   imported: []
   /** 打开展示资料编辑：只改名称（站点另可改图标），不改入口、授权或上架。 */
@@ -232,6 +237,7 @@ watch(
 const ready = computed(() => (props.state.phase === 'ready' ? props.state.detail : null))
 const site = computed(() => ready.value?.site ?? null)
 const groups = computed<GroupInfo[]>(() => ready.value?.groups ?? [])
+const rawSources = computed(() => groupRawSources(groups.value))
 const siteSources = computed(() => ready.value?.sources ?? [])
 const rawEntries = computed(() => (site.value ? Object.entries(site.value) : []))
 const listing = computed(() =>
@@ -402,8 +408,11 @@ function errorCopy() {
             </StatusBadge>
           </div>
           <p class="-mt-3 text-xs text-muted-foreground">
-            收录不授权，授权也不代表线路已上架。
+            有可见账号已保存登录信息即为已收录。分组可用性与上架状态需另行核对。
           </p>
+          <Button v-if="canWriteTaxonomy" variant="outline" size="sm" @click="emit('manage-accounts', { siteId: site.id, siteName: site.name })">
+            {{ site.collection_state === 'collected' ? '账号与接入' : '配置登录并收录' }}
+          </Button>
 
           <div v-if="canReturnToSite">
             <Button variant="outline" size="sm" @click="emit('back-to-site')">
@@ -488,8 +497,16 @@ function errorCopy() {
               </Button>
             </div>
 
+            <GroupRawSources :sources="rawSources" />
             <ul v-if="groups.length" class="mt-2 space-y-3">
-              <li v-for="group in groups" :key="group.id" class="rounded-lg border bg-background p-3">
+              <li
+                v-for="group in groups"
+                :id="`catalog-group-${group.id}`"
+                :key="group.id"
+                :data-catalog-group-id="group.id"
+                tabindex="-1"
+                class="rounded-lg border bg-background p-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              >
                 <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
                   <div class="min-w-0">
                     <p class="text-sm font-medium break-words text-foreground">{{ group.name }}</p>
@@ -525,6 +542,7 @@ function errorCopy() {
                   </div>
                 </div>
 
+                <GroupRawMultiplier :group="group" :sources="rawSources" />
                 <div
                   v-if="hasConflict(group)"
                   class="mt-2 flex items-start gap-1.5 rounded-md border border-warning/40 bg-warning/5 px-2.5 py-1.5"
@@ -552,6 +570,7 @@ function errorCopy() {
                   :intake="intake"
                   :can-edit-metadata="canEditMetadata"
                   @manual-intake="emit('manual-intake', $event)"
+                  @open-quality="emit('open-quality', $event)"
                   @show-model="emit('show-model', $event)"
                   @edit-metadata="
                     (line) => emit('edit-metadata', { kind: 'line', id: line.id, name: line.model_name })

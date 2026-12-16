@@ -1,4 +1,5 @@
 //! 获准结构化导入和可选的服务端固定路径采集；没有公共联网 HTTP 入口。
+pub mod agent_model;
 pub mod fetch;
 pub mod site_api;
 pub mod upstream_admin;

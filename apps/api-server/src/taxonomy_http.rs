@@ -24,6 +24,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/catalog/taxonomy/history", get(history))
         .route("/api/v1/catalog/groups/{id}/taxonomy/preview", get(preview))
         .route(
+            "/api/v1/catalog/groups/{id}/taxonomy/matches",
+            post(match_rules),
+        )
+        .route(
             "/api/v1/catalog/groups/{id}/taxonomy/analyses",
             get(analyses).post(analyze),
         )
@@ -120,6 +124,12 @@ struct Analyze {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct MatchRules {
+    expected_group_version: i64,
+    expected_policy_version: i64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EvidenceInput {
     expected_version: i64,
     text: String,
@@ -201,6 +211,21 @@ async fn preview(
     let preview = s.catalog.preview_taxonomy(&id).await?;
     Ok(Json(
         json!({"preview":preview,"provider":"deterministic_fixture","measured":false}),
+    ))
+}
+async fn match_rules(
+    Extension(s): Extension<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<MatchRules>,
+) -> Result<Json<RuleMatchResult>, TaxonomyHttpError> {
+    Ok(Json(
+        s.catalog
+            .match_local_purpose(
+                &id,
+                input.expected_group_version,
+                input.expected_policy_version,
+            )
+            .await?,
     ))
 }
 async fn analyses(

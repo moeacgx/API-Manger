@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use api_manger_catalog::{
-    Catalog, CreateSite, CreateTag, Error, LineSearch, SiteSearch, domain::QuoteInput,
+    Catalog, CreateSite, CreateTag, CreateVendor, Error, GroupCatalogQuery, LineSearch,
+    ModelVendorRuleQuery, SaveGroupModelVendor, SaveModelVendorRule, SiteSearch,
+    domain::QuoteInput,
 };
 use axum::{
     Extension, Json, Router,
@@ -14,6 +16,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+pub mod agent_model_connection;
 pub mod auth;
 pub mod consultation_http;
 pub mod credential_commands;
@@ -417,6 +420,38 @@ fn router_configured(
     let admin = Router::new()
         .merge(discovery)
         .route("/api/v1/catalog/sites", get(sites).post(create_site))
+        .route("/api/v1/catalog/imported-channels", get(imported_channels))
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts",
+            get(site_accounts).post(add_account),
+        )
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts/{account_id}/token-history",
+            get(token_history),
+        )
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts/{account_id}/resolve-legacy",
+            post(resolve_legacy_account),
+        )
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts/{account_id}",
+            put(rename_account),
+        )
+        .route(
+            "/api/v1/catalog/sites/{id}/accounts/{account_id}/groups/manual",
+            post(account_group),
+        )
+        .route("/api/v1/catalog/model-vendors", put(set_model_vendor))
+        .route(
+            "/api/v1/catalog/model-vendor-rules",
+            get(model_vendor_rule).put(save_model_vendor_rule),
+        )
+        .route("/api/v1/catalog/groups/ranking", get(group_ranking))
+        .route("/api/v1/catalog/vendors", get(vendors).post(create_vendor))
+        .route(
+            "/api/v1/catalog/groups/{id}/vendor-attributions",
+            get(group_vendor_attributions).put(save_group_vendor_attribution),
+        )
         .route("/api/v1/catalog/sites/{id}", get(site_detail))
         .route(
             "/api/v1/catalog/sites/{id}/sources",
@@ -469,6 +504,7 @@ fn router_configured(
         .merge(knowledge_http::router(config.clone()))
         .merge(ops_agent_http::router(pool.clone(), config.clone()))
         .merge(consultation_http::router(config.clone()))
+        .merge(agent_model_connection::router(config.clone()))
         .merge(auth::router(pool.clone(), config.clone()))
         .merge(setup_http::router(pool, config, credential_writes))
 }
@@ -820,6 +856,15 @@ async fn require_admin(
     }
     .await;
     if let Err(error) = result {
+        if error == api_manger_access::Error::Unavailable
+            && request.uri().path() == "/api/v1/catalog/sites"
+        {
+            return auth_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "site_session_unavailable",
+                "站点目录会话校验暂不可用",
+            );
+        }
         return auth::HttpError(error).into_response();
     }
     state.catalog = Catalog::authorized(state.pool.clone(), identity.clone());
@@ -863,11 +908,140 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedChannelsQuery {
+    page: u32,
+}
+
+async fn imported_channels(
+    Extension(state): Extension<AppState>,
+    Query(q): Query<ImportedChannelsQuery>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.imported_channels(q.page).await?))
+}
+
+async fn site_accounts(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.site_accounts(&id).await?))
+}
+
+async fn token_history(
+    Extension(state): Extension<AppState>,
+    Path((id, account_id)): Path<(String, String)>,
+    Query(query): Query<api_manger_catalog::TokenHistoryQuery>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(
+        state.catalog.token_history(&id, &account_id, query).await?,
+    ))
+}
+
+async fn add_account(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<api_manger_catalog::AccountEdit>,
+) -> Result<impl IntoResponse, HttpError> {
+    let account_id = String::new();
+    Ok((
+        StatusCode::CREATED,
+        Json(state.catalog.edit_account(&id, account_id, input).await?),
+    ))
+}
+
+async fn resolve_legacy_account(
+    Extension(state): Extension<AppState>,
+    Path((id, account_id)): Path<(String, String)>,
+    Json(input): Json<api_manger_catalog::LegacyAccountResolve>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(
+        state
+            .catalog
+            .resolve_legacy_account(&id, &account_id, input.expected_account_version)
+            .await?,
+    ))
+}
+
+async fn rename_account(
+    Extension(state): Extension<AppState>,
+    Path((id, account_id)): Path<(String, String)>,
+    Json(input): Json<api_manger_catalog::AccountEdit>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(
+        state.catalog.edit_account(&id, account_id, input).await?,
+    ))
+}
+
+async fn account_group(
+    Extension(state): Extension<AppState>,
+    Path((id, account_id)): Path<(String, String)>,
+    Json(input): Json<api_manger_catalog::ManualCreate>,
+) -> Result<impl IntoResponse, HttpError> {
+    let result = state
+        .catalog
+        .create_account_group(&id, &account_id, &input)
+        .await?;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+async fn set_model_vendor(
+    Extension(state): Extension<AppState>,
+    Json(input): Json<SaveModelVendorRule>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.save_model_vendor_rule(input).await?))
+}
+async fn save_model_vendor_rule(
+    Extension(state): Extension<AppState>,
+    Json(input): Json<SaveModelVendorRule>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.save_model_vendor_rule(input).await?))
+}
+async fn model_vendor_rule(
+    Extension(state): Extension<AppState>,
+    Query(query): Query<ModelVendorRuleQuery>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.model_vendor_rule(&query).await?))
+}
+
 async fn sites(
     Extension(state): Extension<AppState>,
     Query(q): Query<SiteSearch>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.sites(&q).await?))
+}
+async fn group_ranking(
+    Extension(state): Extension<AppState>,
+    Query(q): Query<GroupCatalogQuery>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.group_catalog(&q).await?))
+}
+async fn vendors(Extension(state): Extension<AppState>) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.vendors().await?))
+}
+async fn create_vendor(
+    Extension(state): Extension<AppState>,
+    Json(input): Json<CreateVendor>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(state.catalog.create_vendor(input).await?),
+    ))
+}
+async fn group_vendor_attributions(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.group_vendor_attributions(&id).await?))
+}
+async fn save_group_vendor_attribution(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<SaveGroupModelVendor>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(
+        state.catalog.save_group_model_vendor(&id, input).await?,
+    ))
 }
 async fn site_detail(
     Extension(state): Extension<AppState>,
@@ -1424,6 +1598,15 @@ mod tests {
                 .await
                 .unwrap();
             if index % 2 == 0 {
+                let account: String = sqlx::query_scalar(
+                    "INSERT INTO catalog_upstream_accounts(site_id,display_name) VALUES($1,'fixture account') RETURNING id",
+                )
+                .bind(&snapshot.site_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO catalog_site_api_connections(site_id,account_id,envelope_scope,version,api_base_url,method,sealed,verified_at) VALUES($1,$2,'account',1,'https://connected.example.test','key',decode(repeat('ab',33),'hex'),clock_timestamp())")
+                    .bind(&snapshot.site_id).bind(account).execute(&pool).await.unwrap();
                 catalog.collect_site(&snapshot.site_id).await.unwrap();
                 collected.push(snapshot.site_id);
             } else {
@@ -1836,7 +2019,12 @@ mod tests {
             .unwrap();
         assert!(!ineligible.eligible);
         assert!(ineligible.reasons.contains(&"site_unauthorized"));
+        assert!(ineligible.reasons.contains(&"site_uncollected"));
         catalog.fixture_authorize(&site.id).await.unwrap();
+        let public_only = catalog.eligibility(&line, None).await.unwrap();
+        assert!(!public_only.eligible);
+        assert!(public_only.reasons.contains(&"site_uncollected"));
+        catalog.fixture_connect(&site.id).await.unwrap();
         let eligible = catalog
             .eligibility(&line, Some(Decimal::new(2, 1)))
             .await

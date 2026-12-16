@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonal } from '@/composables/usePersonal'
 import { computed, nextTick, ref, watch } from 'vue'
 import {
   ClipboardList,
@@ -28,6 +29,7 @@ import IntakeRulesPanel from './IntakeRulesPanel.vue'
 import JobApprovalPanel from './JobApprovalPanel.vue'
 import JobRounds from './JobRounds.vue'
 import RuleEditorDialog from './RuleEditorDialog.vue'
+import TrialStage from './TrialStage.vue'
 import RulePreviewDialog from './RulePreviewDialog.vue'
 import { jobGroupName, jobModelName, jobSiteName } from '@/lib/intake-format'
 
@@ -149,15 +151,14 @@ function openEdit(rule: IntakeRule) {
   editorOpen.value = true
 }
 
-async function submitEditor(payload: { input: CreateRuleInput; expectedVersion: number | null }) {
+async function submitEditor(payload: { input: CreateRuleInput; expectedVersion: number | null; enabled: boolean }) {
   editorError.value = null
   const result =
     payload.expectedVersion === null || editingRule.value === null
       ? await createRule(payload.input)
       : await saveRule(editingRule.value.id, payload.expectedVersion, {
           ...payload.input,
-          // 新建表单没有启用开关；编辑时由列表的启停操作单独处理。
-          enabled: editingRule.value.enabled,
+          enabled: payload.enabled,
         })
   if (result.ok) {
     editorOpen.value = false
@@ -336,6 +337,7 @@ watch(
     if (ready) evaluateFocus()
   },
 )
+const personal = usePersonal()
 </script>
 
 <template>
@@ -344,7 +346,8 @@ watch(
       <div class="flex min-w-0 flex-wrap items-center gap-2">
         <p class="text-[11px] text-muted-foreground">当前只有模拟执行器，不会自动绑定或同步</p>
         <HelpTip label="入库口径与执行边界">
-          <p>规则按用途分类，再按目标实例浏览。预览只读；入队和执行前会复核资格与目标冲突。</p>
+          <p v-if="personal">按用途和目标分组浏览规则。预览只读；入队和执行前会复核资格与目标冲突。</p>
+          <p v-else>规则按用途分类，再按目标实例浏览。预览只读；入队和执行前会复核资格与目标冲突。</p>
           <p class="mt-1.5">
             当前只有模拟执行器；达标项显示为「模拟测试达标 · 待管理员确认」，不会自动绑定或同步。
             复核范围包括收录、授权、上架、倍率、标签与目标冲突。
@@ -423,6 +426,7 @@ watch(
       </TabsList>
 
       <TabsContent value="rules" class="mt-4">
+        <TrialStage :rules="rules.items" />
         <IntakeRulesPanel
           :state="rules"
           :groups="rulesByPurpose"

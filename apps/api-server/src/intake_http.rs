@@ -7,6 +7,8 @@ use api_manger_intake::{
     postgres::{ExpectedVersion, JobSearch, Manual, Pagination, UpdateRule},
 };
 
+mod preflight;
+mod trials;
 struct IntakeHttpError(IntakeError);
 impl From<IntakeError> for IntakeHttpError {
     fn from(error: IntakeError) -> Self {
@@ -42,6 +44,14 @@ impl IntoResponse for IntakeHttpError {
 }
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/intake/trials",
+            get(trials::list).post(trials::start),
+        )
+        .route("/api/v1/intake/preflight", get(preflight::list))
+        .route("/api/v1/intake/trials/batch", post(trials::batch))
+        .route("/api/v1/intake/trials/{id}/stop", post(trials::stop))
+        .route("/api/v1/intake/trials/{id}/decision", post(trials::decide))
         .route("/api/v1/intake/rules", get(rules).post(create))
         .route(
             "/api/v1/intake/rules/{id}",

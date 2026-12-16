@@ -315,6 +315,7 @@ struct Answer {
     preview: Option<()>,
     preview_reason: &'static str,
     provider_failure: Option<ProviderFailure>,
+    model_explanation: Option<String>,
     operation_history: OperationHistoryView,
 }
 fn explanation(assessment: &Assessment, wanted: Intent) -> &'static str {
@@ -373,10 +374,19 @@ fn history_explanation(history: &OperationHistory) -> &'static str {
         }
     }
 }
+#[cfg(test)]
 async fn consult(
     service: &TrustedConsultation,
     who: &RequestIdentity,
     turn: Turn,
+) -> Result<Answer, Error> {
+    consult_with_model(service, who, turn, None).await
+}
+async fn consult_with_model(
+    service: &TrustedConsultation,
+    who: &RequestIdentity,
+    turn: Turn,
+    model: Option<&crate::agent_model_connection::TrustedModelConnection>,
 ) -> Result<Answer, Error> {
     let wanted = intent(&turn.question);
     // 问题只在本次分类中使用，不持久化，不传给响应者或回显。
@@ -388,6 +398,10 @@ async fn consult(
         return Err(Error::Conflict);
     }
     let assessment = evidence::assess(&first.snapshot, now, Policy::default())?;
+    let model_result = match model {
+        Some(model) => model.explain(who, wanted, &assessment).await,
+        None => Ok((0, None)),
+    };
     let proposed = match tokio::time::timeout(
         Duration::from_secs(1),
         service.responder.respond(ProviderInput {
@@ -410,6 +424,11 @@ async fn consult(
         .read(who, &selector, first_history.window)
         .await?;
     if first != last || first_history != last_history {
+        return Err(Error::Conflict);
+    }
+    if let (Some(model), Ok((revision, _))) = (model, &model_result)
+        && !model.unchanged(who, *revision).await
+    {
         return Err(Error::Conflict);
     }
     let elapsed = checked
@@ -443,7 +462,7 @@ async fn consult(
         business_version: fence,
         evidence_version: last.evidence_version,
         intent: wanted,
-        status: if proposed.is_err() {
+        status: if proposed.is_err() || model_result.is_err() {
             "manual_review"
         } else {
             "explained"
@@ -461,7 +480,12 @@ async fn consult(
         ],
         preview: None,
         preview_reason: reason,
-        provider_failure: proposed.err(),
+        provider_failure: model_result
+            .as_ref()
+            .err()
+            .copied()
+            .or_else(|| proposed.err()),
+        model_explanation: model_result.ok().and_then(|(_, text)| text),
         operation_history: OperationHistoryView {
             scope: "catalog_trial",
             downstream_status: "unavailable",
@@ -472,6 +496,7 @@ async fn consult(
 async fn turn(
     State(auth): State<AuthConfig>,
     assembly: Option<Extension<TrustedConsultation>>,
+    model: Option<Extension<crate::agent_model_connection::TrustedModelConnection>>,
     request: Request,
 ) -> Response {
     let result = async {
@@ -491,7 +516,14 @@ async fn turn(
             .await
             .map_err(|_| fail(Error::Invalid))?;
         let turn = input(&bytes).map_err(fail)?;
-        let answer = consult(&service, &who, turn).await.map_err(fail)?;
+        let answer = consult_with_model(
+            &service,
+            &who,
+            turn,
+            model.as_ref().map(|Extension(service)| service),
+        )
+        .await
+        .map_err(fail)?;
         Ok(response(StatusCode::OK, answer))
     }
     .await;

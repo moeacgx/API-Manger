@@ -5,8 +5,10 @@ use std::{
 
 use api_manger_runtime::{DatabaseConfig, Shutdown, close_pool, http_addr};
 
+mod agent_model_installation;
 mod consultation_installation;
 mod knowledge_installation;
+mod site_connection_installation;
 mod startup;
 mod upstream_pat_installation;
 
@@ -27,12 +29,25 @@ async fn run() -> Result<(), &'static str> {
         [] => "serve",
         [arg] if arg == "--migrate" => "migrate",
         [arg] if arg == "--init-admin" => "initialize",
-        _ => return Err("用法：api-server [--migrate | --init-admin]；密码不得放入参数"),
+        [arg] if arg == "--install-site-connections" => "site-connections",
+        _ => {
+            return Err(
+                "用法：api-server [--migrate | --init-admin | --install-site-connections]；密码不得放入参数",
+            );
+        }
     };
     if mode == "initialize" {
         return initialize().await;
     }
     let config = DatabaseConfig::from_env()?;
+    if mode == "site-connections" {
+        let pool = config.pool();
+        let result = site_connection_installation::install(&pool).await;
+        close_pool(&pool).await?;
+        result?;
+        println!("SITE_CONNECTION_INSTALLATION_OK");
+        return Ok(());
+    }
     if mode == "migrate" {
         let pool = config.pool();
         let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -60,6 +75,7 @@ async fn run() -> Result<(), &'static str> {
     let auth = api_server::auth::AuthConfig::from_env(addr)?;
     // 只在 serve 分支读取安装配置；无效值必须在绑定监听端口之前拒绝。
     let consultation = consultation_installation::Installation::from_env()?;
+    let model = agent_model_installation::Installation::from_env()?;
     let upstream_pat = upstream_pat_installation::Installation::from_env()?;
     let knowledge = knowledge_installation::Installation::from_env()?;
     #[cfg(feature = "isolated-loss-fixture")]
@@ -96,7 +112,10 @@ async fn run() -> Result<(), &'static str> {
     let activation_pool = pool.clone();
     let root = std::env::var_os("ADMIN_WEB_ROOT");
     let prepared = startup::prepare(
-        knowledge.install(consultation.install(router, pool.clone()), pool.clone()),
+        knowledge.install(
+            model.install(consultation.install(router, pool.clone()), pool.clone()),
+            pool.clone(),
+        ),
         root.as_deref().map(std::path::Path::new),
         move || {
             let pool = activation_pool.clone();

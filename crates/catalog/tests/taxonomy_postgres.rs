@@ -14,6 +14,8 @@ fn config(name: &str) -> RuleConfiguration {
     RuleConfiguration {
         name: name.into(),
         description: "用途配置".into(),
+        include_keywords: vec![],
+        exclude_keywords: vec![],
         match_prompt: "读取 {{group_description}} 的来源声明".into(),
         exclude_prompt: "冲突则证据不足".into(),
         positive_examples: vec!["明确列出模型".into()],

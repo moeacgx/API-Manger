@@ -1,6 +1,7 @@
 // 仅在隔离 CI 内运行：真实页面、同源代理与 Rust 服务，不拦截网络或伪造回执。
 import { chromium, expect } from '@playwright/test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { bindExecutionJobs } from './m1-binding.mjs'
 import { assertEnqueuePostCount } from './m1-post-count.mjs'
 
@@ -98,6 +99,18 @@ async function enqueue({ continuing = false, posts } = {}) {
 
 try {
   const site = await api('catalog/sites', { name: '隔离验收站', entry_url: 'https://m1-fixture.example.test' })
+  const database = new URL(process.env.DATABASE_URL)
+  assert.equal(database.hostname, '127.0.0.1')
+  assert.equal(database.pathname, '/m1_fixture')
+  execFileSync('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-v', `site=${site.id}`, database.href], {
+    input: `WITH account AS (
+      INSERT INTO catalog_upstream_accounts(site_id,display_name) VALUES(:'site','M1 fixture') RETURNING site_id,id
+    ) INSERT INTO catalog_site_api_connections(site_id,account_id,envelope_scope,version,api_base_url,method,sealed,verified_at)
+      SELECT site_id,id,'account',1,'https://connected.example.test','key',decode(repeat('ab',33),'hex'),clock_timestamp() FROM account;`,
+  })
+  const collected = await api(`catalog/sites/${site.id}/collect`, null, 'POST')
+  assert.equal(collected.collection_state, 'collected')
+  assert.equal(collected.version, site.version)
   await api(`catalog/sites/${site.id}/authorization`, { state: 'authorized' }, 'PUT')
   await api('catalog/tags', { key: 'm1_fixture', name: '隔离验收标签', category_key: 'codex' })
   const group = await api(`catalog/sites/${site.id}/groups`, {
@@ -142,7 +155,7 @@ try {
   }), '导航键盘焦点必须可见')
   await page.keyboard.press('Enter')
   await loadToken()
-  await page.getByRole('tab', { name: '模型', exact: true }).click()
+  await page.getByRole('tab', { name: '模型目录', exact: true }).click()
   const firstRow = page.getByRole('row').filter({ hasText: '首模型通过' })
   await expect(firstRow).toContainText('0.2×')
   const eligibility = await api(`catalog/lines/${lines[0].id}/eligibility?max_multiplier=0.25`)
@@ -155,9 +168,24 @@ try {
   await loadToken()
   const before = await api('intake/jobs')
   await expect(page.getByText('隔离验收规则', { exact: true })).toBeVisible()
-  const previewReply = page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/preview'))
-  await page.getByRole('button', { name: '预览', exact: true }).click()
-  const preview = await (await previewReply).json()
+  const previewButton = page.getByRole('button', { name: '预览', exact: true })
+  await expect(previewButton).toBeEnabled()
+  const previewPath = `/api/v1/intake/rules/${encodeURIComponent(id)}/preview`
+  const isPreview = req => req.method() === 'POST' && new URL(req.url()).pathname === previewPath
+  const logPreview = req => { if (isPreview(req)) console.log('规则预览 POST 已发出') }
+  const logFailure = req => { if (isPreview(req)) console.log('规则预览 POST 网络失败或取消') }
+  page.on('request', logPreview)
+  page.on('requestfailed', logFailure)
+  const [previewReply] = await Promise.all([
+    page.waitForResponse(r => isPreview(r.request())),
+    previewButton.click(),
+  ])
+  page.off('request', logPreview)
+  page.off('requestfailed', logFailure)
+  assert.equal(previewReply.status(), 200)
+  const preview = await previewReply.json()
+  assert.equal(preview.rule_id, id)
+  assert.equal(preview.page, 1)
   assert.equal(preview.eligible_models, 2)
   assert.equal(preview.blocked_models, 1)
   await expect(page.getByRole('dialog')).toContainText('multiplier_exceeded')

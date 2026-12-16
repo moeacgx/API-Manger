@@ -7,8 +7,10 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { HelpTip } from '@/components/ui/help'
 import { Input } from '@/components/ui/input'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import ManualIntakeDialog from '@/components/intake/ManualIntakeDialog.vue'
+import DispatchCheckDialog from '@/components/intake/DispatchCheckDialog.vue'
 import { isValidSiteId } from '@/api/quality'
 import type { ChannelIntent } from '@/lib/app-pages'
 import { useCatalog, type CatalogTab } from '@/composables/useCatalog'
@@ -18,8 +20,13 @@ import CatalogFilters from './CatalogFilters.vue'
 import CatalogPagination from './CatalogPagination.vue'
 import ModelDetailView from './ModelDetailView.vue'
 import ModelLinesTable from './ModelLinesTable.vue'
+import GroupRankingPanel from './GroupRankingPanel.vue'
+import SiteAccountManager from './SiteAccountManager.vue'
+import SiteDiscovery from './SiteDiscovery.vue'
+import ImportedChannelsDialog from './ImportedChannelsDialog.vue'
 import SiteDetailDrawer from './SiteDetailDrawer.vue'
 import SiteList from './SiteList.vue'
+import SiteGrid from './SiteGrid.vue'
 import TagManagerDialog from './TagManagerDialog.vue'
 import FavoritesDialog from './FavoritesDialog.vue'
 import MetadataEditorDialog from './MetadataEditorDialog.vue'
@@ -44,6 +51,7 @@ const props = withDefaults(
   defineProps<{
     role?: string | null
     initialTab?: CatalogTab
+    management?: boolean
     heading?: string
     description?: string
     channelIntent?: ChannelIntent | null
@@ -57,8 +65,17 @@ const props = withDefaults(
 )
 // 目录页有两种首屏：模型汇总（外壳渲染“渠道与分组”H1）和模型详情（详情页自己渲染模型名 H1）。
 // 只上报“是否处于详情”，由外壳决定是否让出通用页名；不传模型名，也不改变任何请求。
-const emit = defineEmits<{ 'detail-change': [open: boolean] }>()
+const emit = defineEmits<{
+  'detail-change': [open: boolean]
+  'open-quality': [payload: { target?: LineItem; modelKey?: string }]
+}>()
+
+function openQuality(target?: LineItem, modelKey?: string) {
+  emit('open-quality', { target, modelKey })
+}
 const canManageTaxonomy = computed(() => props.role === 'administrator')
+const discovering = ref(false)
+watch(canManageTaxonomy, (allowed) => { if (!allowed) discovering.value = false })
 
 const {
   view,
@@ -68,14 +85,14 @@ const {
   detail,
   notice,
   mutating,
-  collectingId,
   lastSavedGroupId,
   detailRefresh,
   classificationFailure,
   canReturnToSite,
-  categories,
+  categories: existingCategories,
   activeTags,
   hasFilters,
+  cancelList,
   setTab,
   submitSearch,
   setCategory,
@@ -88,7 +105,6 @@ const {
   closeDetail,
   showModel,
   backToSite,
-  collectSite,
   addSite,
   createTag,
   saveClassification,
@@ -111,6 +127,21 @@ const {
 } = favorites
 
 const favoritesOpen = ref(false)
+type DirectoryView = CatalogTab | 'groups'
+const directoryView = ref<DirectoryView>(props.initialTab)
+const groupCatalogReloadToken = ref(0)
+const pendingRankedGroup = ref<{ siteId: string; groupId: string } | null>(null)
+const accountSite = ref<{ id: string; name: string } | null>(null)
+const accountManager = ref<InstanceType<typeof SiteAccountManager> | null>(null)
+const pendingSiteEditId = ref<string | null>(null)
+// Account archive projections must be read again after a role change.
+watch(() => props.role, () => {
+  closeDetail()
+  accountSite.value = null
+  pendingSiteEditId.value = null
+  groupCatalogReloadToken.value++
+  if (directoryView.value !== 'groups' && !discovering.value) void reload()
+})
 // 每次打开都重新读取，以服务端的收藏列表为准。
 watch(favoritesOpen, (open) => {
   if (open) void favorites.loadFirst()
@@ -124,6 +155,23 @@ function onOpenFavoriteSite(id: string) {
 
 // 分类配置只在管理员打开对话框时读取，避免普通浏览多发请求。
 const taxonomy = useTaxonomy({ autoLoad: false })
+const categories = computed(() => taxonomy.overview.value.phase === 'ready'
+  ? taxonomy.rules.value.filter(r => r.kind === 'category' && r.configuration.active).map(r => r.key)
+  : existingCategories.value)
+watch(directoryView, tab => {
+  if (tab === 'groups' && canManageTaxonomy.value) void taxonomy.loadOverview()
+})
+// The initial overview only supplies the editor version. It must not cancel
+// the ranking and tags already loading on entry.
+let knownPolicyVersion: number | null = null
+watch(taxonomy.policyVersion, version => {
+  if (version === null) return
+  if (knownPolicyVersion !== null && version !== knownPolicyVersion) {
+    groupCatalogReloadToken.value++
+    void retryTags()
+  }
+  knownPolicyVersion = version
+})
 const taxonomyOpen = ref(false)
 watch(taxonomyOpen, (open) => {
   if (open) {
@@ -164,6 +212,12 @@ function onEditMetadata(target: MetadataTarget) {
   metadataTarget.value = target
 }
 
+function editCollectedSite(siteId: string) {
+  if (props.role !== 'administrator' || !isValidSiteId(siteId)) return
+  pendingSiteEditId.value = siteId
+  openSite(siteId)
+}
+
 /**
  * 保存成功后的刷新：站点图标立刻换一个同源地址重新请求，名称与当前详情按服务端重读。
  * 只刷新已打开的对象与当前列表，不改变已选站点、页签或筛选。
@@ -171,6 +225,7 @@ function onEditMetadata(target: MetadataTarget) {
 function onMetadataSaved(metadata: CatalogMetadata) {
   if (metadata.kind === 'site') bumpSiteIcon(metadata.id)
   if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+  groupCatalogReloadToken.value += 1
   void reload()
 }
 
@@ -180,10 +235,16 @@ function onMetadataSaved(metadata: CatalogMetadata) {
 const pendingIntent = ref<ChannelIntent | null>(null)
 let handledNonce = 0
 let scrollTimer: ReturnType<typeof setTimeout> | null = null
+let rankedGroupScrollTimer: ReturnType<typeof setTimeout> | null = null
 
 function cancelScroll() {
   if (scrollTimer !== null) clearTimeout(scrollTimer)
   scrollTimer = null
+}
+
+function cancelRankedGroupScroll() {
+  if (rankedGroupScrollTimer !== null) clearTimeout(rankedGroupScrollTimer)
+  rankedGroupScrollTimer = null
 }
 
 /** 抽屉内容在弹层里渲染，可能晚一拍才出现：有限次重试，找不到就放弃，不影响抽屉本身。 */
@@ -251,9 +312,14 @@ watch(
 
 onDeactivated(() => {
   pendingIntent.value = null
+  pendingRankedGroup.value = null
   cancelScroll()
+  cancelRankedGroupScroll()
 })
-onBeforeUnmount(cancelScroll)
+onBeforeUnmount(() => {
+  cancelScroll()
+  cancelRankedGroupScroll()
+})
 
 /** 抽屉里“单独试测”复用页面已有的手动试测对话框。 */
 function onDrawerManualIntake(line: ModelLine) {
@@ -295,6 +361,7 @@ watch(canEditMetadata, (can) => {
  */
 function onManualCreated() {
   if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+  groupCatalogReloadToken.value += 1
   void reload()
 }
 
@@ -324,24 +391,122 @@ const manualMaxMultiplier = computed(() => {
 })
 
 function onTab(value: string | number) {
-  if (typeof value === 'string') setTab(value as CatalogTab)
+  if (typeof value !== 'string') return
+  if (props.management && !['all', 'collected', 'uncollected'].includes(value)) return
+  if (value === 'groups') {
+    directoryView.value = 'groups'
+    cancelList()
+    return
+  }
+  if (!['models', 'all', 'collected', 'uncollected'].includes(value)) return
+  const resumeList = directoryView.value === 'groups' && view.value.tab === value
+  directoryView.value = value as CatalogTab
+  if (resumeList) void reload()
+  else setTab(value as CatalogTab)
 }
 
-// 模型详情是独立层级：只在“模型”页签且带模型键时出现，退出后回到模型目录。
+function openRankedGroup(target: { siteId: string; groupId: string }) {
+  if (!isValidSiteId(target.siteId) || !target.groupId) return
+  pendingRankedGroup.value = target
+  openSite(target.siteId)
+}
+
+async function focusRankedGroup(siteId: string, groupId: string, attempt = 0) {
+  await nextTick()
+  const element = [...document.querySelectorAll<HTMLElement>('[data-catalog-group-id]')]
+    .find((candidate) => candidate.dataset.catalogGroupId === groupId)
+  if (detail.value.phase !== 'ready' || detail.value.id !== siteId) return
+  if (!element) {
+    if (attempt >= 5) {
+      pendingRankedGroup.value = null
+      return
+    }
+    rankedGroupScrollTimer = setTimeout(() => void focusRankedGroup(siteId, groupId, attempt + 1), 0)
+    return
+  }
+  element.scrollIntoView({ block: 'start' })
+  element.focus({ preventScroll: true })
+  pendingRankedGroup.value = null
+  cancelRankedGroupScroll()
+}
+
+watch(
+  () => detail.value.phase,
+  (phase) => {
+    const target = pendingRankedGroup.value
+    if (!target) return
+    if (phase === 'error' || phase === 'closed') {
+      pendingRankedGroup.value = null
+      return
+    }
+    if (phase === 'ready' && 'id' in detail.value && detail.value.id === target.siteId) {
+      void focusRankedGroup(target.siteId, target.groupId)
+    }
+  },
+)
+
+watch(
+  [detail, canEditMetadata],
+  ([current, canEdit]) => {
+    const siteId = pendingSiteEditId.value
+    if (!siteId) return
+    if (current.phase === 'closed' || current.phase === 'error' || (current.phase !== 'loading' && current.id !== siteId)) {
+      pendingSiteEditId.value = null
+      return
+    }
+    if (current.phase !== 'ready') return
+    if (!canEdit) {
+      pendingSiteEditId.value = null
+      return
+    }
+    pendingSiteEditId.value = null
+    onEditMetadata({ kind: 'site', id: siteId, name: current.detail.site.name })
+  },
+  { flush: 'post' },
+)
+
+function accessChanged(siteId: string) {
+  groupCatalogReloadToken.value++
+  if (directoryView.value !== 'groups') void reload()
+  if (detail.value.phase === 'ready' && detail.value.id === siteId) void refreshDetail(siteId)
+}
+
+function openAccountManager(siteId: string, name?: string | null) {
+  if (!canManageTaxonomy.value || !isValidSiteId(siteId)) return
+  const site = sites.value.items.find((item) => item.id === siteId)
+  accountSite.value = { id: siteId, name: name ?? site?.name ?? siteId }
+}
+
+// 管理页只从站点抽屉进入模型对比，返回时恢复原站点列表。
 const detailModelKey = computed(() => view.value.modelKey ?? '')
 const isModelDetail = computed(() => view.value.tab === 'models' && detailModelKey.value !== '')
+function compareFromSite(key: string) {
+  if (!props.management) directoryView.value = 'models'
+  showModel(key)
+}
+function returnToSite() {
+  backToSite()
+  directoryView.value = view.value.tab
+}
 
 // KeepAlive 下页面会被缓存：切回本页时要重新报告当前层级，
 // 否则缓存中的详情页重新出现时，外壳会错误地补回通用页名。
 // 离开本页由 App 在页面切换时复位，不在这里发 false，避免与另一目录实例的激活顺序互相覆盖。
 watch(isModelDetail, (open) => emit('detail-change', open), { immediate: true })
-onActivated(() => emit('detail-change', isModelDetail.value))
+let resumed = false
+onActivated(() => {
+  emit('detail-change', isModelDetail.value)
+  if (resumed && discovering.value) groupCatalogReloadToken.value++
+  if (resumed && directoryView.value !== 'groups') void reload()
+  resumed = true
+})
 
 async function submitAddSite(input: CreateSiteInput) {
   addError.value = null
   const result = await addSite(input)
   if (result.ok) {
     addOpen.value = false
+    directoryView.value = result.value.collection_state
     return
   }
   addError.value = describeCatalogError(result.error).detail
@@ -364,16 +529,18 @@ async function onSaveClassification(payload: {
   tagKeys: string[]
   expectedVersion: number
 }) {
-  await saveClassification(payload.groupId, {
+  const result = await saveClassification(payload.groupId, {
     category_key: payload.categoryKey,
     tag_keys: payload.tagKeys,
     expected_version: payload.expectedVersion,
   })
+  if (result.ok) groupCatalogReloadToken.value += 1
 }
 
 /** 结构化导入成功：重新读取当前站点详情与目录列表，避免继续展示旧证据。 */
 function onSourceImported() {
   if (detail.value.phase === 'ready') void refreshDetail(detail.value.id)
+  groupCatalogReloadToken.value += 1
   void reload()
 }
 </script>
@@ -399,6 +566,11 @@ function onSourceImported() {
         <Button v-if="canManageTaxonomy" variant="outline" @click="tagOpen = true">
           <Tags aria-hidden="true" />
           稳定标签
+        </Button>
+        <ImportedChannelsDialog v-if="canManageTaxonomy" @open-site="openSite" />
+        <DispatchCheckDialog v-if="canManageTaxonomy && management" />
+        <Button v-if="canManageTaxonomy && !management" variant="outline" data-action="discover" :aria-expanded="discovering" @click="discovering = !discovering">
+          <Globe aria-hidden="true" />{{ discovering ? '返回目录' : '站点采集' }}
         </Button>
         <Button @click="addOpen = true">
           <Plus aria-hidden="true" />
@@ -440,12 +612,14 @@ function onSourceImported() {
         :state="lines"
         :tags="tags.items"
         :model-key="detailModelKey"
+        :return-to-site="management"
         :has-filters="hasFilters"
         :busy="mutating"
-        @back="clearModelFilter"
+        @back="management ? returnToSite() : clearModelFilter()"
         @open-site="openSite"
         @manual-intake="manualLine = $event"
-        @clear-filters="clearFilters"
+        @open-quality="openQuality($event)"
+        @clear-filters="management ? returnToSite() : clearFilters()"
         @retry="reload"
       />
       <CatalogPagination
@@ -459,24 +633,31 @@ function onSourceImported() {
       />
     </template>
 
-    <Tabs v-else :model-value="view.tab" @update:model-value="onTab">
-      <TabsList aria-label="渠道目录视图">
-        <TabsTrigger value="models">
+    <SiteDiscovery v-else-if="discovering" :sources="sources" :busy="mutating" :reload-token="groupCatalogReloadToken" @manage-accounts="openAccountManager($event.siteId, $event.siteName)" @open="openSite" @imported="onSourceImported" @add-site="addOpen = true" />
+    <Tabs v-else :model-value="directoryView" @update:model-value="onTab">
+      <TabsList :aria-label="management ? '渠道管理视图' : '渠道目录视图'">
+        <TabsTrigger v-if="!management" value="models">
           <ListChecks aria-hidden="true" />
-          模型
+          模型目录
         </TabsTrigger>
+        <TabsTrigger v-if="!management" value="groups">
+          <Tags aria-hidden="true" />
+          站点分组排行
+        </TabsTrigger>
+        <TabsTrigger value="all">全部站点</TabsTrigger>
         <TabsTrigger value="collected">
           <Database aria-hidden="true" />
-          已收录
+          已收录站点
         </TabsTrigger>
         <TabsTrigger value="uncollected">
           <Globe aria-hidden="true" />
-          未收录
+          未收录站点
         </TabsTrigger>
       </TabsList>
 
       <div class="mt-4 space-y-4">
         <CatalogFilters
+          v-if="directoryView !== 'groups'"
           :tab="view.tab"
           :q="view.q"
           :category-key="view.categoryKey"
@@ -491,7 +672,7 @@ function onSourceImported() {
           @clear-model="clearModelFilter"
         />
 
-        <TabsContent value="models" class="space-y-4">
+        <TabsContent v-if="!management" value="models" class="space-y-4">
           <ModelLinesTable
             :state="lines"
             :tags="tags.items"
@@ -501,6 +682,7 @@ function onSourceImported() {
             @open-site="openSite"
             @open-model="focusModel"
             @manual-intake="manualLine = $event"
+            @open-quality="openQuality($event)"
             @clear-filters="clearFilters"
             @retry="reload"
           />
@@ -515,18 +697,55 @@ function onSourceImported() {
           />
         </TabsContent>
 
-        <TabsContent value="collected" class="space-y-4">
+        <TabsContent v-if="!management" value="groups" class="space-y-4">
+          <GroupRankingPanel
+            v-if="directoryView === 'groups'"
+            :policy-version="taxonomy.policyVersion.value"
+            :categories="categories"
+            :tags="tags.items"
+            :reload-token="groupCatalogReloadToken"
+            :can-manage-vendors="canManageTaxonomy"
+            @open-group="openRankedGroup"
+            @manage-accounts="openAccountManager($event.siteId, $event.siteName)"
+          />
+        </TabsContent>
+
+        <TabsContent v-if="management || directoryView === 'all'" :value="directoryView" class="space-y-4">
+          <SiteGrid
+            :state="sites"
+            :tab="directoryView === 'collected' || directoryView === 'uncollected' ? directoryView : 'all'"
+            :role="role"
+            :has-filters="view.q !== ''"
+            :busy="mutating"
+            @access-changed="accessChanged"
+            :favorite-status="favoriteStatus"
+            :favorite-pending="favoritePending"
+            @favorite-add="addFavorite"
+            @favorite-remove="removeFavorite"
+            @open="openSite"
+            @open-group="openRankedGroup"
+            @saved="onMetadataSaved"
+            @add-site="addOpen = true"
+            @clear-filters="clearFilters"
+            @retry="reload"
+            @page="setPage"
+          />
+        </TabsContent>
+
+        <TabsContent v-if="!management" value="collected" class="space-y-4">
           <SiteList
             :state="sites"
             tab="collected"
             :has-filters="view.q !== ''"
             :busy="mutating"
-            :collecting-id="collectingId"
             :role="role"
+            :can-edit-site="role === 'administrator'"
             :favorite-status="favoriteStatus"
             :favorite-pending="favoritePending"
             @open="openSite"
-            @collect="collectSite"
+            @collect="openAccountManager($event)"
+            @manage-accounts="openAccountManager($event)"
+            @edit-site="editCollectedSite"
             @favorite-add="addFavorite"
             @favorite-remove="removeFavorite"
             @add-site="addOpen = true"
@@ -544,18 +763,17 @@ function onSourceImported() {
           />
         </TabsContent>
 
-        <TabsContent value="uncollected" class="space-y-4">
+        <TabsContent v-if="!management" value="uncollected" class="space-y-4">
           <SiteList
             :state="sites"
             tab="uncollected"
             :has-filters="view.q !== ''"
             :busy="mutating"
-            :collecting-id="collectingId"
             :role="role"
             :favorite-status="favoriteStatus"
             :favorite-pending="favoritePending"
             @open="openSite"
-            @collect="collectSite"
+            @collect="openAccountManager($event)"
             @favorite-add="addFavorite"
             @favorite-remove="removeFavorite"
             @add-site="addOpen = true"
@@ -590,20 +808,31 @@ function onSourceImported() {
       :policy-version="taxonomy.policyVersion.value"
       :can-write-taxonomy="canManageTaxonomy"
       :can-edit-metadata="canEditMetadata"
+      @manage-accounts="openAccountManager($event.siteId, $event.siteName)"
       @favorite-add="addFavorite"
       @favorite-remove="removeFavorite"
       @edit-metadata="onEditMetadata"
       @add-manual="onAddManual"
       @manual-intake="onDrawerManualIntake"
+      @open-quality="openQuality(undefined, $event)"
       @imported="onSourceImported"
       @close="closeDetail"
-      @show-model="showModel"
-      @back-to-site="backToSite"
+      @show-model="compareFromSite"
+      @back-to-site="returnToSite"
       @save-classification="onSaveClassification"
       @reload-detail="refreshDetail"
       @dismiss-failure="dismissClassificationFailure"
       @retry="openSite"
     />
+
+    <Dialog :open="accountSite !== null" @update:open="(open) => { if (!open && !accountManager?.busy) accountSite = null }">
+      <DialogContent class="max-h-[90dvh] w-[min(96vw,64rem)] gap-3 overflow-y-auto p-4">
+        <DialogTitle>站点账号与连接</DialogTitle>
+        <DialogDescription>公共站点资料与每个账号的连接、渠道组及模型报价分别保存。</DialogDescription>
+        <SiteAccountManager v-if="accountSite" ref="accountManager" :key="accountSite.id" :site-id="accountSite.id" :site-name="accountSite.name" @access-changed="accessChanged" @open-group="accountSite = null; openRankedGroup($event)" />
+        <Button variant="outline" :disabled="accountManager?.busy" @click="accountSite = null">关闭</Button>
+      </DialogContent>
+    </Dialog>
 
     <AddSiteDialog
       v-model:open="addOpen"

@@ -54,6 +54,8 @@ export interface SiteSummary {
   collection_state: CollectionState
   authorization_state: AuthorizationState
   group_count: number
+  account_count?: number
+  configured_count?: number
   /** 契约允许增量字段：站点详情里的原始字段会一并返回，界面按原样展示。 */
   [key: string]: unknown
 }
@@ -74,6 +76,15 @@ export interface TagSuggestion {
   created_at: string
 }
 
+export interface GroupRawSource {
+  source: string
+  channel_id: string
+  upstream_key: string
+  account_id: string
+  captured_at: string
+  snapshot_id: string
+}
+
 export interface GroupInfo {
   id: string
   name: string
@@ -88,6 +99,9 @@ export interface GroupInfo {
    */
   version?: number | null
   lines: ModelLine[]
+  /** Historical account-group value, independent of model quote eligibility. */
+  raw_multiplier?: string | null
+  raw_source?: GroupRawSource | null
 }
 
 export interface SourceRef {
@@ -136,7 +150,206 @@ export interface LineQuery {
   limit?: number
 }
 
+export interface GroupCatalogModel {
+  line_id: string | null
+  key: string | null
+  name: string
+  listed: boolean | null
+  vendor_key: string | null
+  vendor_name: string | null
+  vendor_state: 'confirmed' | 'needs_review' | null
+  vendor_version: number | null
+  vendor_evidence_url: string | null
+}
+
+export interface GroupCatalogSourceReference {
+  source: string
+  stable_id: string
+  snapshot_id: string
+  url: string | null
+  captured_at: string
+  review_required: boolean
+  raw_multiplier: string | null
+  source_revision?: string
+  channel_id?: string
+  group_id?: string
+}
+
+export interface GroupCatalogRow {
+  section_key?: string
+  lowest_quote?: { model_key: string; checked_at: string; effective_multiplier: string } | null
+  row_id: string
+  record_kind: 'catalog_group' | 'account_group' | 'public_reference'
+  site_id: string | null
+  site_name: string | null
+  entry_url: string | null
+  collection_state: CollectionState | 'unknown'
+  authorization_state: AuthorizationState | null
+  account_id: string | null
+  account_name: string | null
+  account_parent_id: string | null
+  account_balance_scale: string | null
+  source_channel_enabled: boolean | null
+  source_group_available: boolean | null
+  account_source: string | null
+  channel_id: string | null
+  vendor: string | null
+  platform: string | null
+  group_id: string | null
+  group_version: number | null
+  upstream_key: string
+  group_name: string
+  category_key: string | null
+  classification_state: 'confirmed' | 'needs_review' | 'uncategorized' | 'not_applicable'
+  classification_source: string | null
+  classification_actor_id: number | null
+  classification_at: string | null
+  classification_matches: {
+    kind: 'category' | 'tag'
+    key: string
+    category_key: string | null
+    rule_version: number
+    verdict: 'match' | 'no_match' | 'insufficient'
+    reason: string
+    evidence: {
+      key: string
+      kind: 'group_name' | 'group_description' | 'model' | 'supplier_claim' | 'administrator'
+      text: string
+      provenance: string
+      include_terms: string[]
+      exclude_terms: string[]
+    }[]
+    recorded_at: string
+  }[]
+  tag_keys: string[]
+  models: GroupCatalogModel[]
+  model_keys: string[]
+  aliases: string[]
+  vendor_keys: string[]
+  vendor_assignments: GroupModelVendor[]
+  group_vendor_assignments: GroupModelVendor[]
+  line_count: number
+  listed_line_count: number
+  raw_multiplier: string | null
+  quote_state: 'select_model' | 'model_not_linked' | 'unknown' | 'unverified' | 'stale' | 'incomparable' | 'verified' | 'public_reference'
+  quote_model_key: string | null
+  quote_model_name: string | null
+  nominal_multiplier: string | null
+  effective_multiplier: string | null
+  currency: string | null
+  billing_unit: string | null
+  checked_at: string | null
+  price_rank: number | null
+  rank_state: 'not_requested' | 'reference_only' | 'select_model' | 'purpose_unknown' | 'vendor_unknown' | 'quote_unknown' | 'ranked'
+  source_references: GroupCatalogSourceReference[]
+}
+
+export interface GroupModelVendor {
+  model_key: string
+  vendor_key: string | null
+  vendor_name: string | null
+  state: 'confirmed' | 'needs_review'
+  version: number
+  evidence_url: string | null
+}
+
+export interface VendorItem {
+  key: string
+  name: string
+  evidence_url: string
+  active: boolean
+}
+
+export interface AccountItem {
+  id: string
+  display_name: string
+  version: number
+  source: string | null
+  channel_id: string | null
+  platform: string | null
+  configured: boolean
+  verified_at: string | null
+}
+
+export interface SiteAccounts {
+  site_id: string
+  legacy_pending: boolean
+  items: AccountItem[]
+}
+
+export interface CreateVendorInput {
+  key: string
+  name: string
+  evidence_url: string
+}
+
+export interface SaveGroupModelVendorInput {
+  expected_group_version: number
+  model_key: string
+  expected_attribution_version: number
+  vendor_key: string | null
+  state: 'confirmed' | 'needs_review'
+  evidence_url: string | null
+}
+
+export interface ModelVendorRuleRecord {
+  namespace: 'model_key' | 'public_name'
+  identifier: string
+  version: number
+  vendor_key: string | null
+  vendor_name: string | null
+  evidence_url: string | null
+  state: 'confirmed' | 'needs_review'
+}
+
+export interface SaveModelVendorRuleInput {
+  namespace: ModelVendorRuleRecord['namespace']
+  identifier: string
+  expected_version: number
+  vendor_key: string | null
+  evidence_url: string | null
+}
+
+export interface GroupModelVendorReceipt {
+  group_id: string
+  site_id: string
+  group_version: number
+  model_key: string
+  vendor_key: string | null
+  state: 'confirmed' | 'needs_review'
+  evidence_url: string | null
+  version: number
+}
+
+export interface GroupCatalogQuery {
+  section?: string
+  scope?: 'all' | CollectionState
+  site_id?: string
+  account_id?: string
+  q?: string
+  vendor?: string
+  platform?: string
+  category_key?: string
+  classification_state?: 'confirmed' | 'needs_review' | 'uncategorized'
+  tag_key?: string
+  model_key?: string
+  sort?: 'group' | 'price'
+  page?: number
+  limit?: number
+}
+
+export interface GroupCatalogResult {
+  sections?: { key: string; name: string; count: number }[]
+  items: GroupCatalogRow[]
+  total: number
+  page: number
+  limit: number
+  sort: 'group' | 'price'
+  counts: { all: number; collected: number; uncollected: number; unknown: number }
+}
+
 export interface SiteQuery {
+  discovery_source?: string
   q?: string
   page?: number
   limit?: number
@@ -304,6 +517,140 @@ export function fetchLines(
   return request<PageResult<LineItem>>(`/lines${suffix}`, { ...options })
 }
 
+export function fetchGroupCatalog(
+  query: GroupCatalogQuery,
+  options: CatalogRequestOptions = {},
+): Promise<GroupCatalogResult> {
+  const suffix = buildQuery({
+    section: query.section,
+    scope: query.scope ?? 'all',
+    site_id: query.site_id,
+    account_id: query.account_id,
+    q: query.q,
+    vendor: query.vendor,
+    platform: query.platform,
+    category_key: query.category_key,
+    classification_state: query.classification_state,
+    tag_key: query.tag_key,
+    model_key: query.model_key,
+    sort: query.sort ?? 'group',
+    page: query.page ?? 1,
+    limit: query.limit ?? DEFAULT_LIMIT,
+  })
+  return request<GroupCatalogResult>(`/groups/ranking${suffix}`, { ...options })
+}
+
+export function fetchVendors(options: CatalogRequestOptions = {}): Promise<{ items: VendorItem[] }> {
+  return request<{ items: VendorItem[] }>('/vendors', { ...options })
+}
+
+export function createVendor(
+  input: CreateVendorInput,
+  options: CatalogRequestOptions = {},
+): Promise<VendorItem> {
+  return request<VendorItem>('/vendors', { method: 'POST', body: input, ...options })
+}
+
+export function fetchGroupVendorAttributions(
+  groupId: string,
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; group_id: string; group_version: number; items: GroupModelVendor[] }> {
+  return request(`/groups/${encodeURIComponent(groupId)}/vendor-attributions`, { ...options })
+}
+
+export function saveGroupModelVendor(
+  groupId: string,
+  input: SaveGroupModelVendorInput,
+  options: CatalogRequestOptions = {},
+): Promise<GroupModelVendorReceipt> {
+  return request<GroupModelVendorReceipt>(`/groups/${encodeURIComponent(groupId)}/vendor-attributions`, {
+    method: 'PUT', body: input, ...options,
+  })
+}
+
+export function fetchModelVendorRule(
+  namespace: ModelVendorRuleRecord['namespace'],
+  identifier: string,
+  options: CatalogRequestOptions = {},
+): Promise<ModelVendorRuleRecord> {
+  const suffix = buildQuery({ namespace, identifier })
+  return request<ModelVendorRuleRecord>(`/model-vendor-rules${suffix}`, { ...options })
+}
+
+export function saveModelVendorRule(
+  input: SaveModelVendorRuleInput,
+  options: CatalogRequestOptions = {},
+): Promise<ModelVendorRuleRecord> {
+  return request<ModelVendorRuleRecord>('/model-vendor-rules', { method: 'PUT', body: input, ...options })
+}
+
+export interface TokenHistory {
+  site_id: string
+  account_id: string
+  mapped: boolean
+  page: number
+  limit: number
+  total: number
+  items: {
+    exported_at: string
+    enabled_at_export: boolean
+    recorded_group_name: string | null
+    linked_groups: string[]
+    main_model: string | null
+    selected_models: string[]
+  }[]
+}
+
+export function fetchTokenHistory(site: string, account: string, page: number, limit: number, options: CatalogRequestOptions = {}) {
+  const path = `/sites/${encodeURIComponent(site)}/accounts/${encodeURIComponent(account)}/token-history`
+  return request<TokenHistory>(path + buildQuery({ page, limit }), options)
+}
+
+export function fetchSiteAccounts(siteId: string, options: CatalogRequestOptions = {}): Promise<SiteAccounts> {
+  return request<SiteAccounts>(`/sites/${encodeURIComponent(siteId)}/accounts`, { ...options })
+}
+
+export function createSiteAccount(
+  siteId: string,
+  input: { display_name: string; expected_version: number },
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; id: string; version: number; display_name: string }> {
+  return request(`/sites/${encodeURIComponent(siteId)}/accounts`, { method: 'POST', body: input, ...options })
+}
+
+export function confirmLegacyAccountOwnership(
+  siteId: string,
+  accountId: string,
+  expectedAccountVersion: number,
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; id: string; version: number; connection_moved: boolean }> {
+  return request(`/sites/${encodeURIComponent(siteId)}/accounts/${encodeURIComponent(accountId)}/resolve-legacy`, {
+    method: 'POST', body: { expected_account_version: expectedAccountVersion }, ...options,
+  })
+}
+
+export function renameSiteAccount(
+  siteId: string,
+  accountId: string,
+  input: { display_name: string; expected_version: number },
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; id: string; version: number; display_name: string }> {
+  return request(`/sites/${encodeURIComponent(siteId)}/accounts/${encodeURIComponent(accountId)}`, {
+    method: 'PUT', body: input, ...options,
+  })
+}
+
+export function createAccountGroup(
+  siteId: string,
+  accountId: string,
+  input: { expected_parent_version: number; stable_key: string; display_name: string },
+  options: CatalogRequestOptions = {},
+): Promise<{ site_id: string; account_id: string; group_id: string; upstream_key: string; listed: boolean }> {
+  return request(`/sites/${encodeURIComponent(siteId)}/accounts/${encodeURIComponent(accountId)}/groups/manual`, {
+    method: 'POST', body: input, ...options,
+  })
+}
+
 export function fetchSites(
   query: SiteQuery,
   options: CatalogRequestOptions = {},
@@ -313,6 +660,7 @@ export function fetchSites(
     page: query.page ?? 1,
     limit: query.limit ?? DEFAULT_LIMIT,
     collection_state: query.collection_state,
+    discovery_source: query.discovery_source,
   })
   return request<PageResult<SiteSummary>>(`/sites${suffix}`, { ...options })
 }

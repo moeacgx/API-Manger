@@ -129,6 +129,7 @@ const categoryKeys = computed(() =>
                 :mode="mode.kind"
                 :rule="mode.kind === 'edit' ? mode.rule : undefined"
                 :categories="categoryKeys"
+                :variables="variables"
                 :saving="saving"
                 :error-text="errorFor(editScope())"
                 @submit="submitForm"

@@ -20,6 +20,7 @@ export interface SessionUser {
   id: number
   login: string
   role: string
+  personal?: { instance_id: number; stable_key: string }
 }
 
 export interface AuthRequestOptions {
@@ -60,6 +61,16 @@ function parseUser(text: string): SessionUser | null {
     if (typeof id !== 'number' || !Number.isSafeInteger(id)) return null
     if (typeof login !== 'string' || !login) return null
     if (typeof role !== 'string' || !role) return null
+    if ('personal' in data) {
+      const scope = data.personal
+      if (role !== 'administrator' || !scope || typeof scope !== 'object') return null
+      const { instance_id, stable_key } = scope as Record<string, unknown>
+      if (
+        typeof instance_id !== 'number' || !Number.isSafeInteger(instance_id) || instance_id <= 0 ||
+        typeof stable_key !== 'string' || !stable_key.trim() || stable_key !== stable_key.trim()
+      ) return null
+      return { id, login, role, personal: { instance_id, stable_key } }
+    }
     return { id, login, role }
   } catch {
     return null

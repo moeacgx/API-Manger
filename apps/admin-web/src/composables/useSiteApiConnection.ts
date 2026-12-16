@@ -44,6 +44,7 @@ export interface ConnectionProofSnapshot {
 
 export interface UseSiteApiConnectionOptions {
   api?: SiteConnectionApi
+  accountId?: string | null
 }
 
 export interface SiteConnectionSaveResult {
@@ -54,6 +55,7 @@ export interface SiteConnectionSaveResult {
 
 export function useSiteApiConnection(options: UseSiteApiConnectionOptions = {}) {
   const api = options.api ?? siteConnectionApi
+  const accountId = options.accountId ?? null
 
   const siteId = shallowRef<string | null>(null)
   const record = shallowRef<SiteConnection | null>(null)
@@ -250,7 +252,7 @@ export function useSiteApiConnection(options: UseSiteApiConnectionOptions = {}) 
 
     const { id: seq, signal } = begin()
     try {
-      const data = await api.fetchConnection(id, { signal })
+      const data = await api.fetchConnection(id, { signal, accountId })
       if (!stillCurrent(id, seq)) return
       record.value = data
       phase.value = 'ready'
@@ -269,7 +271,7 @@ export function useSiteApiConnection(options: UseSiteApiConnectionOptions = {}) 
     const { id: seq, signal } = begin()
     reloading.value = true
     try {
-      const data = await api.fetchConnection(captured, { signal })
+      const data = await api.fetchConnection(captured, { signal, accountId })
       if (!stillCurrent(captured, seq)) return
       record.value = data
       phase.value = 'ready'
@@ -301,7 +303,7 @@ export function useSiteApiConnection(options: UseSiteApiConnectionOptions = {}) 
     const { id: seq, signal } = begin()
     reloading.value = true
     try {
-      const data = await api.fetchConnection(captured, { signal })
+      const data = await api.fetchConnection(captured, { signal, accountId })
       if (!stillCurrent(captured, seq)) return
       record.value = data
       phase.value = 'ready'
@@ -329,6 +331,7 @@ export function useSiteApiConnection(options: UseSiteApiConnectionOptions = {}) 
     if (!canTest.value || !captured || !base || method === null) return
 
     const draft: SiteConnectionDraft = {
+      account_id: accountId,
       expected_version: base.version,
       api_base_url: draftAddress.value.trim(),
       method,
@@ -342,7 +345,7 @@ export function useSiteApiConnection(options: UseSiteApiConnectionOptions = {}) 
     notice.value = null
     proof.value = null
     try {
-      const rawReceipt = await api.testConnection(captured, draft, { signal })
+      const rawReceipt = await api.testConnection(captured, draft, { signal, accountId })
       if (!stillCurrent(captured, seq)) return
       const receipt = parseTestReceipt(rawReceipt, { siteId: captured, draft })
       // 等待期间草稿被改过：这次结果不再对应现在的输入，直接作废。
@@ -433,6 +436,7 @@ export function useSiteApiConnection(options: UseSiteApiConnectionOptions = {}) 
       const data = await api.saveConnection(
         captured,
         {
+          account_id: accountId,
           expected_version: tested.expected_version,
           api_base_url: tested.api_base_url,
           method: tested.method,
@@ -440,7 +444,7 @@ export function useSiteApiConnection(options: UseSiteApiConnectionOptions = {}) 
           secret: tested.secret,
           proof: tested.proof,
         },
-        { signal },
+        { signal, accountId },
       )
       if (!stillCurrent(captured, seq)) return { ok: false }
       record.value = data

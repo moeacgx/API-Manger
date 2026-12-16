@@ -1,6 +1,8 @@
 import type {
   AuthorizationState,
   CollectionState,
+  GroupInfo,
+  GroupRawSource,
   LineItem,
   Quote,
   QuoteState,
@@ -32,7 +34,7 @@ export function authorizationStatus(state: AuthorizationState): StatusCopy {
     case 'expired':
       return { text: '授权过期', tone: 'warning' }
     case 'unconfigured':
-      return { text: '未配置接入', tone: 'neutral' }
+      return { text: '尚未授权', tone: 'neutral' }
   }
 }
 
@@ -114,6 +116,19 @@ export function formatTimestamp(value: string | null | undefined): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '未记录'
   return dateFormatter.format(date)
+}
+
+/** Original group IDs remain per-row. Shared archive provenance is listed once. */
+export function groupRawSourceKey(source: GroupRawSource): string {
+  return JSON.stringify([source.source, source.channel_id, source.account_id, source.snapshot_id, source.captured_at])
+}
+
+export function groupRawSources(groups: readonly GroupInfo[]): GroupRawSource[] {
+  const sources = new Map<string, GroupRawSource>()
+  for (const group of groups) {
+    if (group.raw_source) sources.set(groupRawSourceKey(group.raw_source), group.raw_source)
+  }
+  return [...sources.values()]
 }
 
 /**
@@ -258,8 +273,15 @@ export function safeExternalUrl(value: string): string | null {
     return null
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (url.hostname.replace(/\.$/, '') === 'unconfirmed.invalid') return null
   if (url.username || url.password) return null
   return url.href
+}
+
+export function siteEntryText(value: string, hostOnly = false): string {
+  const href = safeExternalUrl(value)
+  if (!href) return '官网待核对'
+  return hostOnly ? new URL(href).hostname : value
 }
 
 /** 模型线路表中的主行标识：同名模型来自不同站点或分组时保持独立。 */

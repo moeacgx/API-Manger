@@ -97,6 +97,7 @@ describe('站点连接客户端：路径与请求形状', () => {
     expect(testCall.calls[0]!.input).toBe(`${CATALOG_BASE}/sites/s1/api-connection/test`)
     expect(testCall.calls[0]!.init.method).toBe('POST')
     expect(JSON.parse(String(testCall.calls[0]!.init.body))).toEqual({
+      account_id: null,
       expected_version: 3,
       api_base_url: 'https://api.example.org',
       method: 'account',
@@ -110,6 +111,7 @@ describe('站点连接客户端：路径与请求形状', () => {
     expect(saveCall.calls[0]!.init.method).toBe('PUT')
     expect(Object.keys(JSON.parse(String(saveCall.calls[0]!.init.body))).sort()).toEqual([
       'account',
+      'account_id',
       'api_base_url',
       'expected_version',
       'method',

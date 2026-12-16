@@ -1,7 +1,7 @@
 #![cfg(feature = "postgres-integration")]
 //! 仅隔离 PostgreSQL 使用的合成来源；不访问提供者。
 use api_manger_access::{Access, Secret, authorization::RequestIdentity, postgres::PostgresStore};
-use api_manger_catalog::{Catalog, Classification, CreateSite, Error, publication::*};
+use api_manger_catalog::{Catalog, Classification, Error, publication::*};
 use chrono::{Duration, Utc};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 use std::borrow::Cow;
@@ -107,15 +107,10 @@ async fn exercise(pool: PgPool) {
     );
     old.run(&pool).await.unwrap();
     let catalog = Catalog::new(pool.clone());
-    let site = catalog
-        .create_site(CreateSite {
-            name: "虚构站点".into(),
-            entry_url: "https://publication.invalid".into(),
-        })
-        .await
-        .unwrap();
+    let site_id: String = sqlx::query_scalar("INSERT INTO catalog_sites(name,entry_url) VALUES('虚构站点','https://publication.invalid') RETURNING id")
+        .fetch_one(&pool).await.unwrap();
     let legacy = catalog
-        .insert_group(&site.id, "legacy", "旧组", "", true)
+        .insert_group(&site_id, "legacy", "旧组", "", true)
         .await
         .unwrap();
     let legacy_line = catalog
@@ -138,7 +133,17 @@ async fn exercise(pool: PgPool) {
     let token = access.login("publication.fixture", secret).await.unwrap();
     let identity = RequestIdentity::from_cookie(token.as_str()).unwrap();
     let authorized = Catalog::authorized(pool.clone(), identity.clone());
-    catalog.collect_site(&site.id).await.unwrap();
+    assert!(catalog.collect_site(&site_id).await.is_err());
+    let account: String = sqlx::query_scalar(
+        "INSERT INTO catalog_upstream_accounts(site_id,display_name) VALUES($1,'fixture account') RETURNING id",
+    )
+    .bind(&site_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO catalog_site_api_connections(site_id,account_id,envelope_scope,version,api_base_url,method,sealed,verified_at) VALUES($1,$2,'account',1,'https://connected.example.test','key',decode(repeat('ab',33),'hex'),clock_timestamp())")
+        .bind(&site_id).bind(&account).execute(&pool).await.unwrap();
+    let site = catalog.collect_site(&site_id).await.unwrap();
     catalog
         .set_authorization(&site.id, "authorized")
         .await

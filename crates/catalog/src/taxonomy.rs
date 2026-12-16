@@ -93,6 +93,10 @@ impl Audit {
 pub struct RuleConfiguration {
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub include_keywords: Vec<String>,
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
     pub match_prompt: String,
     pub exclude_prompt: String,
     pub positive_examples: Vec<String>,
@@ -105,6 +109,8 @@ impl RuleConfiguration {
             || [&self.description, &self.match_prompt, &self.exclude_prompt]
                 .iter()
                 .any(|s| s.len() > MAX_TEXT_BYTES)
+            || !valid_keywords(&self.include_keywords)
+            || !valid_keywords(&self.exclude_keywords)
             || self.positive_examples.len() > 20
             || self.negative_examples.len() > 20
             || self
@@ -113,10 +119,25 @@ impl RuleConfiguration {
                 .chain(&self.negative_examples)
                 .any(|s| s.trim().is_empty() || s.len() > 1000)
         {
-            return Err(invalid("名称、提示词或正反例超过长度/数量限制"));
+            return Err(invalid(
+                "请核对名称、提示词和示例；每组关键词最多 20 条，每条至多 200 字节，不得重复",
+            ));
         }
         Ok(())
     }
+}
+fn valid_keywords(values: &[String]) -> bool {
+    if values.len() > 20 {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    values.iter().all(|value| {
+        !value.trim().is_empty()
+            && value.trim() == value
+            && value.len() <= 200
+            && !value.chars().any(char::is_control)
+            && seen.insert(value.to_lowercase())
+    })
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -370,6 +391,160 @@ pub struct AnalysisOutput {
     pub group_version: i64,
     pub policy_version: i64,
     pub decisions: Vec<Decision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchedEvidence {
+    pub key: String,
+    pub kind: EvidenceKind,
+    pub text: String,
+    pub provenance: String,
+    pub include_terms: Vec<String>,
+    pub exclude_terms: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleMatchDecision {
+    pub kind: RuleKind,
+    pub key: String,
+    pub category_key: Option<String>,
+    pub rule_version: i64,
+    pub verdict: Verdict,
+    pub reason: String,
+    pub evidence: Vec<MatchedEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleMatchResult {
+    pub group_id: String,
+    pub group_version: i64,
+    pub policy_version: i64,
+    pub suggestion_state: String,
+    pub decisions: Vec<RuleMatchDecision>,
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// Deterministic, case-insensitive substring rules over typed original evidence.
+/// Prompts/examples are stored for review and future providers; this matcher does not call one.
+pub fn match_local_purpose_rules(
+    context: &Context,
+) -> Result<Vec<RuleMatchDecision>, TaxonomyError> {
+    let mut decisions = Vec::with_capacity(context.policy.rules.len());
+    for rule in &context.policy.rules {
+        if !rule.configuration.active {
+            continue;
+        }
+        let include = rule
+            .configuration
+            .include_keywords
+            .iter()
+            .map(|term| (term, term.to_lowercase()))
+            .collect::<Vec<_>>();
+        let exclude = rule
+            .configuration
+            .exclude_keywords
+            .iter()
+            .map(|term| (term, term.to_lowercase()))
+            .collect::<Vec<_>>();
+        if include.is_empty() && exclude.is_empty() {
+            continue;
+        }
+        let evidence = context
+            .evidence
+            .iter()
+            .map(|item| {
+                let folded = item.text.to_lowercase();
+                MatchedEvidence {
+                    key: item.key.clone(),
+                    kind: item.kind,
+                    text: item.text.clone(),
+                    provenance: item.provenance.clone(),
+                    include_terms: include
+                        .iter()
+                        .filter(|(_, folded_term)| folded.contains(folded_term.as_str()))
+                        .map(|(term, _)| term.to_string())
+                        .collect(),
+                    exclude_terms: exclude
+                        .iter()
+                        .filter(|(_, folded_term)| folded.contains(folded_term.as_str()))
+                        .map(|(term, _)| term.to_string())
+                        .collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let has_evidence = !context.models.is_empty()
+            && evidence.iter().any(|e| e.kind == EvidenceKind::GroupName);
+        let include_hits = evidence
+            .iter()
+            .flat_map(|item| item.include_terms.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let exclude_hits = evidence
+            .iter()
+            .flat_map(|item| item.exclude_terms.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let conflict = !include_hits.is_empty() && !exclude_hits.is_empty();
+        let (verdict, reason) = if !has_evidence || include.is_empty() {
+            (
+                Verdict::Insufficient,
+                "缺少模型身份、原组证据或纳入词，不能作确定判断".to_owned(),
+            )
+        } else if conflict {
+            (
+                Verdict::Insufficient,
+                "纳入词与排除词均命中，证据冲突，需人工核对".to_owned(),
+            )
+        } else if !exclude_hits.is_empty() {
+            (Verdict::NoMatch, "命中排除词".into())
+        } else if !include_hits.is_empty()
+            && !evidence
+                .iter()
+                .any(|e| e.provenance != "site" && !e.include_terms.is_empty())
+        {
+            (Verdict::Insufficient, "只有站点名命中，缺少分组依据".into())
+        } else if !include_hits.is_empty() {
+            (Verdict::Match, "命中纳入词".into())
+        } else {
+            (
+                Verdict::NoMatch,
+                "检查了原组与模型证据，但未命中纳入词".to_owned(),
+            )
+        };
+        decisions.push(RuleMatchDecision {
+            kind: rule.kind,
+            key: rule.key.clone(),
+            category_key: rule
+                .category_key
+                .clone()
+                .or_else(|| (rule.kind == RuleKind::Category).then(|| rule.key.clone())),
+            rule_version: rule.version,
+            verdict,
+            reason,
+            evidence: evidence
+                .into_iter()
+                .filter(|e| !e.include_terms.is_empty() || !e.exclude_terms.is_empty())
+                .take(8)
+                .collect(),
+        });
+    }
+    let purposes = decisions
+        .iter()
+        .filter(|d| d.verdict == Verdict::Match)
+        .filter_map(|d| d.category_key.clone())
+        .collect::<BTreeSet<_>>();
+    if purposes.len() > 1 {
+        for d in &mut decisions {
+            if d.verdict == Verdict::Match {
+                d.verdict = Verdict::Insufficient;
+                d.reason = "多个用途同时命中，请核对原组和模型".into();
+            }
+        }
+    }
+    Ok(decisions)
 }
 impl AnalysisOutput {
     pub fn validate(&self, preview: &Preview, now: DateTime<Utc>) -> Result<(), TaxonomyError> {

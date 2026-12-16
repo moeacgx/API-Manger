@@ -28,7 +28,7 @@ const NOTICE: Record<string, string> = {
   conflict: '设置已被其他改动更新，本次没有写入。请刷新后按最新版本重试。',
   unknown: '写入结果未知，未覆盖当前显示的旧值。请刷新核对服务端回执。',
   forbidden: '服务端拒绝了这次配置；该实例或账号没有写权限。',
-  unavailable: '该实例未开通或服务暂时不可用，本次没有写入。',
+  unavailable: '暂时无法确认审批设置，请刷新后核对当前版本。',
   invalid: '服务端不接受这次配置值，本次没有写入。',
 }
 </script>

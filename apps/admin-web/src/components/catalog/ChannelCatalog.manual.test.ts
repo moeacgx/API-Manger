@@ -76,7 +76,7 @@ function buttonByLabel(label: string): HTMLButtonElement | undefined {
 }
 
 async function openDrawer() {
-  const tab = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '已收录')!
+  const tab = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '已收录站点')!
   tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
   tab.click()
   await flushPromises()

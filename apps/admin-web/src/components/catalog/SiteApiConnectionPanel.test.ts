@@ -217,6 +217,7 @@ describe('API 连接页签：测试', () => {
     expect(api.testConnection).toHaveBeenCalledWith(
       's1',
       {
+        account_id: null,
         expected_version: 3,
         api_base_url: 'https://api.example.org',
         method: 'account',
@@ -414,6 +415,7 @@ describe('API 连接页签：保存与失败', () => {
     expect(api.saveConnection).toHaveBeenCalledWith(
       's1',
       {
+        account_id: null,
         expected_version: 3,
         api_base_url: 'https://api.example.org',
         method: 'account',

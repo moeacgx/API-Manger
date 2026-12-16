@@ -230,7 +230,8 @@ pub async fn recent_on(
     }
     let actor = identity.installation(conn, false).await?;
     let start = as_of - Duration::days(30);
-    let rows=sqlx::query("SELECT s.id site_id,g.id group_id,s.collected,s.review_required,s.authorization_state,g.listed group_listed,l.listed line_listed FROM catalog_favorites f JOIN catalog_sites s ON s.id=f.site_id JOIN catalog_groups g ON g.site_id=s.id JOIN catalog_categories c ON c.key=g.category_key JOIN catalog_lines l ON l.group_id=g.id WHERE f.actor_id=$1 AND c.key=$2 AND c.active AND l.model_key=$3 AND octet_length(g.id)<=256 AND octet_length(s.id)<=256 ORDER BY s.id COLLATE \"C\",g.id COLLATE \"C\" LIMIT 201 FOR SHARE OF f,s,g,c,l")
+    let rows=sqlx::query(&format!("WITH viewer AS (SELECT $1::bigint actor_id), {}
+        SELECT s.id site_id,g.id group_id,d.collected,s.review_required,s.authorization_state,g.listed group_listed,l.listed line_listed FROM catalog_favorites f JOIN catalog_sites s ON s.id=f.site_id JOIN directory_sites d ON d.id=s.id JOIN catalog_groups g ON g.site_id=s.id JOIN catalog_categories c ON c.key=g.category_key JOIN catalog_lines l ON l.group_id=g.id WHERE f.actor_id=$1 AND c.key=$2 AND c.active AND l.model_key=$3 AND octet_length(g.id)<=256 AND octet_length(s.id)<=256 ORDER BY s.id COLLATE \"C\",g.id COLLATE \"C\" LIMIT 201 FOR SHARE OF f,s,g,c,l", crate::postgres::SITE_COLLECTION))
         .bind(actor.id).bind(category).bind(model).fetch_all(&mut *conn).await?;
     let truncated = rows.len() > 200;
     let scanned = rows.len().min(200);

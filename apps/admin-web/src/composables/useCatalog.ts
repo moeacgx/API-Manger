@@ -15,7 +15,7 @@ import {
 } from '@/api/catalog'
 import { describeCatalogError } from '@/lib/catalog-error'
 
-export type CatalogTab = 'models' | 'collected' | 'uncollected'
+export type CatalogTab = 'models' | 'all' | 'collected' | 'uncollected'
 
 export interface CatalogView {
   tab: CatalogTab
@@ -74,6 +74,7 @@ export interface ClassificationFailure {
 export type ActionResult<T> = { ok: true; value: T } | { ok: false; error: unknown }
 
 export interface UseCatalogOptions {
+  discoverySource?: () => string | undefined
   api?: CatalogApi
   limit?: number
   /** 默认创建后立即载入列表；身份来自会话 cookie，由受保护页面的挂载时机保证。 */
@@ -98,8 +99,8 @@ function emptyList<T>(limit: number): ListState<T> {
   return { phase: 'idle', items: [], total: 0, page: 1, limit, error: null }
 }
 
-function targetState(tab: CatalogTab): 'collected' | 'uncollected' {
-  return tab === 'collected' ? 'collected' : 'uncollected'
+function targetState(tab: CatalogTab) {
+  return tab === 'collected' || tab === 'uncollected' ? tab : undefined
 }
 
 export function useCatalog(options: UseCatalogOptions = {}) {
@@ -130,7 +131,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
 
   /** 从详情跳到模型线路后，“返回站点”要恢复的站点与标签页。 */
   const returnSiteId = shallowRef<string | null>(null)
-  const returnTab = shallowRef<CatalogTab>('collected')
+  let returnView: CatalogView = { ...DEFAULT_VIEW, tab: 'collected' }
 
   const canReturnToSite = computed(
     () => returnSiteId.value !== null && view.value.tab === 'models',
@@ -217,6 +218,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
           page: view.value.page,
           limit,
           collection_state: expected,
+          discovery_source: options.discoverySource?.(),
         },
         { signal: controller.signal },
       )
@@ -341,6 +343,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     try {
       const result = await api.fetchSite(id, { signal: controller.signal })
       if (seq !== detailSequence) return
+      if (result.site?.id !== id) throw new CatalogApiError('invalid_response')
       detail.value = { phase: 'ready', id, detail: result }
     } catch (error) {
       if (seq !== detailSequence) return
@@ -369,6 +372,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     try {
       const result = await api.fetchSite(id, { signal: controller.signal })
       if (seq !== detailSequence) return
+      if (result.site?.id !== id) throw new CatalogApiError('invalid_response')
       detail.value = { phase: 'ready', id, detail: result }
       detailRefresh.value = { phase: 'idle' }
     } catch (error) {
@@ -397,7 +401,8 @@ export function useCatalog(options: UseCatalogOptions = {}) {
 
   function openSite(id: string) {
     returnSiteId.value = id
-    returnTab.value = view.value.tab === 'models' ? 'collected' : view.value.tab
+    if (view.value.tab !== 'models') returnView = { ...view.value }
+    else if (!view.value.modelKey) returnView = { ...DEFAULT_VIEW, tab: 'collected' }
     void loadDetail(id)
   }
 
@@ -413,7 +418,6 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   function showModel(modelKey: string) {
     if (detail.value.phase === 'ready') {
       returnSiteId.value = detail.value.id
-      if (returnTab.value === 'models') returnTab.value = 'collected'
     }
     detailController?.abort()
     detailSequence++
@@ -435,15 +439,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   function backToSite() {
     const siteId = returnSiteId.value
     if (!siteId) return
-    view.value = {
-      ...view.value,
-      tab: returnTab.value,
-      q: '',
-      categoryKey: null,
-      tagKey: null,
-      modelKey: null,
-      page: 1,
-    }
+    view.value = { ...returnView }
     void reload()
     void loadDetail(siteId)
   }
@@ -475,7 +471,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     try {
       const result = await mutate(
         () => api.collectSite(id),
-        '已收录该站点；授权接入仍需单独配置。',
+        '已核对该站点的登录接入记录。',
       )
       if (result.ok) {
         await reload()
@@ -488,9 +484,9 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   }
 
   async function addSite(input: CreateSiteInput): Promise<ActionResult<SiteSummary>> {
-    const result = await mutate(() => api.createSite(input), '已添加站点；重复入口会复用原收录记录。')
+    const result = await mutate(() => api.createSite(input), '已登记站点。保存账号登录信息后归入已收录。')
     if (result.ok) {
-      view.value = { ...view.value, tab: 'collected', page: 1, modelKey: null }
+      view.value = { ...view.value, tab: result.value.collection_state, page: 1, modelKey: null }
       await reload()
       await loadDetail(result.value.id)
     }
@@ -540,12 +536,17 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     }
   }
 
+  function cancelList() {
+    listSequence++
+    listController?.abort()
+    listController = null
+  }
+
   function stop() {
     stopped = true
-    listController?.abort()
+    cancelList()
     tagController?.abort()
     detailController?.abort()
-    listSequence++
     tagSequence++
     detailSequence++
   }
@@ -573,6 +574,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     categories,
     activeTags,
     hasFilters,
+    cancelList,
     setTab,
     submitSearch,
     setCategory,

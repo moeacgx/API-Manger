@@ -114,7 +114,7 @@ pub(crate) async fn facts(
     if job.rule_id.as_deref() != Some(&rule.id)
         || job.rule_version != Some(rule.version)
         || job.plan != rule.spec.plan
-        || job.max_multiplier != rule.spec.max_multiplier
+        || job.max_multiplier != rule.spec.job_cap()
     {
         return Err(Error::Conflict);
     }
@@ -361,7 +361,8 @@ mod tests {
                 tag_keys: vec!["tag".into()],
                 match_mode: MatchMode::Any,
                 allow_suggested_tags: false,
-                max_multiplier: rust_decimal::Decimal::new(25, 2),
+                min_multiplier: None,
+                max_multiplier: Some(rust_decimal::Decimal::new(25, 2)),
                 plan: plan.clone(),
                 target: Target {
                     instance_id: "instance".into(),

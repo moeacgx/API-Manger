@@ -951,7 +951,7 @@ async fn permit_expiring_while_artifact_response_is_in_flight_does_not_write_met
         setup_with_checks(false, Some(vec![html_artifact_check()])).await;
     let independent = Arc::new(TrustedInstallation::new(independent_pool(&f).await));
     let (base, count, _, server) =
-        artifact_endpoint(Some(independent), Duration::from_millis(700)).await;
+        artifact_endpoint(Some(independent), Duration::from_secs(5)).await;
     let endpoint = registered_html(
         &claim,
         reference,
@@ -963,7 +963,7 @@ async fn permit_expiring_while_artifact_response_is_in_flight_does_not_write_met
             &claim,
             reference,
             endpoint,
-            Utc::now() + chrono::Duration::milliseconds(250),
+            Utc::now() + chrono::Duration::seconds(4),
             false,
         )
         .await

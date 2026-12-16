@@ -29,7 +29,8 @@ fn spec(tag: &str) -> RuleSpec {
         tag_keys: vec![tag.into()],
         match_mode: MatchMode::Any,
         allow_suggested_tags: false,
-        max_multiplier: Decimal::new(25, 2),
+        min_multiplier: None,
+        max_multiplier: Some(Decimal::new(25, 2)),
         plan: Plan {
             key: tag.into(),
             version: 1,
@@ -83,6 +84,7 @@ async fn isolated_postgres_full_intake_contract() {
         })
         .await
         .unwrap();
+    catalog.fixture_connect(&site.id).await.unwrap();
     catalog.fixture_authorize(&site.id).await.unwrap();
     let g1 = catalog
         .insert_group(&site.id, "g1", "双模型组", "模拟", true)

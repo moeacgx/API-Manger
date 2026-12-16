@@ -60,7 +60,8 @@ export interface IntakeRule {
   match_mode: MatchMode
   /** 允许“有证据的 Agent 建议标签”先试测；从不授权同步。 */
   allow_suggested_tags: boolean
-  max_multiplier: string
+  min_multiplier?: string | null
+  max_multiplier: string | null
   plan: TestPlan
   target: RuleTarget
 }
@@ -71,7 +72,8 @@ export interface CreateRuleInput {
   tag_keys: string[]
   match_mode: MatchMode
   allow_suggested_tags: boolean
-  max_multiplier: string
+  min_multiplier?: string | null
+  max_multiplier: string | null
   plan: TestPlan
   target: RuleTarget
   enabled?: false
@@ -85,6 +87,19 @@ export interface UpdateRuleInput {
 
 /** 候选线路身份；后端还会带站点/分组名称、上架与授权状态、版本与标签。 */
 export interface Candidate {
+  listed?: boolean
+  group_listed?: boolean
+  quote_id?: string | null
+  quote?: {
+    nominal_multiplier: string | null
+    already_effective: boolean
+    paid_cny: string | null
+    credited_usd: string | null
+    currency: string | null
+    billing_unit: string | null
+    valid_until: string | null
+  }
+  confirmed_tags?: string[]
   line_id: string
   site_id: string
   group_id: string
@@ -97,6 +112,10 @@ export interface Candidate {
 }
 
 export interface PreviewItem {
+  account_id?: string | null
+  upstream_key?: string | null
+  targets?: RuleTarget[]
+  hidden_conflict?: boolean
   candidate: Candidate
   matched: boolean
   eligible: boolean
@@ -597,6 +616,45 @@ export interface IntakeRequestOptions {
   signal?: AbortSignal
   timeoutMs?: number
   fetchImpl?: typeof fetch
+}
+
+export interface DispatchCheck {
+  job: string; account: string; group: string; upstream: string; model: string; line: string
+  target: RuleTarget; price: string; state: 'invalid' | 'conflict' | 'unverified' | 'proposed'
+  reasons: string[]; rounds: number[] | null; decision: 'approve' | 'reject'; owner: 'unknown'; dispatchable: false
+}
+export function preflight(page: number, job?: string) {
+  return request<{items: DispatchCheck[]; total: number; trusted_readback: false}>(
+    `/preflight${buildQuery({page,job})}`, {})
+}
+
+export interface IntakeTrial {
+  review_version: number; can_decide: boolean; rule_id: string; rule_version: number; line_id: string
+  quote_id: string; price: string; vendor: string; tags: string[]
+  decision: 'approve' | 'reject' | null; decision_reason: string | null; decided_at: string | null; reviewer: number | null
+  target: RuleTarget; version: number; rounds: number[] | null; reviewed_at: string | null
+  job_id: string; model: string; account: string; group: string; plan: string
+  state: string; reason: string; seconds: number; start: string | null; end: string | null
+}
+export function trials(page = 1, stage = '') {
+  return request<{ items: IntakeTrial[]; total: number }>(`/trials?page=${page}&stage=${encodeURIComponent(stage)}`.replace(/&stage=$/, ''), {})
+}
+export function batchTrials(account_id: string, group_id: string, items: Parameters<typeof startTrial>[0][]) {
+  return request<{items: Awaited<ReturnType<typeof startTrial>>[]}>('/trials/batch', {
+    method: 'POST', body: { account_id, group_id, items }, timeoutMs: 60000,
+  })
+}
+export function decideTrial(item: IntakeTrial, decision: 'approve' | 'reject', reason: string) {
+  return request<{job_id:string;replayed:boolean}>(`/trials/${encodeURIComponent(item.job_id)}/decision`, {
+    method: 'POST', body: { expected_version: item.review_version, decision, reason },
+  })
+}
+export function stopTrial(id: string) {
+  return request<unknown>(`/trials/${encodeURIComponent(id)}/stop`, { method: 'POST' })
+}
+export function startTrial(body: { rule_id: string; rule_version: number; line_id: string; quote_id: string;
+  plan_key: string; plan_version: number; observation_seconds: number }) {
+  return request<{ job_id?: string; blocked?: string | string[]; reused?: boolean }>('/trials', { method: 'POST', body })
 }
 
 export function fetchRules(

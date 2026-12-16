@@ -15,10 +15,10 @@ pub use postgres::*;
 pub const MAX_APPROVED_ITEMS: usize = 100;
 pub const MAX_STEP: usize = 20;
 pub const MAX_BATCH_BYTES: usize = 256 * 1024;
-/// 本候选保留 39 份既有迁移，追加 232 站点 API 连接，共 40 份。
-pub const SCHEMA_VERSION: i64 = 202612070232;
+/// 236 模型厂商证据、237 账号与连接归属；234 未分配。
+pub const SCHEMA_VERSION: i64 = 202612070243;
 #[cfg(feature = "isolated-fixture")]
-const SCHEMA_MIGRATION_COUNT: usize = 40;
+const SCHEMA_MIGRATION_COUNT: usize = 50;
 pub const LEDGER_MIGRATION_VERSION: i64 = 202612070121;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

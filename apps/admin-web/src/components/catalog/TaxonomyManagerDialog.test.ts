@@ -9,6 +9,8 @@ function config(name: string, active = true): RuleConfiguration {
   return {
     name,
     description: '',
+    include_keywords: [],
+    exclude_keywords: [],
     match_prompt: '',
     exclude_prompt: '',
     positive_examples: [],

@@ -460,6 +460,87 @@ async function request<T>(path: string, options: RequestOptions): Promise<T> {
   }
 }
 
+export interface PlanDefaults {
+  revision: number
+  rounds: number
+  interval_seconds: number
+  minimum_observation_seconds: number
+}
+
+/** Read-only projection. Runtime adapter/plan approval is deliberately not inferred. */
+export interface QualityTarget {
+  line_id: string
+  group_id: string
+  site_id: string
+  site_name: string
+  group_name: string
+  model_key: string
+  model_name: string
+  listed: boolean
+  account_id: string | null
+  account_name: string | null
+  reason: string | null
+  source: Source | null
+  registration_version: number | null
+  request_token_ceiling: number | null
+  request_cost_micros_cny: number | null
+  executor_verified: false
+}
+
+export type QualityTargetOption = Pick<QualityTarget, 'line_id' | 'group_id' | 'site_id' | 'site_name' | 'group_name' | 'model_key' | 'model_name' | 'listed' | 'account_id' | 'account_name'>
+export interface QualityTargetPage { items: QualityTargetOption[]; page: number; has_more: boolean }
+
+function isTargetOption(value: unknown): value is QualityTargetOption {
+  if (!value || typeof value !== 'object') return false
+  const item = value as Record<string, unknown>
+  return ['line_id', 'group_id', 'site_id', 'site_name', 'group_name', 'model_key', 'model_name']
+    .every(key => typeof item[key] === 'string' && (item[key] as string).length > 0) &&
+    typeof item.listed === 'boolean' &&
+    (item.account_id === null || typeof item.account_id === 'string') &&
+    (item.account_name === null || typeof item.account_name === 'string')
+}
+
+export async function searchQualityTargets(q = '', page = 1, options: QualityRequestOptions = {}): Promise<QualityTargetPage> {
+  const value = await request<QualityTargetPage>(`/targets${buildQuery({ q, page })}`, options)
+  if (!value || !Array.isArray(value.items) || !Number.isInteger(value.page) || typeof value.has_more !== 'boolean' ||
+      value.items.some(item => !isTargetOption(item))) {
+    throw new QualityApiError('invalid_response')
+  }
+  return value
+}
+
+export async function fetchQualityTarget(line: string, options: QualityRequestOptions = {}): Promise<QualityTarget> {
+  const value = await request<QualityTarget>(`/targets/${encodeURIComponent(line)}`, options)
+  if (!isTargetOption(value) || value.line_id !== line ||
+      value.executor_verified !== false ||
+      (value.source !== null && !['authorized_trial', 'protocol_fixture', 'simulation'].includes(value.source)) ||
+      (value.reason !== null && typeof value.reason !== 'string') ||
+      (value.reason === null && (!Number.isSafeInteger(value.registration_version) ||
+        !Number.isSafeInteger(value.request_token_ceiling) || !Number.isSafeInteger(value.request_cost_micros_cny)))) {
+    throw new QualityApiError('invalid_response')
+  }
+  return value
+}
+
+async function planDefaults(options: RequestOptions): Promise<PlanDefaults> {
+  const data = await request<PlanDefaults>('/plan-defaults', options)
+  if (!data || !Number.isSafeInteger(data.revision) || data.revision < 1 ||
+      !Number.isInteger(data.rounds) || data.rounds < 1 || data.rounds > 20 ||
+      !Number.isInteger(data.interval_seconds) || data.interval_seconds < 1 || data.interval_seconds > 86400 ||
+      !Number.isInteger(data.minimum_observation_seconds) || data.minimum_observation_seconds < 0 || data.minimum_observation_seconds > 604800) {
+    throw new QualityApiError('invalid_response')
+  }
+  return data
+}
+
+export function fetchPlanDefaults(signal?: AbortSignal) {
+  return planDefaults({ signal })
+}
+
+export function savePlanDefaults(body: PlanDefaults) {
+  return planDefaults({ method: 'PUT', body })
+}
+
 export function fetchPlans(
   query: { after?: string } = {},
   options: QualityRequestOptions = {},
@@ -903,6 +984,10 @@ export async function downloadArtifact(
 
 /** 供组合式函数注入的接口集合；测试用同样形状的桩替换。 */
 export interface QualityApi {
+  /** Optional for existing injected clients; production always supplies these readers. */
+  fetchQualityTarget?: typeof fetchQualityTarget
+  searchQualityTargets?: typeof searchQualityTargets
+  fetchPlanDefaults?: typeof fetchPlanDefaults
   fetchPlans: typeof fetchPlans
   fetchPlan: typeof fetchPlan
   savePlan: typeof savePlan
@@ -917,6 +1002,9 @@ export interface QualityApi {
 }
 
 export const qualityApi: QualityApi = {
+  fetchQualityTarget,
+  searchQualityTargets,
+  fetchPlanDefaults,
   fetchPlans,
   fetchPlan,
   savePlan,

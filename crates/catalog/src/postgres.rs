@@ -26,6 +26,10 @@ pub struct Site {
     pub collection_state: &'static str,
     pub authorization_state: String,
     pub group_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_count: Option<i64>,
     pub review_required: bool,
     pub version: i64,
 }
@@ -96,6 +100,7 @@ pub enum CollectionState {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteSearch {
+    pub discovery_source: Option<String>,
     pub q: Option<String>,
     pub page: Option<u32>,
     pub limit: Option<u32>,
@@ -104,6 +109,15 @@ pub struct SiteSearch {
 
 impl SiteSearch {
     fn pagination(&self) -> Result<(i64, i64, i64), Error> {
+        if let Some(id) = &self.discovery_source
+            && (id.len() > 64
+                || !id.starts_with(|c: char| c.is_ascii_lowercase())
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'))
+        {
+            return Err(Error::Invalid);
+        }
         let page = i64::from(self.page.unwrap_or(1));
         let limit = i64::from(self.limit.unwrap_or(25));
         if page < 1 || !(1..=100).contains(&limit) || self.q.as_ref().is_some_and(|q| q.len() > 200)
@@ -195,7 +209,7 @@ pub struct SnapshotReceipt {
     pub review_required: bool,
 }
 
-const SITE_SELECT: &str = "SELECT s.*, (SELECT count(*) FROM catalog_groups g WHERE g.site_id=s.id) group_count FROM catalog_sites s";
+pub(crate) const SITE_COLLECTION: &str = include_str!("site_collection.sql");
 const LINE_SELECT: &str = "SELECT l.id,l.model_key,l.model_name,l.listed,g.id group_id,g.name group_name,g.listed group_listed,g.category_key,s.id site_id,s.name site_name,s.collected,s.authorization_state,s.review_required, ARRAY(SELECT tag_key FROM catalog_group_tags t WHERE t.group_id=g.id ORDER BY tag_key) confirmed_tag_keys,q.nominal_multiplier::text nominal,q.paid_cny::text paid,q.credited_usd::text credited,q.already_effective,q.currency,q.billing_unit,q.checked_at,q.valid_until,q.rank_multiplier::text rank_multiplier,q.rank_ready FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id LEFT JOIN catalog_quotes q ON q.id=l.current_quote_id";
 
 fn catalog_now() -> DateTime<Utc> {
@@ -205,7 +219,7 @@ fn catalog_now() -> DateTime<Utc> {
         .expect("有效 UTC 时间可转换为微秒精度")
 }
 
-fn site(row: &PgRow) -> Result<Site, Error> {
+fn site(row: &PgRow, admin: bool) -> Result<Site, Error> {
     Ok(Site {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -217,6 +231,16 @@ fn site(row: &PgRow) -> Result<Site, Error> {
         },
         authorization_state: row.try_get("authorization_state")?,
         group_count: row.try_get("group_count")?,
+        account_count: if admin {
+            Some(row.try_get("account_count")?)
+        } else {
+            None
+        },
+        configured_count: if admin {
+            Some(row.try_get("configured_count")?)
+        } else {
+            None
+        },
         review_required: row.try_get("review_required")?,
         version: row.try_get("version")?,
     })
@@ -275,7 +299,9 @@ impl Catalog {
             identity: Some(identity),
         }
     }
-    async fn write_transaction(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
+    pub(crate) async fn write_transaction(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL lock_timeout='2s'")
             .execute(&mut *tx)
@@ -289,7 +315,7 @@ impl Catalog {
         Ok(tx)
     }
 
-    async fn audit_write(
+    pub(crate) async fn audit_write(
         &self,
         conn: &mut sqlx::PgConnection,
         resource: &str,
@@ -336,13 +362,28 @@ impl Catalog {
         }
     }
 
+    async fn directory_viewer(&self) -> Result<(Option<i64>, bool), Error> {
+        let Some(identity) = &self.identity else {
+            return Ok((None, false));
+        };
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='1s'")
+            .execute(&mut *tx)
+            .await?;
+        let actor = identity.installation(&mut tx, false).await?;
+        tx.commit().await?;
+        Ok((
+            Some(actor.id),
+            actor.role == api_manger_access::Role::Administrator,
+        ))
+    }
+
     pub async fn site(&self, id: &str) -> Result<Site, Error> {
-        site(
-            &sqlx::query(&format!("{SITE_SELECT} WHERE s.id=$1"))
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await?,
-        )
+        let (actor, admin) = self.directory_viewer().await?;
+        let row = sqlx::query(&format!("WITH viewer AS (SELECT $2::bigint actor_id), {SITE_COLLECTION}
+            SELECT s.*, (SELECT count(*) FROM catalog_groups g WHERE g.site_id=s.id) group_count FROM directory_sites s WHERE s.id=$1"))
+            .bind(id).bind(actor).fetch_one(&self.pool).await?;
+        site(&row, admin)
     }
 
     pub async fn sites(&self, search: &SiteSearch) -> Result<Page<Site>, Error> {
@@ -350,24 +391,38 @@ impl Catalog {
         let collected = search
             .collection_state
             .map(|state| matches!(state, CollectionState::Collected));
-        // 总数和分页共用完整谓词，分组名命中也必须满足收录状态。
-        let filter = " WHERE ($2::boolean IS NULL OR s.collected=$2) AND ($1::text IS NULL OR strpos(lower(s.name || ' ' || s.entry_url),lower($1))>0 OR EXISTS(SELECT 1 FROM catalog_groups g WHERE g.site_id=s.id AND strpos(lower(g.name),lower($1))>0))";
-        let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_sites s{filter}"))
-            .bind(&search.q)
-            .bind(collected)
-            .fetch_one(&self.pool)
-            .await?;
+        let (actor, admin) = self.directory_viewer().await?;
+        // 总数和分页共用同一快照，空页也保留完整筛选总数。
+        let filter = " WHERE ($2::boolean IS NULL OR s.collected=$2)
+            AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM catalog_sources c
+                WHERE c.site_id=s.id AND c.source='discovery:' || $3))
+            AND ($1::text IS NULL OR strpos(lower(s.name || ' ' || s.entry_url),lower($1))>0 OR EXISTS(SELECT 1 FROM catalog_groups g WHERE g.site_id=s.id AND strpos(lower(g.name),lower($1))>0))";
         let rows = sqlx::query(&format!(
-            "{SITE_SELECT}{filter} ORDER BY s.name,s.id LIMIT $3 OFFSET $4"
+            "WITH viewer AS (SELECT $6::bigint actor_id), {SITE_COLLECTION},
+             matched AS MATERIALIZED (SELECT s.* FROM directory_sites s{filter}),
+             page_rows AS (SELECT m.*,(SELECT count(*) FROM catalog_groups g WHERE g.site_id=m.id) group_count
+                           FROM matched m ORDER BY m.name,m.id LIMIT $4 OFFSET $5)
+             SELECT totals.total,p.* FROM (SELECT count(*) total FROM matched) totals
+             LEFT JOIN page_rows p ON true ORDER BY p.name,p.id"
         ))
         .bind(&search.q)
         .bind(collected)
+        .bind(&search.discovery_source)
         .bind(limit)
         .bind(offset)
+        .bind(actor)
         .fetch_all(&self.pool)
         .await?;
+        let total: i64 = rows.first().ok_or(Error::Unavailable)?.try_get("total")?;
+        let items = if total <= offset {
+            vec![]
+        } else {
+            rows.iter()
+                .map(|row| site(row, admin))
+                .collect::<Result<_, _>>()?
+        };
         Ok(Page {
-            items: rows.iter().map(site).collect::<Result<_, _>>()?,
+            items,
             total,
             page,
             limit,
@@ -392,7 +447,7 @@ impl Catalog {
         let id = if let Some(id) = existing {
             id
         } else {
-            let id: String = sqlx::query_scalar("INSERT INTO catalog_sites(name,entry_url,collected) VALUES($1,$2,true) RETURNING id")
+            let id: String = sqlx::query_scalar("INSERT INTO catalog_sites(name,entry_url,collected) VALUES($1,$2,false) RETURNING id")
                 .bind(input.name).bind(&entry).fetch_one(&mut *tx).await?;
             sqlx::query("INSERT INTO catalog_identities(entry_url,site_id,confirmed_by) VALUES($1,$2,'entry')")
                 .bind(&entry).bind(&id).execute(&mut *tx).await?;
@@ -404,18 +459,12 @@ impl Catalog {
     }
 
     pub async fn collect_site(&self, id: &str) -> Result<Site, Error> {
-        let mut tx = self.write_transaction().await?;
-        let updated =
-            sqlx::query("UPDATE catalog_sites SET collected=true,version=version+1 WHERE id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        if updated.rows_affected() == 0 {
-            return Err(Error::NotFound);
+        // Compatibility endpoint: a public record alone cannot collect a site.
+        let current = self.site(id).await?;
+        if current.collection_state != "collected" {
+            return Err(Error::Conflict);
         }
-        self.audit_write(&mut tx, id, None).await?;
-        tx.commit().await?;
-        self.site(id).await
+        Ok(current)
     }
 
     pub async fn add_alias(&self, id: &str, entry_url: &str) -> Result<(), Error> {
@@ -637,6 +686,11 @@ impl Catalog {
         keys.sort();
         keys.dedup();
         let mut tx = self.write_transaction().await?;
+        let actor_id = if let Some(identity) = &self.identity {
+            Some(identity.lock(&mut tx).await?.id)
+        } else {
+            None
+        };
         let version: Option<i64> =
             sqlx::query_scalar("SELECT version FROM catalog_groups WHERE id=$1 FOR UPDATE")
                 .bind(id)
@@ -645,6 +699,9 @@ impl Catalog {
         let version = version.ok_or(Error::NotFound)?;
         if version != expected_version {
             return Err(Error::Conflict);
+        }
+        if let Some(actor) = actor_id {
+            Self::check_group_owner(&mut tx, id, actor).await?;
         }
         if let Some(category_key) = &input.category_key {
             let category: Option<bool> =
@@ -669,7 +726,7 @@ impl Catalog {
         }
         sqlx::query("UPDATE catalog_groups SET category_key=$2,version=version+1 WHERE id=$1")
             .bind(id)
-            .bind(input.category_key)
+            .bind(&input.category_key)
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM catalog_group_tags WHERE group_id=$1")
@@ -683,6 +740,17 @@ impl Catalog {
                 .execute(&mut *tx)
                 .await?;
         }
+        let state = if input
+            .category_key
+            .as_deref()
+            .is_some_and(|key| key != "other")
+        {
+            "confirmed"
+        } else {
+            "needs_review"
+        };
+        sqlx::query("INSERT INTO catalog_group_classification_reviews(group_id,state,source,actor_id,decided_at) VALUES($1,$2,'administrator',$3,clock_timestamp()) ON CONFLICT(group_id) DO UPDATE SET state=EXCLUDED.state,source=EXCLUDED.source,actor_id=EXCLUDED.actor_id,decided_at=EXCLUDED.decided_at")
+            .bind(id).bind(state).bind(actor_id).execute(&mut *tx).await?;
         self.audit_write(&mut tx, id, Some(expected_version + 1))
             .await?;
         tx.commit().await?;
@@ -721,6 +789,9 @@ impl Catalog {
 
     pub async fn lines(&self, search: &LineSearch) -> Result<Page<Line>, Error> {
         let (page, limit, offset) = search.pagination()?;
+        let (actor, _) = self.directory_viewer().await?;
+        // Only the read projection changes. Intake uses its existing eligibility query.
+        let directory_lines = LINE_SELECT.replace("JOIN catalog_sites s", "JOIN directory_sites s");
         let now = catalog_now();
         let filter = " WHERE ($1::text IS NULL OR l.model_key=$1) AND ($2::text IS NULL OR g.category_key=$2) AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM catalog_group_tags t WHERE t.group_id=g.id AND t.tag_key=$3)) AND ($4::text IS NULL OR strpos(lower(l.model_name || ' ' || g.name || ' ' || s.name),lower($4))>0)";
         let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id{filter}"))
@@ -732,7 +803,7 @@ impl Catalog {
             " ORDER BY s.name COLLATE \"C\", g.name COLLATE \"C\", l.model_name COLLATE \"C\", l.id COLLATE \"C\""
         };
         let rows = if search.sort.as_deref() == Some("multiplier") {
-            sqlx::query(&format!("{LINE_SELECT}{filter}{order} LIMIT $6 OFFSET $7"))
+            sqlx::query(&format!("WITH viewer AS (SELECT $8::bigint actor_id), {SITE_COLLECTION} {directory_lines}{filter}{order} LIMIT $6 OFFSET $7"))
                 .bind(&search.model_key)
                 .bind(&search.category_key)
                 .bind(&search.tag_key)
@@ -740,16 +811,18 @@ impl Catalog {
                 .bind(now)
                 .bind(limit)
                 .bind(offset)
+                .bind(actor)
                 .fetch_all(&self.pool)
                 .await?
         } else {
-            sqlx::query(&format!("{LINE_SELECT}{filter}{order} LIMIT $5 OFFSET $6"))
+            sqlx::query(&format!("WITH viewer AS (SELECT $7::bigint actor_id), {SITE_COLLECTION} {directory_lines}{filter}{order} LIMIT $5 OFFSET $6"))
                 .bind(&search.model_key)
                 .bind(&search.category_key)
                 .bind(&search.tag_key)
                 .bind(&search.q)
                 .bind(limit)
                 .bind(offset)
+                .bind(actor)
                 .fetch_all(&self.pool)
                 .await?
         };
@@ -803,6 +876,52 @@ impl Catalog {
     }
 
     /// 稳定键集扫描，数据库最多返回 limit 条；scope 固定创建执行时已提交的线路集合。
+    pub async fn trial_origin(
+        conn: &mut sqlx::PgConnection,
+        line: &str,
+        actor: i64,
+    ) -> Result<Value, Error> {
+        let origin = sqlx::query_scalar::<_,Value>(r#"
+            SELECT jsonb_build_object('account',a.id,'upstream',ag.upstream_key,
+                'connection',c.version,'grant',perm.generation,'vendor',v.key,'vendor_version',mv.version)
+            FROM catalog_lines l JOIN catalog_account_groups ag ON ag.group_id=l.group_id
+            JOIN catalog_account_directory a ON a.site_id=ag.site_id AND a.id=ag.account_id
+            JOIN catalog_site_api_connections c ON c.site_id=a.site_id AND c.account_id=a.id AND c.envelope_scope='account'
+            JOIN catalog_site_api_grants perm ON perm.site_id=c.site_id AND perm.account_id=c.account_id
+              AND perm.method=c.method AND perm.api_base_url=c.api_base_url
+            JOIN catalog_group_model_vendors mv ON mv.group_id=l.group_id AND mv.model_key=l.model_key AND mv.state='confirmed'
+            JOIN catalog_vendors v ON v.key=mv.vendor_key AND v.active
+            WHERE l.id=$1 AND (a.actor_id IS NULL OR a.actor_id=$2) AND perm.enabled AND perm.expires_at>clock_timestamp()
+            FOR SHARE OF c,perm,mv,v
+        "#).bind(line).bind(actor).fetch_optional(conn).await?;
+        origin.ok_or(Error::Forbidden)
+    }
+
+    pub async fn intake_origins(
+        conn: &mut sqlx::PgConnection,
+        groups: &[String],
+        actor: Option<i64>,
+    ) -> Result<std::collections::BTreeMap<String, (Option<String>, String, String)>, Error> {
+        let rows: Vec<(String, Option<String>, String, String)> = sqlx::query_as(
+            r#"
+            SELECT g.id,ag.account_id,COALESCE(ag.upstream_key,g.upstream_key),
+                   COALESCE(catalog_purpose_facts(g.id)->>'group',g.name)
+            FROM catalog_groups g LEFT JOIN catalog_account_groups ag ON ag.group_id=g.id
+            LEFT JOIN catalog_account_directory a ON a.id=ag.account_id AND a.site_id=g.site_id
+            WHERE g.id=ANY($1) AND (ag.account_id IS NULL OR
+                (a.id IS NOT NULL AND (a.actor_id IS NULL OR a.actor_id=$2)))
+        "#,
+        )
+        .bind(groups)
+        .bind(actor)
+        .fetch_all(conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, a, k, n)| (id, (a, k, n)))
+            .collect())
+    }
+
     pub async fn intake_page_on(
         connection: &mut sqlx::PgConnection,
         after: Option<(&str, &str)>,
@@ -936,6 +1055,23 @@ impl Catalog {
 
     /// 仅供集成测试建立隔离场景，不接收、保存或返回任何凭据。
     #[cfg(feature = "postgres-integration")]
+    pub async fn fixture_connect(&self, id: &str) -> Result<(), Error> {
+        sqlx::query(
+            "WITH account AS (
+                INSERT INTO catalog_upstream_accounts(site_id,display_name)
+                VALUES($1,'fixture account') RETURNING site_id,id
+             ) INSERT INTO catalog_site_api_connections
+             (site_id,account_id,envelope_scope,version,api_base_url,method,sealed,verified_at)
+             SELECT site_id,id,'account',1,'https://connected.example.test','key',
+                    decode(repeat('ab',33),'hex'),clock_timestamp() FROM account",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres-integration")]
     pub async fn fixture_authorize(&self, id: &str) -> Result<(), Error> {
         self.set_authorization(id, "authorized").await
     }
@@ -943,27 +1079,60 @@ impl Catalog {
     pub async fn site_detail(&self, id: &str) -> Result<Value, Error> {
         let site = self.site(id).await?;
         let groups=sqlx::query("SELECT id,name,description,listed,category_key,version FROM catalog_groups WHERE site_id=$1 ORDER BY name,id").bind(id).fetch_all(&self.pool).await?;
+        // Fetch each detail collection once for the site, including groups that
+        // have no lines. The suggestion limit remains per group.
+        let bucket =
+            |rows: Vec<PgRow>| -> Result<std::collections::BTreeMap<String, Vec<PgRow>>, Error> {
+                let mut result = std::collections::BTreeMap::<String, Vec<PgRow>>::new();
+                for row in rows {
+                    result
+                        .entry(row.try_get("group_id")?)
+                        .or_default()
+                        .push(row);
+                }
+                Ok(result)
+            };
+        let mut tags_by_group = bucket(sqlx::query(
+            "SELECT t.group_id,t.tag_key FROM catalog_group_tags t JOIN catalog_groups g ON g.id=t.group_id WHERE g.site_id=$1 ORDER BY t.group_id,t.tag_key"
+        ).bind(id).fetch_all(&self.pool).await?)?;
+        let detail_lines = LINE_SELECT.replace("s.collected,", "$2::boolean AS collected,");
+        let mut lines_by_group = bucket(
+            sqlx::query(&format!(
+                "{detail_lines} WHERE s.id=$1 ORDER BY g.id,l.model_name,l.id"
+            ))
+            .bind(id)
+            .bind(site.collection_state == "collected")
+            .fetch_all(&self.pool)
+            .await?,
+        )?;
+        let mut suggestions_by_group = bucket(sqlx::query(
+            "SELECT g.id AS group_id,s.* FROM catalog_groups g CROSS JOIN LATERAL (SELECT s.id AS suggestion_id,s.tag_key,s.verdict,s.confidence,s.reason,s.evidence,s.created_at,s.analysis_id,s.evidence_keys,s.rule_version,EXISTS(SELECT 1 FROM catalog_current_suggestions c WHERE c.id=s.id) current_for_trial FROM catalog_suggestions s WHERE s.group_id=g.id ORDER BY s.created_at DESC,s.id DESC LIMIT 100) s WHERE g.site_id=$1 ORDER BY g.id,s.created_at DESC,s.suggestion_id DESC"
+        ).bind(id).fetch_all(&self.pool).await?)?;
         let mut data = Vec::new();
         for group in groups {
             let gid: String = group.try_get("id")?;
-            let tags: Vec<String> = sqlx::query_scalar(
-                "SELECT tag_key FROM catalog_group_tags WHERE group_id=$1 ORDER BY tag_key",
-            )
-            .bind(&gid)
-            .fetch_all(&self.pool)
-            .await?;
-            let lines = sqlx::query(&format!(
-                "{LINE_SELECT} WHERE g.id=$1 ORDER BY l.model_name,l.id"
-            ))
-            .bind(&gid)
-            .fetch_all(&self.pool)
-            .await?;
-            let suggestions=sqlx::query("SELECT s.tag_key,s.verdict,s.confidence,s.reason,s.evidence,s.created_at,s.analysis_id,s.evidence_keys,s.rule_version,EXISTS(SELECT 1 FROM catalog_current_suggestions c WHERE c.id=s.id) current_for_trial FROM catalog_suggestions s WHERE s.group_id=$1 ORDER BY s.created_at DESC,s.id DESC LIMIT 100").bind(&gid).fetch_all(&self.pool).await?;
+            let tags = tags_by_group
+                .remove(&gid)
+                .unwrap_or_default()
+                .iter()
+                .map(|row| row.try_get::<String, _>("tag_key"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let lines = lines_by_group.remove(&gid).unwrap_or_default();
+            let suggestions = suggestions_by_group.remove(&gid).unwrap_or_default();
             data.push(json!({"id":gid,"version":group.try_get::<i64,_>("version")?,"name":group.try_get::<String,_>("name")?,"description":group.try_get::<String,_>("description")?,"listed":group.try_get::<bool,_>("listed")?,"category_key":group.try_get::<Option<String>,_>("category_key")?,"confirmed_tag_keys":tags,"suggested_tag_keys":suggestions.iter().map(|r|json!({"key":r.get::<String,_>("tag_key"),"verdict":r.get::<String,_>("verdict"),"confidence":r.get::<i16,_>("confidence"),"reason":r.get::<String,_>("reason"),"analysis_id":r.get::<Option<String>,_>("analysis_id"),"evidence_keys":r.get::<Option<Value>,_>("evidence_keys"),"current_for_trial":r.get::<bool,_>("current_for_trial"),"record_kind":"candidate_suggestion","evidence":if self.identity.is_some(){"按稳定证据键读取".to_owned()}else{r.get::<String,_>("evidence")},"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>(),"lines":lines.iter().map(|r|line(r,Utc::now())).collect::<Result<Vec<_>,_>>()?}));
         }
         let sources=sqlx::query("WITH ranked AS (SELECT c.source,c.stable_id,s.url,s.captured_at,s.payload,s.review_required,count(*) OVER(PARTITION BY c.id) AS history_count,row_number() OVER(PARTITION BY c.id ORDER BY s.snapshot_order DESC) AS position FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1) SELECT * FROM ranked WHERE position=1 ORDER BY source,stable_id LIMIT 32").bind(id).fetch_all(&self.pool).await?;
         let source_data=sources.iter().map(|r|json!({"name":r.get::<String,_>("source"),"url":r.get::<String,_>("url"),"captured_at":r.get::<DateTime<Utc>,_>("captured_at"),"stable_id":r.get::<String,_>("stable_id"),"review_required":r.get::<bool,_>("review_required"),"history_count":r.get::<i64,_>("history_count"),"raw_snapshot":crate::taxonomy_postgres::safe_catalog_source(&r.get::<Value,_>("payload"))})).collect::<Vec<_>>();
         let history_count: i64 = sqlx::query_scalar("SELECT count(*) FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id WHERE c.site_id=$1").bind(id).fetch_one(&self.pool).await?;
+        // Read private archive data last, rechecking the session at the end of
+        // that bounded transaction without holding its lock over other reads.
+        let raw_multipliers = self.site_group_raw_multipliers(id).await?;
+        for group in &mut data {
+            let gid = group["id"].as_str().ok_or(Error::Unavailable)?;
+            let raw = &raw_multipliers[gid];
+            group["raw_multiplier"] = raw["raw_multiplier"].clone();
+            group["raw_source"] = raw["raw_source"].clone();
+        }
         Ok(
             json!({"site":site,"groups":data,"sources":source_data,"source_history_count":history_count}),
         )
@@ -1154,9 +1323,49 @@ impl Catalog {
 }
 
 fn intake_select() -> String {
-    LINE_SELECT.replace("SELECT l.id,", "SELECT l.current_quote_id,s.version site_version,g.version group_version,l.version line_version, ARRAY(SELECT t.key FROM catalog_group_tags gt JOIN catalog_tags t ON t.key=gt.tag_key WHERE gt.group_id=g.id AND t.active ORDER BY t.key) active_confirmed_tags, ARRAY(SELECT DISTINCT tag_key FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY tag_key) evidence_suggested_tags, ARRAY(SELECT id FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY id) suggestion_evidence_ids, l.id,")
+    LINE_SELECT.replace("SELECT l.id,", r#"SELECT l.current_quote_id,s.version site_version,g.version group_version,l.version line_version,
+        NOT EXISTS(SELECT FROM catalog_account_groups ag WHERE ag.group_id=g.id AND NOT EXISTS(
+            SELECT FROM catalog_account_directory a
+            JOIN catalog_site_api_connections c ON c.site_id=a.site_id AND c.account_id=a.id AND c.envelope_scope='account'
+            JOIN catalog_site_api_grants grant_row ON grant_row.site_id=c.site_id AND grant_row.account_id=c.account_id
+              AND grant_row.api_base_url=c.api_base_url AND grant_row.method=c.method
+            WHERE a.site_id=g.site_id AND a.id=ag.account_id AND grant_row.enabled AND grant_row.expires_at>statement_timestamp()
+        )) AS account_allowed,
+        ARRAY(SELECT t.key FROM catalog_group_tags gt JOIN catalog_tags t ON t.key=gt.tag_key
+            JOIN catalog_categories cat ON cat.key=t.category_key AND cat.active AND cat.key=g.category_key
+            WHERE gt.group_id=g.id AND t.active AND cat.key<>'other'
+              AND NOT EXISTS(SELECT FROM catalog_group_classification_reviews rev WHERE rev.group_id=g.id AND rev.state='needs_review')
+            ORDER BY t.key) active_confirmed_tags,
+        ARRAY(SELECT DISTINCT tag_key FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY tag_key) evidence_suggested_tags,
+        ARRAY(SELECT id FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY id) suggestion_evidence_ids, l.id,"#)
+        // Unbound lines may only use a shared account. Bound groups must use
+        // their own visible account and still pass the grant check above.
+        .replace("s.collected,", r#"EXISTS (
+            SELECT FROM catalog_account_directory a
+            JOIN catalog_site_api_connections c ON c.site_id=a.site_id AND c.account_id=a.id
+                AND c.envelope_scope='account'
+            LEFT JOIN catalog_account_groups ag ON ag.site_id=a.site_id AND ag.group_id=g.id
+            WHERE a.site_id=s.id AND (ag.account_id=a.id OR (ag.account_id IS NULL AND a.actor_id IS NULL))
+        ) AS collected,"#)
+        .replace("q.id=l.current_quote_id", "q.id=l.current_quote_id AND q.line_id=l.id")
 }
 fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error> {
+    let mut quote = quote_input(row)?;
+    let now = Utc::now();
+    // Already expired at insertion: no ranking value, but the verification
+    // timestamp must survive so eligibility reports the stale quote.
+    let expired = quote.valid_until.is_some_and(|until| until <= now);
+    if !row
+        .try_get::<Option<bool>, _>("rank_ready")?
+        .unwrap_or(false)
+        || (!expired
+            && row
+                .try_get::<Option<String>, _>("rank_multiplier")?
+                .is_none())
+        || quote.validate(now).is_err()
+    {
+        quote.checked_at = None;
+    }
     Ok(crate::domain::IntakeCandidate {
         line_id: row.try_get("id")?,
         site_id: row.try_get("site_id")?,
@@ -1166,14 +1375,18 @@ fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error
         model_key: row.try_get("model_key")?,
         collected: row.try_get("collected")?,
         review_required: row.try_get("review_required")?,
-        authorization_state: row.try_get("authorization_state")?,
+        authorization_state: if row.try_get::<bool, _>("account_allowed")? {
+            row.try_get("authorization_state")?
+        } else {
+            "account_unauthorized".into()
+        },
         group_listed: row.try_get("group_listed")?,
         listed: row.try_get("listed")?,
         site_version: row.try_get("site_version")?,
         group_version: row.try_get("group_version")?,
         line_version: row.try_get("line_version")?,
         quote_id: row.try_get("current_quote_id")?,
-        quote: quote_input(row)?,
+        quote,
         confirmed_tags: row.try_get("active_confirmed_tags")?,
         suggested_tags: row.try_get("evidence_suggested_tags")?,
         suggestion_evidence_ids: row.try_get("suggestion_evidence_ids")?,

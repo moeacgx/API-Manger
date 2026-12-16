@@ -61,6 +61,7 @@ async fn cookie(app: &Router, login: &str) -> String {
 fn grant() -> InstallGrant {
     InstallGrant {
         site_id: "exact-a".into(),
+        account_id: None,
         api_base_url: ADDRESS.into(),
         platform: Platform::Sub2api,
         method: MethodKind::Account,
@@ -72,7 +73,7 @@ fn grant() -> InstallGrant {
 }
 
 fn draft(version: i64, secret: &str) -> Value {
-    json!({"expected_version":version,"api_base_url":ADDRESS,"method":"account","account":"synthetic@example.org","secret":secret})
+    json!({"account_id":null,"expected_version":version,"api_base_url":ADDRESS,"method":"account","account":"synthetic@example.org","secret":secret})
 }
 
 #[tokio::test]
@@ -127,7 +128,7 @@ async fn site_api_connection_preserves_ciphertext_catalog_identity_and_scope() {
             assert_eq!(call(&app, Some(&admin), "PUT", SITE, edited).await.1["error"]["code"], "test_required");
             install_grant(&pool, grant()).await.unwrap();
             assert_eq!(call(&app, Some(&admin), "PUT", SITE, next.clone()).await.1["error"]["code"], "test_required");
-            revoke_grant(&pool, "exact-a", ADDRESS, MethodKind::Account).await.unwrap();
+            revoke_grant(&pool, "exact-a", None, ADDRESS, MethodKind::Account).await.unwrap();
             assert_eq!(call(&app, Some(&admin), "PUT", SITE, next).await.1["error"]["code"], "connection_unavailable");
             let after = call(&app, Some(&admin), "GET", SITE, Value::Null).await.1;
             assert_eq!(after["availability"], "unconfigured");

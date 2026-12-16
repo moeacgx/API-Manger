@@ -82,6 +82,10 @@ async fn setup_with_source(
     let mut spec = one(&[&line]);
     if let Some(checks) = checks {
         spec.selections[0].checks = checks;
+        // Artifact tests can hold the response past permit expiry. Persist the
+        // timeout before claiming so the signed claim matches the plan.
+        spec.request_timeout_seconds = 10;
+        spec.round_timeout_seconds = 10;
     }
     if periodic {
         spec.periodic_seconds = Some(60)

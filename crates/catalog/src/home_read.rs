@@ -99,7 +99,8 @@ pub async fn minima_on(
     as_of: DateTime<Utc>,
 ) -> Result<Minima, Error> {
     let actor = identity.installation(conn, false).await?;
-    let rows = sqlx::query("SELECT s.id site_id,s.name site_name,g.id group_id,g.name group_name,l.model_name,l.id line_id,l.current_quote_id,s.collected,s.review_required,s.authorization_state,g.listed group_listed,l.listed FROM catalog_favorites f JOIN catalog_sites s ON s.id=f.site_id JOIN catalog_groups g ON g.site_id=s.id JOIN catalog_categories c ON c.key=g.category_key JOIN catalog_lines l ON l.group_id=g.id WHERE f.actor_id=$1 AND c.key=$2 AND c.active AND l.model_key=$3 ORDER BY s.id COLLATE \"C\",g.id COLLATE \"C\",l.id COLLATE \"C\" LIMIT 201 FOR SHARE OF f,s,g,c,l")
+    let rows = sqlx::query(&format!("WITH viewer AS (SELECT $1::bigint actor_id), {}
+        SELECT s.id site_id,s.name site_name,g.id group_id,g.name group_name,l.model_name,l.id line_id,l.current_quote_id,d.collected,s.review_required,s.authorization_state,g.listed group_listed,l.listed FROM catalog_favorites f JOIN catalog_sites s ON s.id=f.site_id JOIN directory_sites d ON d.id=s.id JOIN catalog_groups g ON g.site_id=s.id JOIN catalog_categories c ON c.key=g.category_key JOIN catalog_lines l ON l.group_id=g.id WHERE f.actor_id=$1 AND c.key=$2 AND c.active AND l.model_key=$3 ORDER BY s.id COLLATE \"C\",g.id COLLATE \"C\",l.id COLLATE \"C\" LIMIT 201 FOR SHARE OF f,s,g,c,l", crate::postgres::SITE_COLLECTION))
         .bind(actor.id).bind(category).bind(model).fetch_all(&mut *conn).await?;
     let mut result = Minima {
         source: "catalog_current_quotes",

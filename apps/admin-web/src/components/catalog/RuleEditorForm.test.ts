@@ -11,6 +11,8 @@ const rule: TaxonomyRule = {
   configuration: {
     name: 'Codex Plus',
     description: '带 Plus 的线路',
+    include_keywords: ['plus'],
+    exclude_keywords: ['free'],
     match_prompt: '名称写明 Plus',
     exclude_prompt: '',
     positive_examples: ['Codex Plus 分组'],

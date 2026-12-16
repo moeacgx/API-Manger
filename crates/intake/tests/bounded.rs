@@ -57,6 +57,7 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
         })
         .await
         .unwrap();
+    catalog.fixture_connect(&site.id).await.unwrap();
     catalog
         .set_authorization(&site.id, "authorized")
         .await
@@ -125,7 +126,8 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
             tag_keys: vec![tag.key.clone()],
             match_mode: MatchMode::Any,
             allow_suggested_tags: false,
-            max_multiplier: Decimal::new(25, 2),
+            min_multiplier: None,
+            max_multiplier: Some(Decimal::new(25, 2)),
             plan: Plan {
                 key: key.clone(),
                 version: 1,

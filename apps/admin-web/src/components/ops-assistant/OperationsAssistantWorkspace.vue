@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onDeactivated, ref, type Component } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, ref, type Component } from 'vue'
 import { BookOpen, ClipboardCheck, History, Settings, X } from '@lucide/vue'
 import type { ConsultationApi } from '@/api/consultation'
+import { modelConnectionApi, type ModelConnectionApi } from '@/api/agent-model-connection'
 import type { KnowledgeApi } from '@/api/knowledge'
 import type { OpsAgentApi } from '@/api/ops-agent'
 import { Button } from '@/components/ui/button'
@@ -22,6 +23,7 @@ const props = withDefaults(
     agentApi?: OpsAgentApi
     consultationApi?: ConsultationApi
     knowledgeApi?: KnowledgeApi
+    modelConnectionApi?: ModelConnectionApi
   }>(),
   { role: 'reader' },
 )
@@ -39,12 +41,25 @@ interface Tool {
 const TOOLS: Tool[] = [
   { id: 'runs', label: '运行历史', description: '只列近期记录，展开查看同一次运行的阶段与审批。', icon: History, width: 'max-w-2xl' },
   { id: 'knowledge', label: '知识库', description: '按获准目标只读查看知识条目与版本历史。', icon: BookOpen, width: 'max-w-4xl' },
-  { id: 'settings', label: 'Agent 设置', description: '固定审批门禁与各实例的开关、预览期限。', icon: Settings, width: 'max-w-2xl' },
+  { id: 'settings', label: 'Agent 设置', description: '模型连接与默认模型，操作审批单独管理。', icon: Settings, width: 'max-w-2xl' },
   { id: 'actions', label: '操作预览', description: '仅限已有待确认任务；批准前不会进入执行。', icon: ClipboardCheck, width: 'max-w-xl' },
 ]
 
 // 关闭时保留 tool，让抽屉滑出动画期间内容不闪空；内容只在抽屉打开（Reka 挂载内容）时存在。
 const open = ref(false)
+// 服务端保存回执确认过的默认模型：只在本次会话内存里，供聊天输入框控制行显示；离开页面即清除。
+const defaultModel = ref<string | null>(null)
+const generation = ref(0)
+async function loadDefault() {
+  const seq = ++generation.value
+  try {
+    const saved = await (props.modelConnectionApi ?? modelConnectionApi).fetchModelConnection()
+    if (seq === generation.value) defaultModel.value = saved.defaultModel
+  } catch { if (seq === generation.value) defaultModel.value = null }
+}
+onMounted(loadDefault)
+let inactive = false
+onActivated(() => { if (inactive) void loadDefault(); inactive = false })
 const tool = ref<ToolId>('runs')
 const current = computed(() => TOOLS.find((item) => item.id === tool.value)!)
 
@@ -53,9 +68,17 @@ function openTool(id: ToolId) {
   open.value = true
 }
 
+function dismissUnavailable() {
+  tool.value = 'runs'
+  open.value = false
+}
+
 // 离开页面（KeepAlive 停用）时收起抽屉；各工具内部自己取消在途请求。
 onDeactivated(() => {
+  inactive = true
+  generation.value++
   open.value = false
+  defaultModel.value = null
 })
 </script>
 
@@ -86,7 +109,7 @@ onDeactivated(() => {
       </Button>
     </div>
 
-    <OperationsAssistantPage :api="props.consultationApi" />
+    <OperationsAssistantPage :api="props.consultationApi" :default-model="defaultModel" />
 
     <Dialog :open="open" @update:open="open = $event">
       <DialogContent side="right" :class="current.width" data-testid="agent-tool-drawer">
@@ -109,7 +132,14 @@ onDeactivated(() => {
             :api="props.consultationApi"
             :knowledge-api="props.knowledgeApi"
           />
-          <AssistantSettingsView v-else-if="current.id === 'settings'" :role="props.role" :api="props.agentApi" />
+          <AssistantSettingsView
+            v-else-if="current.id === 'settings'"
+            :role="props.role"
+            :api="props.agentApi"
+            :model-connection-api="props.modelConnectionApi"
+            @default-model="generation++; defaultModel = $event"
+            @dismiss-unavailable="dismissUnavailable"
+          />
           <AssistantActionPanel v-else :role="props.role" :api="props.agentApi" />
         </div>
       </DialogContent>

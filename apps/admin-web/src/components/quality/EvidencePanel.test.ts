@@ -398,9 +398,24 @@ describe('证据面板：渠道对比撤权与口径发现范围', () => {
     return { state, api: { fetchChannelComparison } satisfies ComparisonApi }
   }
 
-  async function openComparisonRound(wrapper: Awaited<ReturnType<typeof mountPanel>>['wrapper']) {
+  type Panel = Awaited<ReturnType<typeof mountPanel>>['wrapper']
+
+  async function switchView(wrapper: Panel, name: '渠道对比' | '测试记录') {
+    const button = wrapper.get('[aria-label="历史视图"]').findAll('button').find(b => b.text() === name)!
+    await button.trigger('click')
+    await settle()
+    expect(button.attributes('aria-pressed')).toBe('true')
+  }
+
+  async function openChannel(wrapper: Panel) {
+    await switchView(wrapper, '渠道对比')
     await wrapper.get('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
     await settle()
+    await wrapper.get('[data-testid="group-rounds"] summary').trigger('click')
+  }
+
+  async function openComparisonRound(wrapper: Panel) {
+    await openChannel(wrapper)
     await wrapper.get('[data-testid="round-row"] button').trigger('click')
     await settle()
   }
@@ -429,11 +444,10 @@ describe('证据面板：渠道对比撤权与口径发现范围', () => {
   it('原有的逐轮证据抽屉同样随撤权关闭，不留下任何逐轮内容', async () => {
     const { state, api } = revocableApi()
     const { wrapper } = await mountPanel({ items: [loadedItem(1), loadedItem(2)], comparisonApi: api })
-    await wrapper.get('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
-    await settle()
     const detail = wrapper.findAll('[data-testid="evidence-table"] button').find((button) => button.text() === '详情')!
     await detail.trigger('click')
     await settle()
+    await openChannel(wrapper)
     expect(wrapper.getComponent(EvidenceDrawer).props('item')).not.toBeNull()
 
     state.revoked = true
@@ -460,24 +474,36 @@ describe('证据面板：渠道对比撤权与口径发现范围', () => {
       const { state, api } = revokedApi()
       const items = [loadedItem(1), loadedItem(2)]
       const { wrapper } = await mountPanel({ items, comparisonApi: api })
-      await wrapper.get('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
-      await settle()
       const detailButtons = () =>
         wrapper.findAll('[data-testid="evidence-table"] button').filter((button) => button.text() === '详情')
-      await detailButtons()[0]!.trigger('click')
+      const narrowButtons = () =>
+        wrapper.findAll('[data-testid="evidence-list"] button').filter(button => button.text() === '查看证据')
+      const cachedDetails = detailButtons()
+      const cachedCards = narrowButtons()
+      expect(cachedDetails).toHaveLength(2)
+      expect(cachedCards).toHaveLength(2)
+      await cachedDetails[0]!.trigger('click')
       await settle()
+      await openChannel(wrapper)
       expect(wrapper.getComponent(EvidenceDrawer).props('item')).not.toBeNull()
 
       state.revoked = true
       await wrapper.get('[data-testid="load-more-evidence"]').trigger('click')
       await settle()
       expect(wrapper.getComponent(EvidenceDrawer).props('item')).toBeNull()
-      return { wrapper, items, detailButtons, state }
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
+      expect(wrapper.find('[data-testid="comparison-ranking"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="comparison-revoked"]').text()).toContain('读取授权已撤销或不足')
+      await switchView(wrapper, '测试记录')
+      expect(wrapper.find('[data-testid="evidence-revoked-note"]').exists()).toBe(true)
+      expect(detailButtons()).toHaveLength(0)
+      expect(narrowButtons()).toHaveLength(0)
+      return { wrapper, items, detailButtons, cachedDetails, cachedCards, state }
     }
 
     it('再次点击表格里已缓存的「详情」不会重新出现旧逐轮证据', async () => {
-      const { wrapper, detailButtons } = await revokeWithDrawerOpen()
-      for (const button of detailButtons()) await button.trigger('click')
+      const { wrapper, cachedDetails } = await revokeWithDrawerOpen()
+      for (const button of cachedDetails) await button.trigger('click')
       await settle()
       expect(wrapper.getComponent(EvidenceDrawer).props('item')).toBeNull()
       expect(document.body.textContent).not.toContain('第 1 轮证据')
@@ -486,25 +512,22 @@ describe('证据面板：渠道对比撤权与口径发现范围', () => {
     })
 
     it('窄容器里的「查看证据」同样被阻断', async () => {
-      const { wrapper } = await revokeWithDrawerOpen()
-      const cards = wrapper
-        .findAll('[data-testid="evidence-list"] button')
-        .filter((button) => button.text() === '查看证据')
-      expect(cards.length).toBeGreaterThan(0)
-      for (const button of cards) await button.trigger('click')
+      const { wrapper, cachedCards } = await revokeWithDrawerOpen()
+      for (const button of cachedCards) await button.trigger('click')
       await settle()
       expect(wrapper.getComponent(EvidenceDrawer).props('item')).toBeNull()
       expect(document.body.textContent).not.toContain('第 1 轮证据')
     })
 
     it('阻断按请求代次持续：新引用、读取中、失败、撤权前请求与撤权后分页都不解除，撤权后的完整刷新成功才恢复', async () => {
-      const { wrapper, items, detailButtons, state } = await revokeWithDrawerOpen()
+      const { wrapper, items, detailButtons, cachedDetails, state } = await revokeWithDrawerOpen()
       // 撤权时的请求序号是 1。
       const base = wrapper.props('state')
       const stillBlocked = async (state: EvidenceState) => {
         await wrapper.setProps({ state })
         await settle()
-        for (const button of detailButtons()) await button.trigger('click')
+        expect(detailButtons()).toHaveLength(0)
+        for (const button of cachedDetails) await button.trigger('click')
         await settle()
         expect(wrapper.getComponent(EvidenceDrawer).props('item')).toBeNull()
         expect(document.querySelector('[role="dialog"]')).toBeNull()
@@ -541,6 +564,7 @@ describe('证据面板：渠道对比撤权与口径发现范围', () => {
       filters: { from: null, until: null, source: 'simulation' },
       hasMore: true,
     })
+    await switchView(wrapper, '渠道对比')
     const entry = wrapper.get('[data-testid="comparison-no-scope"]')
     expect(wrapper.find('[data-testid="channel-comparison"]').exists()).toBe(true)
     expect(entry.text()).toContain('暂无可比历史')
@@ -560,6 +584,7 @@ describe('证据面板：渠道对比撤权与口径发现范围', () => {
 
   it('有证据时常驻说明口径只来自已加载的证据', async () => {
     const { wrapper } = await mountPanel({ items: [loadedItem(1)], comparisonApi: revocableApi().api, hasMore: true })
+    await switchView(wrapper, '渠道对比')
     const note = wrapper.get('[data-testid="scope-discovery-note"]')
     expect(note.text()).toContain('只从已加载的 1 条')
     expect(note.text()).toContain('还有未加载的证据')

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ImageOff, TriangleAlert } from '@lucide/vue'
 import { PopoverAnchor, PopoverContent, PopoverPortal, PopoverRoot } from 'reka-ui'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import {
   drawingPreviewUrl,
   type DrawingPreviewRef,
@@ -28,6 +29,7 @@ const props = defineProps<{
 const open = ref(false)
 const pinned = ref(false)
 const failed = ref(false)
+const enlarged = ref(false)
 
 const url = computed(() =>
   props.preview
@@ -114,6 +116,7 @@ function toggle() {
   if (!canPreview.value) return
   if (pinned.value) {
     close()
+    enlarged.value = false
     return
   }
   pinned.value = true
@@ -156,6 +159,7 @@ watch(
   () => {
     // 切换证据或轮次时，关闭旧图，避免把上一轮的预览留在新卡片上。
     close()
+    enlarged.value = false
     failed.value = false
   },
 )
@@ -247,6 +251,7 @@ watch(
             @error="failed = true"
           />
           <div class="flex justify-end">
+            <Button v-if="url && !failed" variant="outline" size="sm" @click="enlarged = true">放大静态预览</Button>
             <Button
               variant="ghost"
               size="sm"
@@ -260,6 +265,15 @@ watch(
         </PopoverContent>
       </PopoverPortal>
     </PopoverRoot>
+    <Dialog :open="enlarged && canPreview" @update:open="enlarged = $event">
+      <DialogContent class="max-w-3xl">
+        <DialogTitle>HTML 绘画静态预览</DialogTitle>
+        <DialogDescription>仅显示受限 PNG，原始 HTML 不在页面运行。</DialogDescription>
+        <p v-if="failed || !url" role="status" class="text-sm text-muted-foreground">预览不可用、已过期或没有读取权限。</p>
+        <img v-else :src="url" alt="本轮受限绘画预览" class="max-h-[70vh] w-full object-contain" referrerpolicy="no-referrer" @error="failed = true" />
+        <Button variant="outline" @click="enlarged = false">关闭预览</Button>
+      </DialogContent>
+    </Dialog>
 
     <!-- 读屏与按需释义：默认视图不占整段文案。 -->
     <span class="sr-only">{{ summary }}</span>

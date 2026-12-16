@@ -27,7 +27,7 @@ const COPY: Record<ConsultationErrorKind, ErrorCopy> = {
   expired: { title: '证据已过期', detail: '证据或授权已超过有效期，旧结果已清除。请重新选择目标后再提问。', retryable: false },
   evidence_insufficient: { title: '证据不足', detail: '当前没有足够的已核验证据来回答，旧结果已清除。请重新选择目标。', retryable: false },
   invalid: { title: '问题或参数不被接受', detail: '问题需非空、不超过 256 个字符/1024 字节且不含控制字符；请修改后再提问。', retryable: false },
-  unavailable: { title: '咨询暂不可用', detail: '咨询服务未启用或暂时不可用。目标已保留，可以稍后重新提问；不会自动重试。', retryable: true },
+  unavailable: { title: '咨询暂不可用', detail: '请核对 API 服务的 API_MANGER_OPS_CONSULTATION_ENABLED 和可读证据目标。可在右上角「Agent 设置」单独管理模型连接。', retryable: true },
   invalid_response: { title: '后端返回格式与约定不符', detail: '响应没有通过目标、版本与结构校验，已拒绝显示。请确认管理端与后端版本匹配。', retryable: false },
   failed: { title: '后端返回了错误', detail: '服务端未能完成这次咨询，可以稍后重新提问。', retryable: true },
   network: { title: '无法连接后端', detail: '请求没有到达后端服务。请确认网络与网关可达后重新提问。', retryable: true },

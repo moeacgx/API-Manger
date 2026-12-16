@@ -1,5 +1,6 @@
 //! 正式 Cookie/同源路由；所有写命令还会在业务事务中重验权限。
 use super::*;
+use api_manger_quality_jobs::postgres::PlanDefaults;
 use api_manger_quality_jobs::{Error as QualityError, domain::*};
 
 struct QualityHttpError(QualityError);
@@ -27,6 +28,12 @@ impl IntoResponse for QualityHttpError {
 }
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/quality/plan-defaults",
+            get(defaults).put(save_defaults),
+        )
+        .route("/api/v1/quality/targets/{line}", get(target))
+        .route("/api/v1/quality/targets", get(targets))
         .route("/api/v1/quality/plans", get(plans))
         .route("/api/v1/quality/plans/{key}", get(plan).put(save))
         .route("/api/v1/quality/plans/{key}/executions", post(enqueue))
@@ -44,8 +51,56 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/v1/quality/jobs/{id}/artifacts/{reference}",
             get(download),
         )
+        .route(
+            "/api/v1/quality/jobs/{id}/drawing-preview",
+            get(drawing_preview),
+        )
         .layer(DefaultBodyLimit::max(65536))
 }
+async fn defaults(
+    Extension(s): Extension<AppState>,
+) -> Result<Json<PlanDefaults>, QualityHttpError> {
+    Ok(Json(s.quality.plan_defaults().await?))
+}
+
+async fn target(
+    Extension(s): Extension<AppState>,
+    Path(line): Path<String>,
+) -> Result<impl IntoResponse, QualityHttpError> {
+    Ok((
+        [("cache-control", "no-store")],
+        Json(s.quality.inspect_target(&line).await?),
+    ))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetQuery {
+    q: Option<String>,
+    page: Option<i64>,
+}
+
+async fn targets(
+    Extension(s): Extension<AppState>,
+    Query(q): Query<TargetQuery>,
+) -> Result<impl IntoResponse, QualityHttpError> {
+    Ok((
+        [("cache-control", "no-store")],
+        Json(
+            s.quality
+                .search_targets(q.q.as_deref().unwrap_or(""), q.page.unwrap_or(1))
+                .await?,
+        ),
+    ))
+}
+
+async fn save_defaults(
+    Extension(s): Extension<AppState>,
+    Json(input): Json<PlanDefaults>,
+) -> Result<Json<PlanDefaults>, QualityHttpError> {
+    Ok(Json(s.quality.save_plan_defaults(input).await?))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlanQuery {
@@ -207,6 +262,37 @@ async fn download(
 ) -> Result<Response, QualityHttpError> {
     let artifact = s.quality.download_artifact(&id, &reference).await?;
     Ok(artifact_response(artifact))
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrawingPreviewQuery {
+    round: i32,
+    sample_id: String,
+}
+async fn drawing_preview(
+    Extension(s): Extension<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<DrawingPreviewQuery>,
+) -> Result<Response, QualityHttpError> {
+    let artifact = s
+        .quality
+        .drawing_preview(&id, query.round, &query.sample_id)
+        .await?;
+    Ok((
+        [
+            ("content-type", "image/png"),
+            (
+                "content-disposition",
+                "inline; filename=drawing-preview.png",
+            ),
+            ("x-content-type-options", "nosniff"),
+            ("content-security-policy", "default-src 'none'; sandbox"),
+            ("cache-control", "no-store"),
+            ("cross-origin-resource-policy", "same-origin"),
+        ],
+        artifact.content.to_vec(),
+    )
+        .into_response())
 }
 fn artifact_response(artifact: api_manger_quality_jobs::artifacts::ArtifactDownload) -> Response {
     // 强制不透明附件下载，禁止同源内联渲染。

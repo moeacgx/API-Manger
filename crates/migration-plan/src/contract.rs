@@ -114,7 +114,20 @@ pub struct ReviewedRule {
     pub group: String,
     pub semantics: String,
     pub registration_version: i64,
+    #[serde(deserialize_with = "reviewed_spec")]
     pub spec: api_manger_intake::domain::RuleSpec,
+}
+
+fn reviewed_spec<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<api_manger_intake::domain::RuleSpec, D::Error> {
+    let spec = api_manger_intake::domain::RuleSpec::deserialize(deserializer)?;
+    if spec.max_multiplier.is_none() {
+        return Err(serde::de::Error::custom(
+            "reviewed rules require an explicit multiplier cap",
+        ));
+    }
+    Ok(spec)
 }
 record!(GroupTagSelection {
     instance: String,

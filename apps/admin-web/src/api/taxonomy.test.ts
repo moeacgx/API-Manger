@@ -35,6 +35,8 @@ function headersOf(init: RequestInit): Record<string, string> {
 const configuration = {
   name: 'Codex Plus',
   description: '带 Plus 的 Codex 线路',
+  include_keywords: [],
+  exclude_keywords: [],
   match_prompt: '名称或描述明确写出 Plus',
   exclude_prompt: '',
   positive_examples: ['Codex Plus 分组'],

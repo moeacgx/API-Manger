@@ -52,7 +52,8 @@ fn rule() -> Rule {
             tag_keys: vec!["codex_plus".into()],
             match_mode: MatchMode::Any,
             allow_suggested_tags: false,
-            max_multiplier: Decimal::new(25, 2),
+            min_multiplier: None,
+            max_multiplier: Some(Decimal::new(25, 2)),
             plan: Plan {
                 key: "simulation".into(),
                 version: 1,
@@ -75,7 +76,7 @@ fn job(rule: &Rule, candidate: IntakeCandidate) -> Job {
         rule_version: Some(rule.version),
         rule_snapshot: Some(rule.clone()),
         candidate,
-        max_multiplier: rule.spec.max_multiplier,
+        max_multiplier: rule.spec.job_cap(),
         effective_multiplier: Some("0.2".into()),
         plan: rule.spec.plan.clone(),
         status: Status::Queued,
@@ -119,7 +120,7 @@ fn catalog_qualification_is_shared_and_explains_each_exclusion() {
     cases.push((c, "multiplier_exceeded"));
     for (c, expected) in cases {
         let direct = c
-            .eligibility(Some(rule().spec.max_multiplier), Utc::now())
+            .eligibility(rule().spec.max_multiplier, Utc::now())
             .unwrap();
         let preview = preview_item(&rule(), &[], c, Utc::now()).unwrap();
         assert!(!direct.eligible);

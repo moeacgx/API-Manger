@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onDeactivated, ref } from 'vue'
-import { ArrowLeft, FlaskConical, Info, ListChecks, LoaderCircle, ShieldOff, TriangleAlert, X } from '@lucide/vue'
-import type { fetchLines } from '@/api/catalog'
-import type { ArtifactFile, PlanSpec, QualityApi, QualityJob } from '@/api/quality'
+import { ArrowLeft, Info, ListChecks, ShieldOff, TriangleAlert, X } from '@lucide/vue'
+import type { fetchLines, LineItem } from '@/api/catalog'
+import type { ArtifactFile, CheckKind, PlanDetail, PlanSpec, QualityApi, QualityJob } from '@/api/quality'
 import type { ComparisonApi } from '@/api/quality-comparison'
 import { isValidSiteId, QualityApiError } from '@/api/quality'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -16,6 +16,8 @@ import ExecutionPanel from './ExecutionPanel.vue'
 import PlanEditorDialog from './PlanEditorDialog.vue'
 import PlanHeader from './PlanHeader.vue'
 import PlanList from './PlanList.vue'
+import QuickTestPanel from './QuickTestPanel.vue'
+import { QUALITY_TESTS, qualityTestFor } from '@/lib/quality-tests'
 
 // 正式「模型测试」管理端。
 // - 与 M1 模拟试测分开展示，名称、来源和证据都明确区分。
@@ -39,6 +41,9 @@ const props = withDefaults(
     userId?: number | string | null
     /** 当前会话角色：只决定是否出现“编辑渠道”入口，授权仍由目录页与服务端裁决。 */
     role?: string | null
+    /** Caller-supplied catalog identity; never a URL or credential. */
+    initialTarget?: LineItem | null
+    initialModelKey?: string | null
   }>(),
   // 布尔 prop 缺省会被 Vue 解析成 false；默认开启自动载入。
   { autoLoad: true },
@@ -99,10 +104,32 @@ const {
 
 const editorOpen = ref(false)
 const editorMode = ref<'create' | 'edit'>('create')
-/** 结果优先：首屏是证据与运行记录，方案管理与执行是通过小入口进入的独立视图。 */
+/** First-use controls are independent of plan/history availability. */
 const view = ref<'evidence' | 'plans'>('evidence')
+const testKind = ref<CheckKind>('availability')
+
+function selectKind(kind: CheckKind) {
+  testKind.value = qualityTestFor(kind).kind
+}
+const quickBusy = ref(false)
+const quickKey = ref<string | null>(null)
+const reusePlan = ref<PlanDetail | null>(null)
+const reuseNonce = ref(0)
+
+function reuseSelectedPlan() {
+  if (!plan.value) return
+  reusePlan.value = plan.value
+  reuseNonce.value++
+  view.value = 'evidence'
+}
 
 const plan = computed(() => detail.value.plan)
+const quickPlan = computed(() => plan.value?.key === quickKey.value ? plan.value : null)
+
+function setQuickContext(key: string | null) {
+  quickKey.value = key
+  closeCandidate()
+}
 
 const executeBlocker = computed<'live' | 'unknown' | 'sending' | null>(() => {
   const attempt = currentAttempt.value
@@ -236,11 +263,11 @@ onDeactivated(() => {
       <p class="text-[11px] text-muted-foreground">通过只成为「待确认候选」，不自动入库或同步</p>
       <HelpTip label="统计口径与执行边界">
         <p>
-          按测试类型分开统计：只对已加载且适用的证据建页签；完成样本计入通过率，未测、证据不足与不适用单列，不跨类型合并。
+          各测项独立统计。完成样本计入通过率，未测、证据不足与不适用单列。可用性详情可查看请求配置和样本记录。
         </p>
         <p class="mt-1.5">
           方案在独立质量队列运行真实测项；通过只成为「待确认候选」，不自动入库或同步。
-          手动执行、计划预算与执行回执门禁在「方案与执行」视图里，授权与冲突仍由服务端判定。
+          快速测试与管理方案共用正式执行链，授权、预算、版本及冲突仍由服务端判定。
         </p>
       </HelpTip>
       <Button
@@ -249,10 +276,11 @@ onDeactivated(() => {
         size="sm"
         class="ml-auto"
         data-testid="plans-entry"
+        :disabled="quickBusy"
         @click="openPlans"
       >
         <ListChecks aria-hidden="true" />
-        方案与执行
+        管理方案
       </Button>
       <Button
         v-else
@@ -279,6 +307,38 @@ onDeactivated(() => {
     </Alert>
 
     <div v-if="view === 'evidence'" class="space-y-3">
+      <div class="grid grid-cols-4 gap-1.5 lg:grid-cols-7" role="group" aria-label="选择测试项目">
+        <Button v-for="item in QUALITY_TESTS" :key="item.kind" :variant="testKind === item.kind ? 'default' : 'outline'" class="h-auto min-h-10 whitespace-normal px-1.5 py-2 text-xs" :aria-pressed="testKind === item.kind" :disabled="quickBusy" @click="testKind = item.kind">{{ item.label }}</Button>
+      </div>
+      <QuickTestPanel
+        :quality="quality" :api="api" :kind="testKind" @update:kind="selectKind"
+        :initial-target="initialTarget" :initial-model-key="initialModelKey"
+        :reuse-plan="reusePlan" :reuse-nonce="reuseNonce"
+        @busy="quickBusy = $event" @execution-context="setQuickContext"
+      />
+      <section aria-label="本次测试结果" class="min-w-0 rounded-lg border bg-card p-3">
+        <h2 class="text-sm font-semibold">本次测试结果</h2>
+        <ExecutionPanel
+          v-if="quickPlan"
+          :key="quickPlan.key" :plan="quickPlan" :state="currentOperation" :attempt="currentAttempt"
+          :busy="mutating || quickBusy" :cancel-busy-job-id="currentCancel.busyJobId"
+          :line-names="mergedNames" :artifacts="artifacts"
+          @execute="execute" @replay="replayExecution()" @new-execution="startNewExecution()"
+          @refresh="refreshOperation()" @pause="pausePolling()" @resume="resumePolling()"
+          @cancel="onCancel" @candidate="onCandidate" @load-artifacts="loadArtifacts($event)"
+          @download-artifact="(jobId, item) => downloadArtifactFile(jobId, item)" @dismiss-attempt="dismissAttempt()"
+        />
+        <p v-else class="mt-1 text-sm text-muted-foreground">当前对象和测项尚未开始测试。启动后在此查看受理、阻断及逐线路回执；已完成证据见下方记录。</p>
+      </section>
+      <div class="flex flex-wrap items-end justify-between gap-2">
+        <h2 class="text-sm font-semibold">测试记录与渠道对比</h2>
+        <label class="grid min-w-0 gap-1 text-xs text-muted-foreground">历史所属方案
+          <select class="h-9 max-w-full rounded-md border bg-card px-2 text-sm" :value="selectedKey ?? ''" :disabled="quickBusy" @change="selectPlan(($event.target as HTMLSelectElement).value)">
+            <option value="" disabled>暂无可读方案</option>
+            <option v-for="row in plans.rows" :key="row.key" :value="row.key">{{ row.detail?.spec.name ?? row.key }}</option>
+          </select>
+        </label>
+      </div>
       <Alert v-if="!plan && planError" variant="destructive">
         <component
           :is="planError.forbidden ? ShieldOff : TriangleAlert"
@@ -296,30 +356,16 @@ onDeactivated(() => {
         </div>
       </Alert>
 
-      <div
-        v-else-if="!plan"
-        class="rounded-lg border border-dashed bg-card p-6 text-center"
-      >
-        <template v-if="plans.phase === 'loading' || detail.phase === 'loading'">
-          <LoaderCircle
-            class="mx-auto size-5 animate-spin text-muted-foreground motion-reduce:animate-none"
-            aria-hidden="true"
-          />
-          <p role="status" class="mt-2 text-sm text-muted-foreground">正在读取方案…</p>
-        </template>
-        <template v-else>
-          <FlaskConical class="mx-auto size-6 text-muted-foreground" aria-hidden="true" />
-          <p class="mt-2 font-medium">还没有可查看证据的正式方案</p>
-          <p class="mx-auto mt-1 max-w-prose text-sm text-muted-foreground">
-            证据按方案读取；先选择或新建一个正式方案，再回来查看测试类型、当前通过率与运行记录。
-          </p>
-          <Button variant="outline" class="mt-4" @click="openPlans">打开方案与执行</Button>
-        </template>
-      </div>
+      <p v-else-if="!plan" role="status" class="rounded-lg border border-dashed p-3 text-sm text-muted-foreground">
+        {{ plans.phase === 'loading' || detail.phase === 'loading' ? '正在读取历史方案…' : plans.phase === 'error' ? '历史方案读取失败，请重试。上方测试入口仍可使用。' : '尚无方案历史。可在上方选择对象并开始测试，无需先命名长期方案。' }}
+        <Button v-if="plans.phase === 'error'" variant="ghost" size="sm" @click="loadPlans(true)">重试读取</Button>
+      </p>
 
       <EvidencePanel
         v-else
         :state="evidence"
+        :active-kind="testKind"
+        @update:active-kind="selectKind"
         :line-names="mergedNames"
         :preference-owner="preferenceOwner"
         :can-edit-channel="canEditChannel"
@@ -353,6 +399,7 @@ onDeactivated(() => {
         />
 
         <div class="min-w-0 space-y-8">
+          <Button v-if="plan" variant="outline" @click="reuseSelectedPlan">复用对象与测项到快速测试</Button>
           <PlanHeader
             :state="detail"
             :selected-key="selectedKey"

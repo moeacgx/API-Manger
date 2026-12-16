@@ -5,7 +5,7 @@ import type { TrafficObservation } from '@/api/traffic'
 import { Badge } from '@/components/ui/badge'
 import TrafficMetricGrid from './TrafficMetricGrid.vue'
 import TrafficStateBadge from './TrafficStateBadge.vue'
-import { formatMoment, formatReason, formatWindow } from './format'
+import { formatCount, formatMoment, formatReason, formatWindow } from './format'
 
 // 一行是一条已经保存的观测窗口。迟到、冲突与来源缺证各自独立显示，
 // Observed 不会覆盖这些警告；完整性与适用性原样标注为证据边界。
@@ -42,6 +42,14 @@ const sourceLabel = computed(
     </header>
 
     <TrafficMetricGrid :metrics="item.metrics" :state="item.state" />
+    <dl class="grid gap-2 border-t pt-3 text-xs tabular-nums sm:grid-cols-3">
+      <div><dt class="text-muted-foreground">来源数据截止</dt><dd>{{ item.metadata.data_end_ts ? formatMoment(item.metadata.data_end_ts) : '未知' }}</dd></div>
+      <div><dt class="text-muted-foreground">最近刷盘</dt><dd>{{ item.metadata.last_flushed_at ? formatMoment(item.metadata.last_flushed_at) : '未知' }}</dd></div>
+      <div><dt class="text-muted-foreground">待刷批次 / 刷盘失败</dt><dd>{{ formatCount(item.metadata.runtime_pending_batch_count) }} / {{ formatCount(item.metadata.runtime_flush_failure_count) }}</dd></div>
+      <div><dt class="text-muted-foreground">丢失指标 / 失败事件</dt><dd>{{ formatCount(item.metadata.dropped_metric_event_count) }} / {{ formatCount(item.metadata.dropped_failure_event_count) }}</dd></div>
+      <div><dt class="text-muted-foreground">无效样本 / 维度溢出</dt><dd>{{ formatCount(item.metadata.invalid_sample_count) }} / {{ formatCount(item.metadata.dimension_overflow_count) }}</dd></div>
+      <div><dt class="text-muted-foreground">覆盖状态</dt><dd>{{ item.metadata.partial || item.metadata.data_end_ts < item.window.end || item.metadata.last_flushed_at < item.window.end ? '覆盖有缺口' : '未证明封口' }}</dd></div>
+    </dl>
 
     <div v-if="reasons.length > 0" class="flex flex-wrap items-center gap-1.5">
       <span class="text-xs text-muted-foreground">缺证原因</span>

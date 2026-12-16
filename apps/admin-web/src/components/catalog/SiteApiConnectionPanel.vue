@@ -4,6 +4,7 @@ import { CheckCircle2, LoaderCircle, RefreshCw, Save, TriangleAlert } from '@luc
 import {
   isConnectionMethod,
   type ConnectionMethod,
+  type SiteConnection,
   type SiteConnectionApi,
 } from '@/api/site-api-connection'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -26,11 +27,26 @@ import {
 
 const props = defineProps<{
   siteId: string
+  accountId?: string | null
   /** 组件测试注入；生产里使用同源客户端。 */
   api?: SiteConnectionApi
 }>()
 
-const state = useSiteApiConnection({ api: props.api })
+const state = useSiteApiConnection({ api: props.api, accountId: props.accountId })
+const emit = defineEmits<{ saved: [record: SiteConnection] }>()
+const dirty = computed(() => {
+  const record = state.record.value
+  if (!record) return false
+  const method = record.connection ? (state.methodUnavailable.value ? null : record.connection.method) : record.methods[0]?.kind ?? null
+  return !!state.draftSecret.value || !!state.draftAccount.value ||
+    state.draftAddress.value !== (record.connection?.api_base_url ?? '') || state.draftMethod.value !== method
+})
+defineExpose({ saving: state.saving, dirty })
+
+async function saveConnection() {
+  const result = await state.save()
+  if (result.ok && result.value) emit('saved', result.value)
+}
 
 watch(
   () => props.siteId,
@@ -110,9 +126,9 @@ function onMethodChange(event: Event) {
       <Alert v-if="unavailable" variant="warning" data-testid="site-connection-unavailable">
         <TriangleAlert class="mt-0.5 size-5 shrink-0 text-warning" aria-hidden="true" />
         <div class="grid gap-1">
-          <AlertTitle>此站点尚未开放 API 连接配置</AlertTitle>
+          <AlertTitle>{{ props.accountId ? '此账号尚未开放 API 连接配置' : '旧站点连接需先选择账号核对' }}</AlertTitle>
           <AlertDescription>
-            部署没有为这个站点登记连接能力，测试与保存都已关闭；已有配置不会被删除。
+            {{ props.accountId ? '部署尚未启用连接密钥，或此账号的许可缺失、过期。请检查所选账号许可；不会改用其他账号或站点级连接。' : '请从站点账号管理中选择一个确定的账号作用域；本站点级旧密封值不会回退用于账号请求。' }}
           </AlertDescription>
         </div>
       </Alert>
@@ -271,7 +287,7 @@ function onMethodChange(event: Event) {
           type="button"
           :disabled="!state.canSave.value"
           :title="state.canSave.value ? undefined : state.saveBlocker.value ?? undefined"
-          @click="state.save()"
+          @click="saveConnection"
         >
           <LoaderCircle
             v-if="state.saving.value"

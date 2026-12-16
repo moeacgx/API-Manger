@@ -52,7 +52,26 @@ async fn call(
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, value)
 }
-async fn login(app: &Router, name: &str) -> String {
+async fn login(app: &Router, name: &str, lease_fixture: Option<&PgPool>) -> String {
+    // Lease scenarios exercise the same authenticated routes, but need not
+    // repeat six Argon2 verifications per isolated schema. The cookie contract
+    // case below still logs in every role through HTTP.
+    if let Some(pool) = lease_fixture {
+        use sha2::{Digest, Sha256};
+        let token = format!("{:x}", Sha256::digest(format!("lease-fixture:{name}")));
+        let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
+        let session = sqlx::query(
+            "INSERT INTO access_sessions(token_digest,actor_id,session_version)
+             SELECT $1,id,session_version FROM access_users WHERE login=$2 AND enabled",
+        )
+        .bind(digest)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(session.rows_affected(), 1);
+        return format!("__Host-api_manger_session={token}");
+    }
     let response = app
         .clone()
         .oneshot(
@@ -217,12 +236,13 @@ async fn business_access_body(pool: &PgPool, case: Option<approval_lock_leases::
         .unwrap(),
         vec![source],
     );
-    let admin_cookie = login(&app, "m2_admin").await;
-    let config_a = login(&app, "config_a").await;
-    let config_b = login(&app, "config_b").await;
-    let reader = login(&app, "reader").await;
-    let approver = login(&app, "approver").await;
-    let agent = login(&app, "agent").await;
+    let lease_fixture = case.is_some().then_some(&pool);
+    let admin_cookie = login(&app, "m2_admin", lease_fixture).await;
+    let config_a = login(&app, "config_a", lease_fixture).await;
+    let config_b = login(&app, "config_b", lease_fixture).await;
+    let reader = login(&app, "reader", lease_fixture).await;
+    let approver = login(&app, "approver", lease_fixture).await;
+    let agent = login(&app, "agent", lease_fixture).await;
     let origin = Some("https://localhost");
     // 管理员同样需要明确实例授权；显示名称不是稳定映射。
     let before = fingerprint(&pool).await;

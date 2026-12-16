@@ -347,7 +347,21 @@ async fn installation_sessions_and_instance_boundaries() {
     assert!(
         audit.contains("initialized") && audit.contains("login_failed") && audit.contains("logout")
     );
-    // 删除账号也不能重新初始化，永久标记独立于账号生命周期。
+    // 个人安装绑定阻止直接删除；解除绑定后永久初始化标记仍须有效。
+    let blocked = sqlx::query("DELETE FROM access_users WHERE id=$1")
+        .bind(actor.id)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        blocked.as_database_error().and_then(|e| e.constraint()),
+        Some("access_personal_installation_actor_id_fkey")
+    );
+    sqlx::query("DELETE FROM access_personal_installation WHERE actor_id=$1")
+        .bind(actor.id)
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM access_users WHERE id=$1")
         .bind(actor.id)
         .execute(&pool)

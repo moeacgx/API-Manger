@@ -1055,6 +1055,23 @@ impl Catalog {
 
     /// 仅供集成测试建立隔离场景，不接收、保存或返回任何凭据。
     #[cfg(feature = "postgres-integration")]
+    pub async fn fixture_connect(&self, id: &str) -> Result<(), Error> {
+        sqlx::query(
+            "WITH account AS (
+                INSERT INTO catalog_upstream_accounts(site_id,display_name)
+                VALUES($1,'fixture account') RETURNING site_id,id
+             ) INSERT INTO catalog_site_api_connections
+             (site_id,account_id,envelope_scope,version,api_base_url,method,sealed,verified_at)
+             SELECT site_id,id,'account',1,'https://connected.example.test','key',
+                    decode(repeat('ab',33),'hex'),clock_timestamp() FROM account",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres-integration")]
     pub async fn fixture_authorize(&self, id: &str) -> Result<(), Error> {
         self.set_authorization(id, "authorized").await
     }
@@ -1321,6 +1338,15 @@ fn intake_select() -> String {
             ORDER BY t.key) active_confirmed_tags,
         ARRAY(SELECT DISTINCT tag_key FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY tag_key) evidence_suggested_tags,
         ARRAY(SELECT id FROM catalog_current_suggestions WHERE group_id=g.id ORDER BY id) suggestion_evidence_ids, l.id,"#)
+        // Unbound lines may only use a shared account. Bound groups must use
+        // their own visible account and still pass the grant check above.
+        .replace("s.collected,", r#"EXISTS (
+            SELECT FROM catalog_account_directory a
+            JOIN catalog_site_api_connections c ON c.site_id=a.site_id AND c.account_id=a.id
+                AND c.envelope_scope='account'
+            LEFT JOIN catalog_account_groups ag ON ag.site_id=a.site_id AND ag.group_id=g.id
+            WHERE a.site_id=s.id AND (ag.account_id=a.id OR (ag.account_id IS NULL AND a.actor_id IS NULL))
+        ) AS collected,"#)
         .replace("q.id=l.current_quote_id", "q.id=l.current_quote_id AND q.line_id=l.id")
 }
 fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error> {

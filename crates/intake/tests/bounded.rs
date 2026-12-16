@@ -57,6 +57,7 @@ async fn bounded_pages_batches_retries_scope_and_concurrent_catalog_writes() {
         })
         .await
         .unwrap();
+    catalog.fixture_connect(&site.id).await.unwrap();
     catalog
         .set_authorization(&site.id, "authorized")
         .await

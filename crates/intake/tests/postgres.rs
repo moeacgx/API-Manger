@@ -84,6 +84,7 @@ async fn isolated_postgres_full_intake_contract() {
         })
         .await
         .unwrap();
+    catalog.fixture_connect(&site.id).await.unwrap();
     catalog.fixture_authorize(&site.id).await.unwrap();
     let g1 = catalog
         .insert_group(&site.id, "g1", "双模型组", "模拟", true)

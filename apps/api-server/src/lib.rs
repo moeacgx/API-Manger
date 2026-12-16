@@ -2019,7 +2019,12 @@ mod tests {
             .unwrap();
         assert!(!ineligible.eligible);
         assert!(ineligible.reasons.contains(&"site_unauthorized"));
+        assert!(ineligible.reasons.contains(&"site_uncollected"));
         catalog.fixture_authorize(&site.id).await.unwrap();
+        let public_only = catalog.eligibility(&line, None).await.unwrap();
+        assert!(!public_only.eligible);
+        assert!(public_only.reasons.contains(&"site_uncollected"));
+        catalog.fixture_connect(&site.id).await.unwrap();
         let eligible = catalog
             .eligibility(&line, Some(Decimal::new(2, 1)))
             .await

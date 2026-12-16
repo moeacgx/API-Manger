@@ -121,10 +121,10 @@ impl Catalog {
             .bind(&query.section)
             .fetch_one(&mut *tx)
             .await?;
-        if let Some(identity) = &self.identity {
-            if Some(identity.installation(&mut tx, false).await?.id) != actor_id {
-                return Err(Error::Unauthenticated);
-            }
+        if let Some(identity) = &self.identity
+            && Some(identity.installation(&mut tx, false).await?.id) != actor_id
+        {
+            return Err(Error::Unauthenticated);
         }
         tx.commit().await?;
         drop(conn);

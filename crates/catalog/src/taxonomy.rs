@@ -464,19 +464,13 @@ pub fn match_local_purpose_rules(
                     provenance: item.provenance.clone(),
                     include_terms: include
                         .iter()
-                        .filter_map(|(term, folded_term)| {
-                            folded
-                                .contains(folded_term.as_str())
-                                .then(|| term.to_string())
-                        })
+                        .filter(|(_, folded_term)| folded.contains(folded_term.as_str()))
+                        .map(|(term, _)| term.to_string())
                         .collect(),
                     exclude_terms: exclude
                         .iter()
-                        .filter_map(|(term, folded_term)| {
-                            folded
-                                .contains(folded_term.as_str())
-                                .then(|| term.to_string())
-                        })
+                        .filter(|(_, folded_term)| folded.contains(folded_term.as_str()))
+                        .map(|(term, _)| term.to_string())
                         .collect(),
                 }
             })

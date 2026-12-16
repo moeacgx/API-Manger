@@ -218,6 +218,13 @@ async function mountPage(api: ReturnType<typeof makeApi>) {
 }
 
 /** 方案编辑、预算与手动执行是结果页角落里的次要入口；默认首屏只看证据与结果。 */
+async function chooseTest(wrapper: Awaited<ReturnType<typeof mountPage>>, name: string) {
+  const button = wrapper.get('[aria-label="选择测试项目"]').findAll('button').find(item => item.text() === name)!
+  await button.trigger('click')
+  await settle()
+  expect(button.attributes('aria-pressed')).toBe('true')
+}
+
 async function openPlans(wrapper: Awaited<ReturnType<typeof mountPage>>) {
   const entry = wrapper.find('[data-testid="plans-entry"]')
   expect(entry.exists()).toBe(true)
@@ -275,8 +282,9 @@ describe('模型测试页：同组线路各自独立', () => {
     })
     const wrapper = await mountPage(api)
 
-    // 当前方案名与启停状态只在方案视图里；默认结果页不占整行方案卡。
-    expect(wrapper.text()).not.toContain('文本可用性与缓存')
+    // 结果页显示历史所属方案，手动执行仍在方案管理中。
+    expect(wrapper.findAll('option').some(option => option.text() === '文本可用性与缓存')).toBe(true)
+    expect(wrapper.text()).not.toContain('手动执行')
 
     await openPlans(wrapper)
     expect(wrapper.text()).toContain('文本可用性与缓存')
@@ -551,6 +559,7 @@ describe('模型测试页：证据', () => {
     expect(table.text()).toContain('协议夹具 · 非实测')
     expect(wrapper.find('[data-testid="evidence-list"]').exists()).toBe(true)
     // 混合各渠道的每日总柱图已被「渠道质量对比」取代：页内不再有按日柱图。
+    await wrapper.findAll('button').find(button => button.text() === '渠道对比')!.trigger('click')
     expect(wrapper.find('[data-testid="channel-comparison"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="kind-chart"]').exists()).toBe(false)
 
@@ -597,16 +606,15 @@ describe('模型测试页：证据', () => {
     })
     const wrapper = await mountPage(api)
 
-    // 两个页签都来自已加载证据；没有「全部」合并页签，默认停在第一个类型。
-    const tabs = wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' ').trim())
+    // 顶部统一选择测项，历史沿用当前选择。
+    const tabs = wrapper.get('[aria-label="选择测试项目"]').findAll('button').map(button => button.text())
     expect(tabs.some((text) => text.startsWith('可用性'))).toBe(true)
-    expect(tabs.some((text) => text.startsWith('缓存稳定性'))).toBe(true)
+    expect(tabs).toContain('缓存')
     expect(tabs.some((text) => text.startsWith('全部'))).toBe(false)
     expect(wrapper.find('[data-testid="evidence-table"] tbody').findAll('tr')).toHaveLength(1)
     expect(wrapper.find('[data-testid="evidence-table"]').text()).toContain('可用性 结果')
 
-    const cacheTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('缓存稳定性'))!
-    await cacheTab.trigger('click')
+    await chooseTest(wrapper, '缓存')
 
     const body = wrapper.find('[data-testid="evidence-table"] tbody')
     expect(body.findAll('tr')).toHaveLength(1)
@@ -857,11 +865,10 @@ describe('模型测试页：默认结果优先', () => {
     expect(tabTexts.some((text) => text.includes('证据与结果'))).toBe(false)
     expect(tabTexts.some((text) => text.includes('方案与执行'))).toBe(false)
     expect(wrapper.text()).not.toContain('当前方案')
-    expect(wrapper.text()).not.toContain('管理方案')
     const entry = wrapper.find('[data-testid="plans-entry"]')
     expect(entry.exists()).toBe(true)
     expect(entry.element.tagName).toBe('BUTTON')
-    expect(entry.text()).toContain('方案与执行')
+    expect(entry.text()).toContain('管理方案')
     expect(wrapper.find('[data-testid="results-entry"]').exists()).toBe(false)
     for (const label of ['手动执行', '编辑', '停用']) {
       expect(
@@ -878,12 +885,14 @@ describe('模型测试页：默认结果优先', () => {
     // 展开后原有的测试类型、通过率与运行记录都可达。
     const rounds = wrapper.get('[data-testid="round-evidence"]')
     expect(rounds.element.tagName).toBe('DETAILS')
-    expect((rounds.element as HTMLDetailsElement).open).toBe(false)
+    expect((rounds.element as HTMLDetailsElement).open).toBe(true)
     expect(rounds.text()).toContain('每次运行与逐轮证据')
     expect(rounds.find('[data-testid="kind-summary"]').exists()).toBe(true)
     expect(rounds.find('[data-testid="evidence-table"]').exists()).toBe(true)
     expect(rounds.text()).toContain('可用性')
-    expect(rounds.text()).toContain('缓存稳定性')
+    expect(wrapper.get('[aria-label="选择测试项目"]').text()).toContain('缓存')
+    await rounds.find('summary').trigger('click')
+    expect((rounds.element as HTMLDetailsElement).open).toBe(false)
     await rounds.find('summary').trigger('click')
     expect((wrapper.get('[data-testid="round-evidence"]').element as HTMLDetailsElement).open).toBe(true)
     // 卡片在逐轮证据之前，默认视线先落在模型结果上。
@@ -897,10 +906,7 @@ describe('模型测试页：默认结果优先', () => {
     expect(summaryText()).toContain('100%')
     expect(summaryText()).toContain('通过 1 / 完成 1')
     expect(summaryText()).not.toContain('50%')
-    await wrapper
-      .findAll('[role="tab"]')
-      .find((tab) => tab.text().startsWith('缓存稳定性'))!
-      .trigger('click')
+    await chooseTest(wrapper, '缓存')
     expect(summaryText()).toContain('0%')
     expect(summaryText()).toContain('通过 0 / 完成 1')
     expect(summaryText()).toContain('样本 4 次')
@@ -922,10 +928,10 @@ describe('模型测试页：默认结果优先', () => {
     expect(headings).toContain('证据与运行记录')
     // 边界短句仍可见；统计口径与执行细则收进帮助入口。
     expect(wrapper.text()).toContain('通过只成为「待确认候选」')
-    expect(wrapper.text()).not.toContain('按测试类型分开统计')
+    expect(wrapper.text()).not.toContain('各测项独立统计')
     await wrapper.get('button[aria-label="统计口径与执行边界：说明"]').trigger('click')
     await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(document.body.textContent).toContain('按测试类型分开统计')
+    expect(document.body.textContent).toContain('各测项独立统计')
 
     wrapper.unmount()
     document.body.innerHTML = ''
@@ -1094,10 +1100,7 @@ describe('模型测试页：测项统计与渠道对比', () => {
     const wrapper = await mountPage(api)
 
     expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 1 / 完成 1')
-    await wrapper
-      .findAll('[role="tab"]')
-      .find((tab) => tab.text().startsWith('缓存稳定性'))!
-      .trigger('click')
+    await chooseTest(wrapper, '缓存')
     expect(wrapper.find('[data-testid="kind-summary"]').text()).toContain('通过 0 / 完成 1')
     expect(wrapper.find('[data-testid="kind-summary"]').text()).not.toContain('下钻')
 
@@ -1126,6 +1129,9 @@ describe('模型测试页：渠道质量对比联动', () => {
     await settle()
 
     // 方案版本来自当前方案；口径来自已加载的证据。
+    expect(fetchChannelComparison).not.toHaveBeenCalled()
+    await wrapper.findAll('button').find(button => button.text() === '渠道对比')!.trigger('click')
+    await settle()
     const base = fetchChannelComparison.mock.calls[0]![1]
     expect(base.planVersion).toBe(2)
     expect(base.checkKind).toBe('availability')
@@ -1194,21 +1200,26 @@ describe('模型测试页：撤权前发起的历史分页不能解锁旧证据'
     const pageButton = (text: string) =>
       wrapper.findAll('button').find((button) => button.text().trim() === text)
 
-    // 打开对比下钻与一条已缓存的逐轮证据，再让旧历史分页悬空。
-    await wrapper.find('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
-    await settle()
-    await details()[0]!.trigger('click')
-    await settle()
-    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+    // 历史分页仍在途时进入对比下钻，打开逐轮证据。
     await pageButton('加载更晚的证据')!.trigger('click')
     await settle()
     expect(fetchEvidence).toHaveBeenCalledTimes(2)
+    await pageButton('渠道对比')!.trigger('click')
+    await settle()
+    await wrapper.find('[data-testid="comparison-ranking"] [data-channel="cedar"]').trigger('click')
+    await settle()
+    await wrapper.get('[data-testid="group-rounds"] summary').trigger('click')
+    await wrapper.get('[data-testid="round-row"] button').trigger('click')
+    await settle()
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
 
     // 撤权：对比读取 403，抽屉立即关闭。
     control.revoked = true
     await wrapper.get('[data-testid="load-more-evidence"]').trigger('click')
     await settle()
     expect(document.querySelector('[role="dialog"]')).toBeNull()
+    await pageButton('测试记录')!.trigger('click')
+    await settle()
     expect(wrapper.find('[data-testid="evidence-revoked-note"]').exists()).toBe(true)
     return { wrapper, details, pageButton, pendingMore, fetchEvidence, control }
   }
@@ -1220,16 +1231,14 @@ describe('模型测试页：撤权前发起的历史分页不能解锁旧证据'
     await settle()
 
     // 旧请求已合入新数组、phase=ready、无错误——但请求代次早于撤权，门禁不能解开。
-    expect(wrapper.findAll('[data-testid="evidence-table"] tbody tr').length).toBeGreaterThan(2)
+    expect(wrapper.findAll('[data-testid="evidence-table"] tbody tr')).toHaveLength(0)
     expect(wrapper.find('[data-testid="evidence-revoked-note"]').exists()).toBe(true)
-    for (const button of details()) {
-      expect(button.attributes('disabled')).toBeDefined()
-      await button.trigger('click')
-    }
+    expect(details()).toHaveLength(0)
     const narrow = wrapper
       .findAll('[data-testid="evidence-list"] button')
       .filter((button) => button.text() === '查看证据')
-    for (const button of narrow) await button.trigger('click')
+    expect(narrow).toHaveLength(0)
+    expect(wrapper.find('[data-testid="model-card"]').exists()).toBe(false)
     await settle()
     expect(document.querySelector('[role="dialog"]')).toBeNull()
 

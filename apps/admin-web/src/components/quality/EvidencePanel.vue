@@ -284,9 +284,9 @@ const otherItems = computed(() => panelItems.value.filter((item) => checksOf(ite
 
 /** 应用筛选后某个测项可能整体消失：页签回落到仍然存在的第一个类型。 */
 const activeTab = computed<Tab | null>(() => {
-  if (requestedKind.value) return requestedKind.value
   const chosen = chosenTab.value
   if (chosen === 'other' && otherItems.value.length > 0) return 'other'
+  if (requestedKind.value) return requestedKind.value
   if (chosen && chosen !== 'other' && presentKinds.value.includes(chosen)) return chosen
   return presentKinds.value[0] ?? (otherItems.value.length > 0 ? 'other' : null)
 })
@@ -486,7 +486,10 @@ function revokeDerivedEvidence() {
   revokedAtSeq.value = props.state.requestSeq
 }
 
-watch(() => [props.activeKind, modelFilter.value, groupFilter.value], () => { selected.value = null })
+watch(() => [props.activeKind, modelFilter.value, groupFilter.value], () => {
+  selected.value = null
+  if (props.activeKind) chosenTab.value = null
+})
 
 watch(() => props.state.error, error => {
   if (error instanceof QualityApiError && (error.kind === 'unauthorized' || error.kind === 'forbidden')) revokeDerivedEvidence()
@@ -762,13 +765,13 @@ function errorCopy() {
         <div class="space-y-3 border-t px-3 py-3">
           <!-- 独立使用时在这里选择测项，页面内复用顶部选择。 -->
           <div
-            v-if="activeTab !== null && !props.activeKind"
+            v-if="activeTab !== null && (!requestedKind || otherItems.length > 0)"
             class="flex flex-wrap items-center gap-x-1 gap-y-1 border-b"
             role="tablist"
             aria-label="测试类型"
           >
             <button
-              v-for="kind in presentKinds"
+              v-for="kind in requestedKind ? [requestedKind] : presentKinds"
               :key="kind"
               type="button"
               role="tab"

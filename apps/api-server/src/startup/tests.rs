@@ -179,7 +179,7 @@ async fn all_business_families_are_closed_before_commit_without_running_original
         (
             Method::GET,
             "/api/v1/catalog/sites",
-            json!({"status":"unavailable"}),
+            json!({"error":{"code":"site_startup_pending","message":"站点目录启动检查尚未完成"}}),
         ),
         (
             Method::GET,

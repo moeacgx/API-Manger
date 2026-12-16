@@ -58,11 +58,26 @@ fn preserve_disabled_child_and_unresolved_channel() {
         .unwrap();
     assert!(p.sites.is_empty());
     assert_eq!(p.groups.len(), 0);
-    assert_eq!(p.facts[1]["target_id"], "group-10-101");
-    assert_eq!(p.facts[1]["disposition"], "reused");
-    assert_eq!(p.facts[2]["target_id"], "group-11-102");
-    assert_eq!(p.facts[2]["disposition"], "reused");
-    assert_eq!(p.facts[0]["disposition"], "reused");
+    let group_101 = p
+        .facts
+        .iter()
+        .find(|fact| fact["kind"] == "group_rates" && fact["data"]["id"] == "101")
+        .unwrap();
+    assert_eq!(group_101["target_id"], "group-10-101");
+    assert_eq!(group_101["disposition"], "reused");
+    let group_102 = p
+        .facts
+        .iter()
+        .find(|fact| fact["kind"] == "group_rates" && fact["data"]["id"] == "102")
+        .unwrap();
+    assert_eq!(group_102["target_id"], "group-11-102");
+    assert_eq!(group_102["disposition"], "reused");
+    let channel_10 = p
+        .facts
+        .iter()
+        .find(|fact| fact["kind"] == "channels" && fact["data"]["id"] == "10")
+        .unwrap();
+    assert_eq!(channel_10["disposition"], "reused");
 }
 
 fn evidence() -> Value {

@@ -142,7 +142,7 @@ try {
   }), '导航键盘焦点必须可见')
   await page.keyboard.press('Enter')
   await loadToken()
-  await page.getByRole('tab', { name: '模型', exact: true }).click()
+  await page.getByRole('tab', { name: '模型目录', exact: true }).click()
   const firstRow = page.getByRole('row').filter({ hasText: '首模型通过' })
   await expect(firstRow).toContainText('0.2×')
   const eligibility = await api(`catalog/lines/${lines[0].id}/eligibility?max_multiplier=0.25`)

@@ -42,33 +42,24 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-interface OpenDialogOptions {
-  /** 'default' 保留组件打开的默认页签；'profile' 让旧资料编辑用例直接停在站点资料。 */
-  tab?: 'default' | 'profile'
-}
-
 async function openDialog(
   api: MetadataApi,
   target: MetadataTarget = { kind: 'site', id: 's1', name: '星云样例站' },
   connectionApi: SiteConnectionApi = makeConnectionApi(),
-  options: OpenDialogOptions = {},
+  options: { accountId?: string } = {},
 ) {
   const wrapper = mount(MetadataEditorDialog, {
-    props: { open: true, target, api, connectionApi },
+    props: { open: true, target, api, connectionApi, accountId: options.accountId },
     attachTo: document.body,
   })
   await flushPromises()
-  // 站点默认停在「API 连接」；旧资料编辑用例先切到「站点资料」，
-  // 与默认页签相关的用例显式传 { tab: 'default' }。
-  if ((options.tab ?? 'profile') === 'profile' && target.kind === 'site') {
-    await selectTab('站点资料')
-  }
   return wrapper
 }
 
 function connectionFixture(overrides: Partial<SiteConnection> = {}): SiteConnection {
   return {
     site_id: 's1',
+    account_id: null,
     version: 2,
     platform: 'sub2api',
     availability: 'available',
@@ -80,7 +71,10 @@ function connectionFixture(overrides: Partial<SiteConnection> = {}): SiteConnect
 
 function makeConnectionApi(overrides: Partial<SiteConnectionApi> = {}): SiteConnectionApi {
   return {
-    fetchConnection: vi.fn(async (siteId) => connectionFixture({ site_id: siteId })),
+    fetchConnection: vi.fn(async (siteId, options) => connectionFixture({
+      site_id: siteId,
+      account_id: options?.accountId ?? null,
+    })),
     testConnection: vi.fn(),
     saveConnection: vi.fn(),
     ...overrides,
@@ -446,13 +440,35 @@ describe('资料编辑对话框：保存期间关闭门禁', () => {
 })
 
 describe('站点编辑：API 连接页签', () => {
+  it('未指定账号时只提供站点资料，不读取任何账号连接', async () => {
+    const connectionApi = makeConnectionApi()
+    await openDialog(makeApi(), undefined, connectionApi)
+    expect(tab('站点资料').getAttribute('aria-selected')).toBe('true')
+    expect(document.getElementById('metadata-name')).not.toBeNull()
+    expect(document.getElementById('site-connection-address')).toBeNull()
+    expect(connectionApi.fetchConnection).not.toHaveBeenCalled()
+  })
+
+  it('同站切换账号后重载连接并丢弃上一账号草稿', async () => {
+    const connectionApi = makeConnectionApi()
+    const wrapper = await openDialog(makeApi(), undefined, connectionApi, { accountId: 'account-1' })
+    await setInput('site-connection-secret', 'synthetic-draft')
+    await wrapper.setProps({ accountId: 'account-2' })
+    await flushPromises()
+    expect(connectionApi.fetchConnection).toHaveBeenLastCalledWith(
+      's1',
+      expect.objectContaining({ accountId: 'account-2' }),
+    )
+    expect(inputValue('site-connection-secret')).toBe('')
+  })
+
   it('站点编辑默认停在「API 连接」并读取当前连接', async () => {
     const connectionApi = makeConnectionApi()
-    await openDialog(makeApi(), undefined, connectionApi, { tab: 'default' })
+    await openDialog(makeApi(), undefined, connectionApi, { accountId: 'account-1' })
 
     expect(tab('API 连接').getAttribute('aria-selected')).toBe('true')
     expect(tab('站点资料').getAttribute('aria-selected')).toBe('false')
-    expect(connectionApi.fetchConnection).toHaveBeenCalledWith('s1', expect.anything())
+    expect(connectionApi.fetchConnection).toHaveBeenCalledWith('s1', expect.objectContaining({ accountId: 'account-1' }))
     expect(text()).toContain('上游连接')
     expect(text()).toContain('尚未保存连接')
     // 资料面板保留在 DOM 里但在未选中时隐藏，目录页的既有“编辑器已打开”判断不受影响。
@@ -463,7 +479,7 @@ describe('站点编辑：API 连接页签', () => {
   it('站点资料可切换并保留原保存流程，切回 API 连接会重新读取', async () => {
     const api = makeApi()
     const connectionApi = makeConnectionApi()
-    await openDialog(api, undefined, connectionApi, { tab: 'default' })
+    await openDialog(api, undefined, connectionApi, { accountId: 'account-1' })
 
     await selectTab('站点资料')
     expect(tab('站点资料').getAttribute('aria-selected')).toBe('true')
@@ -505,7 +521,7 @@ describe('站点编辑：API 连接页签', () => {
 
   it('关闭后重开仍默认「API 连接」，不残留上一次的连接草稿', async () => {
     const connectionApi = makeConnectionApi()
-    const wrapper = await openDialog(makeApi(), undefined, connectionApi, { tab: 'default' })
+    const wrapper = await openDialog(makeApi(), undefined, connectionApi, { accountId: 'account-1' })
 
     await setInput('site-connection-address', 'https://draft.example.org')
     await setInput('site-connection-account', 'admin')
@@ -530,23 +546,23 @@ describe('站点编辑：API 连接页签', () => {
       makeApi(),
       { kind: 'site', id: 's1', name: '站点 A' },
       connectionApi,
-      { tab: 'default' },
+      { accountId: 'account-1' },
     )
 
     await setInput('site-connection-address', 'https://draft.example.org')
     await setInput('site-connection-secret', 'draft-value')
 
-    await wrapper.setProps({ target: { kind: 'site', id: 's2', name: '站点 B' } })
+    await wrapper.setProps({ target: { kind: 'site', id: 's2', name: '站点 B' }, accountId: 'account-2' })
     await flushPromises()
 
     expect(tab('API 连接').getAttribute('aria-selected')).toBe('true')
-    expect(connectionApi.fetchConnection).toHaveBeenLastCalledWith('s2', expect.anything())
+    expect(connectionApi.fetchConnection).toHaveBeenLastCalledWith('s2', expect.objectContaining({ accountId: 'account-2' }))
     expect(inputValue('site-connection-address')).toBe('')
     expect(inputValue('site-connection-secret')).toBe('')
   })
 
   it('从站点切到分组时回到唯一资料表单，不显示页签', async () => {
-    const wrapper = await openDialog(makeApi(), undefined, makeConnectionApi(), { tab: 'default' })
+    const wrapper = await openDialog(makeApi(), undefined, makeConnectionApi(), { accountId: 'account-1' })
 
     await wrapper.setProps({ target: { kind: 'group', id: 'g1', name: '样例分组' } })
     await flushPromises()

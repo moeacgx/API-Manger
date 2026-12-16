@@ -97,18 +97,18 @@ describe('ChannelCatalog 页面', () => {
     )
     const wrapper = mount(ChannelCatalog, {
       attachTo: document.body,
-      props: { initialTab: 'collected', heading: '站点收录' },
+      props: { initialTab: 'collected', heading: '站点收录', management: true },
     })
     await flushPromises()
 
     const urls = spy.mock.calls.map(([input]) => String(input))
     expect(urls.some((url) => url.includes('/sites') && url.includes('collection_state=collected'))).toBe(true)
-    // 初始不读取模型线路；已收录、未收录与模型三个页签都还在。
+    // 初始不读取模型线路；管理页只展示站点管理视图。
     expect(urls.some((url) => url.includes('/catalog/lines'))).toBe(false)
     expect(document.body.textContent).toContain('已收录站点')
     expect(document.querySelector('#catalog-title')?.textContent).toBe('站点收录')
     const tabs = Array.from(document.querySelectorAll('[role="tab"]')).map((el) => el.textContent?.trim())
-    expect(tabs).toEqual(['模型', '已收录', '未收录'])
+    expect(tabs).toEqual(['全部站点', '已收录站点', '未收录站点'])
     wrapper.unmount()
   })
 
@@ -330,7 +330,13 @@ describe('ChannelCatalog 页面', () => {
     await wrapper.get('[aria-label="返回模型目录"]').trigger('click')
     await settle()
     expect(wrapper.find('[data-testid="model-lines-table"]').exists()).toBe(true)
-    expect(wrapper.findAll('[role="tab"]')).toHaveLength(3)
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text())).toEqual([
+      '模型目录',
+      '站点分组排行',
+      '全部站点',
+      '已收录站点',
+      '未收录站点',
+    ])
     expect(wrapper.find('[data-testid="model-detail-overview"]').exists()).toBe(false)
     // 回到目录：目录标题行回来，外壳恢复通用页名。
     expect(wrapper.find('#catalog-title').exists()).toBe(true)

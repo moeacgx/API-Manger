@@ -121,7 +121,7 @@ function buttonByLabel(label: string): HTMLButtonElement | undefined {
 async function openDrawer() {
   // 目录默认停在“模型”页签：站点列表在“已收录”里。
   // Tabs 触发器和 Radix/Reka 一致，用 mousedown 激活。
-  const tab = buttonByText('已收录')!
+  const tab = buttonByText('已收录站点')!
   tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
   tab.click()
   await flushPromises()

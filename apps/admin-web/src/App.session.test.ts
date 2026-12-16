@@ -529,7 +529,7 @@ describe('401 清理与 403 保持', () => {
     server.session = null
     server.lineName = 'NEW-MODEL'
     const tab = Array.from(document.querySelectorAll<HTMLElement>('[role=tab]')).find(
-      (el) => el.textContent?.trim() === '已收录',
+      (el) => el.textContent?.trim() === '已收录站点',
     )!
     tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
     await settle()

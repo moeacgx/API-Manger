@@ -568,7 +568,7 @@ function onIconMode(mode: IconDraftMode) {
           </form>
             </TabsContent>
             <TabsContent v-if="kind === 'site' && accountId" value="api" class="space-y-4">
-              <SiteApiConnectionPanel :site-id="record.id" :account-id="accountId" :api="connectionApi" />
+              <SiteApiConnectionPanel :key="JSON.stringify([record.id, accountId])" :site-id="record.id" :account-id="accountId" :api="connectionApi" />
             </TabsContent>
           </Tabs>
         </template>

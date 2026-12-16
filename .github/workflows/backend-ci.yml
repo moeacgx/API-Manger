@@ -91,7 +91,9 @@ jobs:
           POSTGRES_DB: ${{ matrix.id == 'migration' && 'migration_ledger_fixture' || 'api_manger_dev' }}
         ports:
           - 5432:5432
+        # Keep orphaned processes away from PostgreSQL 18's crash handler as PID 1.
         options: >-
+          ${{ matrix.id == 'remaining' && '--init' || '' }}
           --health-cmd "pg_isready -U api_manger_dev -d ${{ matrix.id == 'migration' && 'migration_ledger_fixture' || 'api_manger_dev' }}"
           --health-interval 5s
           --health-timeout 3s
@@ -145,6 +147,9 @@ jobs:
         run: |
           if [ "${{ matrix.id }}" = api-core ]; then
             cargo test $TEST_ARGS --no-fail-fast -- --test-threads=1
+          elif [ "${{ matrix.id }}" = remaining ]; then
+            # Serialize independent SQLx database migrations within each target.
+            cargo test $TEST_ARGS --tests --no-fail-fast -- --test-threads=1
           else
             cargo test $TEST_ARGS --tests --no-fail-fast
           fi

@@ -576,8 +576,8 @@ async fn scenario(pool: PgPool) {
     // 名称投影必须和报价共用资格；不合格记录仍留在原覆盖计数中。
     for (change, restore) in [
         (
-            "UPDATE catalog_site_api_connections SET account_id=NULL,envelope_scope='legacy_site' WHERE site_id=$1",
-            "UPDATE catalog_site_api_connections SET account_id=(SELECT id FROM catalog_upstream_accounts WHERE site_id=$1),envelope_scope='account' WHERE site_id=$1",
+            "DELETE FROM catalog_site_api_connections WHERE site_id=$1",
+            "INSERT INTO catalog_site_api_connections(site_id,account_id,envelope_scope,version,api_base_url,method,sealed,verified_at) SELECT site_id,id,'account',1,'https://connected.example.test','key',decode(repeat('ab',33),'hex'),clock_timestamp() FROM catalog_upstream_accounts WHERE site_id=$1",
         ),
         (
             "UPDATE catalog_sites SET review_required=true WHERE id=$1",

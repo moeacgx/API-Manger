@@ -107,13 +107,12 @@ impl RuleSpec {
         if let Some(max) = self.max_multiplier {
             validate_max(max)?;
         }
-        if let Some(min) = self.min_multiplier {
-            if min < Decimal::ZERO
+        if let Some(min) = self.min_multiplier
+            && (min < Decimal::ZERO
                 || min.scale() > 12
-                || self.max_multiplier.is_some_and(|m| m < min)
-            {
-                return Err(Error::Invalid);
-            }
+                || self.max_multiplier.is_some_and(|m| m < min))
+        {
+            return Err(Error::Invalid);
         }
         if !valid_name(&self.name)
             || self.tag_keys.is_empty()

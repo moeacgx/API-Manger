@@ -110,7 +110,6 @@ fn proof_and_ciphertext_are_bound_to_exact_context() {
     let initial = Binding {
         site_id: "site-a",
         account_id: None,
-        account_id: None,
         cookie: "session-a",
         url: &base,
         draft: &input,

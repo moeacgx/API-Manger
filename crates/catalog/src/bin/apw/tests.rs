@@ -26,7 +26,9 @@ fn require_named_fields_and_explicit_nulls() {
 #[test]
 fn preserve_disabled_child_and_unresolved_channel() {
     let s = parse(sample().to_string().as_bytes()).unwrap();
-    let p = s.project("batch", &BTreeMap::new(), Utc::now()).unwrap();
+    let p = s
+        .project("batch", &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), Utc::now())
+        .unwrap();
     assert_eq!(
         (p.sites.len(), p.groups.len(), p.unresolved, p.facts.len()),
         (1, 2, 1, 5)
@@ -40,11 +42,20 @@ fn preserve_disabled_child_and_unresolved_channel() {
         .project(
             "batch",
             &BTreeMap::from([("https://relay.example".into(), "existing".into())]),
+            &BTreeMap::from([
+                (("10".into(), "101".into()), "group-10-101".into()),
+                (("11".into(), "102".into()), "group-11-102".into()),
+            ]),
+            &BTreeMap::new(),
             Utc::now(),
         )
         .unwrap();
     assert!(p.sites.is_empty());
-    assert_eq!(p.groups[0]["site_id"], "existing");
+    assert_eq!(p.groups.len(), 0);
+    assert_eq!(p.facts[1]["target_id"], "group-10-101");
+    assert_eq!(p.facts[1]["disposition"], "reused");
+    assert_eq!(p.facts[2]["target_id"], "group-11-102");
+    assert_eq!(p.facts[2]["disposition"], "reused");
     assert_eq!(p.facts[0]["disposition"], "reused");
 }
 
@@ -60,7 +71,9 @@ fn evidence() -> Value {
 fn no_cartesian_join_and_no_implicit_quote() {
     let mut v = evidence();
     let s = parse(v.to_string().as_bytes()).unwrap();
-    let p = s.project("batch", &BTreeMap::new(), Utc::now()).unwrap();
+    let p = s
+        .project("batch", &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), Utc::now())
+        .unwrap();
     assert!(p.lines.is_empty() && p.quotes.is_empty());
     let price = &p
         .facts
@@ -72,7 +85,9 @@ fn no_cartesian_join_and_no_implicit_quote() {
     v["counts"]["model_links"] = json!(1);
     v["model_links"] = json!([{"group_rate_id":"101","channel_id":"10","model_key":"m","relation":"selected","token_entry_ids":["30"],"evidence_ref":"review_1"}]);
     let s = parse(v.to_string().as_bytes()).unwrap();
-    let p = s.project("batch", &BTreeMap::new(), Utc::now()).unwrap();
+    let p = s
+        .project("batch", &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), Utc::now())
+        .unwrap();
     assert_eq!(p.lines.len(), 1);
     assert!(p.quotes.is_empty());
     v["model_links"][0]["group_rate_id"] = json!("102");
@@ -90,7 +105,9 @@ fn review_must_be_exact_and_comparable() {
     v["counts"]["model_links"] = json!(1);
     v["model_links"] = json!([{"group_rate_id":"101","channel_id":"10","model_key":"m","relation":"main","token_entry_ids":["30"],"evidence_ref":"review_1"}]);
     let s = parse(v.to_string().as_bytes()).unwrap();
-    let p = s.project("batch", &BTreeMap::new(), Utc::now()).unwrap();
+    let p = s
+        .project("batch", &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), Utc::now())
+        .unwrap();
     assert_eq!(p.quotes[0]["rank_multiplier"], "0.12");
     v["quote_reviews"][0]["already_effective"] = json!(true);
     assert!(parse(v.to_string().as_bytes()).is_err());

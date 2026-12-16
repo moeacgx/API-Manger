@@ -218,6 +218,15 @@ async fn scenario(pool: PgPool) {
         })
         .await
         .unwrap();
+    let account: String = sqlx::query_scalar(
+        "INSERT INTO catalog_upstream_accounts(site_id,display_name) VALUES($1,'fixture account') RETURNING id",
+    )
+    .bind(&site.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO catalog_site_api_connections(site_id,account_id,envelope_scope,version,api_base_url,method,sealed,verified_at) VALUES($1,$2,'account',1,'https://connected.example.test','key',decode(repeat('ab',33),'hex'),clock_timestamp())")
+        .bind(&site.id).bind(&account).execute(&pool).await.unwrap();
     catalog.collect_site(&site.id).await.unwrap();
     catalog
         .set_authorization(&site.id, "authorized")
@@ -566,14 +575,18 @@ async fn scenario(pool: PgPool) {
     assert!(missing_item["minimum_comparable"].is_null());
     // 名称投影必须和报价共用资格；不合格记录仍留在原覆盖计数中。
     for (change, restore) in [
-        ("collected=false", "collected=true"),
-        ("review_required=true", "review_required=false"),
+        ("UPDATE catalog_site_api_connections SET account_id=NULL,envelope_scope='legacy_site' WHERE site_id=$1",
+         "UPDATE catalog_site_api_connections SET account_id=(SELECT id FROM catalog_upstream_accounts WHERE site_id=$1),envelope_scope='account' WHERE site_id=$1"),
         (
-            "authorization_state='expired'",
-            "authorization_state='authorized'",
+            "UPDATE catalog_sites SET review_required=true WHERE id=$1",
+            "UPDATE catalog_sites SET review_required=false WHERE id=$1",
+        ),
+        (
+            "UPDATE catalog_sites SET authorization_state='expired' WHERE id=$1",
+            "UPDATE catalog_sites SET authorization_state='authorized' WHERE id=$1",
         ),
     ] {
-        sqlx::query(&format!("UPDATE catalog_sites SET {change} WHERE id=$1"))
+        sqlx::query(change)
             .bind(&site.id)
             .execute(&pool)
             .await
@@ -590,7 +603,7 @@ async fn scenario(pool: PgPool) {
                 .to_string()
                 .contains("收藏测试站")
         );
-        sqlx::query(&format!("UPDATE catalog_sites SET {restore} WHERE id=$1"))
+        sqlx::query(restore)
             .bind(&site.id)
             .execute(&pool)
             .await

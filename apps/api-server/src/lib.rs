@@ -1556,6 +1556,15 @@ mod tests {
                 .await
                 .unwrap();
             if index % 2 == 0 {
+                let account: String = sqlx::query_scalar(
+                    "INSERT INTO catalog_upstream_accounts(site_id,display_name) VALUES($1,'fixture account') RETURNING id",
+                )
+                .bind(&snapshot.site_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO catalog_site_api_connections(site_id,account_id,envelope_scope,version,api_base_url,method,sealed,verified_at) VALUES($1,$2,'account',1,'https://connected.example.test','key',decode(repeat('ab',33),'hex'),clock_timestamp())")
+                    .bind(&snapshot.site_id).bind(account).execute(&pool).await.unwrap();
                 catalog.collect_site(&snapshot.site_id).await.unwrap();
                 collected.push(snapshot.site_id);
             } else {

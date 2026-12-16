@@ -105,6 +105,16 @@ async fn confirmed_homepage_merges_sources_but_names_and_api_gateways_do_not() {
         catalog.record_snapshot(replay).await.unwrap().snapshot_id,
         one.snapshot_id
     );
+    assert!(catalog.collect_site(&one.site_id).await.is_err());
+    let account: String = sqlx::query_scalar(
+        "INSERT INTO catalog_upstream_accounts(site_id,display_name) VALUES($1,'fixture account') RETURNING id",
+    )
+    .bind(&one.site_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO catalog_site_api_connections(site_id,account_id,envelope_scope,version,api_base_url,method,sealed,verified_at) VALUES($1,$2,'account',1,'https://connected.example.test','key',decode(repeat('ab',33),'hex'),clock_timestamp())")
+        .bind(&one.site_id).bind(&account).execute(&pool).await.unwrap();
     let original = catalog.collect_site(&one.site_id).await.unwrap();
     catalog
         .set_authorization(&one.site_id, "authorized")

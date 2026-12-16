@@ -88,7 +88,7 @@ describe('报价口径', () => {
     expect(collectionStatus('uncollected').text).toBe('未收录')
     expect(authorizationStatus('authorized').text).toBe('已授权')
     expect(authorizationStatus('expired').text).toBe('授权过期')
-    expect(authorizationStatus('unconfigured').text).toBe('未配置接入')
+    expect(authorizationStatus('unconfigured').text).toBe('尚未授权')
     expect(listingStatus(true).text).toBe('已上架')
     expect(listingStatus(false).text).toBe('未上架')
   })

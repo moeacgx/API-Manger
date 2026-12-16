@@ -399,13 +399,14 @@ describe('角色边界与两个目录页的状态隔离', () => {
     expect(document.body.textContent).toContain('已收录站点')
     // 未收录仍可切换。
     const tabs = Array.from(document.querySelectorAll('[role="tab"]')).map((el) => el.textContent?.trim())
-    expect(tabs).toContain('未收录')
-    expect(tabs).toContain('模型')
+    expect(tabs).toEqual(['全部站点', '已收录站点', '未收录站点'])
 
     buttonByText('渠道与分组').click()
     await settle()
     expect(document.querySelector('h1')?.textContent).toBe('渠道与分组')
     // 渠道与分组仍按模型浏览，显示模型线路而不是站点列表。
+    expect(Array.from(document.querySelectorAll('[role="tab"]'), el => el.textContent?.trim()))
+      .toEqual(['模型目录', '站点分组排行', '全部站点', '已收录站点', '未收录站点'])
     expect(document.body.textContent).toContain('MODEL-X')
     const lineReads = log.filter((entry) => entry.path.startsWith('/api/v1/catalog/lines'))
     expect(lineReads.length).toBeGreaterThanOrEqual(1)
@@ -415,6 +416,6 @@ describe('角色边界与两个目录页的状态隔离', () => {
     await settle()
     expect(document.querySelector('h1')?.textContent).toBe('渠道管理')
     expect(document.body.textContent).toContain('已收录站点')
-    expect(document.querySelector('#catalog-title')?.textContent).toBe('站点收录')
+    expect(document.querySelector('#catalog-title')?.textContent).toBe('站点与账号维护')
   })
 })

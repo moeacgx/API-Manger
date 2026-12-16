@@ -504,7 +504,7 @@ impl QualityJobs {
     }
 
     async fn review_candidate(
-        mut tx: &mut PgConnection,
+        tx: &mut PgConnection,
         id: &str,
         reader: Option<&Self>,
     ) -> Result<Value, Error> {
@@ -516,10 +516,10 @@ impl QualityJobs {
         let key: String = row.try_get("plan_key")?;
         let version: i64 = row.try_get("plan_version")?;
         if let Some(service) = reader {
-            service.scope(&mut tx, &key, version, false).await?;
+            service.scope(tx, &key, version, false).await?;
         }
         let snapshot = scoped_snapshot(
-            &mut tx,
+            tx,
             &key,
             version,
             row.try_get("line_id")?,
@@ -534,17 +534,17 @@ impl QualityJobs {
             .fetch_one(&mut *tx)
             .await?;
         let authority = crate::worker::worker_authority(
-            &mut tx,
+            tx,
             actor,
             snapshot.as_ref().and_then(|s| s.instance_id),
         )
         .await?;
         let authority = if let Some(snapshot) = &snapshot {
-            authority && crate::worker::credential_authority(&mut tx, actor, snapshot).await?
+            authority && crate::worker::credential_authority(tx, actor, snapshot).await?
         } else {
             false
         };
-        let (current, spec) = lock_plan(&mut tx, &key).await?;
+        let (current, spec) = lock_plan(tx, &key).await?;
         let mut reason = "insufficient_evidence";
         let mut evidence_ids = Vec::new();
         if let Some(snapshot) = snapshot {
@@ -554,7 +554,7 @@ impl QualityJobs {
                 reason = "scope_revoked";
             } else if current != version || !spec.enabled {
                 reason = "plan_changed";
-            } else if let Some(blocked) = current_target(&mut tx, &snapshot, false).await? {
+            } else if let Some(blocked) = current_target(tx, &snapshot, false).await? {
                 reason = blocked;
             } else if spec.selections.iter().any(|s| {
                 s.line_id == snapshot.binding.line_id

@@ -1351,13 +1351,18 @@ fn intake_select() -> String {
 }
 fn intake_candidate(row: &PgRow) -> Result<crate::domain::IntakeCandidate, Error> {
     let mut quote = quote_input(row)?;
+    let now = Utc::now();
+    // Already expired at insertion: no ranking value, but the verification
+    // timestamp must survive so eligibility reports the stale quote.
+    let expired = quote.valid_until.is_some_and(|until| until <= now);
     if !row
         .try_get::<Option<bool>, _>("rank_ready")?
         .unwrap_or(false)
-        || row
-            .try_get::<Option<String>, _>("rank_multiplier")?
-            .is_none()
-        || quote.validate(Utc::now()).is_err()
+        || (!expired
+            && row
+                .try_get::<Option<String>, _>("rank_multiplier")?
+                .is_none())
+        || quote.validate(now).is_err()
     {
         quote.checked_at = None;
     }

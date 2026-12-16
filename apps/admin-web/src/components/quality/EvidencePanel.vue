@@ -527,7 +527,11 @@ function errorCopy() {
       <Button size="sm" :variant="historyView === 'comparison' ? 'default' : 'outline'" :aria-pressed="historyView === 'comparison'" @click="historyView = 'comparison'">渠道对比</Button>
     </div>
     <p v-if="historyView === 'comparison'" class="text-xs text-muted-foreground">模型与分组筛选限定已加载记录及比较口径的发现。渠道对比仍使用服务端完整口径汇总，精确分组与日期在渠道下钻中查看，不把本地筛选当作服务端统计分母。</p>
-    <p v-if="state.phase === 'ready' && state.items.length > 0 && panelItems.length === 0" class="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+    <Alert v-if="historyView === 'comparison' && evidenceBlocked" variant="destructive" data-testid="comparison-revoked">
+      <AlertTitle>读取授权已撤销或不足</AlertTitle>
+      <AlertDescription>此前读取的证据已隐藏。请重新确认授权并刷新历史记录。</AlertDescription>
+    </Alert>
+    <p v-else-if="state.phase === 'ready' && state.items.length > 0 && panelItems.length === 0" class="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
       当前测项、模型或分组下没有可展示记录。无有效样本时通过率显示为“—”。
     </p>
 
@@ -635,7 +639,7 @@ function errorCopy() {
       <!-- 已加载为空：渠道对比入口仍在，明确说明没有可比历史、范围只来自已加载证据，不假装没有数据或覆盖全历史；
          清除筛选沿用上面的现有按钮，这里只补充“加载更多”。 -->
       <ChannelComparisonPanel
-        v-if="historyView === 'comparison'"
+        v-if="historyView === 'comparison' && !evidenceBlocked"
         :plan-key="state.key"
         :plan-version="planVersion ?? null"
         :items="state.items"
@@ -667,7 +671,7 @@ function errorCopy() {
 
       <!-- 渠道质量对比：服务端有界汇总，排行 → 日期 → 精确分组与逐轮证据；取代原先混合各渠道的每日总柱图。 -->
       <ChannelComparisonPanel
-        v-if="historyView === 'comparison'"
+        v-if="historyView === 'comparison' && !evidenceBlocked"
         :plan-key="state.key"
         :plan-version="planVersion ?? null"
         :items="panelItems"

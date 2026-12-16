@@ -159,10 +159,7 @@ pub(super) async fn list(
                         && ids.as_ref() == Some(&v["candidate"]["evidence_ids"])
                         && ids.as_ref() == Some(&saved["evidence_ids"])
                         && v["candidate"]["snapshot"]["binding"]["expected_model"]
-                            == facts["model"] =>
-                {
-                    ()
-                }
+                            == facts["model"] => {}
                 Err(api_manger_quality_jobs::Error::Unavailable) => {
                     return Err(IntakeError::Unavailable.into());
                 }

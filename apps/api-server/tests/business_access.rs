@@ -330,10 +330,22 @@ async fn business_access_body(pool: &PgPool, case: Option<approval_lock_leases::
     let site_id = site["id"].as_str().unwrap();
     let collect_path = format!("/api/v1/catalog/sites/{site_id}/collect");
     assert_eq!(
-        call(&app, "POST", &collect_path, Some(&admin_cookie), origin, Value::Null).await.0,
+        call(
+            &app,
+            "POST",
+            &collect_path,
+            Some(&admin_cookie),
+            origin,
+            Value::Null
+        )
+        .await
+        .0,
         StatusCode::CONFLICT
     );
-    Catalog::new(pool.clone()).fixture_connect(site_id).await.unwrap();
+    Catalog::new(pool.clone())
+        .fixture_connect(site_id)
+        .await
+        .unwrap();
     let (status, collected_site) = call(
         &app,
         "POST",

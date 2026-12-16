@@ -168,9 +168,24 @@ try {
   await loadToken()
   const before = await api('intake/jobs')
   await expect(page.getByText('隔离验收规则', { exact: true })).toBeVisible()
-  const previewReply = page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/preview'))
-  await page.getByRole('button', { name: '预览', exact: true }).click()
-  const preview = await (await previewReply).json()
+  const previewButton = page.getByRole('button', { name: '预览', exact: true })
+  await expect(previewButton).toBeEnabled()
+  const previewPath = `/api/v1/intake/rules/${encodeURIComponent(id)}/preview`
+  const isPreview = req => req.method() === 'POST' && new URL(req.url()).pathname === previewPath
+  const logPreview = req => { if (isPreview(req)) console.log('规则预览 POST 已发出') }
+  const logFailure = req => { if (isPreview(req)) console.log('规则预览 POST 网络失败或取消') }
+  page.on('request', logPreview)
+  page.on('requestfailed', logFailure)
+  const [previewReply] = await Promise.all([
+    page.waitForResponse(r => isPreview(r.request())),
+    previewButton.click(),
+  ])
+  page.off('request', logPreview)
+  page.off('requestfailed', logFailure)
+  assert.equal(previewReply.status(), 200)
+  const preview = await previewReply.json()
+  assert.equal(preview.rule_id, id)
+  assert.equal(preview.page, 1)
   assert.equal(preview.eligible_models, 2)
   assert.equal(preview.blocked_models, 1)
   await expect(page.getByRole('dialog')).toContainText('multiplier_exceeded')

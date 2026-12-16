@@ -455,17 +455,21 @@ impl Intake {
             let mut items = Vec::new();
             let (mut total, mut eligible_models, mut matched_groups) = (0, 0, 0);
             let mut last_matched_group: Option<String> = None;
+            const BATCH_SIZE: usize = 100;
             loop {
                 let candidates = Catalog::intake_page_on(
                     &mut tx,
                     cursor.as_ref().map(|c| (c.0.as_str(), c.1.as_str())),
-                    100,
+                    BATCH_SIZE as i64,
                     None,
                 )
                 .await?;
                 if candidates.is_empty() {
                     break;
                 }
+                // REPEATABLE READ: a short SQL page exhausts this snapshot.
+                // Count raw candidates before applying actor visibility below.
+                let last_page = candidates.len() < BATCH_SIZE;
                 let groups = candidates
                     .iter()
                     .map(|c| c.group_id.clone())
@@ -502,6 +506,9 @@ impl Intake {
                         items.push(item);
                     }
                     total += 1;
+                }
+                if last_page {
+                    break;
                 }
             }
             tx.commit().await?;

@@ -139,7 +139,13 @@ fn no_cartesian_join_and_no_implicit_quote() {
         )
         .unwrap();
     assert!(reused.lines.is_empty());
-    assert_eq!(reused.quotes[0]["line_id"], "line-account-10");
+    let reused_line = reused
+        .facts
+        .iter()
+        .find(|fact| fact["kind"] == "model_links")
+        .unwrap();
+    assert_eq!(reused_line["target_id"], "line-account-10");
+    assert_eq!(reused_line["disposition"], "reused");
     v["model_links"][0]["group_rate_id"] = json!("102");
     assert!(parse(v.to_string().as_bytes()).is_err());
     v["model_links"][0]["channel_id"] = json!("11");

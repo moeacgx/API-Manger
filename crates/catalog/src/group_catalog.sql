@@ -36,6 +36,11 @@ options AS (
       AND r.target_id=ag.group_id AND r.disposition IN ('created','reused')
       AND r.digest=encode(sha256(convert_to(f.data::text,'UTF8')),'hex')
     WHERE $16 IS NOT NULL AND a.site_id=$12::text AND ($13::text IS NULL OR a.id=$13)
+), sync_scope AS MATERIALIZED (
+    SELECT j.*,a.display_name FROM catalog_current_account_sync j
+    JOIN catalog_account_directory a ON a.site_id=j.site_id AND a.id=j.account_id
+    WHERE $17::text IS NOT NULL AND j.site_id=$12 AND j.account_id=$13 AND j.resource='catalog'
+      AND j.revision::text=$17 AND j.snapshot_id IS NOT NULL AND (a.actor_id IS NULL OR a.actor_id=$11)
 ), identities AS (
     -- A live group has at most one account mapping (PK group_id). Archived
     -- accounts are represented only by their source/channel/original group.
@@ -50,7 +55,7 @@ options AS (
     FROM catalog_groups g
     LEFT JOIN catalog_account_groups ag ON ag.site_id=g.site_id AND ag.group_id=g.id
     LEFT JOIN catalog_upstream_accounts account ON account.site_id=ag.site_id AND account.id=ag.account_id
-    WHERE (account.actor_id IS NULL OR account.actor_id=$11) AND (account.apw_batch IS NULL OR (
+    WHERE $17 IS NULL AND (account.actor_id IS NULL OR account.actor_id=$11) AND (account.apw_batch IS NULL OR (
       $16 IS NOT NULL AND EXISTS (SELECT FROM catalog_account_directory d WHERE d.id=account.id)
       AND NOT EXISTS (SELECT FROM catalog_apw_receipts r WHERE r.kind='group_rates' AND r.target_id=g.id)))
     UNION ALL
@@ -60,7 +65,7 @@ options AS (
       NULL::text,a.channel_data,a.group_data,a.snapshot_id,a.source_revision,a.exported_at
     FROM archived a LEFT JOIN catalog_account_directory account
       ON account.source_instance=a.source_instance AND account.channel_id=a.channel_id
-    WHERE (account.actor_id IS NULL OR account.actor_id=$11) AND ($16 IS NULL OR EXISTS (
+    WHERE $17 IS NULL AND (account.actor_id IS NULL OR account.actor_id=$11) AND ($16 IS NULL OR EXISTS (
       SELECT FROM scoped_edges e WHERE e.batch=a.batch AND e.account_id=account.id
         AND e.group_id=a.group_id AND e.upstream_key=a.group_data->>'id'))
     UNION ALL
@@ -68,7 +73,16 @@ options AS (
       p.site_id,NULL::text,NULL::text,NULL::text,NULL::text,NULL::text,p.group_key,p.group_name,p.group_key,
       NULL::jsonb,NULL::jsonb,NULL::text,NULL::text,NULL::timestamptz
     FROM public_groups p
-    WHERE NOT EXISTS (SELECT FROM catalog_groups g WHERE g.site_id=p.site_id AND g.upstream_key=p.group_key)
+    WHERE $17 IS NULL AND NOT EXISTS (SELECT FROM catalog_groups g WHERE g.site_id=p.site_id AND g.upstream_key=p.group_key)
+    UNION ALL
+    -- 实时读取只通过账号内明确登记的上游键关联。导入批次的组 ID 只在原归档中有效。
+    SELECT 'sync:'||jsonb_build_array(s.site_id,s.account_id,item->>'key')::text,
+      'account_group',s.site_id,s.account_id,s.display_name,NULL::text,NULL::text,ag.group_id,
+      item->>'key',item->>'name',NULL::text,NULL::jsonb,item,s.snapshot_id::text,'ready',s.success_at
+    FROM sync_scope s CROSS JOIN LATERAL jsonb_array_elements(s.items) AS groups(item)
+    LEFT JOIN catalog_account_groups ag ON ag.site_id=s.site_id AND ag.account_id=s.account_id
+      AND ag.upstream_key=item->>'key' AND NOT EXISTS (
+        SELECT FROM catalog_apw_receipts r WHERE r.kind='group_rates' AND r.target_id=ag.group_id)
 ), candidates AS MATERIALIZED (
     SELECT i.*,s.name AS site_name,s.entry_url,s.authorization_state,
       CASE WHEN s.id IS NULL THEN 'unknown' WHEN s.collected THEN 'collected' ELSE 'uncollected' END AS collection_state
@@ -130,7 +144,12 @@ options AS (
     ) a(name) WHERE a.name IS NOT NULL
 ), members AS MATERIALIZED (
     SELECT w.row_key,w.group_id,l.id AS line_id,l.model_key,l.model_name,l.listed
-    FROM work w JOIN catalog_lines l ON l.group_id=w.group_id WHERE w.source_instance IS NULL
+    FROM work w JOIN catalog_lines l ON l.group_id=w.group_id WHERE w.source_instance IS NULL AND $17 IS NULL
+    UNION ALL
+    SELECT w.row_key,w.group_id,l.id,m.key,coalesce(l.model_name,m.key),l.listed
+    FROM work w CROSS JOIN LATERAL jsonb_array_elements_text(w.group_data->'models') m(key)
+    LEFT JOIN catalog_lines l ON l.group_id=w.group_id AND l.model_key=m.key
+    WHERE $17 IS NOT NULL
     UNION ALL
     SELECT w.row_key,w.group_id,c.id,l.model_key,coalesce(c.model_name,l.model_key),c.listed
     FROM (SELECT DISTINCT row_key,model_key FROM links) l JOIN work w USING(row_key)
@@ -205,10 +224,12 @@ options AS (
       coalesce(m.assignments,'[]'::jsonb) AS vendor_assignments,coalesce(m.manual_assignments,'[]'::jsonb) AS group_vendor_assignments,
       m.selected_vendor AS vendor_key,coalesce(a.names,ARRAY[]::text[]) AS aliases,
       (SELECT count(*) FROM catalog_lines line WHERE line.group_id=w.group_id AND line.listed) AS listed_line_count,
-      CASE WHEN w.source_instance IS NOT NULL THEN av.raw_multiplier ELSE p.raw_multiplier END AS raw_multiplier,
+      CASE WHEN $17 IS NOT NULL THEN w.group_data->>'raw_multiplier'
+           WHEN w.source_instance IS NOT NULL THEN av.raw_multiplier ELSE p.raw_multiplier END AS raw_multiplier,
       CASE WHEN w.record_kind='public_reference' THEN 'public_reference'
            WHEN $7::text IS NULL THEN 'select_model' WHEN l.id IS NULL THEN 'model_not_linked'
-           WHEN q.id IS NULL THEN 'unknown' WHEN q.checked_at IS NULL OR NOT q.rank_ready THEN 'unverified'
+           WHEN q.id IS NULL THEN 'unknown'
+           WHEN q.checked_at IS NULL OR q.checked_at>statement_timestamp() OR NOT q.rank_ready THEN 'unverified'
            WHEN q.valid_until IS NULL OR q.valid_until<=statement_timestamp() THEN 'stale'
            WHEN q.rank_multiplier IS NULL THEN 'unknown'
            WHEN q.currency IS DISTINCT FROM 'CNY' OR q.billing_unit IS DISTINCT FROM 'token_reference' THEN 'incomparable'
@@ -229,6 +250,8 @@ options AS (
     LEFT JOIN public_details p ON p.site_id=w.site_id AND p.group_key=w.public_key
     LEFT JOIN catalog_lines l ON w.collection_state='collected' AND l.group_id=w.group_id AND l.model_key=$7
     LEFT JOIN catalog_quotes q ON q.line_id=l.id AND q.id=l.current_quote_id
+      AND ($17 IS NULL OR (w.source_revision='ready' AND q.checked_at<=statement_timestamp()
+          AND q.nominal_multiplier=(w.group_data->>'raw_multiplier')::numeric))
 ), classified AS (
     SELECT d.*,CASE WHEN $16 IS NULL THEN NULL
       WHEN cardinality(vendor_keys)>1 THEN 'mixed'
@@ -299,7 +322,10 @@ SELECT jsonb_build_object(
     'nominal_multiplier',p.nominal_multiplier,'effective_multiplier',p.effective_multiplier,
     'currency',p.currency,'billing_unit',p.billing_unit,'checked_at',p.checked_at,
     'price_rank',p.price_rank,'rank_state',p.rank_state,
-    'source_references',CASE WHEN p.source_instance IS NULL THEN p.citations ELSE jsonb_build_array(jsonb_build_object(
+    'source_references',CASE WHEN $17 IS NOT NULL THEN jsonb_build_array(jsonb_build_object(
+      'source','New API','stable_id',p.upstream_key,'snapshot_id',p.snapshot_id,'url',NULL::text,
+      'captured_at',p.exported_at,'review_required',p.source_revision<>'ready','raw_multiplier',p.raw_multiplier))
+      WHEN p.source_instance IS NULL THEN p.citations ELSE jsonb_build_array(jsonb_build_object(
       'source',p.source_instance,'stable_id',p.channel_id||'/'||p.upstream_key,'snapshot_id',p.snapshot_id,
       'url',NULL::text,'captured_at',p.exported_at,'review_required',false,'source_revision',p.source_revision,
       'channel_id',p.channel_id,'group_id',p.upstream_key,'raw_multiplier',p.raw_multiplier)) END
@@ -310,6 +336,8 @@ SELECT jsonb_build_object(
       SELECT jsonb_build_object('model_key',l.model_key,'checked_at',q.checked_at,'effective_multiplier',q.rank_multiplier::text) AS quote
       FROM catalog_lines l JOIN catalog_quotes q ON q.line_id=l.id AND q.id=l.current_quote_id
       WHERE $16 IS NOT NULL AND p.collection_state='collected' AND l.group_id=p.group_id AND l.model_key=ANY(p.model_keys)
+        AND ($17 IS NULL OR (p.source_revision='ready' AND q.nominal_multiplier=p.raw_multiplier::numeric
+          AND ($7 IS NULL OR l.model_key=$7)))
         AND q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.checked_at<=statement_timestamp()
         AND q.valid_until>statement_timestamp() AND q.currency='CNY' AND q.billing_unit='token_reference'
       ORDER BY q.rank_multiplier,l.id LIMIT 1
@@ -318,7 +346,8 @@ SELECT jsonb_build_object(
   'counts',jsonb_build_object('all',stats.all_count,'collected',stats.collected_count,
       'uncollected',stats.uncollected_count,'unknown',stats.unknown_count),
   'page',$14::bigint,'limit',$9,'sort',$8
-) || CASE WHEN $16 IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('sections',coalesce((
+) || CASE WHEN $17 IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('sync_revision',(SELECT revision::text FROM sync_scope)) END
+  || CASE WHEN $16 IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('sections',coalesce((
   SELECT jsonb_agg(jsonb_build_object('key',section_key,'name',label,'count',amount)
     ORDER BY section_key NOT LIKE 'vendor:%',section_key COLLATE "C") FROM sections),'[]'::jsonb)) END
 FROM stats

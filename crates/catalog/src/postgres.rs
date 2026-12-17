@@ -798,7 +798,7 @@ impl Catalog {
             .bind(&search.model_key).bind(&search.category_key).bind(&search.tag_key).bind(&search.q)
             .fetch_one(&self.pool).await?;
         let order = if search.sort.as_deref() == Some("multiplier") {
-            " ORDER BY CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.valid_until > $5 THEN 0 ELSE 1 END, CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.valid_until > $5 THEN q.rank_multiplier END ASC, l.id ASC"
+            " ORDER BY CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.rank_multiplier>0 AND q.currency='CNY' AND q.billing_unit='token_reference' AND q.checked_at<=$5 AND q.valid_until>$5 THEN 0 ELSE 1 END, CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.rank_multiplier>0 AND q.currency='CNY' AND q.billing_unit='token_reference' AND q.checked_at<=$5 AND q.valid_until>$5 THEN q.rank_multiplier END ASC, l.id ASC"
         } else {
             " ORDER BY s.name COLLATE \"C\", g.name COLLATE \"C\", l.model_name COLLATE \"C\", l.id COLLATE \"C\""
         };

@@ -139,12 +139,17 @@ async fn run() -> Result<(), &'static str> {
     };
     println!("管理 API 已监听 {addr}");
     let activation_abort = activation.abort_handle();
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown.wait().await;
-            activation_abort.abort();
-        })
-        .await;
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown.wait().await;
+        activation_abort.abort();
+    });
+    // 消费者与持有连接密钥的服务共用生命周期，中断的任务由租约回收。
+    let result = tokio::select! {
+        result = std::future::IntoFuture::into_future(server) => result,
+        () = api_server::site_api_connection::run_account_sync(&pool) => {
+            Err(std::io::Error::other("账号同步消费者异常退出"))
+        }
+    };
     // 正常信号和 HTTP 异常结束都必须等待激活任务退出，再关闭数据库池。
     activation.stop().await;
     close_pool(&pool).await?;

@@ -292,7 +292,10 @@ pub(super) async fn decide(
         WHERE t.job_id=$1 AND t.stopped_at IS NULL AND t.stage='pending_review' AND t.next_check>clock_timestamp()
           AND t.observation_start=(SELECT max(recorded_at) FROM quality_rounds WHERE job_id=t.job_id AND source='authorized_trial' AND outcome='passed')
           AND t.observation_end=t.observation_start+make_interval(secs=>t.observation_seconds) AND t.observation_end<=clock_timestamp()
-          AND q.valid_until>clock_timestamp() AND tv.expires_at>clock_timestamp() AND p.enabled AND p.expires_at>clock_timestamp()
+          AND q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.currency='CNY'
+          AND q.billing_unit='token_reference' AND q.checked_at<=clock_timestamp()
+          AND q.valid_until>clock_timestamp() AND tv.expires_at>clock_timestamp()
+          AND p.enabled AND p.expires_at>clock_timestamp()
           AND j.status='completed' AND j.reason='rounds_completed' AND NOT EXISTS(SELECT FROM quality_jobs n
             WHERE n.line_id=j.line_id AND n.plan_key=j.plan_key AND n.created_at>=j.created_at AND n.id<>j.id)"#)
         .bind(&id).bind(instance).bind(&input.decision).bind(reason).execute(&mut *tx).await?;

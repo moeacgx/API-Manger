@@ -67,6 +67,8 @@ fn grant() -> InstallGrant {
         method: MethodKind::Account,
         expected_user_id: None,
         proof_token_id: None,
+        read_catalog: false,
+        read_tokens: false,
         permission_reference: "synthetic-contract-only".into(),
         expires_at: Utc::now() + chrono::Duration::minutes(10),
     }

@@ -322,6 +322,7 @@ export interface GroupModelVendorReceipt {
 }
 
 export interface GroupCatalogQuery {
+  sync_revision?: string
   section?: string
   scope?: 'all' | CollectionState
   site_id?: string
@@ -339,6 +340,7 @@ export interface GroupCatalogQuery {
 }
 
 export interface GroupCatalogResult {
+  sync_revision?: string
   sections?: { key: string; name: string; count: number }[]
   items: GroupCatalogRow[]
   total: number
@@ -522,6 +524,7 @@ export function fetchGroupCatalog(
   options: CatalogRequestOptions = {},
 ): Promise<GroupCatalogResult> {
   const suffix = buildQuery({
+    sync_revision: query.sync_revision,
     section: query.section,
     scope: query.scope ?? 'all',
     site_id: query.site_id,

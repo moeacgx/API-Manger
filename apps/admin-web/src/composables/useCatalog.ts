@@ -278,6 +278,13 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     void reload()
   }
 
+  function browseSites() {
+    closeDetail()
+    view.value = { ...DEFAULT_VIEW, tab: 'all' }
+    notice.value = null
+    void loadSites()
+  }
+
   function submitSearch(q: string) {
     view.value = { ...view.value, q: q.trim(), page: 1, modelKey: null }
     void reload()
@@ -576,6 +583,7 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     hasFilters,
     cancelList,
     setTab,
+    browseSites,
     submitSearch,
     setCategory,
     toggleTag,

@@ -1,24 +1,25 @@
 -- Keep identity, scope counts and details in the same statement snapshot.
 options AS (
-    SELECT $16::text IS NULL AND $8::text='group' AND coalesce(cardinality($2::text[]),0)=0
-       AND $3::text IS NULL AND $4::text IS NULL AND $5::text IS NULL
-       AND $6::text IS NULL AND $7::text IS NULL AND $15::text IS NULL AS page_first
+    SELECT $16::text IS NULL AND $8::text IN ('group','multiplier') AND coalesce(cardinality($2::text[]),0)=0
+       AND $3::text IS NULL AND $4::text IS NULL AND $7::text IS NULL AND $15::text IS NULL AS page_first
 ), snapshots AS MATERIALIZED (
     SELECT DISTINCT ON (c.id) c.site_id,c.source,c.stable_id,s.id AS snapshot_id,
-      s.url,s.captured_at,s.review_required,s.payload
+      s.url,s.captured_at,s.review_required,coalesce(s.payload->'fields',s.payload) AS payload
     FROM catalog_sources c JOIN catalog_snapshots s ON s.source_id=c.id
     WHERE $16 IS NULL OR (c.site_id=$12 AND $13::text IS NULL)
     ORDER BY c.id,s.snapshot_order DESC,s.id COLLATE "C" DESC
 ), public_items AS MATERIALIZED (
     SELECT p.site_id,p.source,p.stable_id,p.snapshot_id,p.url,p.captured_at,p.review_required,
-      gd->>'key' AS group_key,gd->>'name' AS group_name,gd->>'multiplier' AS raw_multiplier
+      gd->>'key' AS group_key,coalesce(nullif(gd->>'name',''),gd->>'key') AS group_name,
+      gd->>'multiplier' AS raw_multiplier
     FROM snapshots p CROSS JOIN LATERAL jsonb_array_elements(
       CASE WHEN p.payload->'groups'->>'state'='reported' AND jsonb_typeof(p.payload->'groups'->'value')='array'
            THEN p.payload->'groups'->'value' ELSE '[]'::jsonb END) AS groups(gd)
-    WHERE nullif(gd->>'key','') IS NOT NULL AND nullif(gd->>'name','') IS NOT NULL
-), public_groups AS (
+    WHERE nullif(gd->>'key','') IS NOT NULL
+), public_groups AS MATERIALIZED (
     SELECT site_id,group_key,
-      (array_agg(group_name ORDER BY captured_at DESC,source,stable_id))[1] AS group_name
+      (array_agg(group_name ORDER BY captured_at DESC,source,stable_id))[1] AS group_name,
+      CASE WHEN count(DISTINCT raw_multiplier)=1 THEN min(raw_multiplier) END AS raw_multiplier
     FROM public_items GROUP BY site_id,group_key
 ), scoped_edges AS MATERIALIZED (
     -- In site browsing mode a matching source key alone is not an account edge.
@@ -27,7 +28,7 @@ options AS (
     JOIN catalog_apw_receipts cr ON (cr.batch,cr.kind,cr.ordinal)=(ch.batch,ch.kind,ch.ordinal)
       AND cr.disposition IN ('created','reused') AND cr.target_id=$12
       AND cr.digest=encode(sha256(convert_to(ch.data::text,'UTF8')),'hex')
-    JOIN catalog_account_directory a ON a.source_instance=b.source_instance AND a.channel_id=ch.data->>'id'
+    JOIN archive_accounts a ON a.source_instance=b.source_instance AND a.channel_id=ch.data->>'id'
       AND a.site_id=cr.target_id AND a.actor_id=$11
     JOIN catalog_account_groups ag ON ag.account_id=a.id AND ag.site_id=a.site_id
     JOIN catalog_apw_facts f ON f.batch=b.batch AND f.kind='group_rates'
@@ -35,7 +36,7 @@ options AS (
     JOIN catalog_apw_receipts r ON (r.batch,r.kind,r.ordinal)=(f.batch,f.kind,f.ordinal)
       AND r.target_id=ag.group_id AND r.disposition IN ('created','reused')
       AND r.digest=encode(sha256(convert_to(f.data::text,'UTF8')),'hex')
-    WHERE $16 IS NOT NULL AND a.site_id=$12::text AND ($13::text IS NULL OR a.id=$13)
+    WHERE $16 IS NOT NULL AND $17::text IS NULL AND a.site_id=$12::text AND ($13::text IS NULL OR a.id=$13)
 ), sync_scope AS MATERIALIZED (
     SELECT j.*,a.display_name FROM catalog_current_account_sync j
     JOIN catalog_account_directory a ON a.site_id=j.site_id AND a.id=j.account_id
@@ -51,54 +52,58 @@ options AS (
       NULL::text AS source_instance,NULL::text AS channel_id,g.id AS group_id,
       coalesce(ag.upstream_key,g.upstream_key) AS upstream_key,g.name AS group_name,
       g.upstream_key AS public_key,NULL::jsonb AS channel_data,NULL::jsonb AS group_data,
-      NULL::text AS snapshot_id,NULL::text AS source_revision,NULL::timestamptz AS exported_at
+      NULL::text AS snapshot_id,NULL::text AS source_revision,NULL::timestamptz AS exported_at,p.raw_multiplier
     FROM catalog_groups g
+    LEFT JOIN public_groups p ON p.site_id=g.site_id AND p.group_key=g.upstream_key
     LEFT JOIN catalog_account_groups ag ON ag.site_id=g.site_id AND ag.group_id=g.id
     LEFT JOIN catalog_upstream_accounts account ON account.site_id=ag.site_id AND account.id=ag.account_id
     WHERE $17 IS NULL AND (account.actor_id IS NULL OR account.actor_id=$11) AND (account.apw_batch IS NULL OR (
-      $16 IS NOT NULL AND EXISTS (SELECT FROM catalog_account_directory d WHERE d.id=account.id)
+      $16 IS NOT NULL AND EXISTS (SELECT FROM archive_accounts d WHERE d.id=account.id)
       AND NOT EXISTS (SELECT FROM catalog_apw_receipts r WHERE r.kind='group_rates' AND r.target_id=g.id)))
     UNION ALL
     SELECT 'apw:'||jsonb_build_array(a.source_instance,a.channel_id,a.group_data->>'id')::text,
-      'account_group',coalesce(a.site_id,account.site_id),account.id,coalesce(account.display_name,a.channel_data->>'name'),
+      'account_group',coalesce(a.site_id,a.account_site_id),a.account_id,coalesce(a.account_name,a.channel_data->>'name'),
       a.source_instance,a.channel_id,a.group_id,a.group_data->>'id',a.group_data->>'name',
-      NULL::text,a.channel_data,a.group_data,a.snapshot_id,a.source_revision,a.exported_at
-    FROM archived a LEFT JOIN catalog_account_directory account
-      ON account.source_instance=a.source_instance AND account.channel_id=a.channel_id
-    WHERE $17 IS NULL AND (account.actor_id IS NULL OR account.actor_id=$11) AND ($16 IS NULL OR EXISTS (
-      SELECT FROM scoped_edges e WHERE e.batch=a.batch AND e.account_id=account.id
+      NULL::text,a.channel_data,a.group_data,a.snapshot_id,a.source_revision,a.exported_at,a.raw_multiplier
+    FROM archived_values a
+    WHERE $17 IS NULL AND (a.actor_id IS NULL OR a.actor_id=$11) AND ($16 IS NULL OR EXISTS (
+      SELECT FROM scoped_edges e WHERE e.batch=a.batch AND e.account_id=a.account_id
         AND e.group_id=a.group_id AND e.upstream_key=a.group_data->>'id'))
     UNION ALL
     SELECT 'public:'||jsonb_build_array(p.site_id,p.group_key)::text,'public_reference',
       p.site_id,NULL::text,NULL::text,NULL::text,NULL::text,NULL::text,p.group_key,p.group_name,p.group_key,
-      NULL::jsonb,NULL::jsonb,NULL::text,NULL::text,NULL::timestamptz
+      NULL::jsonb,NULL::jsonb,NULL::text,NULL::text,NULL::timestamptz,p.raw_multiplier
     FROM public_groups p
     WHERE $17 IS NULL AND NOT EXISTS (SELECT FROM catalog_groups g WHERE g.site_id=p.site_id AND g.upstream_key=p.group_key)
     UNION ALL
     -- 实时读取只通过账号内明确登记的上游键关联。导入批次的组 ID 只在原归档中有效。
     SELECT 'sync:'||jsonb_build_array(s.site_id,s.account_id,item->>'key')::text,
       'account_group',s.site_id,s.account_id,s.display_name,NULL::text,NULL::text,ag.group_id,
-      item->>'key',item->>'name',NULL::text,NULL::jsonb,item,s.snapshot_id::text,'ready',s.success_at
+      item->>'key',item->>'name',NULL::text,NULL::jsonb,item,s.snapshot_id::text,'ready',s.success_at,item->>'raw_multiplier'
     FROM sync_scope s CROSS JOIN LATERAL jsonb_array_elements(s.items) AS groups(item)
     LEFT JOIN catalog_account_groups ag ON ag.site_id=s.site_id AND ag.account_id=s.account_id
       AND ag.upstream_key=item->>'key' AND NOT EXISTS (
         SELECT FROM catalog_apw_receipts r WHERE r.kind='group_rates' AND r.target_id=ag.group_id)
 ), candidates AS MATERIALIZED (
-    SELECT i.*,s.name AS site_name,s.entry_url,s.authorization_state,
+    SELECT i.*,s.name AS site_name,s.entry_url,s.authorization_state,g.category_key,g.version AS group_version,
+      CASE WHEN $8='multiplier' AND length(i.raw_multiplier)<=80 AND i.raw_multiplier ~ '^-?[0-9]+(\.[0-9]+)?$'
+           THEN i.raw_multiplier::numeric END AS sort_multiplier,
       CASE WHEN s.id IS NULL THEN 'unknown' WHEN s.collected THEN 'collected' ELSE 'uncollected' END AS collection_state
     FROM identities i LEFT JOIN directory_sites s ON s.id=i.site_id
+    LEFT JOIN catalog_groups g ON g.id=i.group_id
     WHERE ($12::text IS NULL OR i.site_id=$12) AND ($13::text IS NULL OR i.account_id=$13)
+      AND ($5::text IS NULL OR g.category_key=$5)
+      AND ($6::text IS NULL OR EXISTS (SELECT FROM catalog_group_tags t WHERE t.group_id=i.group_id AND t.tag_key=$6))
 ), work AS MATERIALIZED (
-    -- Only scope/site/account restrictions commute with this early page.
+    -- 站点、用途、标签和原始倍率均可在展开模型与分类证据前确定。
     SELECT c.* FROM candidates c CROSS JOIN options o
     WHERE NOT o.page_first OR $1::text='all' OR c.collection_state=$1
-    ORDER BY site_name COLLATE "C" NULLS LAST,source_instance COLLATE "C" NULLS FIRST,
+    ORDER BY sort_multiplier NULLS LAST,site_name COLLATE "C" NULLS LAST,source_instance COLLATE "C" NULLS FIRST,
       channel_id COLLATE "C" NULLS FIRST,group_name COLLATE "C",row_key COLLATE "C"
     LIMIT (SELECT CASE WHEN page_first THEN $9::bigint END FROM options)
     OFFSET (SELECT CASE WHEN page_first THEN $10::bigint ELSE 0 END FROM options)
 ), public_details AS (
     SELECT i.site_id,i.group_key,
-      CASE WHEN count(DISTINCT i.raw_multiplier)=1 THEN min(i.raw_multiplier) END AS raw_multiplier,
       string_agg(DISTINCT i.source||' '||i.stable_id,' ') AS source_aliases,
       jsonb_agg(jsonb_build_object('source',i.source,'stable_id',i.stable_id,'snapshot_id',i.snapshot_id,
         'url',i.url,'captured_at',i.captured_at,'review_required',i.review_required,
@@ -210,11 +215,7 @@ options AS (
       || CASE WHEN model_key IS NULL THEN jsonb_build_object('model_name',model_name) ELSE '{}'::jsonb END AS assignment) a
     GROUP BY row_key
 ), details AS (
-    SELECT w.*,g.version AS group_version,g.category_key,
-      CASE WHEN w.record_kind='public_reference' THEN 'not_applicable' ELSE coalesce(cl.state,'needs_review') END AS classification_state,
-      cl.source AS classification_source,cl.actor_id AS classification_actor_id,cl.decided_at AS classification_at,
-      coalesce(cl.matches,'[]'::jsonb) AS classification_matches,
-      ARRAY(SELECT tag_key FROM catalog_group_tags t WHERE t.group_id=w.group_id ORDER BY tag_key COLLATE "C") AS tag_keys,
+    SELECT w.*,
       CASE WHEN w.source_instance IS NOT NULL THEN w.channel_data->>'platform'
            WHEN w.record_kind<>'public_reference' THEN (SELECT CASE WHEN count(DISTINCT p.platform)=1 THEN min(p.platform) END
              FROM catalog_site_api_grants p WHERE p.site_id=w.site_id AND p.account_id IS NOT DISTINCT FROM w.account_id
@@ -223,9 +224,6 @@ options AS (
       coalesce(m.vendor_keys,ARRAY[]::text[]) AS vendor_keys,coalesce(m.has_unknown,true) AS has_unknown,
       coalesce(m.assignments,'[]'::jsonb) AS vendor_assignments,coalesce(m.manual_assignments,'[]'::jsonb) AS group_vendor_assignments,
       m.selected_vendor AS vendor_key,coalesce(a.names,ARRAY[]::text[]) AS aliases,
-      (SELECT count(*) FROM catalog_lines line WHERE line.group_id=w.group_id AND line.listed) AS listed_line_count,
-      CASE WHEN $17 IS NOT NULL THEN w.group_data->>'raw_multiplier'
-           WHEN w.source_instance IS NOT NULL THEN av.raw_multiplier ELSE p.raw_multiplier END AS raw_multiplier,
       CASE WHEN w.record_kind='public_reference' THEN 'public_reference'
            WHEN $7::text IS NULL THEN 'select_model' WHEN l.id IS NULL THEN 'model_not_linked'
            WHEN q.id IS NULL THEN 'unknown'
@@ -242,10 +240,7 @@ options AS (
         w.upstream_key,w.group_name,w.group_data->>'code',w.group_data->>'upstream_id',
         CASE WHEN w.record_kind='public_reference' THEN p.source_aliases END,array_to_string(m.model_keys,' '),
         array_to_string(a.names,' '),(SELECT string_agg(i.entry_url,' ') FROM catalog_identities i WHERE i.site_id=w.site_id)) END AS search_text
-    FROM work w LEFT JOIN catalog_groups g ON g.id=w.group_id
-    LEFT JOIN archived_values av ON av.source_instance=w.source_instance AND av.channel_id=w.channel_id
-      AND av.group_data->>'id'=w.upstream_key AND av.site_id IS NOT DISTINCT FROM w.site_id
-    LEFT JOIN LATERAL (SELECT * FROM catalog_group_classification_status c WHERE c.group_id=w.group_id OFFSET 0) cl ON true
+    FROM work w
     LEFT JOIN models m ON m.row_key=w.row_key LEFT JOIN aliases a ON a.row_key=w.row_key
     LEFT JOIN public_details p ON p.site_id=w.site_id AND p.group_key=w.public_key
     LEFT JOIN catalog_lines l ON w.collection_state='collected' AND l.group_id=w.group_id AND l.model_key=$7
@@ -275,9 +270,9 @@ options AS (
       AND ($3 IS NULL OR CASE WHEN $7 IS NOT NULL THEN coalesce(vendor_key,'unknown')=$3
                               WHEN $3='unknown' THEN has_unknown ELSE $3=ANY(vendor_keys) END)
       AND ($4 IS NULL OR coalesce(platform_key,'unknown')=$4)
-      AND ($5 IS NULL OR category_key=$5) AND ($6 IS NULL OR $6=ANY(tag_keys))
       AND ($7 IS NULL OR $7=ANY(model_keys) OR (record_kind='public_reference' AND $7=ANY(aliases)))
-      AND ($15 IS NULL OR classification_state=$15)
+      AND ($15::text IS NULL OR (record_kind<>'public_reference' AND
+        coalesce((SELECT state FROM catalog_group_classification_status c WHERE c.group_id=r.group_id),'needs_review')=$15))
 ), ranks AS (
     SELECT row_key,rank() OVER (PARTITION BY vendor_key,category_key,quote_model_key,currency,billing_unit
       ORDER BY rank_value) AS price_rank FROM filtered WHERE rank_state='ranked'
@@ -292,10 +287,10 @@ options AS (
     -- Interleave sections so one large vendor cannot fill the first card view.
     SELECT row_key,row_number() OVER (PARTITION BY section_key ORDER BY group_name COLLATE "C",row_key COLLATE "C") AS position_in_section
     FROM filtered WHERE $16 IS NOT NULL
-), paged AS (
+), paged AS MATERIALIZED (
     SELECT f.*,r.price_rank FROM filtered f LEFT JOIN ranks r USING(row_key) LEFT JOIN section_order USING(row_key)
     WHERE $1='all' OR collection_state=$1
-    ORDER BY price_rank NULLS LAST,position_in_section,section_key COLLATE "C",site_name COLLATE "C" NULLS LAST,source_instance COLLATE "C" NULLS FIRST,
+    ORDER BY price_rank NULLS LAST,sort_multiplier NULLS LAST,position_in_section,section_key COLLATE "C",site_name COLLATE "C" NULLS LAST,source_instance COLLATE "C" NULLS FIRST,
       channel_id COLLATE "C" NULLS FIRST,group_name COLLATE "C",row_key COLLATE "C"
     LIMIT $9 OFFSET (SELECT CASE WHEN page_first THEN 0 ELSE $10 END FROM options)
 )
@@ -309,14 +304,14 @@ SELECT jsonb_build_object(
     'source_channel_enabled',(p.channel_data->>'enabled')::boolean,'source_group_available',(p.group_data->>'available')::boolean,
     'account_source',p.source_instance,'channel_id',p.channel_id,'vendor',p.vendor_key,'platform',p.platform_key,
     'group_id',p.group_id,'group_version',p.group_version,'upstream_key',p.upstream_key,'group_name',p.group_name,
-    'category_key',p.category_key,'tag_keys',p.tag_keys,
-    'classification_state',p.classification_state,'classification_source',p.classification_source,
-    'classification_actor_id',p.classification_actor_id,'classification_at',p.classification_at,
-    'classification_matches',p.classification_matches,
+    'category_key',p.category_key,'tag_keys',ARRAY(SELECT tag_key FROM catalog_group_tags t WHERE t.group_id=p.group_id ORDER BY tag_key COLLATE "C"),
+    'classification_state',CASE WHEN p.record_kind='public_reference' THEN 'not_applicable' ELSE coalesce(cl.state,'needs_review') END,
+    'classification_source',cl.source,'classification_actor_id',cl.actor_id,'classification_at',cl.decided_at,
+    'classification_matches',coalesce(cl.matches,'[]'::jsonb),
     'models',p.models,'model_keys',p.model_keys,'aliases',p.aliases,
     'vendor_keys',p.vendor_keys,'vendor_assignments',p.vendor_assignments,
     'group_vendor_assignments',p.group_vendor_assignments,
-    'line_count',cardinality(p.model_keys),'listed_line_count',p.listed_line_count,
+    'line_count',cardinality(p.model_keys),'listed_line_count',(SELECT count(*) FROM catalog_lines line WHERE line.group_id=p.group_id AND line.listed),
     'raw_multiplier',p.raw_multiplier,'quote_state',p.quote_state,
     'quote_model_key',p.quote_model_key,'quote_model_name',p.quote_model_name,
     'nominal_multiplier',p.nominal_multiplier,'effective_multiplier',p.effective_multiplier,
@@ -330,8 +325,9 @@ SELECT jsonb_build_object(
       'url',NULL::text,'captured_at',p.exported_at,'review_required',false,'source_revision',p.source_revision,
       'channel_id',p.channel_id,'group_id',p.upstream_key,'raw_multiplier',p.raw_multiplier)) END
   ) || CASE WHEN $16 IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('section_key',p.section_key,'lowest_quote',best.quote) END
-    ORDER BY p.price_rank NULLS LAST,p.section_key COLLATE "C",p.site_name COLLATE "C" NULLS LAST,p.source_instance COLLATE "C" NULLS FIRST,
+    ORDER BY p.price_rank NULLS LAST,p.sort_multiplier NULLS LAST,p.section_key COLLATE "C",p.site_name COLLATE "C" NULLS LAST,p.source_instance COLLATE "C" NULLS FIRST,
       p.channel_id COLLATE "C" NULLS FIRST,p.group_name COLLATE "C",p.row_key COLLATE "C") FROM paged p
+    LEFT JOIN LATERAL (SELECT * FROM catalog_group_classification_status c WHERE c.group_id=p.group_id OFFSET 0) cl ON true
     LEFT JOIN LATERAL (
       SELECT jsonb_build_object('model_key',l.model_key,'checked_at',q.checked_at,'effective_multiplier',q.rank_multiplier::text) AS quote
       FROM catalog_lines l JOIN catalog_quotes q ON q.line_id=l.id AND q.id=l.current_quote_id

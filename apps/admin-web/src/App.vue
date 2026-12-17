@@ -84,6 +84,11 @@ watch(
 // 带自增 nonce，同一目标重复点击会重新触发；离开渠道管理、会话换代或角色变化即作废，
 // 不会把迟到或旧的意图带进别的页面、别的会话。
 const channelIntent = ref<ChannelIntent | null>(null)
+const siteDirectoryRequest = ref(0)
+function browseSites() {
+  siteDirectoryRequest.value++
+  navigate('catalog')
+}
 let channelNonce = 0
 function openChannel(payload: { siteId: string; intent: 'groups' | 'edit' }) {
   if (session.value.phase !== 'authenticated') return
@@ -108,6 +113,7 @@ watch(
 watch(
   () => session.value.phase,
   (phase) => {
+    if (phase !== 'authenticated') siteDirectoryRequest.value = 0
     if (phase === 'authenticated') {
       publicHealth.value = false
       const current = session.value
@@ -178,6 +184,7 @@ function navigate(target: AppPage) {
         v-else-if="page === 'catalog'"
         key="catalog"
         :role="session.user.role"
+        :site-directory-request="siteDirectoryRequest"
         @open-quality="openQualityTarget"
         @detail-change="setCatalogDetail"
       />
@@ -186,8 +193,8 @@ function navigate(target: AppPage) {
         key="channels"
         management
         :role="session.user.role"
-        initial-tab="collected"
         :channel-intent="channelIntent"
+        @browse-sites="browseSites"
         @open-quality="openQualityTarget"
         heading="站点与账号维护"
         description="至少一个可见账号已保存登录信息的站点归入已收录。收藏、同步状态与上架不影响收录。"

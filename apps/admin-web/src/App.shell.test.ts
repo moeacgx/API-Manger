@@ -384,7 +384,7 @@ describe('角色边界与两个目录页的状态隔离', () => {
     expect(currentNav()).toBe('首页')
   })
 
-  it('渠道管理初始停在“已收录”；渠道与分组初始按模型浏览，两页状态互不串用', async () => {
+  it('渠道管理只展示已收录站点，渠道与分组独立浏览全部目录', async () => {
     await mountApp()
     await submitLogin()
 
@@ -397,9 +397,8 @@ describe('角色边界与两个目录页的状态隔离', () => {
     expect(siteReads.length).toBeGreaterThanOrEqual(1)
     expect(siteReads.at(-1)!.path).toContain('collection_state=collected')
     expect(document.body.textContent).toContain('已收录站点')
-    // 未收录仍可切换。
-    const tabs = Array.from(document.querySelectorAll('[role="tab"]')).map((el) => el.textContent?.trim())
-    expect(tabs).toEqual(['全部站点', '已收录站点', '未收录站点'])
+    expect(document.querySelector('[role="tab"]')).toBeNull()
+    expect(hasButton('添加站点')).toBe(false)
 
     buttonByText('渠道与分组').click()
     await settle()
@@ -417,5 +416,14 @@ describe('角色边界与两个目录页的状态隔离', () => {
     expect(document.querySelector('h1')?.textContent).toBe('渠道管理')
     expect(document.body.textContent).toContain('已收录站点')
     expect(document.querySelector('#catalog-title')?.textContent).toBe('站点与账号维护')
+    buttonByText('去收录站点').click()
+    await settle()
+    expect(currentNav()).toBe('渠道与分组')
+    expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim()).toBe('全部站点')
+    expect(document.body.textContent).toContain('未收录站点')
+    buttonByText('渠道管理').click()
+    await settle()
+    expect(log.filter(entry => entry.path.startsWith('/api/v1/catalog/sites?')).at(-1)?.path).toContain('collection_state=collected')
+    expect(document.body.textContent).not.toContain('未收录站点')
   })
 })

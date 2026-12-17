@@ -47,7 +47,8 @@ let scrollY = 0
 
 // 服务端只支持按收录范围、关键词分页。额外筛选仅作用于本页，保留原分页总数。
 const visible = computed(() => props.state.items.filter(site =>
-  (!starred.value || props.favoriteStatus(site.id) === 'favorited'),
+  (props.tab === 'all' || site.collection_state === props.tab)
+  && (!starred.value || props.favoriteStatus(site.id) === 'favorited'),
 ).map(site => ({
   ...site,
   name: site.name?.trim() || '站名待核对',
@@ -112,7 +113,7 @@ onDeactivated(() => close(false))
 <template>
   <section ref="library" tabindex="-1" aria-label="站点库" class="@container min-w-0 space-y-3 tabular-nums focus-visible:outline-ring">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h3 class="font-semibold">站点库</h3>
+      <h3 class="font-semibold">{{ tab === 'collected' ? '已收录站点' : '站点库' }}</h3>
       <div role="group" aria-label="卡片密度" class="flex gap-1 rounded-lg bg-muted p-1">
         <Button v-for="dense in [false, true]" :key="String(dense)" size="sm" variant="ghost"
           class="min-h-8 gap-1.5 px-2.5 py-1 text-xs aria-pressed:bg-card aria-pressed:text-primary aria-pressed:shadow-sm"
@@ -123,7 +124,18 @@ onDeactivated(() => close(false))
     </div>
 
     <!-- 复用目录既有的错误提示、重试与空态。弹窗独立于列表重读，保存后不会卸载草稿。 -->
-    <SiteList v-if="(state.phase !== 'ready' && !refreshing) || !state.items.length" :state="state" :tab="tab" :has-filters="hasFilters"
+    <div v-if="tab === 'collected' && state.phase === 'ready' && !state.items.length"
+      role="status" class="space-y-2 rounded-lg border border-dashed bg-card p-8 text-center">
+      <template v-if="hasFilters">
+        <p>没有匹配的已收录站点</p>
+        <Button variant="outline" size="sm" @click="emit('clear-filters')">清除筛选</Button>
+      </template>
+      <template v-else>
+        <p class="font-medium">还没有已收录站点</p>
+        <p class="text-sm text-muted-foreground">在「渠道与分组 → 全部站点」选择站点，点击「收录」并保存账号登录信息。</p>
+      </template>
+    </div>
+    <SiteList v-else-if="(state.phase !== 'ready' && !refreshing) || !state.items.length" :state="state" :tab="tab" :has-filters="hasFilters"
       @add-site="emit('add-site')" @retry="emit('retry')" @clear-filters="emit('clear-filters')" />
     <template v-else>
       <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -131,7 +143,7 @@ onDeactivated(() => close(false))
           <Star :class="starred ? 'fill-current' : ''" aria-hidden="true" />本页仅收藏
         </Button>
         <span v-if="starred && pendingFavorites">仅显示已确认的收藏，完整列表见「我的收藏」。</span>
-        <span>至少一个可见账号已保存登录信息即为已收录。</span>
+        <span v-if="tab === 'all'">至少一个可见账号已保存登录信息即为已收录。</span>
         <span class="ml-auto" role="status">共 {{ state.total }} 个站点 · 本页 {{ state.items.length }} 个<template v-if="starred"> · 显示 {{ visible.length }} 个</template></span>
       </div>
       <ul v-if="visible.length" aria-label="站点卡片" data-testid="site-list" class="tiles grid min-w-0" :class="{ compact }" :aria-busy="refreshing">

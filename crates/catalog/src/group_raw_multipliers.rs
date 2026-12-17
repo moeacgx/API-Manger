@@ -33,13 +33,11 @@ impl Catalog {
                   'raw_multiplier',a.raw_multiplier,
                   'raw_source',jsonb_build_object('source',a.source_instance,
                     'channel_id',a.channel_id,'upstream_key',ag.upstream_key,
-                    'account_id',account.id,'captured_at',a.exported_at,'snapshot_id',a.snapshot_id)
+                    'account_id',a.account_id,'captured_at',a.exported_at,'snapshot_id',a.snapshot_id)
                 ))->0) ELSE jsonb_build_object('raw_multiplier',NULL::text,'raw_source',NULL::jsonb) END AS value
               FROM archived_values a
-              JOIN catalog_account_directory account ON account.source_instance=a.source_instance
-                AND account.channel_id=a.channel_id AND account.site_id=a.site_id
-              JOIN viewer v ON v.actor_id=account.actor_id AND v.site_id=account.site_id
-              JOIN catalog_account_groups ag ON ag.account_id=account.id AND ag.site_id=account.site_id
+              JOIN viewer v ON v.actor_id=a.actor_id AND v.site_id=a.account_site_id AND v.site_id=a.site_id
+              JOIN catalog_account_groups ag ON ag.account_id=a.account_id AND ag.site_id=a.site_id
                 AND ag.group_id=a.group_id AND ag.upstream_key=a.group_data->>'id'
               GROUP BY a.group_id
             )

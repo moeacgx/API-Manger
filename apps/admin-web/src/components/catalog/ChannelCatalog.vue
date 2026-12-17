@@ -42,7 +42,7 @@ import { bumpSiteIcon } from '@/lib/site-icon-refresh'
 
 // 角色来自 App.vue 已由服务端会话确认的身份，不额外请求、不从本地存储推断。
 // 只有精确 administrator 显示分类写入口；其余角色或角色丢失时隐藏，只读摘要与收藏不受影响。
-// initialTab：渠道与分组按模型浏览（默认），渠道管理初始停在“已收录”；两个页面各自持有状态。
+// 渠道管理只维护已收录站点，站点发现与新增统一放在渠道与分组。
 // heading/description：两个页面共用这套目录能力，但页面标题不同，说明文字跟随当前视图。
 // channelIntent：模型测试证据卡片发来的一次性直达意图（带自增 nonce）。
 // 只按精确站点 ID 打开现有站点抽屉；“groups”滚动到分组区，“edit”经已授权的站点资料路径打开编辑，
@@ -52,6 +52,7 @@ const props = withDefaults(
     role?: string | null
     initialTab?: CatalogTab
     management?: boolean
+    siteDirectoryRequest?: number
     heading?: string
     description?: string
     channelIntent?: ChannelIntent | null
@@ -67,6 +68,7 @@ const props = withDefaults(
 // 只上报“是否处于详情”，由外壳决定是否让出通用页名；不传模型名，也不改变任何请求。
 const emit = defineEmits<{
   'detail-change': [open: boolean]
+  'browse-sites': []
   'open-quality': [payload: { target?: LineItem; modelKey?: string }]
 }>()
 
@@ -76,6 +78,7 @@ function openQuality(target?: LineItem, modelKey?: string) {
 const canManageTaxonomy = computed(() => props.role === 'administrator')
 const discovering = ref(false)
 watch(canManageTaxonomy, (allowed) => { if (!allowed) discovering.value = false })
+const initialTab = props.management ? 'collected' : props.siteDirectoryRequest ? 'all' : props.initialTab
 
 const {
   view,
@@ -94,6 +97,7 @@ const {
   hasFilters,
   cancelList,
   setTab,
+  browseSites,
   submitSearch,
   setCategory,
   toggleTag,
@@ -113,7 +117,7 @@ const {
   reload,
   retryTags,
   dismissNotice,
-} = useCatalog({ initialTab: props.initialTab })
+} = useCatalog({ initialTab })
 
 // 个人收藏：所有者由服务端会话决定，已收藏状态以收藏列表为准。
 const favorites = useFavorites()
@@ -128,7 +132,14 @@ const {
 
 const favoritesOpen = ref(false)
 type DirectoryView = CatalogTab | 'groups'
-const directoryView = ref<DirectoryView>(props.initialTab)
+const directoryView = ref<DirectoryView>(initialTab)
+const showHeading = computed(() => !isModelDetail.value && (directoryView.value !== 'groups' || discovering.value))
+watch(() => props.siteDirectoryRequest, () => {
+  if (props.management) return
+  discovering.value = false
+  directoryView.value = 'all'
+  browseSites()
+})
 const groupCatalogReloadToken = ref(0)
 const pendingRankedGroup = ref<{ siteId: string; groupId: string } | null>(null)
 const accountSite = ref<{ id: string; name: string } | null>(null)
@@ -392,7 +403,7 @@ const manualMaxMultiplier = computed(() => {
 
 function onTab(value: string | number) {
   if (typeof value !== 'string') return
-  if (props.management && !['all', 'collected', 'uncollected'].includes(value)) return
+  if (props.management) return
   if (value === 'groups') {
     directoryView.value = 'groups'
     cancelList()
@@ -497,7 +508,7 @@ let resumed = false
 onActivated(() => {
   emit('detail-change', isModelDetail.value)
   if (resumed && discovering.value) groupCatalogReloadToken.value++
-  if (resumed && directoryView.value !== 'groups') void reload()
+  if (resumed && directoryView.value !== 'groups' && sites.value.phase !== 'loading') void reload()
   resumed = true
 })
 
@@ -546,15 +557,21 @@ function onSourceImported() {
 </script>
 
 <template>
-  <section :aria-labelledby="isModelDetail ? undefined : 'catalog-title'" class="space-y-5">
+  <section :aria-labelledby="showHeading ? 'catalog-title' : undefined" class="space-y-5">
     <!-- 模型详情是独立层级：目录自己的标题行与“添加站点/收藏/标签”等目录操作让位给详情页首屏，
          与 Demo 一样，进入模型后页面上只剩返回入口和模型本身，不再叠一行“目录”。 -->
-    <div v-if="!isModelDetail" class="flex flex-wrap items-start justify-between gap-4">
+    <div v-if="showHeading" class="flex flex-wrap items-start justify-between gap-4">
       <div class="flex min-w-0 items-center gap-2">
         <h2 id="catalog-title" class="text-lg font-semibold">{{ heading }}</h2>
         <HelpTip label="目录口径">{{ description }}</HelpTip>
       </div>
-      <div class="flex flex-wrap gap-2">
+      <div v-if="management" class="flex flex-wrap gap-2">
+        <DispatchCheckDialog v-if="canManageTaxonomy" />
+        <Button v-if="canManageTaxonomy" variant="outline" @click="emit('browse-sites')">
+          <Plus aria-hidden="true" />去收录站点
+        </Button>
+      </div>
+      <div v-else class="flex flex-wrap gap-2">
         <Button v-if="canManageTaxonomy" variant="outline" @click="taxonomyOpen = true">
           <Settings aria-hidden="true" />
           分类配置
@@ -568,8 +585,7 @@ function onSourceImported() {
           稳定标签
         </Button>
         <ImportedChannelsDialog v-if="canManageTaxonomy" @open-site="openSite" />
-        <DispatchCheckDialog v-if="canManageTaxonomy && management" />
-        <Button v-if="canManageTaxonomy && !management" variant="outline" data-action="discover" :aria-expanded="discovering" @click="discovering = !discovering">
+        <Button v-if="canManageTaxonomy" variant="outline" data-action="discover" :aria-expanded="discovering" @click="discovering = !discovering">
           <Globe aria-hidden="true" />{{ discovering ? '返回目录' : '站点采集' }}
         </Button>
         <Button @click="addOpen = true">
@@ -635,12 +651,12 @@ function onSourceImported() {
 
     <SiteDiscovery v-else-if="discovering" :sources="sources" :busy="mutating" :reload-token="groupCatalogReloadToken" @manage-accounts="openAccountManager($event.siteId, $event.siteName)" @open="openSite" @imported="onSourceImported" @add-site="addOpen = true" />
     <Tabs v-else :model-value="directoryView" @update:model-value="onTab">
-      <TabsList :aria-label="management ? '渠道管理视图' : '渠道目录视图'">
-        <TabsTrigger v-if="!management" value="models">
+      <TabsList v-if="!management" aria-label="渠道目录视图">
+        <TabsTrigger value="models">
           <ListChecks aria-hidden="true" />
           模型目录
         </TabsTrigger>
-        <TabsTrigger v-if="!management" value="groups">
+        <TabsTrigger value="groups">
           <Tags aria-hidden="true" />
           站点分组排行
         </TabsTrigger>
@@ -710,10 +726,10 @@ function onSourceImported() {
           />
         </TabsContent>
 
-        <TabsContent v-if="management || directoryView === 'all'" :value="directoryView" class="space-y-4">
+        <component :is="management ? 'div' : TabsContent" v-if="management || directoryView === 'all'" :value="directoryView" class="space-y-4">
           <SiteGrid
             :state="sites"
-            :tab="directoryView === 'collected' || directoryView === 'uncollected' ? directoryView : 'all'"
+            :tab="management ? 'collected' : 'all'"
             :role="role"
             :has-filters="view.q !== ''"
             :busy="mutating"
@@ -730,7 +746,7 @@ function onSourceImported() {
             @retry="reload"
             @page="setPage"
           />
-        </TabsContent>
+        </component>
 
         <TabsContent v-if="!management" value="collected" class="space-y-4">
           <SiteList
@@ -835,6 +851,7 @@ function onSourceImported() {
     </Dialog>
 
     <AddSiteDialog
+      v-if="!management"
       v-model:open="addOpen"
       :submitting="mutating"
       :error-text="addError"

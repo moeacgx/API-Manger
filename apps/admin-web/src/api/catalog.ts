@@ -334,7 +334,7 @@ export interface GroupCatalogQuery {
   classification_state?: 'confirmed' | 'needs_review' | 'uncategorized'
   tag_key?: string
   model_key?: string
-  sort?: 'group' | 'price'
+  sort?: 'group' | 'multiplier' | 'price'
   page?: number
   limit?: number
 }
@@ -346,7 +346,7 @@ export interface GroupCatalogResult {
   total: number
   page: number
   limit: number
-  sort: 'group' | 'price'
+  sort: 'group' | 'multiplier' | 'price'
   counts: { all: number; collected: number; uncollected: number; unknown: number }
 }
 

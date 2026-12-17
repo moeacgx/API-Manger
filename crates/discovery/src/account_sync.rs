@@ -306,7 +306,7 @@ where
                     .as_ref()
                     .filter(|items| !items.is_empty())
                     .cloned()
-                    .or_else(|| auto_groups.clone().map(|items| items.groups))
+                    .or_else(|| auto_groups.clone())
                     .unwrap_or_default(),
                 "explicit" if !token.group_ids.is_empty() => token
                     .group_ids

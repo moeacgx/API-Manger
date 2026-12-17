@@ -15,10 +15,10 @@ pub use postgres::*;
 pub const MAX_APPROVED_ITEMS: usize = 100;
 pub const MAX_STEP: usize = 20;
 pub const MAX_BATCH_BYTES: usize = 256 * 1024;
-/// 236 模型厂商证据、237 账号与连接归属；234 未分配。
-pub const SCHEMA_VERSION: i64 = 202612070243;
+/// 244 增加账号只读许可和同步快照。
+pub const SCHEMA_VERSION: i64 = 202612070244;
 #[cfg(feature = "isolated-fixture")]
-const SCHEMA_MIGRATION_COUNT: usize = 50;
+const SCHEMA_MIGRATION_COUNT: usize = 51;
 pub const LEDGER_MIGRATION_VERSION: i64 = 202612070121;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

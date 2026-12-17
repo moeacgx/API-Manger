@@ -883,7 +883,9 @@ async fn current_quote_is_live(
     snapshot: &TargetSnapshot,
 ) -> Result<bool, Error> {
     let row = sqlx::query(
-        "SELECT q.rank_ready AND q.valid_until>clock_timestamp() AS live
+        "SELECT q.rank_ready AND q.rank_multiplier IS NOT NULL
+             AND q.currency='CNY' AND q.billing_unit='token_reference'
+             AND q.checked_at<=clock_timestamp() AND q.valid_until>clock_timestamp() AS live
          FROM catalog_lines l JOIN catalog_quotes q ON q.id=l.current_quote_id
          WHERE l.id=$1 AND l.current_quote_id=$2 FOR SHARE OF q",
     )

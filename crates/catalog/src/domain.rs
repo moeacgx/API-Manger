@@ -124,7 +124,8 @@ impl QuoteInput {
             billing_unit: self.billing_unit.clone(),
             checked_at: self.checked_at,
         };
-        if self.checked_at.is_none() {
+        if self.checked_at.is_none_or(|checked_at| checked_at > now) {
+            quote.checked_at = None;
             return quote;
         }
         if self.valid_until.is_none_or(|date| date <= now) {

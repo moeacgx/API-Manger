@@ -25,6 +25,10 @@ pub struct InstallGrant {
     pub method: MethodKind,
     pub expected_user_id: Option<i64>,
     pub proof_token_id: Option<i64>,
+    #[serde(default)]
+    pub read_catalog: bool,
+    #[serde(default)]
+    pub read_tokens: bool,
     pub permission_reference: String,
     pub expires_at: DateTime<Utc>,
 }
@@ -60,6 +64,8 @@ async fn install(
         proof_token_id: input.proof_token_id,
     };
     if grant.protocol(&base, input.method).is_none()
+        || ((input.read_catalog || input.read_tokens)
+            && (input.account_id.is_none() || input.method != MethodKind::Authorized))
         || input.permission_reference.trim().is_empty()
         || input.permission_reference.len() > 128
         || input.permission_reference.chars().any(char::is_control)
@@ -83,9 +89,17 @@ async fn install(
     if !allowed || count >= 32 {
         return Err(INVALID);
     }
-    sqlx::query("INSERT INTO catalog_site_api_grants(site_id,account_id,api_base_url,platform,method,expected_user_id,proof_token_id,permission_reference,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(site_id,account_id,api_base_url,method) DO UPDATE SET platform=EXCLUDED.platform,expected_user_id=EXCLUDED.expected_user_id,proof_token_id=EXCLUDED.proof_token_id,permission_reference=EXCLUDED.permission_reference,expires_at=EXCLUDED.expires_at,enabled=true,generation=nextval('catalog_site_api_grant_generation')")
+    sqlx::query(r#"INSERT INTO catalog_site_api_grants(site_id,account_id,api_base_url,platform,method,
+        expected_user_id,proof_token_id,permission_reference,expires_at,read_catalog,read_tokens)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        ON CONFLICT(site_id,account_id,api_base_url,method) DO UPDATE SET
+        platform=EXCLUDED.platform,expected_user_id=EXCLUDED.expected_user_id,proof_token_id=EXCLUDED.proof_token_id,
+        permission_reference=EXCLUDED.permission_reference,expires_at=EXCLUDED.expires_at,enabled=true,
+        read_catalog=EXCLUDED.read_catalog,read_tokens=EXCLUDED.read_tokens,
+        generation=nextval('catalog_site_api_grant_generation')"#)
         .bind(input.site_id).bind(&input.account_id).bind(base.as_str()).bind(input.platform).bind(input.method).bind(input.expected_user_id)
-        .bind(input.proof_token_id).bind(input.permission_reference).bind(input.expires_at).execute(&mut **tx).await.map_err(|_| INVALID)?;
+        .bind(input.proof_token_id).bind(input.permission_reference).bind(input.expires_at)
+        .bind(input.read_catalog).bind(input.read_tokens).execute(&mut **tx).await.map_err(|_| INVALID)?;
     Ok(())
 }
 

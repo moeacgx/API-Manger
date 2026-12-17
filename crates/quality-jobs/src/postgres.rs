@@ -697,7 +697,7 @@ pub(crate) async fn current_target(
     if current.as_ref() != Some(snapshot) {
         return Ok(Some("registration_changed"));
     }
-    let row=sqlx::query("SELECT l.version line_version,l.group_id,l.current_quote_id,l.listed,g.version classification_version,g.listed group_listed,s.id site_id,s.version site_version,s.collected,s.review_required,s.authorization_state,q.rank_ready,q.valid_until FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id LEFT JOIN catalog_quotes q ON q.id=l.current_quote_id WHERE l.id=$1 FOR SHARE OF l,g,s")
+    let row=sqlx::query("SELECT l.version line_version,l.group_id,l.current_quote_id,l.listed,g.version classification_version,g.listed group_listed,s.id site_id,s.version site_version,s.collected,s.review_required,s.authorization_state,q.rank_ready,q.rank_multiplier IS NOT NULL AND q.rank_multiplier>0 AS quote_positive,q.currency,q.billing_unit,q.checked_at,q.valid_until FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id LEFT JOIN catalog_quotes q ON q.id=l.current_quote_id WHERE l.id=$1 FOR SHARE OF l,g,s")
         .bind(&snapshot.binding.line_id).fetch_optional(conn).await?.ok_or(Error::NotFound)?;
     if row.try_get::<i64, _>("site_version")? != snapshot.site_version
         || row.try_get::<i64, _>("line_version")? != snapshot.line_version
@@ -717,6 +717,12 @@ pub(crate) async fn current_target(
     }
     if row.try_get::<Option<&str>, _>("current_quote_id")? != Some(snapshot.quote_id.as_str())
         || row.try_get::<Option<bool>, _>("rank_ready")? != Some(true)
+        || !row.try_get::<bool, _>("quote_positive")?
+        || row.try_get::<Option<&str>, _>("currency")? != Some("CNY")
+        || row.try_get::<Option<&str>, _>("billing_unit")? != Some("token_reference")
+        || row
+            .try_get::<Option<chrono::DateTime<Utc>>, _>("checked_at")?
+            .is_none_or(|checked_at| checked_at > Utc::now())
         || row
             .try_get::<Option<chrono::DateTime<Utc>>, _>("valid_until")?
             .is_none_or(|v| v <= Utc::now())

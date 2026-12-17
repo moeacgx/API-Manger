@@ -9,6 +9,7 @@ pub struct GroupCatalogQuery {
     pub scope: Option<String>,
     pub site_id: Option<String>,
     pub account_id: Option<String>,
+    pub sync_revision: Option<String>,
     pub section: Option<String>,
     pub q: Option<String>,
     pub vendor: Option<String>,
@@ -29,6 +30,11 @@ impl Catalog {
         let page = i64::from(query.page.unwrap_or(1));
         let limit = i64::from(query.limit.unwrap_or(25));
         if page < 1
+            || query.sync_revision.as_ref().is_some_and(|revision| {
+                query.section.is_none()
+                    || query.account_id.as_deref().is_none_or(str::is_empty)
+                    || revision.parse::<i64>().map_or(true, |value| value <= 0)
+            })
             || query.section.as_ref().is_some_and(|section| {
                 query.site_id.as_deref().is_none_or(str::is_empty)
                     || section.len() > 72
@@ -36,7 +42,7 @@ impl Catalog {
                         || section.starts_with("vendor:"))
                     || query.scope.as_deref().unwrap_or("all") != "all"
                     || query.sort.as_deref().unwrap_or("group") != "group"
-                    || query.model_key.is_some()
+                    || (query.model_key.is_some() && query.sync_revision.is_none())
                     || query.vendor.is_some()
                     || query.platform.is_some()
                     || query.category_key.is_some()
@@ -76,9 +82,15 @@ impl Catalog {
             sqlx::query("SET LOCAL lock_timeout='1s'")
                 .execute(&mut *auth)
                 .await?;
-            let id = identity.installation(&mut auth, false).await?.id;
+            let actor = identity.installation(&mut auth, false).await?;
+            if query.sync_revision.is_some() && actor.role != api_manger_access::Role::Administrator
+            {
+                return Err(Error::Forbidden);
+            }
             auth.commit().await?;
-            Some(id)
+            Some(actor.id)
+        } else if query.sync_revision.is_some() {
+            return Err(Error::Unauthenticated);
         } else {
             None
         };
@@ -119,12 +131,35 @@ impl Catalog {
             .bind(page)
             .bind(&query.classification_state)
             .bind(&query.section)
+            .bind(&query.sync_revision)
             .fetch_one(&mut *tx)
             .await?;
-        if let Some(identity) = &self.identity
-            && Some(identity.installation(&mut tx, false).await?.id) != actor_id
-        {
-            return Err(Error::Unauthenticated);
+        if let Some(identity) = &self.identity {
+            let actor = identity.installation(&mut tx, false).await?;
+            if Some(actor.id) != actor_id {
+                return Err(Error::Unauthenticated);
+            }
+            if let Some(revision) = &query.sync_revision {
+                if actor.role != api_manger_access::Role::Administrator {
+                    return Err(Error::Forbidden);
+                }
+                let current: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM catalog_current_account_sync j
+                     JOIN catalog_account_directory a ON a.site_id=j.site_id AND a.id=j.account_id
+                     WHERE j.site_id=$1 AND j.account_id=$2 AND j.resource='catalog'
+                       AND j.revision::text=$3 AND j.snapshot_id IS NOT NULL
+                       AND (a.actor_id IS NULL OR a.actor_id=$4))",
+                )
+                .bind(&query.site_id)
+                .bind(&query.account_id)
+                .bind(revision)
+                .bind(actor.id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !current || result["sync_revision"].as_str() != Some(revision.as_str()) {
+                    return Err(Error::Conflict);
+                }
+            }
         }
         tx.commit().await?;
         drop(conn);

@@ -1,6 +1,8 @@
 #[cfg(all(test, feature = "postgres-integration"))]
 mod postgres_tests;
 mod store;
+mod sync;
+pub use sync::run_account_sync;
 #[cfg(test)]
 mod tests;
 
@@ -184,6 +186,10 @@ impl Service {
         Router::new()
             .route(PATH, get(read).put(save))
             .route(TEST_PATH, post(test))
+            .route(
+                "/api/v1/catalog/sites/{id}/accounts/{account_id}/sync",
+                get(sync::status).post(sync::retry),
+            )
             .layer(DefaultBodyLimit::max(16384))
             .route_layer(middleware::from_fn_with_state(self.clone(), require_admin))
             .with_state(self)
@@ -722,6 +728,9 @@ async fn save(
     )
     .await?;
     session.identity.activity(&mut tx).await?;
+    if let Some(account) = &draft.account_id {
+        sync::enqueue(&mut tx, &site_id, account, actor.id, None).await?;
+    }
     let response = store::view(&mut tx, site_id, draft.account_id, true).await?;
     tx.commit().await?;
     Ok(Json(response))

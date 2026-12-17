@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import SiteApiConnectionPanel from './SiteApiConnectionPanel.vue'
+import AccountSyncPanel from './AccountSyncPanel.vue'
 import type { SiteConnection, SiteConnectionApi } from '@/api/site-api-connection'
 import { formatMultiplier, formatTimestamp } from '@/lib/catalog-format'
 
@@ -46,6 +47,7 @@ const dirty = computed(() => !!connection.value?.dirty || !!groupKey.value || !!
   editingName.value !== (selected.value?.display_name ?? ''))
 const connectionId = ref('')
 const connectionRevision = ref(0)
+const syncRevision = ref(0)
 // 分组页只读账号清单，进入账号页才读所选连接。同一账号往返页签保留草稿。
 watch([selectedId, () => props.active], ([id, active]) => {
   if (id !== connectionId.value) connectionId.value = ''
@@ -67,6 +69,8 @@ function connectionSaved(record: SiteConnection) {
   if (!account || record.site_id !== props.siteId || record.account_id !== account.id) return
   account.configured = !!record.connection
   account.verified_at = record.connection?.verified_at ?? null
+  syncRevision.value++
+  if (props.embedded && account.configured) emit('view-groups', account.id)
   emit('access-changed', props.siteId)
 }
 defineExpose({ accounts, selectedId, selectAccount, busy, dirty, loading, error, reloadAccounts })
@@ -278,10 +282,6 @@ onBeforeUnmount(() => {
       <span>此站点存在旧站级连接，尚不能映射到账号；它不会用于下方任何账号。</span>
       <Button variant="outline" size="sm" :disabled="busy || loading || (embedded && dirty)" @click="legacyDialogOpen = true">核对并选择唯一归属账号</Button>
     </div>
-    <div role="status" class="rounded-md border-l-2 border-muted-foreground/40 bg-muted/40 px-3 py-2 text-sm">
-      <p class="font-medium">账号分组自动同步尚不可用</p>
-      <p class="mt-1 text-xs text-muted-foreground">当前只读接入验证没有对应的账号分组读取接口和后台消费任务。保存连接或验证许可不会同步分组；此处只显示已导入或目录中已有的数据。</p>
-    </div>
     <div v-if="accounts" class="grid min-w-0 gap-4 [overflow-wrap:anywhere]" :class="embedded ? 'grid-cols-1' : 'lg:grid-cols-[minmax(15rem,0.8fr)_minmax(0,1.2fr)]'">
       <fieldset :disabled="busy || loading" class="min-w-0 space-y-3 rounded-lg border p-3">
         <label class="block space-y-1 text-sm">
@@ -311,9 +311,11 @@ onBeforeUnmount(() => {
             <li>来源平台：{{ selected.platform ?? '未知' }}</li>
           <li>本账号登录信息：{{ selected.configured ? `已保存 · ${formatTimestamp(selected.verified_at)}` : '尚未保存' }}</li>
         </ul>
+        <AccountSyncPanel v-if="selected?.configured && (!embedded || active) && !loading" :key="JSON.stringify([siteId, selected.id, syncRevision])"
+          :site-id="siteId" :account-id="selected.id" :account-name="selected.display_name" panel="accounts" />
         <section v-if="selected" class="space-y-2 border-t pt-3" aria-label="所选账号分组">
           <template v-if="!embedded">
-          <h4 class="text-sm font-medium">该账号的分组</h4>
+          <h4 class="text-sm font-medium">本地目录分组</h4>
           <p v-if="groupLoading" role="status" class="text-xs text-muted-foreground">读取分组…</p>
           <p v-else-if="groupError" role="alert" class="text-xs text-destructive">{{ groupError }}</p>
           <p v-else-if="!groupRows.length" class="text-xs text-muted-foreground">没有与此账号关联的目录分组。其他账号的同名分组不会显示在此处。</p>

@@ -10,6 +10,7 @@ import { collectionStatus, siteEntryText } from '@/lib/catalog-format'
 import MetadataEditorDialog from './MetadataEditorDialog.vue'
 import SiteAccountManager from './SiteAccountManager.vue'
 import SiteGroupBrowser from './SiteGroupBrowser.vue'
+import AccountSyncPanel from './AccountSyncPanel.vue'
 import SiteTokenHistory from './SiteTokenHistory.vue'
 import SiteIcon from './SiteIcon.vue'
 
@@ -139,18 +140,32 @@ function saved(metadata: CatalogMetadata) {
             <label v-else-if="accounts.length" class="flex min-w-0 items-center gap-2 text-sm">账号
               <select :value="accountId" :disabled="manager?.loading" class="h-10 min-w-0 flex-1 rounded-md border bg-background px-2" @change="filterAccount">
                 <option v-if="panel === 'groups'" value="">站点目录（全部分组）</option>
-                <option v-else disabled value="">选择账号查看历史记录</option>
+                <option v-else disabled value="">选择账号查看令牌</option>
                 <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.display_name }} · {{ account.id }}</option>
               </select>
             </label>
             <p v-else-if="panel === 'tokens'" class="text-sm">尚未接入账号，无法关联令牌历史。</p>
           </div>
           <TabsContent value="groups" class="space-y-3">
-            <SiteGroupBrowser v-if="panel === 'groups' && (!accountId || (currentAccount && !manager?.error && !manager?.loading))" :key="accountId" :site="site" :account-id="accountId" @detail="id => request(() => emit('detail', id))" />
+            <SiteGroupBrowser v-if="panel === 'groups' && !accountId" :site="site" account-id="" @detail="id => request(() => emit('detail', id))" />
+            <template v-else-if="admin && panel === 'groups' && currentAccount && !manager?.error && !manager?.loading">
+              <AccountSyncPanel :key="accountId" :site-id="site.id" :site="site" :account-id="accountId"
+                :account-name="currentAccount.display_name" panel="groups" @access="jumpTo('accounts')" />
+              <details :key="`local-${accountId}`" :open="!currentAccount.configured" class="space-y-3 rounded-lg border p-3">
+                <summary class="cursor-pointer text-sm font-medium">本地目录与导入历史 · {{ currentAccount.display_name }}</summary>
+                <SiteGroupBrowser :site="site" :account-id="accountId" @detail="id => request(() => emit('detail', id))" />
+              </details>
+            </template>
           </TabsContent>
-          <TabsContent v-if="admin" value="tokens">
-            <SiteTokenHistory v-if="panel === 'tokens' && currentAccount && !manager?.loading && !manager?.error"
-              :key="accountId" :site-id="site.id" :account-id="accountId" :configured="currentAccount.configured" />
+          <TabsContent v-if="admin" value="tokens" class="space-y-3">
+            <template v-if="panel === 'tokens' && currentAccount && !manager?.loading && !manager?.error">
+              <AccountSyncPanel :key="accountId" :site-id="site.id" :account-id="accountId"
+                :account-name="currentAccount.display_name" panel="tokens" @access="jumpTo('accounts')" />
+              <details :key="`history-${accountId}`" :open="!currentAccount.configured" class="space-y-3 rounded-lg border p-3">
+                <summary class="cursor-pointer text-sm font-medium">APW 导入历史 · {{ currentAccount.display_name }}</summary>
+                <SiteTokenHistory :site-id="site.id" :account-id="accountId" />
+              </details>
+            </template>
           </TabsContent>
           <TabsContent v-if="admin" value="accounts" force-mount class="data-[state=inactive]:hidden">
             <SiteAccountManager ref="manager" embedded :active="panel === 'accounts'" :site-id="site.id" :site-name="name"

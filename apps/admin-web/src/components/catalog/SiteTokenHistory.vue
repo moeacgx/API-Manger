@@ -6,7 +6,7 @@ import { describeCatalogError } from '@/lib/catalog-error'
 import { formatTimestamp } from '@/lib/catalog-format'
 import CatalogPagination from './CatalogPagination.vue'
 
-const props = defineProps<{ siteId: string; accountId: string; configured: boolean }>()
+const props = defineProps<{ siteId: string; accountId: string }>()
 const limit = 10
 const page = ref(1)
 const retry = ref(0)
@@ -37,11 +37,11 @@ watch([() => props.siteId, () => props.accountId, page, retry], async ([site, ac
 
 <template>
   <section class="space-y-3 text-sm" aria-label="账号令牌历史">
-    <p class="rounded-md bg-muted px-3 py-2">仅本地历史记录 · {{ configured ? '上游尚未同步' : '尚未接入登录' }}。每次 APW 导出单独记录，历史组和模型不代表当前权限。</p>
+    <p class="rounded-md bg-muted px-3 py-2">每次 APW 导出单独记录，关联组和模型仅反映导出时的资料。</p>
     <p v-if="error" role="alert" class="text-destructive">历史读取失败：{{ error }} <Button size="sm" variant="outline" @click="retry++">重试</Button></p>
     <p v-else-if="!result" role="status">正在读取令牌历史…</p>
     <p v-else-if="!result.mapped">没有可确认归属于此站点和账号的 APW 渠道映射。</p>
-    <p v-else-if="!result.total">该账号没有可核实的本地令牌历史记录，上游情况未知。</p>
+    <p v-else-if="!result.total">该账号没有可核实的本地令牌历史记录。</p>
     <template v-else>
       <ul class="divide-y rounded-lg border">
         <li v-for="(row, index) in result.items" :key="index" class="grid gap-2 p-3 md:grid-cols-[12rem_1fr_1.5fr]">

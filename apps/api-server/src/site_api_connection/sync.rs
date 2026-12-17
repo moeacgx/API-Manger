@@ -93,7 +93,8 @@ pub(super) async fn status(
         .bind(&account)
         .bind(service.keys.is_some())
         .bind(options.tokens)
-        .fetch_one(&mut *tx).await?;
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(Json(data))
 }

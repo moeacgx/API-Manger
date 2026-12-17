@@ -231,9 +231,7 @@ where
                 {
                     return Err("incomplete");
                 }
-                let size = serde_json::to_vec(&token)
-                    .map_err(|_| "incomplete")?
-                    .len();
+                let size = serde_json::to_vec(&token).map_err(|_| "incomplete")?.len();
                 let separator = if items.is_empty() { 0 } else { 1 };
                 snapshot_size = snapshot_size.saturating_add(size + separator);
                 if snapshot_size > MAX_SNAPSHOT {

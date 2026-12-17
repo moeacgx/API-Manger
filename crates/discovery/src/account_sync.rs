@@ -326,7 +326,7 @@ where
             token.linked_group_keys = candidates
                 .into_iter()
                 .filter_map(|candidate| {
-                    let key = groups
+                    groups
                         .get(&candidate)
                         .map(|_| candidate.clone())
                         .or_else(|| {
@@ -335,8 +335,7 @@ where
                             } else {
                                 group_codes.get(&candidate).cloned()
                             }
-                        });
-                    key
+                        })
                 })
                 .collect::<BTreeSet<_>>()
                 .into_iter()

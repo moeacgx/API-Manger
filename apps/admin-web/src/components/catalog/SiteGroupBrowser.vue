@@ -3,7 +3,7 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { CatalogApiError, fetchGroupCatalog, type GroupCatalogResult, type SiteSummary } from '@/api/catalog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { describeCatalogError } from '@/lib/catalog-error'
+import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import { formatMultiplier, formatTimestamp } from '@/lib/catalog-format'
 import CatalogPagination from './CatalogPagination.vue'
 import GroupTokenIcon from './GroupTokenIcon.vue'
@@ -25,6 +25,7 @@ const section = ref('all')
 const selectedModel = ref('')
 const retry = ref(0)
 const error = ref('')
+const retryable = ref(false)
 const result = shallowRef<GroupCatalogResult | null>(null)
 const sections = shallowRef<NonNullable<GroupCatalogResult['sections']>>([])
 const choices = computed(() => [{ key: 'all', name: '全部', count: sections.value.reduce((n, s) => n + s.count, 0) }, ...sections.value])
@@ -85,7 +86,10 @@ watch([() => props.site.id, () => props.accountId, () => props.syncRevision, pag
   } catch (reason) {
     if (signal.aborted) return
     sections.value = []
-    error.value = describeCatalogError(reason).title
+    error.value = reason instanceof CatalogApiError && reason.kind === 'failed' && reason.status
+      ? `分组暂时无法读取（HTTP ${reason.status}）`
+      : describeCatalogError(reason).title
+    retryable.value = isRetryable(reason)
     if (syncRevision && reason instanceof CatalogApiError && reason.kind === 'conflict') emit('stale')
   }
 }, { immediate: true })
@@ -112,7 +116,7 @@ watch([() => props.site.id, () => props.accountId, () => props.syncRevision, pag
         <p class="hidden p-2 text-xs leading-relaxed text-muted-foreground lg:block">统计当前范围全部原组。多厂商组只计入混合，证据不足归入未分类。</p>
       </nav>
       <div class="min-w-0 space-y-3" :class="{ 'col-span-full': !sections.length }">
-        <div v-if="error" role="alert" class="text-destructive">{{ error }} <Button size="sm" variant="outline" @click="retry++">重试</Button></div>
+        <div v-if="error" role="alert" class="text-destructive">{{ error }} <Button v-if="retryable" size="sm" variant="outline" @click="retry++">重试</Button></div>
         <p v-else-if="!result" role="status" class="text-muted-foreground">正在读取分组…</p>
         <template v-else>
           <p role="status">匹配 {{ result.total }} 组 <span class="text-xs text-muted-foreground">· 展开组名查看归属依据与倍率来源</span></p>

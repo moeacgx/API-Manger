@@ -69,7 +69,7 @@ impl Catalog {
             || query
                 .sort
                 .as_deref()
-                .is_some_and(|v| !matches!(v, "group" | "price"))
+                .is_some_and(|v| !matches!(v, "group" | "multiplier" | "price"))
         {
             return Err(Error::Invalid);
         }
@@ -106,6 +106,12 @@ impl Catalog {
             .execute(&mut *tx)
             .await?;
         sqlx::query("SET LOCAL statement_timeout='4s'")
+            .execute(&mut *tx)
+            .await?;
+        // 同一查询有站点、全局和账号快照三条路径。按实参裁剪无关分支，
+        // 避免为单页读取编译整套归档、授权、分类和报价表达式。
+        sqlx::query("SET LOCAL jit=off").execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL plan_cache_mode=force_custom_plan")
             .execute(&mut *tx)
             .await?;
         let statement = format!(

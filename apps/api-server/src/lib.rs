@@ -1563,6 +1563,57 @@ mod tests {
 
     #[cfg(feature = "postgres-integration")]
     #[tokio::test]
+    async fn group_ranking_sorts_raw_values_before_paging_and_keeps_unlinked_groups() {
+        let pool = DatabaseConfig::from_env()
+            .expect("CI 必须提供隔离 PostgreSQL")
+            .pool();
+        let catalog = Catalog::new(pool.clone());
+        let marker = format!("groupread{}", Utc::now().timestamp_nanos_opt().unwrap());
+        let source = catalog
+            .record_snapshot(Snapshot {
+                source: marker.clone(),
+                stable_id: "ranking".into(),
+                revision_key: "1".into(),
+                name: marker.clone(),
+                entry_url: format!("https://{marker}.example.test"),
+                source_url: "https://source.example.test/groups".into(),
+                captured_at: Utc::now(),
+                ambiguous: false,
+                payload: json!({"groups":{"state":"reported","value":[
+                    {"key":"a","name":"A","multiplier":"10"},
+                    {"key":"b","name":"B","multiplier":"2"},
+                    {"key":"c"}
+                ]}}),
+            })
+            .await
+            .unwrap();
+        let mut query = GroupCatalogQuery {
+            site_id: Some(source.site_id),
+            sort: Some("multiplier".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        for (page, name) in [(1, "B"), (2, "A"), (3, "c")] {
+            query.page = Some(page);
+            let response = catalog.group_catalog(&query).await.unwrap();
+            assert_eq!(response["total"], 3);
+            assert_eq!(response["counts"]["uncollected"], 3);
+            assert_eq!(response["items"][0]["group_name"], name);
+        }
+        query.page = Some(1);
+        query.sort = Some("group".into());
+        query.section = Some("all".into());
+        let response = catalog.group_catalog(&query).await.unwrap();
+        assert_eq!(response["sections"][0]["count"], 3);
+        assert_eq!(response["items"][0]["raw_multiplier"], "10");
+        query.section = None;
+        query.category_key = Some("codex".into());
+        assert_eq!(catalog.group_catalog(&query).await.unwrap()["total"], 0);
+        api_manger_runtime::close_pool(&pool).await.unwrap();
+    }
+
+    #[cfg(feature = "postgres-integration")]
+    #[tokio::test]
     async fn site_collection_filter_preserves_totals_order_and_pagination() {
         let pool = DatabaseConfig::from_env()
             .expect("CI 必须提供隔离 PostgreSQL")

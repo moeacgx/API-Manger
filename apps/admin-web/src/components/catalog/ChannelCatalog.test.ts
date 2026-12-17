@@ -73,7 +73,7 @@ describe('ChannelCatalog 页面', () => {
     document.body.innerHTML = ''
   })
 
-  it('渠道管理：initial-tab=collected 时初始就取已收录站点并显示站点视图', async () => {
+  it('渠道管理始终请求已收录站点，忽略外部传入的全部站点页签', async () => {
     const spy = stubFetch((url) =>
       url.includes('/tags')
         ? json({ items: [] })
@@ -97,7 +97,7 @@ describe('ChannelCatalog 页面', () => {
     )
     const wrapper = mount(ChannelCatalog, {
       attachTo: document.body,
-      props: { initialTab: 'collected', heading: '站点收录', management: true },
+      props: { initialTab: 'all', heading: '站点收录', management: true },
     })
     await flushPromises()
 
@@ -108,7 +108,8 @@ describe('ChannelCatalog 页面', () => {
     expect(document.body.textContent).toContain('已收录站点')
     expect(document.querySelector('#catalog-title')?.textContent).toBe('站点收录')
     const tabs = Array.from(document.querySelectorAll('[role="tab"]')).map((el) => el.textContent?.trim())
-    expect(tabs).toEqual(['全部站点', '已收录站点', '未收录站点'])
+    expect(tabs).toEqual([])
+    expect(wrapper.text()).not.toContain('添加站点')
     wrapper.unmount()
   })
 

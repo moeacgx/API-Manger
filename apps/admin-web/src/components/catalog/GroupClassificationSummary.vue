@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useCatalogRuleLabel } from '@/lib/catalog-rule-labels'
 import { computed } from 'vue'
 import { CircleCheck, CircleHelp, CircleMinus, type LucideIcon } from '@lucide/vue'
 import type { GroupInfo, TagItem, TagVerdict } from '@/api/catalog'
@@ -11,6 +12,8 @@ import {
   verdictStatus,
 } from '@/lib/catalog-format'
 import StatusBadge from './StatusBadge.vue'
+
+const ruleLabel = useCatalogRuleLabel()
 
 const props = defineProps<{
   group: GroupInfo
@@ -33,7 +36,7 @@ const diff = computed(() =>
 const hasSuggestions = computed(() => props.group.suggested_tag_keys.length > 0)
 
 function tagLabel(key: string): string {
-  return tagNames.value.get(key) ?? key
+  return tagNames.value.get(key) ?? ruleLabel(key, '标签名称暂不可用')
 }
 
 function namesFor(keys: readonly string[]): string {
@@ -61,7 +64,7 @@ function namesFor(keys: readonly string[]): string {
         </div>
         <p v-else class="mt-1 text-xs text-muted-foreground">尚未确认分类或标签</p>
         <p v-if="group.category_key" class="mt-1 text-xs text-muted-foreground">
-          分类：<code>{{ group.category_key }}</code>
+          分类：<code>{{ ruleLabel(group.category_key) }}</code>
         </p>
       </div>
 
@@ -108,7 +111,6 @@ function namesFor(keys: readonly string[]): string {
               <div class="flex flex-wrap items-baseline justify-between gap-2">
                 <p class="text-sm font-medium break-words text-foreground">
                   {{ tagLabel(suggestion.key) }}
-                  <code class="text-xs text-muted-foreground">{{ suggestion.key }}</code>
                 </p>
                 <p class="text-xs text-muted-foreground">
                   置信度 {{ formatConfidence(suggestion.confidence) }}

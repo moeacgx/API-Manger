@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useCatalogRuleLabel } from '@/lib/catalog-rule-labels'
 import { computed } from 'vue'
 import {
   CircleCheck,
@@ -22,6 +23,8 @@ import StatusBadge from './StatusBadge.vue'
 
 // 显式分类分析：展示最近一次本轮结果。当前提供者是离线夹具，
 // 结果只是建议，不自动确认分类、不入队、不试测。
+const ruleLabel = useCatalogRuleLabel()
+
 const props = defineProps<{
   attempt: AnalysisAttempt | null
   policyVersion: number | null
@@ -48,7 +51,7 @@ const sending = computed(() => phase.value === 'sending')
 const missingPolicy = computed(() => props.policyVersion === null)
 
 function label(key: string): string {
-  return props.labels?.[key] ?? key
+  return props.labels?.[key] ?? ruleLabel(key, '规则名称暂不可用')
 }
 </script>
 
@@ -133,7 +136,6 @@ function label(key: string): string {
         <li v-for="decision in result.response.decisions" :key="`${decision.kind}:${decision.key}`" class="p-2">
           <div class="flex flex-wrap items-center gap-2">
             <span class="text-sm font-medium text-foreground">{{ label(decision.key) }}</span>
-            <code class="text-xs text-muted-foreground">{{ decision.key }}</code>
             <StatusBadge
               :tone="analysisDecisionStatus(decision, expired).tone"
               :icon="expired ? Clock : icons[decision.verdict]"

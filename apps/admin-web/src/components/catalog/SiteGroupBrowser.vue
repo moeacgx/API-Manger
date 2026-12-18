@@ -20,6 +20,7 @@ const props = defineProps<{
 const emit = defineEmits<{ detail: [groupId: string]; stale: [] }>()
 const limit = 12
 const compact = ref(false)
+const sourceRecords = ref(false)
 const page = ref(1)
 const draft = ref('')
 const query = ref('')
@@ -75,7 +76,11 @@ watch(draft, (_, __, cleanup) => {
   cleanup(() => clearTimeout(timer))
 })
 
-watch([() => props.site.id, () => props.accountId, () => props.syncRevision, page, query, section, tag, selectedModel, retry], async (_, __, cleanup) => {
+watch([() => props.site.id, () => props.accountId], () => {
+  sourceRecords.value = false
+})
+
+watch([() => props.site.id, () => props.accountId, () => props.syncRevision, sourceRecords, page, query, section, tag, selectedModel, retry], async (_, __, cleanup) => {
   const controller = new AbortController()
   const { signal } = controller
   cleanup(() => controller.abort())
@@ -84,6 +89,7 @@ watch([() => props.site.id, () => props.accountId, () => props.syncRevision, pag
   const { site, accountId, syncRevision } = props
   try {
     const data = await fetchGroupCatalog({ site_id: site.id, account_id: accountId || undefined,
+      source_records: !!accountId && sourceRecords.value,
       sync_revision: syncRevision, model_key: selectedModel.value || undefined,
       scope: 'all', section: section.value, tag_key: tag.value || undefined, page: page.value, limit, q: query.value || undefined }, { signal })
     if (signal.aborted) return
@@ -120,6 +126,8 @@ watch([() => props.site.id, () => props.accountId, () => props.syncRevision, pag
     </div>
     <form role="search" class="flex min-w-0 flex-wrap items-center gap-2" @submit.prevent="select(section)">
       <Input v-model="draft" class="min-h-10 min-w-36 flex-1" type="search" aria-label="搜索上游原组名" placeholder="搜索上游原组名" />
+      <Button v-if="accountId" size="sm" :variant="sourceRecords ? 'default' : 'outline'" :aria-pressed="sourceRecords"
+        @click="sourceRecords = !sourceRecords; select('all')">包含索引已排除的分组</Button>
       <div class="flex rounded-lg border p-0.5" role="group" aria-label="分组布局">
         <Button v-for="mode in [false, true]" :key="String(mode)" type="button" size="sm" :variant="compact === mode ? 'default' : 'ghost'"
           :aria-pressed="compact === mode" @click="compact = mode">{{ mode ? '紧凑列表' : '分区卡片' }}</Button>

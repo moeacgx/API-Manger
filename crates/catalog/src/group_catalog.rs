@@ -3,9 +3,19 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
+mod index_settings;
+pub use index_settings::{CatalogIndexRules, CatalogIndexSettings};
+
+enum DirectoryView<'a> {
+    Groups,
+    Models,
+    Preview(&'a CatalogIndexRules),
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupCatalogQuery {
+    pub source_records: Option<bool>,
     pub scope: Option<String>,
     pub site_id: Option<String>,
     pub account_id: Option<String>,
@@ -27,7 +37,7 @@ impl Catalog {
     /// Persistent group projection from account-channel imports, live catalog groups,
     /// and the latest reviewed public source snapshots. It never creates eligibility.
     pub async fn group_catalog(&self, query: &GroupCatalogQuery) -> Result<Value, Error> {
-        self.directory_query(query, false).await
+        self.directory_query(query, DirectoryView::Groups).await
     }
 
     pub async fn model_directory(&self, query: &GroupCatalogQuery) -> Result<Value, Error> {
@@ -41,14 +51,29 @@ impl Catalog {
         {
             return Err(Error::Invalid);
         }
-        self.directory_query(query, true).await
+        self.directory_query(query, DirectoryView::Models).await
     }
 
     async fn directory_query(
         &self,
         query: &GroupCatalogQuery,
-        by_model: bool,
+        view: DirectoryView<'_>,
     ) -> Result<Value, Error> {
+        let by_model = matches!(view, DirectoryView::Models);
+        let source_records = query.source_records.unwrap_or(false);
+        let preview = match view {
+            DirectoryView::Preview(rules) => Some(rules),
+            _ => None,
+        };
+        // 只有账号管理在指定站点和账号下可以核对原始分组。
+        if source_records
+            && (by_model
+                || query.site_id.as_deref().is_none_or(str::is_empty)
+                || query.account_id.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(Error::Invalid);
+        }
+        let admin_only = query.sync_revision.is_some() || source_records || preview.is_some();
         let page = i64::from(query.page.unwrap_or(1));
         let limit = i64::from(query.limit.unwrap_or(25));
         if page < 1
@@ -105,14 +130,13 @@ impl Catalog {
                 .execute(&mut *auth)
                 .await?;
             let actor = identity.installation(&mut auth, false).await?;
-            if query.sync_revision.is_some() && actor.role != api_manger_access::Role::Administrator
-            {
+            if admin_only && actor.role != api_manger_access::Role::Administrator {
                 return Err(Error::Forbidden);
             }
             can_read_tokens = actor.role == api_manger_access::Role::Administrator;
             auth.commit().await?;
             Some(actor.id)
-        } else if query.sync_revision.is_some() {
+        } else if admin_only {
             return Err(Error::Unauthenticated);
         } else {
             None
@@ -142,10 +166,10 @@ impl Catalog {
             crate::postgres::SITE_COLLECTION,
             include_str!("archived_groups.sql"),
             include_str!("group_catalog_scope.sql"),
-            if by_model {
-                include_str!("model_directory.sql")
-            } else {
-                include_str!("group_catalog.sql")
+            match view {
+                DirectoryView::Groups => include_str!("group_catalog.sql"),
+                DirectoryView::Models => include_str!("model_directory.sql"),
+                DirectoryView::Preview(_) => include_str!("group_catalog/index_preview.sql"),
             }
         );
         let result: Value = sqlx::query_scalar(&statement)
@@ -168,6 +192,9 @@ impl Catalog {
             .bind(&query.sync_revision)
             .bind(by_model)
             .bind(can_read_tokens)
+            .bind(preview.map(|rules| rules.match_field.as_str()))
+            .bind(preview.map(|rules| rules.keywords.as_slice()))
+            .bind(source_records)
             .fetch_one(&mut *tx)
             .await?;
         if let Some(identity) = &self.identity {

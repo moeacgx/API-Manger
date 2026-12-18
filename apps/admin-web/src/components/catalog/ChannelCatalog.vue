@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
-import { Database, Globe, KeyRound, ListChecks, Plus, Settings, ShieldCheck, Star, Tags, TriangleAlert, X } from '@lucide/vue'
+import { catalogRuleLabelsKey } from '@/lib/catalog-rule-labels'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch, provide } from 'vue'
+import { Database, Globe, KeyRound, ListChecks, ListFilter, Plus, Settings, ShieldCheck, Star, Tags, TriangleAlert, X } from '@lucide/vue'
 import type { CatalogMetadata, CreateSiteInput, CreateTagInput, LineItem, ModelLine } from '@/api/catalog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -17,6 +18,7 @@ import { useCatalog, type CatalogTab } from '@/composables/useCatalog'
 import { describeCatalogError } from '@/lib/catalog-error'
 import AddSiteDialog from './AddSiteDialog.vue'
 import CatalogFilters from './CatalogFilters.vue'
+import CatalogIndexDialog from './CatalogIndexDialog.vue'
 import CatalogPagination from './CatalogPagination.vue'
 import ModelDetailView from './ModelDetailView.vue'
 import ModelDirectoryPanel from './ModelDirectoryPanel.vue'
@@ -144,6 +146,7 @@ watch(() => props.siteDirectoryRequest, () => {
   else directoryView.value = tab
 })
 const groupCatalogReloadToken = ref(0)
+const indexOpen = ref(false)
 const pendingRankedGroup = ref<{ siteId: string; groupId: string } | null>(null)
 const accountSite = ref<{ id: string; name: string } | null>(null)
 const accountManager = ref<InstanceType<typeof SiteAccountManager> | null>(null)
@@ -175,6 +178,10 @@ function onOpenFavoriteSite(id: string) {
 
 // 分类配置只在管理员打开对话框时读取，避免普通浏览多发请求。
 const taxonomy = useTaxonomy({ autoLoad: false })
+provide(catalogRuleLabelsKey, computed(() => Object.fromEntries([
+  ...tags.value.items.map(tag => [tag.key, tag.name]),
+  ...taxonomy.rules.value.map(rule => [rule.key, rule.configuration.name]),
+])))
 const categories = computed(() => taxonomy.overview.value.phase === 'ready'
   ? taxonomy.rules.value.filter(r => r.kind === 'category' && r.configuration.active).map(r => r.key)
   : existingCategories.value)
@@ -326,6 +333,7 @@ watch(
 )
 
 onDeactivated(() => {
+  indexOpen.value = false
   pendingIntent.value = null
   pendingRankedGroup.value = null
   cancelScroll()
@@ -382,12 +390,14 @@ function onManualCreated() {
 
 const addOpen = ref(false)
 const tagOpen = ref(false)
+watch(tagOpen, open => { if (open) void taxonomy.loadOverview() })
 const addError = ref<string | null>(null)
 const tagError = ref<string | null>(null)
 
 // 角色丢失（reader、未知或读不到）时立刻收起分类写对话框；迟到响应不会重开。
 watch(canManageTaxonomy, (can) => {
   if (can) return
+  indexOpen.value = false
   taxonomyOpen.value = false
   tagOpen.value = false
   tagError.value = null
@@ -477,6 +487,13 @@ function openAccountManager(siteId: string, name?: string | null) {
 // 管理页只从站点抽屉进入模型对比，返回时恢复原站点列表。
 const detailModelKey = computed(() => view.value.modelKey ?? '')
 const isModelDetail = computed(() => view.value.tab === 'models' && detailModelKey.value !== '')
+
+function refreshIndex() {
+  groupCatalogReloadToken.value++
+  // 从核对来源进入模型详情后，目录面板已卸载。重读线路会取消旧请求并更新覆盖统计。
+  if (isModelDetail.value) void reload()
+}
+
 function compareFromSite(key: string) {
   if (!props.management) directoryView.value = 'models'
   showModel(key)
@@ -564,7 +581,10 @@ function onSourceImported() {
       <div v-else class="flex flex-wrap gap-2">
         <Button v-if="canManageTaxonomy" variant="outline" @click="taxonomyOpen = true">
           <Settings aria-hidden="true" />
-          分类配置
+          标签规则
+        </Button>
+        <Button v-if="canManageTaxonomy && directoryView === 'models' && !discovering" variant="outline" @click="indexOpen = true">
+          <ListFilter aria-hidden="true" />索引设置
         </Button>
         <Button variant="outline" @click="favoritesOpen = true">
           <Star aria-hidden="true" />
@@ -572,7 +592,7 @@ function onSourceImported() {
         </Button>
         <Button v-if="canManageTaxonomy" variant="outline" @click="tagOpen = true">
           <Tags aria-hidden="true" />
-          稳定标签
+          标签管理
         </Button>
         <ImportedChannelsDialog v-if="canManageTaxonomy" @open-site="openSite" />
         <Button v-if="canManageTaxonomy" variant="outline" data-action="discover" :aria-expanded="discovering" @click="discovering = !discovering">
@@ -686,6 +706,7 @@ function onSourceImported() {
         <TabsContent v-if="!management" value="groups" class="space-y-4">
           <GroupRankingPanel
             :initial-model="rankingModel" :initial-tag="rankingTag" @settings="taxonomyOpen = true"
+            @index-settings="indexOpen = true"
             v-if="directoryView === 'groups'"
             :policy-version="taxonomy.policyVersion.value"
             :tags="tags.items"
@@ -722,6 +743,9 @@ function onSourceImported() {
 
       </div>
     </Tabs>
+
+    <CatalogIndexDialog v-if="indexOpen && canManageTaxonomy" :inspecting="detail.phase !== 'closed'" @close="indexOpen = false"
+      @refresh="refreshIndex" @inspect="openSite" />
 
     <SiteDetailDrawer
       :state="detail"
@@ -790,6 +814,7 @@ function onSourceImported() {
     <TagManagerDialog
       v-model:open="tagOpen"
       :state="tags"
+      :categories="taxonomy.rules.value.filter(rule => rule.kind === 'category' && rule.configuration.active).map(rule => ({ key: rule.key, name: rule.configuration.name }))"
       :submitting="mutating"
       :error-text="tagError"
       @create="submitTag"

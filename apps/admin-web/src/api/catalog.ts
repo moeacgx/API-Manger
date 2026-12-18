@@ -326,6 +326,7 @@ export interface GroupModelVendorReceipt {
 }
 
 export interface GroupCatalogQuery {
+  source_records?: boolean
   sync_revision?: string
   section?: string
   scope?: 'all' | CollectionState
@@ -548,6 +549,7 @@ export function fetchGroupCatalog(
   options: CatalogRequestOptions = {},
 ): Promise<GroupCatalogResult> {
   const suffix = buildQuery({
+    source_records: query.source_records ? 'true' : undefined,
     sync_revision: query.sync_revision,
     section: query.section,
     scope: query.scope ?? 'all',

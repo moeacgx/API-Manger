@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useCatalogRuleLabel } from '@/lib/catalog-rule-labels'
 import { computed, ref, shallowRef, watch } from 'vue'
 import {
   CircleCheck,
@@ -19,6 +20,8 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { describeCatalogError } from '@/lib/catalog-error'
 import { formatConfidence, latestSuggestions } from '@/lib/catalog-format'
 import StatusBadge from './StatusBadge.vue'
+
+const ruleLabel = useCatalogRuleLabel()
 
 const props = defineProps<{
   group: GroupInfo
@@ -78,7 +81,7 @@ const latest = computed(() => latestSuggestions(base.value.suggestions))
 const tagNames = computed(() => new Map(props.tags.map((tag) => [tag.key, tag.name])))
 
 function tagLabel(key: string): string {
-  return tagNames.value.get(key) ?? key
+  return tagNames.value.get(key) ?? ruleLabel(key, '标签名称暂不可用')
 }
 
 const categoryOptions = computed(() => {
@@ -100,7 +103,7 @@ interface TagOption {
   missing: boolean
 }
 
-// 当前用途下所有启用的稳定细标签都可选；已确认但已停用的标签保留在列表里，
+// 当前用途下所有启用的标签都可选；已确认但已停用的标签保留在列表里，
 // 可保持或移除，移除后不能重新加入（停用且未选中时复选框禁用）。
 const tagOptions = computed<TagOption[]>(() => {
   const category = draftCategory.value
@@ -112,7 +115,7 @@ const tagOptions = computed<TagOption[]>(() => {
     .map((tag) => ({ key: tag.key, name: tag.name, active: tag.active, missing: false }))
   if (category === base.value.category) {
     for (const key of base.value.confirmed) {
-      if (!known.has(key)) options.push({ key, name: key, active: false, missing: true })
+      if (!known.has(key)) options.push({ key, name: '标签名称暂不可用', active: false, missing: true })
     }
   }
   return options
@@ -122,7 +125,7 @@ function isSelected(key: string): boolean {
   return selected.value.includes(key)
 }
 
-// 切换用途时去掉不属于新用途的标签；“待判断”（null）清空全部细标签。
+// 切换用途时去掉不属于新用途的标签；“待判断”（null）清空全部标签。
 function setCategory(key: string | null) {
   if (draftCategory.value === key) return
   draftCategory.value = key
@@ -398,11 +401,11 @@ const radioFocus =
         参考草稿（基于 {{ versionText(referenceDraft.version) }}，只读，不会被提交）
       </p>
       <p class="mt-1">
-        用途：<code v-if="referenceDraft.category" class="text-xs">{{ referenceDraft.category }}</code>
+        用途：<code v-if="referenceDraft.category" class="text-xs">{{ ruleLabel(referenceDraft.category) }}</code>
         <span v-else>待判断</span>
       </p>
       <p class="mt-0.5">
-        细标签：
+        标签：
         <template v-if="referenceDraft.tagKeys.length">
           {{ referenceDraft.tagKeys.map((key) => tagLabel(key)).join('、') }}
         </template>
@@ -411,9 +414,9 @@ const radioFocus =
     </section>
 
     <fieldset>
-      <legend class="text-sm font-medium text-foreground">用途分类</legend>
+      <legend class="text-sm font-medium text-foreground">适用范围</legend>
       <p class="mt-0.5 text-xs text-muted-foreground">
-        一个分组只属于一个分类；“待判断”表示暂不归类，会清空细标签。确认值不会被后续建议覆盖。
+        一个分组只属于一个分类；“待判断”表示暂不归类，会清空标签。确认值不会被后续建议覆盖。
       </p>
       <div class="mt-2 flex flex-wrap gap-2">
         <label
@@ -449,27 +452,27 @@ const radioFocus =
             :checked="draftCategory === key"
             @change="setCategory(key)"
           />
-          <code class="text-xs">{{ key }}</code>
+          <span class="text-xs">{{ ruleLabel(key) }}</span>
         </label>
       </div>
       <p v-if="!categoryOptions.length" class="mt-2 text-sm text-muted-foreground">
-        还没有可用的用途分类。先在「稳定标签」里创建标签，再回到这里确认分类。
+        还没有可用的适用范围。先在「标签规则」里添加范围和标签，再回到这里确认分类。
       </p>
       <p class="mt-2 text-xs text-muted-foreground" data-testid="category-state">
         当前选择：
-        <template v-if="draftCategory"><code>{{ draftCategory }}</code></template>
-        <template v-else>待判断（保存时提交 null，并清空细标签）</template>
+        <template v-if="draftCategory"><code>{{ ruleLabel(draftCategory) }}</code></template>
+        <template v-else>待判断（保存时提交 null，并清空标签）</template>
       </p>
     </fieldset>
 
     <fieldset>
-      <legend class="text-sm font-medium text-foreground">细标签</legend>
+      <legend class="text-sm font-medium text-foreground">标签</legend>
       <p class="mt-0.5 text-xs text-muted-foreground">
-        可选当前用途下所有启用的稳定标签。Agent 建议只作参考：不匹配与证据不足同样列出，
+        可选当前用途下所有启用的标签。Agent 建议只作参考：不匹配与证据不足同样列出，
         不会自动勾选，管理员可以主动覆盖。
       </p>
       <p v-if="draftCategory === null" class="mt-2 text-sm text-muted-foreground">
-        “待判断”下没有细标签；先选择一个用途分类。
+        “待判断”下没有标签；先选择一个适用范围。
       </p>
       <div v-else-if="tagOptions.length" class="mt-2 grid gap-2 sm:grid-cols-2">
         <label
@@ -481,14 +484,13 @@ const radioFocus =
         >
           <Checkbox
             class="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-            :aria-label="`${option.name}（${option.key}）`"
+            :aria-label="option.name"
             :model-value="isSelected(option.key)"
             :disabled="!option.active && !isSelected(option.key)"
             @update:model-value="(value) => toggle(option, value)"
           />
           <span class="min-w-0 space-y-1">
             <span class="block text-sm text-foreground">{{ option.name }}</span>
-            <span class="block font-mono text-xs break-all text-muted-foreground">{{ option.key }}</span>
             <span class="flex flex-wrap gap-1">
               <StatusBadge
                 :tone="suggestionBadge(option.key).tone"
@@ -519,7 +521,7 @@ const radioFocus =
         </label>
       </div>
       <p v-else class="mt-2 text-sm text-muted-foreground">
-        这个用途下还没有启用的稳定标签。
+        这个用途下还没有启用的标签。
       </p>
     </fieldset>
 

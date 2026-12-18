@@ -541,6 +541,21 @@ export function savePlanDefaults(body: PlanDefaults) {
   return planDefaults({ method: 'PUT', body })
 }
 
+interface GroupAvailability {
+  site_id: string
+  group_id: string
+  line_id: string
+  recorded_at: string
+  samples: number
+  passed: number
+  p95_ms: number | null
+}
+
+export function fetchGroupAvailability(groups: string[], model: string | undefined, signal: AbortSignal) {
+  const query = buildQuery({ groups: JSON.stringify(groups), model })
+  return request<GroupAvailability[]>(`/group-availability${query}`, { signal })
+}
+
 export function fetchPlans(
   query: { after?: string } = {},
   options: QualityRequestOptions = {},

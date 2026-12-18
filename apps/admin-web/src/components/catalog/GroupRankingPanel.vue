@@ -7,6 +7,7 @@ import SiteIcon from './SiteIcon.vue'
 import GroupTokenIcon from './GroupTokenIcon.vue'
 import GroupTagReview from './GroupTagReview.vue'
 import DirectoryChips from './DirectoryChips.vue'
+import { downstreamReadings, trialReadings, type GroupReading } from '@/lib/group-observations'
 import { matchGroupTaxonomy } from '@/api/taxonomy'
 import { formatMultiplier, formatTimestamp } from '@/lib/catalog-format'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
@@ -33,7 +34,6 @@ const props = defineProps<{
   policyVersion: number | null
   initialModel?: string
   initialTag?: string
-  categories: string[]
   tags: TagItem[]
   reloadToken: number
   canManageVendors: boolean
@@ -55,7 +55,6 @@ const scope = ref<Scope>('all')
 const q = ref('')
 const vendor = ref('')
 const platform = ref('')
-const categoryKey = ref('')
 const classification = ref<NonNullable<GroupCatalogQuery['classification_state']> | ''>('')
 const matching = ref<string | null>(null)
 const matchNotice = ref('')
@@ -78,13 +77,13 @@ async function calculate(row: GroupCatalogRow) {
 const tagKey = ref(props.initialTag ?? '')
 const modelKey = ref(props.initialModel ?? '')
 const sort = ref<GroupCatalogResult['sort']>('multiplier')
-const filtersOpen = ref(false)
+const filtersOpen = ref(true)
 const expanded = ref<string | null>(null)
 const applied = shallowRef<GroupCatalogQuery>(requestQuery())
 const filterCount = computed(() => {
   const query = applied.value
   return [
-    query.scope !== 'all', query.vendor, query.platform, query.category_key,
+    query.scope !== 'all', query.vendor, query.platform,
     query.classification_state, query.tag_key, query.model_key, query.sort !== 'multiplier',
   ].filter(Boolean).length
 })
@@ -92,6 +91,30 @@ const page = ref(1)
 const pageSize = 25
 const result = shallowRef<GroupCatalogResult | null>(null)
 const rows = computed(() => result.value?.items ?? [])
+const trials = shallowRef(new Map<string, GroupReading>())
+const downstream = shallowRef(new Map<string, GroupReading>())
+watch([result, () => props.canManageVendors], ([data, allowed], _, cleanup) => {
+  trials.value = new Map()
+  downstream.value = new Map()
+  if (!data || !allowed) return
+  const request = new AbortController()
+  const { signal } = request
+  cleanup(() => request.abort())
+  const model = applied.value.model_key
+  // 两个来源独立更新，翻页或切换账号时丢弃上一页的请求。
+  void trialReadings(data.items, model, signal).then(values => {
+    if (!signal.aborted) trials.value = values
+  }).catch(() => {})
+  void downstreamReadings(data.items, model, signal).then(values => {
+    if (!signal.aborted) downstream.value = values
+  }).catch(() => {})
+})
+function readings(id: string) {
+  return [
+    { label: '7 日试测', item: trials.value.get(id) },
+    { label: '下游', item: downstream.value.get(id) },
+  ]
+}
 const counts = computed(() => result.value?.counts)
 const loading = ref(false)
 const error = ref<CatalogApiError | null>(null)
@@ -103,6 +126,7 @@ const visibleVendors = computed(() => {
   for (const item of vendorItems.value) entries.set(item.key, item)
   return [...entries.values()]
 })
+const platforms = ref<string[]>([])
 const tagLabels = computed(() => new Map(props.tags.map(item => [item.key, item.name])))
 function quickFilter(key: string, type: 'vendor' | 'tag') {
   if (type === 'vendor') vendor.value = key
@@ -137,7 +161,6 @@ function requestQuery(): GroupCatalogQuery {
     q: q.value.trim() || undefined,
     vendor: vendor.value.trim() || undefined,
     platform: platform.value.trim() || undefined,
-    category_key: categoryKey.value || undefined,
     classification_state: classification.value || undefined,
     tag_key: tagKey.value || undefined,
     model_key: modelKey.value.trim() || undefined,
@@ -182,6 +205,7 @@ async function load() {
     }
     result.value = data
     directoryVendors.value = data.vendors ?? []
+    platforms.value = [...new Set([...platforms.value, ...data.items.flatMap(row => row.platform ? [row.platform] : [])])]
   } catch (cause) {
     if (current !== generation || request.signal.aborted) return
     error.value = cause instanceof CatalogApiError ? cause : new CatalogApiError('failed')
@@ -196,7 +220,6 @@ async function load() {
 function applyFilters() {
   applied.value = requestQuery()
   page.value = 1
-  filtersOpen.value = false
   void load()
 }
 
@@ -204,7 +227,6 @@ function clearFilters() {
   q.value = ''
   vendor.value = ''
   platform.value = ''
-  categoryKey.value = ''
   tagKey.value = ''
   modelKey.value = ''
   classification.value = ''
@@ -415,6 +437,7 @@ function suspend() {
   vendorRuleReadGeneration++
   controller?.abort()
   vendorController?.abort()
+  platforms.value = []
   ruleController?.abort()
   loading.value = false
   result.value = null
@@ -440,7 +463,7 @@ onBeforeUnmount(suspend)
           <SlidersHorizontal aria-hidden="true" />筛选<span v-if="filterCount">（{{ filterCount }}）</span>
         </Button>
       </div>
-      <div v-if="filtersOpen" id="ranking-filters" class="grid gap-3 rounded-lg border bg-card p-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
+      <div v-if="filtersOpen" id="ranking-filters" class="grid gap-3 rounded-lg border bg-card p-4 text-sm sm:grid-cols-2 lg:grid-cols-5">
         <label class="space-y-1">
           <span>收录范围</span>
           <select v-model="scope" class="h-10 w-full rounded-md border bg-background px-2">
@@ -459,16 +482,11 @@ onBeforeUnmount(suspend)
 
         <label class="space-y-1">
           <span>平台</span>
-          <Input v-model="platform" placeholder="平台名称" />
+          <Input v-model="platform" placeholder="平台名称" list="ranking-platforms" />
+          <datalist id="ranking-platforms">
+            <option v-for="item in platforms" :key="item" :value="item" />
+          </datalist>
         </label>
-        <label class="space-y-1">
-          <span>本地用途</span>
-          <select v-model="categoryKey" class="h-10 w-full rounded-md border bg-background px-2">
-            <option value="">全部用途</option>
-            <option v-for="category in categories" :key="category" :value="category">{{ category }}</option>
-          </select>
-        </label>
-
         <label class="space-y-1">
           <span>模型</span>
           <Input v-model="modelKey" :required="sort === 'price'" :placeholder="sort === 'price' ? '选择报价排序时必填' : '精确模型名或模型键'" />
@@ -507,91 +525,93 @@ onBeforeUnmount(suspend)
       <Button v-if="filterCount || applied.q" variant="ghost" size="sm" @click="clearFilters">清空筛选</Button>
     </div>
     <template v-else>
-      <div class="overflow-hidden rounded-lg border bg-card">
-        <table class="w-full table-fixed text-left text-sm" aria-label="站点分组倍率">
-          <thead class="bg-muted/50 text-muted-foreground">
-            <tr>
-              <th scope="col" class="w-[35%] px-2 py-2.5 font-medium sm:px-4">站点名称</th>
-              <th scope="col" class="px-2 py-2.5 font-medium sm:px-4">分组名称</th>
-              <th scope="col" class="w-24 px-2 py-2.5 text-right font-medium sm:w-40 sm:px-4"
-                :aria-sort="result.sort === 'multiplier' ? 'ascending' : result.sort === 'multiplier_desc' ? 'descending' : undefined">
-                <button type="button" class="text-primary" @click="switchSort">
-                  {{ result.sort === 'price' ? '核验报价' : '分组倍率' }}{{ result.sort === 'multiplier' ? ' ↑' : result.sort === 'multiplier_desc' ? ' ↓' : '' }}
-                </button>
-              </th>
-            </tr>
-          </thead>
-          <tbody v-for="row in rows" :key="row.row_id" class="border-t">
-            <tr class="cursor-pointer hover:bg-muted/40 focus-within:bg-muted/40" :class="{ 'bg-muted/40': expanded === row.row_id }"
-              @click="expanded = expanded === row.row_id ? null : row.row_id">
-              <td class="px-2 py-2 sm:px-4">
-                <button type="button" class="flex w-full min-w-0 items-center gap-1.5 rounded text-left font-medium focus-visible:outline-ring sm:gap-2"
-                  :aria-expanded="expanded === row.row_id" :aria-label="`${row.site_name ?? '未映射站点'}，${row.group_name}，查看详情`">
-                  <ChevronRight class="size-3.5 shrink-0 text-muted-foreground" :class="{ 'rotate-90': expanded === row.row_id }" aria-hidden="true" />
-                  <SiteIcon v-if="row.site_id" :site-id="row.site_id" :name="row.site_name ?? '未知站点'" size-class="hidden size-7 sm:grid" />
-                  <span class="min-w-0 [overflow-wrap:anywhere]">{{ row.site_name ?? '未映射站点' }}</span>
-                </button>
-              </td>
-              <td class="px-2 py-2 [overflow-wrap:anywhere] sm:px-4">{{ row.group_name }}
-                <GroupTokenIcon v-if="row.has_token" :previous="false" />
-                <span v-for="label in row.tag_keys.filter(key => (tagLabels.get(key) ?? key) !== row.group_name)" :key="label" class="ml-1 inline-flex rounded bg-primary/10 px-1.5 py-0.5 text-xs text-primary">{{ tagLabels.get(label) ?? label }}</span>
-                <span v-if="row.matched_tag && (tagLabels.get(row.matched_tag) ?? row.matched_tag) !== row.group_name" class="ml-1 inline-flex rounded bg-muted px-1.5 py-0.5 text-xs" title="规则匹配">{{ tagLabels.get(row.matched_tag) ?? row.matched_tag }}</span>
-                <span v-else-if="row.tag_pending" class="ml-1 text-xs text-warning">待判断</span>
-              </td>
-              <td class="px-2 py-2 text-right font-semibold tabular-nums [overflow-wrap:anywhere] sm:px-4">
-                <template v-if="result.sort === 'price'">{{ row.rank_state === 'ranked' ? formatMultiplier(row.effective_multiplier) ?? '—' : '—' }}</template>
-                <template v-else>{{ formatMultiplier(row.raw_multiplier) ?? '—' }}</template>
-              </td>
-            </tr>
-            <tr v-if="expanded === row.row_id" class="bg-muted/20">
-              <td colspan="3" class="space-y-3 px-3 py-4 text-xs leading-relaxed [overflow-wrap:anywhere] sm:px-8">
-                <div class="flex flex-wrap items-center gap-2">
-                  <Button v-if="row.site_id && row.group_id" size="sm" variant="outline" @click="openGroup(row)">打开分组</Button>
-                  <Button v-else-if="row.record_kind === 'public_reference'" size="sm" variant="outline" @click="reference = row">公开分组详情</Button>
-                  <Button v-if="canManageVendors && row.site_id && row.site_name" size="sm" variant="outline" @click="manageAccounts(row)">{{ row.collection_state === 'collected' ? '账号与接入' : '配置登录并收录' }}</Button>
-                  <Button v-if="canManageVendors && row.group_id && row.site_id" size="sm" variant="ghost" :disabled="!!matching || !policyVersion || loading" @click="calculate(row)">
-                    <RefreshCw aria-hidden="true" />{{ matching === row.row_id ? '计算中…' : '计算建议' }}
-                  </Button>
-                </div>
-                <GroupTagReview v-if="canManageVendors && row.group_id && !row.tag_keys.length"
-                  :row="row" :version="policyVersion" :tags="tags" @saved="load" @settings="emit('settings')" />
-                <div class="grid gap-x-4 gap-y-1 sm:grid-cols-2">
-                  <p>原始倍率 {{ formatMultiplier(row.raw_multiplier) ?? '—' }} · {{ row.account_source ? '历史导入' : row.record_kind === 'public_reference' ? '公开参考' : '站点目录' }}</p>
-                  <p>模型报价 {{ row.quote_state === 'verified' ? formatMultiplier(row.effective_multiplier) : quoteReason(row.quote_state) }}<span v-if="result.sort === 'price'"> · {{ rankReason(row) }}</span></p>
-                  <p v-if="row.account_name">账号 {{ row.account_name }}<span v-if="row.platform"> · {{ row.platform }}</span></p>
-                  <p>用途 {{ row.category_key ?? '未分类' }}<span v-if="row.tag_keys.length"> · {{ row.tag_keys.join('、') }}</span></p>
-                  <p v-if="row.quote_state === 'verified'">{{ row.quote_model_name }} · 标称 {{ formatMultiplier(row.nominal_multiplier) }} · {{ row.currency }} / {{ row.billing_unit }} · {{ formatTimestamp(row.checked_at) }}</p>
-                  <p v-if="row.classification_at">分类确认于 {{ formatTimestamp(row.classification_at) }}</p>
-                </div>
-                <details v-if="row.models.length">
-                  <summary class="cursor-pointer font-medium">关联模型（{{ row.models.length }}）</summary>
-                  <div v-for="model in row.models" :key="`${model.line_id ?? ''}:${model.key ?? model.name}`" class="flex flex-wrap items-center gap-2 border-t py-1.5">
-                    <span>{{ model.name }} · {{ model.vendor_state === 'needs_review' ? '厂商待确认' : model.vendor_name ?? '厂商未知' }}</span>
-                    <a v-if="model.vendor_evidence_url" :href="model.vendor_evidence_url" target="_blank" rel="noreferrer" class="text-primary underline">厂商证据</a>
-                    <Button v-if="canManageVendors" size="sm" variant="ghost" @click="editVendor(row, model.key, model.name)">{{ model.key ? row.group_id ? '本组归属' : '模型键规则' : '公开名规则' }}</Button>
-                  </div>
-                  <p v-if="row.aliases.length">别名 {{ row.aliases.join('、') }}</p>
-                </details>
-                <details v-if="canManageVendors && row.classification_matches.length">
-                  <summary class="cursor-pointer font-medium">关键词依据（{{ row.classification_matches.length }}）</summary>
-                  <div v-for="item in row.classification_matches" :key="item.key" class="border-t py-2">
-                    <strong>{{ item.key }} · {{ item.verdict === 'match' ? '匹配' : item.verdict === 'no_match' ? '不匹配' : '证据不足' }}</strong>
-                    <p>{{ item.reason }} · {{ formatTimestamp(item.recorded_at) }}</p>
-                    <p v-for="fact in item.evidence" :key="fact.key">{{ fact.provenance }} {{ fact.text }}（{{ [...fact.include_terms, ...fact.exclude_terms].join('、') }}）</p>
-                  </div>
-                </details>
-                <details v-if="row.source_references.length">
-                  <summary class="cursor-pointer font-medium">倍率来源（{{ row.source_references.length }}）</summary>
-                  <p v-for="source in row.source_references" :key="`${source.source}/${source.stable_id}/${source.snapshot_id}`" class="mt-1">
-                    {{ source.source }} · {{ source.stable_id }} · {{ formatMultiplier(source.raw_multiplier) ?? '—' }} · {{ formatTimestamp(source.captured_at) }}
-                    <span v-if="source.review_required"> · 待核对</span>
-                    <a v-if="source.url" :href="source.url" target="_blank" rel="noreferrer" class="ml-2 text-primary underline">查看来源</a>
-                  </p>
-                </details>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+      <div class="flex items-center justify-between gap-2 text-sm">
+        <span class="text-muted-foreground">共 {{ result.total }} 个分组</span>
+        <Button type="button" variant="ghost" size="sm" class="text-primary" @click="switchSort">
+          {{ result.sort === 'price' ? '核验报价' : '分组倍率' }}{{ result.sort === 'multiplier' ? ' ↑' : result.sort === 'multiplier_desc' ? ' ↓' : '' }}
+        </Button>
+      </div>
+      <div class="grid grid-cols-1 items-start gap-2 lg:grid-cols-2" aria-label="站点分组倍率">
+        <article v-for="row in rows" :key="row.row_id" class="min-w-0 overflow-hidden rounded-lg border bg-card"
+          :class="{ 'lg:col-span-2': row.collection_state === 'collected' || expanded === row.row_id }">
+          <button type="button" class="grid w-full grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)_auto_auto] items-center gap-2 px-3 py-3 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:gap-4"
+            :aria-expanded="expanded === row.row_id" :aria-label="`${row.site_name ?? '未映射站点'}，${row.group_name}，查看详情`"
+            @click="expanded = expanded === row.row_id ? null : row.row_id">
+            <span class="flex min-w-0 items-center gap-2 font-semibold">
+              <SiteIcon v-if="row.site_id" :site-id="row.site_id" :name="row.site_name ?? '未知站点'" size-class="hidden size-7 sm:grid" />
+              <span class="min-w-0 [overflow-wrap:anywhere]">{{ row.site_name ?? '未映射站点' }}</span>
+            </span>
+            <span class="flex min-w-0 flex-wrap items-center gap-1.5 [overflow-wrap:anywhere]">
+              {{ row.group_name }}
+              <GroupTokenIcon v-if="row.collection_state === 'collected' && row.has_token" :previous="false" />
+              <span v-for="label in row.tag_keys" :key="label" class="rounded bg-primary/10 px-1.5 py-0.5 text-xs text-primary">{{ tagLabels.get(label) ?? label }}</span>
+              <span v-if="!row.tag_keys.length && row.matched_tag" class="rounded bg-muted px-1.5 py-0.5 text-xs" title="规则匹配">{{ tagLabels.get(row.matched_tag) ?? row.matched_tag }}</span>
+              <span v-else-if="!row.tag_keys.length && row.tag_pending" class="text-xs text-warning">待判断</span>
+            </span>
+            <span class="max-w-28 rounded-md bg-primary/10 px-2 py-1 font-semibold text-primary tabular-nums [overflow-wrap:anywhere]">
+              <template v-if="result.sort === 'price'">{{ row.rank_state === 'ranked' ? formatMultiplier(row.effective_multiplier) ?? '—' : '—' }}</template>
+              <template v-else>{{ formatMultiplier(row.raw_multiplier) ?? '—' }}</template>
+            </span>
+            <ChevronRight class="size-4 text-muted-foreground" :class="{ 'rotate-90': expanded === row.row_id }" aria-hidden="true" />
+          </button>
+          <div v-if="row.collection_state === 'collected' && (trials.has(row.row_id) || downstream.has(row.row_id))"
+            class="flex flex-wrap gap-x-6 gap-y-2 border-t bg-muted/20 px-4 py-2 text-xs tabular-nums">
+            <template v-for="{ label, item } in readings(row.row_id)" :key="label">
+              <div v-if="item" class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                <span class="font-medium [overflow-wrap:anywhere]">{{ label }} · {{ item.model }}</span>
+                <span v-if="item.rate">成功率 <b class="text-primary">{{ item.rate }}</b></span>
+                <span v-if="item.latency">P95 延迟 <b>{{ item.latency }}</b></span>
+                <span v-if="item.cache">缓存命中 <b class="text-primary">{{ item.cache }}</b></span>
+                <span class="text-muted-foreground">{{ item.samples }} 次 · {{ formatTimestamp(new Date(item.recorded).toISOString()) }}</span>
+              </div>
+            </template>
+          </div>
+          <div v-if="expanded === row.row_id" class="space-y-3 border-t bg-muted/20 px-4 py-4 text-xs leading-relaxed [overflow-wrap:anywhere]">
+            <div class="flex flex-wrap items-center gap-2">
+              <Button v-if="row.site_id && row.group_id" size="sm" variant="outline" @click="openGroup(row)">打开分组</Button>
+              <Button v-else-if="row.record_kind === 'public_reference'" size="sm" variant="outline" @click="reference = row">公开分组详情</Button>
+              <Button v-if="canManageVendors && row.site_id && row.site_name" size="sm" variant="outline" @click="manageAccounts(row)">{{ row.collection_state === 'collected' ? '账号与接入' : '配置登录并收录' }}</Button>
+              <Button v-if="canManageVendors && row.group_id && row.site_id" size="sm" variant="ghost" :disabled="!!matching || !policyVersion || loading" @click="calculate(row)">
+                <RefreshCw aria-hidden="true" />{{ matching === row.row_id ? '计算中…' : '计算建议' }}
+              </Button>
+            </div>
+            <GroupTagReview v-if="canManageVendors && row.group_id && !row.tag_keys.length"
+              :row="row" :version="policyVersion" :tags="tags" @saved="load" @settings="emit('settings')" />
+            <div class="grid gap-x-4 gap-y-1 sm:grid-cols-2">
+              <p>原始倍率 {{ formatMultiplier(row.raw_multiplier) ?? '—' }} · {{ row.account_source ? '历史导入' : row.record_kind === 'public_reference' ? '公开参考' : '站点目录' }}</p>
+              <p>模型报价 {{ row.quote_state === 'verified' ? formatMultiplier(row.effective_multiplier) : quoteReason(row.quote_state) }}<span v-if="result.sort === 'price'"> · {{ rankReason(row) }}</span></p>
+              <p v-if="row.account_name">账号 {{ row.account_name }}<span v-if="row.platform"> · {{ row.platform }}</span></p>
+              <p>用途 {{ row.category_key ?? '未分类' }}<span v-if="row.tag_keys.length"> · {{ row.tag_keys.join('、') }}</span></p>
+              <p v-if="row.quote_state === 'verified'">{{ row.quote_model_name }} · 标称 {{ formatMultiplier(row.nominal_multiplier) }} · {{ row.currency }} / {{ row.billing_unit }} · {{ formatTimestamp(row.checked_at) }}</p>
+              <p v-if="row.classification_at">分类确认于 {{ formatTimestamp(row.classification_at) }}</p>
+            </div>
+            <details v-if="row.models.length">
+              <summary class="cursor-pointer font-medium">关联模型（{{ row.models.length }}）</summary>
+              <div v-for="model in row.models" :key="`${model.line_id ?? ''}:${model.key ?? model.name}`" class="flex flex-wrap items-center gap-2 border-t py-1.5">
+                <span>{{ model.name }} · {{ model.vendor_state === 'needs_review' ? '厂商待确认' : model.vendor_name ?? '厂商未知' }}</span>
+                <a v-if="model.vendor_evidence_url" :href="model.vendor_evidence_url" target="_blank" rel="noreferrer" class="text-primary underline">厂商证据</a>
+                <Button v-if="canManageVendors" size="sm" variant="ghost" @click="editVendor(row, model.key, model.name)">{{ model.key ? row.group_id ? '本组归属' : '模型键规则' : '公开名规则' }}</Button>
+              </div>
+              <p v-if="row.aliases.length">别名 {{ row.aliases.join('、') }}</p>
+            </details>
+            <details v-if="canManageVendors && row.classification_matches.length">
+              <summary class="cursor-pointer font-medium">关键词依据（{{ row.classification_matches.length }}）</summary>
+              <div v-for="item in row.classification_matches" :key="item.key" class="border-t py-2">
+                <strong>{{ item.key }} · {{ item.verdict === 'match' ? '匹配' : item.verdict === 'no_match' ? '不匹配' : '证据不足' }}</strong>
+                <p>{{ item.reason }} · {{ formatTimestamp(item.recorded_at) }}</p>
+                <p v-for="fact in item.evidence" :key="fact.key">{{ fact.provenance }} {{ fact.text }}（{{ [...fact.include_terms, ...fact.exclude_terms].join('、') }}）</p>
+              </div>
+            </details>
+            <details v-if="row.source_references.length">
+              <summary class="cursor-pointer font-medium">倍率来源（{{ row.source_references.length }}）</summary>
+              <p v-for="source in row.source_references" :key="`${source.source}/${source.stable_id}/${source.snapshot_id}`" class="mt-1">
+                {{ source.source }} · {{ source.stable_id }} · {{ formatMultiplier(source.raw_multiplier) ?? '—' }} · {{ formatTimestamp(source.captured_at) }}
+                <span v-if="source.review_required"> · 待核对</span>
+                <a v-if="source.url" :href="source.url" target="_blank" rel="noreferrer" class="ml-2 text-primary underline">查看来源</a>
+              </p>
+            </details>
+          </div>
+        </article>
       </div>
       <CatalogPagination v-if="result.total > pageSize" :page="result.page" :limit="pageSize" :total="result.total" :count="rows.length" @page="changePage" />
     </template>

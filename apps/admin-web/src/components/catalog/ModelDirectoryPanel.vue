@@ -1,21 +1,24 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, ref, shallowRef, watch } from 'vue'
-import { Search } from '@lucide/vue'
+import { ChevronRight, LayoutGrid, List, Search } from '@lucide/vue'
 import { CatalogApiError, fetchModelDirectory, type ModelDirectory, type TagItem } from '@/api/catalog'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import { formatMultiplier } from '@/lib/catalog-format'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import ModelLogo from './ModelLogo.vue'
+import { loadModelCosts, type ModelCost } from '@/lib/catalog-costs'
 import DirectoryChips from './DirectoryChips.vue'
 import CatalogPagination from './CatalogPagination.vue'
 
-const props = defineProps<{ tags: TagItem[]; categories: string[]; reloadToken: number }>()
+const props = defineProps<{ tags: TagItem[]; reloadToken: number }>()
 const emit = defineEmits<{ groups: [key: string, tag: string]; detail: [key: string] }>()
 const draft = ref('')
 const query = ref('')
 const vendor = ref('')
 const tag = ref('')
-const category = ref('')
+const compact = ref(false)
+const costs = shallowRef(new Map<string, ModelCost>())
 const page = ref(1)
 const limit = 25
 const descending = ref(false)
@@ -24,11 +27,11 @@ const vendors = shallowRef<ModelDirectory['vendors']>([])
 const error = shallowRef<CatalogApiError | null>(null)
 const active = ref(true)
 const retry = ref(0)
-const filtered = computed(() => vendor.value || tag.value || query.value || category.value)
+const filtered = computed(() => vendor.value || tag.value || query.value)
 onDeactivated(() => { active.value = false })
 onActivated(() => { active.value = true })
 function reset() {
-  draft.value = query.value = category.value = vendor.value = tag.value = ''
+  draft.value = query.value = vendor.value = tag.value = ''
   page.value = 1
   descending.value = false
 }
@@ -37,7 +40,8 @@ function search() {
   page.value = 1
   retry.value++
 }
-watch([active, query, vendor, tag, category, page, descending, retry, () => props.reloadToken], async (_, __, cleanup) => {
+watch([active, query, vendor, tag, page, descending, retry, () => props.reloadToken], async (_, __, cleanup) => {
+  costs.value = new Map()
   if (!active.value) return
   const controller = new AbortController()
   cleanup(() => controller.abort())
@@ -45,7 +49,7 @@ watch([active, query, vendor, tag, category, page, descending, retry, () => prop
   error.value = null
   try {
     const result = await fetchModelDirectory({ q: query.value, vendor: vendor.value, tag_key: tag.value,
-      category_key: category.value, sort: descending.value ? 'multiplier_desc' : 'multiplier', page: page.value, limit },
+      sort: descending.value ? 'multiplier_desc' : 'multiplier', page: page.value, limit },
       { signal: controller.signal })
     if (controller.signal.aborted) return
     if (result.page !== page.value || result.limit !== limit || !Array.isArray(result.items) ||
@@ -57,6 +61,12 @@ watch([active, query, vendor, tag, category, page, descending, retry, () => prop
     else {
       data.value = result
       vendors.value = result.vendors
+      if (result.items.length) {
+        // 财务读取失败时仍可浏览模型和报价。
+        const values = await loadModelCosts(result.items.map(row => row.key), controller.signal)
+          .catch(() => new Map<string, ModelCost>())
+        if (!controller.signal.aborted) costs.value = values
+      }
     }
   } catch (cause) {
     if (!controller.signal.aborted) error.value = cause instanceof CatalogApiError ? cause : new CatalogApiError('failed')
@@ -68,9 +78,6 @@ watch([active, query, vendor, tag, category, page, descending, retry, () => prop
   <section class="space-y-3" aria-label="模型目录">
     <form class="flex flex-wrap items-center gap-2" role="search" @submit.prevent="search">
       <Input v-model="draft" type="search" class="min-w-36 flex-1" aria-label="搜索模型" placeholder="搜索模型、站点或分组" />
-      <select v-model="category" aria-label="用途" class="h-10 rounded-lg border bg-card px-2 text-sm" @change="page = 1">
-        <option value="">全部用途</option><option v-for="key in categories" :key="key" :value="key">{{ key }}</option>
-      </select>
       <Button type="submit"><Search aria-hidden="true" />搜索</Button>
       <Button v-if="filtered" type="button" variant="outline" @click="reset">重置</Button>
     </form>
@@ -81,25 +88,70 @@ watch([active, query, vendor, tag, category, page, descending, retry, () => prop
     <p v-else-if="!data" role="status" class="text-sm text-muted-foreground">正在读取模型…</p>
     <p v-else-if="!data.items.length" class="rounded-xl border border-dashed p-8 text-center text-sm">没有符合条件的模型线路</p>
     <template v-else>
-      <div class="overflow-x-auto rounded-xl border bg-card">
-        <table class="w-full text-left text-sm tabular-nums" data-testid="model-lines-table">
-          <thead class="bg-muted/50 text-xs text-muted-foreground"><tr>
-            <th class="px-3 py-3">模型名称</th><th class="hidden px-2 sm:table-cell">厂商</th><th class="px-2">站点</th><th class="px-2">分组</th>
-            <th class="px-3 text-right" :aria-sort="descending ? 'descending' : 'ascending'">
-              <button class="whitespace-nowrap text-primary" @click="descending = !descending; page = 1">最低倍率 {{ descending ? '↓' : '↑' }}</button>
-            </th>
-          </tr></thead>
-          <tbody><tr v-for="row in data.items" :key="row.key" class="border-t hover:bg-muted/30">
-            <td class="max-w-64 px-3 py-3 [overflow-wrap:anywhere]"><button class="text-left font-medium hover:underline" :aria-label="`查看 ${row.name} 的分组`" @click="emit('detail', row.key)">{{ row.name }}</button><small class="block text-muted-foreground sm:hidden">{{ row.vendor ?? '未分类' }}</small></td>
-            <td class="hidden px-2 sm:table-cell">{{ row.vendor ?? '未分类' }}</td><td class="px-2">{{ row.sites }}</td>
-            <td class="px-2"><button class="whitespace-nowrap text-primary hover:underline" :aria-label="`查看 ${row.name} 的 ${row.groups} 个分组`" @click="emit('groups', row.key, tag)">{{ row.groups }} 个分组 ›</button></td>
-            <td class="px-3 text-right font-semibold text-primary"><template v-if="row.minimum != null">{{ formatMultiplier(row.minimum) ?? '—' }}</template>
-              <span v-else-if="row.effective_minimum != null" class="text-foreground">折算 {{ formatMultiplier(row.effective_minimum) }}</span>
-              <template v-else>—</template></td>
-          </tr></tbody>
-        </table>
+      <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
+        <span class="text-muted-foreground">共 {{ data.total }} 个模型</span>
+        <div class="flex items-center gap-1">
+          <Button size="sm" variant="ghost" @click="descending = !descending; page = 1">最低倍率 {{ descending ? '↓' : '↑' }}</Button>
+          <div role="group" aria-label="展示方式" class="flex rounded-lg bg-muted p-1">
+            <Button size="sm" :variant="compact ? 'ghost' : 'outline'" :aria-pressed="!compact" @click="compact = false">
+              <LayoutGrid aria-hidden="true" />卡片
+            </Button>
+            <Button size="sm" :variant="compact ? 'outline' : 'ghost'" :aria-pressed="compact" @click="compact = true">
+              <List aria-hidden="true" />紧凑列表
+            </Button>
+          </div>
+        </div>
       </div>
+      <table class="block w-full text-left text-sm tabular-nums" aria-label="模型与倍率" data-testid="model-lines-table">
+        <tbody class="models grid gap-3" :class="{ compact }">
+          <tr v-for="row in data.items" :key="row.key" class="model grid min-w-0 items-center gap-3 rounded-xl border bg-card p-4 hover:border-primary/50">
+            <td class="identity flex min-w-0 items-center gap-3">
+              <ModelLogo :model="row.key" :vendor="row.vendor" />
+              <div class="min-w-0">
+                <button class="text-left text-base font-semibold [overflow-wrap:anywhere] hover:text-primary hover:underline"
+                  :aria-label="`查看 ${row.name} 的线路详情`" @click="emit('detail', row.key)">{{ row.name }}</button>
+                <p class="text-xs text-muted-foreground">{{ row.sites }} 个站点 · {{ row.groups }} 个分组</p>
+              </div>
+            </td>
+            <td class="min-w-0 [overflow-wrap:anywhere]">
+              <div class="mb-1 text-xs text-muted-foreground">最低倍率</div>
+              <strong v-if="row.minimum != null" class="text-lg text-primary">{{ formatMultiplier(row.minimum) ?? '—' }}</strong>
+              <strong v-else-if="row.effective_minimum != null" class="text-primary">折算 {{ formatMultiplier(row.effective_minimum) }}</strong>
+              <span v-else>—</span>
+            </td>
+            <td class="min-w-0 [overflow-wrap:anywhere]">
+              <div class="mb-1 text-xs text-muted-foreground">综合倍率</div>
+              <template v-if="costs.has(row.key)">
+                <strong class="text-lg">{{ costs.get(row.key)?.value }}</strong>
+                <small class="block text-xs text-muted-foreground">{{ costs.get(row.key)?.coverage }}</small>
+              </template>
+              <span v-else class="text-sm text-muted-foreground">待核对</span>
+            </td>
+            <td class="action">
+              <Button variant="ghost" size="sm" class="text-primary" :aria-label="`查看 ${row.name} 的 ${row.groups} 个分组`"
+                @click="emit('groups', row.key, tag)">查看分组<ChevronRight aria-hidden="true" /></Button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
       <CatalogPagination :page="page" :limit="limit" :total="data.total" :count="data.items.length" @page="page = $event" />
     </template>
   </section>
 </template>
+
+<style scoped>
+.models { grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr)); }
+.model { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
+.identity { grid-column: 1 / -1; }
+.action { justify-self: end; }
+.compact { grid-template-columns: 1fr; gap: .375rem; }
+.compact .model { padding-block: .625rem; }
+@media (min-width: 48rem) {
+  .compact .model { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1.5fr) auto; }
+  .compact .identity { grid-column: auto; }
+}
+@media (max-width: 24rem) {
+  .model { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .action { grid-column: 1 / -1; }
+}
+</style>

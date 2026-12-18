@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useCatalogRuleLabel } from '@/lib/catalog-rule-labels'
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -30,6 +31,8 @@ import {
   type VendorItem,
 } from '@/api/catalog'
 
+const ruleLabel = useCatalogRuleLabel()
+
 const props = defineProps<{
   policyVersion: number | null
   initialModel?: string
@@ -40,6 +43,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   settings: []
+  'index-settings': []
   'open-group': [target: { siteId: string; groupId: string }]
   'manage-accounts': [target: { siteId: string; siteName: string }]
 }>()
@@ -511,7 +515,10 @@ onBeforeUnmount(suspend)
       @vendor="quickFilter($event, 'vendor')" @tag="quickFilter($event, 'tag')" />
     <div v-if="modelKey || canManageVendors" class="flex flex-wrap items-center gap-2">
       <Button v-if="modelKey" size="sm" variant="outline" @click="modelKey = ''; applyFilters()">{{ modelKey }} ×</Button>
-      <Button v-if="canManageVendors" class="ml-auto" variant="ghost" size="sm" @click="emit('settings')">标签规则</Button>
+      <div v-if="canManageVendors" class="ml-auto flex items-center gap-1">
+        <Button variant="ghost" size="sm" @click="emit('settings')">标签规则</Button>
+        <Button variant="ghost" size="sm" @click="emit('index-settings')">索引设置</Button>
+      </div>
     </div>
     <p v-if="matchError" role="alert" class="text-sm text-destructive">{{ matchError }}</p>
     <p v-else-if="matchNotice" role="status" class="text-sm">{{ matchNotice }}</p>
@@ -584,7 +591,7 @@ onBeforeUnmount(suspend)
               <p>原始倍率 {{ formatMultiplier(row.raw_multiplier) ?? '—' }} · {{ row.account_source ? '历史导入' : row.record_kind === 'public_reference' ? '公开参考' : '站点目录' }}</p>
               <p>模型报价 {{ row.quote_state === 'verified' ? formatMultiplier(row.effective_multiplier) : quoteReason(row.quote_state) }}<span v-if="result.sort === 'price'"> · {{ rankReason(row) }}</span></p>
               <p v-if="row.account_name">账号 {{ row.account_name }}<span v-if="row.platform"> · {{ row.platform }}</span></p>
-              <p>用途 {{ row.category_key ?? '未分类' }}<span v-if="row.tag_keys.length"> · {{ row.tag_keys.join('、') }}</span></p>
+              <p>范围 {{ ruleLabel(row.category_key) }}<span v-if="row.tag_keys.length"> · {{ row.tag_keys.map(key => tags.find(tag => tag.key === key)?.name ?? ruleLabel(key, '标签名称暂不可用')).join('、') }}</span></p>
               <p v-if="row.quote_state === 'verified'">{{ row.quote_model_name }} · 标称 {{ formatMultiplier(row.nominal_multiplier) }} · {{ row.currency }} / {{ row.billing_unit }} · {{ formatTimestamp(row.checked_at) }}</p>
               <p v-if="row.classification_at">分类确认于 {{ formatTimestamp(row.classification_at) }}</p>
             </div>
@@ -600,7 +607,7 @@ onBeforeUnmount(suspend)
             <details v-if="canManageVendors && row.classification_matches.length">
               <summary class="cursor-pointer font-medium">关键词依据（{{ row.classification_matches.length }}）</summary>
               <div v-for="item in row.classification_matches" :key="item.key" class="border-t py-2">
-                <strong>{{ item.key }} · {{ item.verdict === 'match' ? '匹配' : item.verdict === 'no_match' ? '不匹配' : '证据不足' }}</strong>
+                <strong>{{ ruleLabel(item.key, '规则名称暂不可用') }} · {{ item.verdict === 'match' ? '匹配' : item.verdict === 'no_match' ? '不匹配' : '证据不足' }}</strong>
                 <p>{{ item.reason }} · {{ formatTimestamp(item.recorded_at) }}</p>
                 <p v-for="fact in item.evidence" :key="fact.key">{{ fact.provenance }} {{ fact.text }}（{{ [...fact.include_terms, ...fact.exclude_terms].join('、') }}）</p>
               </div>

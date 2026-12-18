@@ -79,7 +79,7 @@ describe('ClassificationEditor：用途与细标签', () => {
   it('当前用途下所有启用的稳定标签都可选；建议不自动勾选，停用且未确认的标签不出现', async () => {
     const wrapper = mountEditor()
 
-    await radioFor(wrapper, 'codex').setValue(true)
+    await radioFor(wrapper, 'Codex').setValue(true)
 
     const keys = wrapper.findAll('[data-tag-key]').map((card) => card.attributes('data-tag-key'))
     expect(keys).toEqual(['codex_plus', 'codex_pro', 'codex_misc'])
@@ -90,20 +90,20 @@ describe('ClassificationEditor：用途与细标签', () => {
 
   it('每个选项单独标出 Agent 建议；否定、证据不足与无建议都用文字写明', async () => {
     const wrapper = mountEditor(group({ suggested_tag_keys: mixedSuggestions }))
-    await radioFor(wrapper, 'codex').setValue(true)
+    await radioFor(wrapper, 'Codex').setValue(true)
 
     expect(tagCard(wrapper, 'codex_plus').text()).toContain('Agent 建议：匹配 · 置信度 92%')
     expect(tagCard(wrapper, 'codex_pro').text()).toContain('Agent 建议：不匹配 · 置信度 81%')
     expect(tagCard(wrapper, 'codex_misc').text()).toContain('无 Agent 建议')
     expect(tagCard(wrapper, 'codex_plus').text()).toContain('未采纳 Agent 匹配建议')
 
-    await radioFor(wrapper, 'claude').setValue(true)
+    await radioFor(wrapper, 'Claude').setValue(true)
     expect(tagCard(wrapper, 'claude_max').text()).toContain('Agent 建议：证据不足 · 置信度 55%')
   })
 
   it('无建议的分组：手动加同用途标签，并标明是手动添加', async () => {
     const wrapper = mountEditor(group({ suggested_tag_keys: [] }))
-    await radioFor(wrapper, 'codex').setValue(true)
+    await radioFor(wrapper, 'Codex').setValue(true)
 
     await checkboxFor(wrapper, 'codex_misc').trigger('click')
 
@@ -116,7 +116,7 @@ describe('ClassificationEditor：用途与细标签', () => {
 
   it('管理员可以主动覆盖相反建议，并写明覆盖了哪种建议', async () => {
     const wrapper = mountEditor()
-    await radioFor(wrapper, 'codex').setValue(true)
+    await radioFor(wrapper, 'Codex').setValue(true)
 
     await checkboxFor(wrapper, 'codex_pro').trigger('click')
     expect(tagCard(wrapper, 'codex_pro').text()).toContain('已覆盖 Agent 建议（不匹配）')
@@ -182,7 +182,7 @@ describe('ClassificationEditor：用途与细标签', () => {
       group({ category_key: 'codex', confirmed_tag_keys: ['codex_plus', 'codex_old'] }),
     )
 
-    await radioFor(wrapper, 'claude').setValue(true)
+    await radioFor(wrapper, 'Claude').setValue(true)
     expect(wrapper.findAll('[data-tag-key]').map((card) => card.attributes('data-tag-key'))).toEqual([
       'claude_max',
     ])
@@ -191,7 +191,7 @@ describe('ClassificationEditor：用途与细标签', () => {
       [{ categoryKey: 'claude', tagKeys: [], expectedVersion: 3 }],
     ])
 
-    await radioFor(wrapper, 'codex').setValue(true)
+    await radioFor(wrapper, 'Codex').setValue(true)
     expect(checkboxFor(wrapper, 'codex_plus').attributes('aria-checked')).toBe('false')
     expect(checkboxFor(wrapper, 'codex_old').attributes('aria-checked')).toBe('false')
     expect(checkboxFor(wrapper, 'codex_old').attributes('disabled')).toBeDefined()
@@ -221,7 +221,7 @@ describe('ClassificationEditor：用途与细标签', () => {
     expect(saveButton(wrapper).attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="save-blocker"]').text()).toContain('没有改动')
 
-    await radioFor(wrapper, 'codex').setValue(true)
+    await radioFor(wrapper, 'Codex').setValue(true)
     expect(saveButton(wrapper).attributes('disabled')).toBeUndefined()
   })
 
@@ -229,7 +229,7 @@ describe('ClassificationEditor：用途与细标签', () => {
     const wrapper = mount(ClassificationEditor, {
       props: { group: group({ suggested_tag_keys: [] }), categories: [], tags: [] },
     })
-    expect(wrapper.text()).toContain('还没有可用的用途分类')
+    expect(wrapper.text()).toContain('还没有可用的适用范围')
   })
 
   it('键盘与非颜色状态：单选用原生 radio 组，复选框有名称，状态都带文字', async () => {
@@ -240,7 +240,7 @@ describe('ClassificationEditor：用途与细标签', () => {
     expect(
       wrapper.findAll('[role="checkbox"]').every((box) => Boolean(box.attributes('aria-label'))),
     ).toBe(true)
-    expect(checkboxFor(wrapper, 'codex_old').attributes('aria-label')).toBe('Codex Old（codex_old）')
+    expect(checkboxFor(wrapper, 'codex_old').attributes('aria-label')).toBe('Codex Old')
 
     // 复选框是原生 button（可 Tab 聚焦、空格切换），单选是原生 radio（方向键切换）。
     expect(checkboxFor(wrapper, 'codex_plus').element.tagName).toBe('BUTTON')
@@ -254,7 +254,7 @@ describe('ClassificationEditor：用途与细标签', () => {
 describe('ClassificationEditor：版本快照与冲突', () => {
   it('提交 expected_version 取打开编辑器时的快照', async () => {
     const wrapper = mountEditor(group({ version: 5 }))
-    await radioFor(wrapper, 'codex').setValue(true)
+    await radioFor(wrapper, 'Codex').setValue(true)
     expect(wrapper.find('[data-testid="draft-version"]').text()).toContain('v5')
 
     await wrapper.find('form').trigger('submit')
@@ -263,7 +263,7 @@ describe('ClassificationEditor：版本快照与冲突', () => {
 
   it.each([undefined, null, 0, 1.5])('版本缺失或不可用（%s）：禁用保存，提交也不发出', async (version) => {
     const wrapper = mountEditor(group({ version: version as unknown as number }))
-    await radioFor(wrapper, 'codex').setValue(true)
+    await radioFor(wrapper, 'Codex').setValue(true)
 
     expect(saveButton(wrapper).attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="missing-version"]').exists()).toBe(true)
@@ -287,7 +287,7 @@ describe('ClassificationEditor：版本快照与冲突', () => {
     })
 
     expect(wrapper.find('[data-testid="draft-version"]').text()).toContain('v3')
-    expect((radioFor(wrapper, 'codex').element as HTMLInputElement).checked).toBe(true)
+    expect((radioFor(wrapper, 'Codex').element as HTMLInputElement).checked).toBe(true)
     expect(checkboxFor(wrapper, 'codex_pro').attributes('aria-checked')).toBe('true')
     expect(checkboxFor(wrapper, 'codex_plus').attributes('aria-checked')).toBe('true')
     expect(wrapper.find('[data-testid="stale-version"]').text()).toContain('v4')

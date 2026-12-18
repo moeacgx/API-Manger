@@ -670,6 +670,108 @@ async fn manual_create_rechecks_parent_scope_and_version_after_lock_wait() {
 }
 
 #[tokio::test]
+async fn index_exclusions_precede_pagination_and_model_minimum_and_allow_recovery() {
+    let f = Fixture::new().await;
+    let settings = "/api/v1/catalog/index-settings";
+    let preview = "/api/v1/catalog/index-settings/preview";
+    let models = "/api/v1/catalog/models?sort=multiplier&q=same-model";
+    let ranking = "/api/v1/catalog/groups/ranking?sort=multiplier&limit=1";
+    let current = f.call("GET", settings, Value::Null).await.1;
+    assert_eq!(
+        current,
+        json!({"version":0,"match_field":"group","keywords":[]})
+    );
+    for (method, path) in [("GET", settings), ("PUT", settings), ("POST", preview)] {
+        let response = call(
+            &f.app,
+            method,
+            path,
+            Some(&f.reader),
+            Some(ORIGIN),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(response.0, StatusCode::FORBIDDEN);
+    }
+    sqlx::query("UPDATE catalog_groups SET name='Claude-测试通道' WHERE id='group_a'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO catalog_upstream_accounts(id,site_id,display_name) VALUES('acct','site_a','Dev%渠道')")
+        .execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO catalog_account_groups VALUES('site_a','acct','group_a','same-group')",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for (site, rate) in [("site_a", "0.5"), ("site_b", "2")] {
+        sqlx::query(
+            "INSERT INTO catalog_sources(id,source,stable_id,site_id) VALUES($1,'fixture',$1,$1)",
+        )
+        .bind(site)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO catalog_snapshots(source_id,revision_key,url,captured_at,payload,review_required)
+                     VALUES($1,'1','https://example.invalid',now(),$2,false)")
+            .bind(site).bind(json!({"groups":{"state":"reported","value":[
+                {"key":"same-group","multiplier":rate}, {"key":"extra","name":"Claude 测试分组"}
+            ]}})).execute(&f.pool).await.unwrap();
+    }
+    let rules = json!({"match_field":"both","keywords":[" 测试 ","dev%","DEV%",""]});
+    let request = json!({"rules":rules,"expected_version":0});
+    let draft = json!({"rules":rules,"page":1});
+    let before = f.call("POST", preview, draft.clone()).await.1;
+    assert_eq!(before["total"], 3);
+    let channel = json!({"rules":{"match_field":"site","keywords":["dev%"]},"page":1});
+    let matches = f.call("POST", preview, channel).await.1;
+    assert_eq!(matches["total"], 1);
+    assert_eq!(matches["items"][0]["matched_keywords"], json!(["dev%"]));
+    assert_eq!(
+        f.call("GET", models, Value::Null).await.1["items"][0]["minimum"],
+        "0.5"
+    );
+    let saved = f.call("PUT", settings, request.clone()).await;
+    assert_eq!(saved.0, StatusCode::OK);
+    assert_eq!(saved.1["keywords"], json!(["测试", "dev%"]));
+    assert_eq!(f.call("GET", settings, Value::Null).await.1, saved.1);
+    assert_eq!(
+        f.call("PUT", settings, request).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(f.call("POST", preview, draft).await.1, before);
+    let groups = call(&f.app, "GET", ranking, Some(&f.reader), None, Value::Null)
+        .await
+        .1;
+    assert_eq!(groups["counts"]["all"], 1);
+    assert_eq!(groups["items"][0]["group_id"], "group_b");
+    let search = "/api/v1/catalog/groups/ranking?q=Claude";
+    assert_eq!(f.call("GET", search, Value::Null).await.1["total"], 0);
+    let model = f.call("GET", models, Value::Null).await.1;
+    assert_eq!(model["items"][0]["minimum"], "2");
+    assert_eq!(model["items"][0]["groups"], 1);
+    let detail = "/api/v1/catalog/lines?model_key=same-model&sort=multiplier";
+    assert_eq!(f.call("GET", detail, Value::Null).await.1["total"], 1);
+    let raw = "/api/v1/catalog/groups/ranking?site_id=site_a&account_id=acct&source_records=true";
+    assert_eq!(f.call("GET", raw, Value::Null).await.1["total"], 1);
+    assert_eq!(
+        call(&f.app, "GET", raw, Some(&f.reader), None, Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let clear = json!({"expected_version":1,"rules":{"match_field":"group","keywords":[]}});
+    assert_eq!(f.call("PUT", settings, clear).await.0, StatusCode::OK);
+    assert_eq!(f.call("GET", ranking, Value::Null).await.1["total"], 4);
+    assert_eq!(
+        f.call("GET", models, Value::Null).await.1["items"][0]["minimum"],
+        "0.5"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn manual_create_http_json_is_bounded_strict_and_no_store() {
     let f = Fixture::new().await;
     f.age_sessions().await;

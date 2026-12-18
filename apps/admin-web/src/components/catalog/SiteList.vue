@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useCatalogRuleLabel } from '@/lib/catalog-rule-labels'
 import { computed, ref, watch } from 'vue'
 import {
   ArrowLeft,
@@ -42,6 +43,8 @@ import GroupRawMultiplier from './GroupRawMultiplier.vue'
 // 列表只用 GET /catalog/sites 已有的摘要；选中某个站点才按站点 ID 读取一次同源详情
 // （与抽屉同一个授权 GET），不预取其它站点、不遍历、不从列表推断授权或上架。
 // 窄屏一次只显示一栏：选中进入详情，返回按钮回到列表；两栏都是 min-w-0，不横向溢出。
+
+const ruleLabel = useCatalogRuleLabel()
 
 const props = defineProps<{
   state: ListState<SiteSummary>
@@ -518,7 +521,7 @@ function paneErrorCopy() {
                             v-if="group.category_key"
                             class="rounded border border-border bg-muted px-1 py-0.5 text-[10px]"
                           >
-                            {{ group.category_key }}
+                            {{ ruleLabel(group.category_key) }}
                           </code>
                           <span
                             v-else

@@ -176,7 +176,9 @@ describe('站点抽屉：分组卡片层级', () => {
     const alert = document.querySelector('[data-classification-conflict]')
 
     expect(alert?.textContent).toContain('最新建议与确认值不同')
-    expect(alert?.textContent).toContain('建议新增 codex_pro')
+    expect(alert?.textContent).toContain('建议新增 标签名称暂不可用')
+    expect(alert?.textContent).toContain('确认独有 Pro 号池标签')
+    expect(alert?.textContent).not.toContain('codex_pro')
     expect(alert?.textContent).toContain('分类与设置')
     wrapper.unmount()
   })

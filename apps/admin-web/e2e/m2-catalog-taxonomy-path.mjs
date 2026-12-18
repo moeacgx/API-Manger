@@ -17,7 +17,6 @@ export const STALE_GROUP = '隔离过期倍率组'
 export const CHEAP_MULTIPLIER = '0.10'
 export const STALE_MULTIPLIER = '0.05'
 export const BASE_MULTIPLIER = '0.20'
-export const PROBE_KEY = 'm2_path_probe'
 export const PROBE_NAME = '隔离路径标签'
 export const PASS_MODEL = 'simulation/pass'
 const LOOPBACK_HOSTS = new Set(['127.0.0.1'])
@@ -92,7 +91,21 @@ export function validRule(rule) {
     (rule.category_key === null || typeof rule.category_key === 'string') &&
     Number.isSafeInteger(rule.version) &&
     rule.version >= 1 &&
-    exactKeys(rule.configuration, CONFIG_KEYS) &&
+    isRecord(rule.configuration) &&
+    exactKeys(rule.configuration, [...CONFIG_KEYS,
+      ...['include_keywords', 'exclude_keywords', 'group_match'].filter(key => Object.hasOwn(rule.configuration, key)),
+    ]) &&
+    ['include_keywords', 'exclude_keywords'].every(key => rule.configuration[key] === undefined ||
+      (Array.isArray(rule.configuration[key]) && rule.configuration[key].every(word => typeof word === 'string'))) &&
+    (rule.configuration.group_match === undefined || (
+      exactKeys(rule.configuration.group_match, ['scope', 'field', 'mode', 'priority']) &&
+      Array.isArray(rule.configuration.group_match.scope) &&
+      rule.configuration.group_match.scope.every(word => typeof word === 'string') &&
+      ['both', 'name', 'desc'].includes(rule.configuration.group_match.field) &&
+      ['any', 'all'].includes(rule.configuration.group_match.mode) &&
+      Number.isInteger(rule.configuration.group_match.priority) &&
+      rule.configuration.group_match.priority >= 1 && rule.configuration.group_match.priority <= 100
+    )) &&
     typeof rule.configuration.name === 'string' &&
     typeof rule.configuration.description === 'string' &&
     typeof rule.configuration.match_prompt === 'string' &&
@@ -107,7 +120,10 @@ export function validRule(rule) {
 
 export function validTaxonomy(body) {
   return (
-    exactKeys(body, ['policy', 'public_variables', 'own_variable', 'provider', 'schema']) &&
+    isRecord(body) &&
+    exactKeys(body, ['policy', 'public_variables', 'own_variable', 'provider', 'schema',
+      ...(Object.hasOwn(body, 'tag_agent_enabled') ? ['tag_agent_enabled'] : []),
+    ]) && (body.tag_agent_enabled === undefined || typeof body.tag_agent_enabled === 'boolean') &&
     exactKeys(body.policy, ['version', 'template', 'rules']) &&
     Number.isSafeInteger(body.policy.version) &&
     body.policy.version >= 1 &&
@@ -235,6 +251,7 @@ async function main() {
   const expect = baseExpect.configure({ timeout: ACTION_TIMEOUT_MS })
 
   let stage = '启动'
+  let probeKey = ''
   let passed = 0
   let browser
   let dialogs = 0
@@ -331,30 +348,32 @@ async function main() {
 
     stage = '分类配置与公共模板读取'
     const taxonomyReply = admin.page.waitForResponse((r) => hit(r, 'GET', '/api/v1/catalog/taxonomy'))
-    await admin.page.getByRole('button', { name: '分类配置', exact: true }).click()
+    await admin.page.getByRole('button', { name: '标签规则', exact: true }).click()
     const taxonomyResponse = await taxonomyReply
     assert.equal(taxonomyResponse.status(), 200)
     const taxonomy = await taxonomyResponse.json()
     assert.ok(validTaxonomy(taxonomy))
     const policyBefore = taxonomy.policy.version
-    const dialog = admin.page.getByRole('dialog', { name: '分类与标签配置', exact: true })
+    const dialog = admin.page.getByRole('dialog', { name: '标签规则', exact: true })
     await expect(dialog).toBeVisible()
-    await expect(dialog).toContainText(`规则（政策 v${policyBefore}）`)
+    await expect(dialog).toContainText('匹配规则')
+    await dialog.getByText('高级设置与历史', { exact: true }).click()
     await expect(dialog).toContainText('公共模板')
     await expect(dialog.getByLabel('公共模板', { exact: true })).toHaveValue(taxonomy.policy.template)
     const tagRule = taxonomy.policy.rules.find((r) => r.kind === 'tag' && r.key === TAG_KEY)
     assert.ok(tagRule && tagRule.category_key === 'codex' && tagRule.configuration.name === TAG_NAME)
-    await expect(dialog).toContainText(`${TAG_KEY} · v${tagRule.version}`)
+    await expect(dialog).toContainText(TAG_NAME)
+    await expect(dialog).not.toContainText(TAG_KEY)
     pass()
 
     stage = '规则版本与正反例可读'
     await dialog.getByRole('button', { name: `编辑 ${TAG_NAME}`, exact: true }).click()
-    const editForm = dialog.getByRole('form', { name: '编辑分类规则', exact: true })
+    const editForm = dialog.getByRole('form', { name: '编辑标签', exact: true })
     await expect(editForm).toBeVisible()
     assert.equal(await editForm.locator('#rule-key').count(), 0)
     assert.equal(await editForm.locator('#rule-parent').count(), 0)
-    await expect(editForm).toContainText(TAG_KEY)
-    await expect(editForm).toContainText('不可修改')
+    await expect(editForm).not.toContainText(TAG_KEY)
+
     await expect(editForm.getByLabel('正例（每行一条）', { exact: true })).toHaveValue(
       tagRule.configuration.positive_examples.join('\n'),
     )
@@ -365,15 +384,17 @@ async function main() {
     pass()
 
     stage = '合成标签维护提交与回读'
-    await dialog.getByRole('button', { name: '新增规则', exact: true }).click()
-    const createForm = dialog.getByRole('form', { name: '新增分类规则', exact: true })
+    await dialog.getByRole('button', { name: '新增标签', exact: true }).click()
+    const createForm = dialog.getByRole('form', { name: '新增标签', exact: true })
     await expect(createForm).toBeVisible()
-    await createForm.locator('#rule-key').fill(PROBE_KEY)
-    await createForm.locator('#rule-parent').selectOption('codex')
+    await createForm.getByRole('button', { name: 'Codex', exact: true }).click()
     await createForm.locator('#rule-name').fill(PROBE_NAME)
+    await createForm.locator('#rule-include-keywords').fill('隔离')
+    await createForm.getByText('更多条件', { exact: true }).click()
     await createForm.locator('#rule-description').fill('隔离路径合成标签')
     await createForm.locator('#rule-positive').fill('隔离正例')
     await createForm.locator('#rule-negative').fill('隔离反例')
+    await createForm.getByRole('button', { name: '下一步', exact: true }).click()
     const createReply = admin.page.waitForResponse((r) => hit(r, 'POST', '/api/v1/catalog/taxonomy/rules'))
     const overviewReply = admin.page.waitForResponse((r) => hit(r, 'GET', '/api/v1/catalog/taxonomy'))
     const historyReply = admin.page.waitForResponse((r) => {
@@ -393,11 +414,15 @@ async function main() {
     ])
     assert.equal(sent.expected_policy_version, policyBefore)
     assert.equal(sent.kind, 'tag')
-    assert.equal(sent.key, PROBE_KEY)
+    assert.match(sent.key, /^r_[0-9a-f]{32}$/)
+    probeKey = sent.key
     assert.equal(sent.category_key, 'codex')
     assert.deepEqual(sent.configuration, {
       name: PROBE_NAME,
       description: '隔离路径合成标签',
+      include_keywords: ['隔离'],
+      exclude_keywords: [],
+      group_match: { scope: [], field: 'both', mode: 'any', priority: 50 },
       match_prompt: '',
       exclude_prompt: '',
       positive_examples: ['隔离正例'],
@@ -409,7 +434,7 @@ async function main() {
     const after = await overviewResponse.json()
     assert.ok(validTaxonomy(after))
     assert.equal(after.policy.version, policyBefore + 1)
-    const probe = after.policy.rules.find((r) => r.kind === 'tag' && r.key === PROBE_KEY)
+    const probe = after.policy.rules.find((r) => r.kind === 'tag' && r.key === probeKey)
     assert.ok(
       probe &&
         probe.category_key === 'codex' &&
@@ -420,8 +445,8 @@ async function main() {
     const historyResponse = await historyReply
     assert.equal(historyResponse.status(), 200)
     const history = await historyResponse.json()
-    assert.ok(Array.isArray(history.items) && history.items.some((item) => item.rule_key === PROBE_KEY))
-    await expect(dialog).toContainText(`${PROBE_KEY} · v1`)
+    assert.ok(Array.isArray(history.items) && history.items.some((item) => item.rule_key === probeKey))
+    await expect(dialog).not.toContainText(probeKey)
     await expect(dialog).toContainText(PROBE_NAME)
     pass()
     await dialog.getByRole('button', { name: '关闭', exact: true }).click()
@@ -452,7 +477,7 @@ async function main() {
     await expect(drawer).toBeVisible()
     const groupsSection = drawer.locator('section[aria-labelledby="groups-title"]')
     const groupItem = groupsSection.getByRole('listitem').filter({ hasText: GROUP_NAME }).first()
-    await expect(groupItem).toContainText('codex')
+    await expect(groupItem).toContainText('Codex')
     await expect(groupItem).toContainText(TAG_NAME)
     await soft('分组三线复选框', async () => {
       for (const name of ['首模型通过', '超价排除', '尾模型失败']) {
@@ -497,7 +522,7 @@ async function main() {
     assert.equal(analyzed.response.group_version, group.version)
     assert.equal(analyzed.response.policy_version, after.policy.version)
     assert.ok(analyzed.response.decisions.some((d) => d.kind === 'tag' && d.key === TAG_KEY))
-    assert.ok(analyzed.response.decisions.some((d) => d.kind === 'tag' && d.key === PROBE_KEY))
+    assert.ok(analyzed.response.decisions.some((d) => d.kind === 'tag' && d.key === probeKey))
     assert.ok(allInsufficient(analyzed.response))
     await expect(panel).toContainText('证据不足')
     await expect(panel).not.toContainText('建议匹配')
@@ -524,7 +549,7 @@ async function main() {
     assert.equal(preview.preview.data.confirmed_category_key, 'codex')
     assert.ok(preview.preview.data.confirmed_tag_keys.includes(TAG_KEY))
     assert.equal(preview.preview.data.policy.version, after.policy.version)
-    assert.ok(preview.preview.data.policy.rules.some((r) => r.kind === 'tag' && r.key === PROBE_KEY))
+    assert.ok(preview.preview.data.policy.rules.some((r) => r.kind === 'tag' && r.key === probeKey))
     assert.equal(previewGets, 1)
     assert.equal(analysisPosts, analysisPostsBefore)
     const previewPanel = groupItem.getByRole('region', { name: '分类变量预览' })
@@ -663,8 +688,8 @@ async function main() {
     pass()
 
     stage = '读者没有管理标签写入口'
-    await expect(reader.page.getByRole('button', { name: '分类配置', exact: true })).toHaveCount(0)
-    await expect(reader.page.getByRole('button', { name: '稳定标签', exact: true })).toHaveCount(0)
+    await expect(reader.page.getByRole('button', { name: '标签规则', exact: true })).toHaveCount(0)
+    await expect(reader.page.getByRole('button', { name: '标签管理', exact: true })).toHaveCount(0)
     pass()
 
     stage = '读者站点详情只读摘要'
@@ -684,7 +709,7 @@ async function main() {
     await expect(readerDrawer).toBeVisible()
     const readerGroups = readerDrawer.locator('section[aria-labelledby="groups-title"]')
     const readerGroup = readerGroups.getByRole('listitem').filter({ hasText: GROUP_NAME }).first()
-    await expect(readerGroup).toContainText('codex')
+    await expect(readerGroup).toContainText('Codex')
     await expect(readerGroup).toContainText(TAG_NAME)
     await expect(readerGroup.getByRole('button', { name: '确认 / 修订分类', exact: true })).toHaveCount(0)
     await expect(readerGroup.getByRole('button', { name: '分类分析（离线夹具）', exact: true })).toHaveCount(0)

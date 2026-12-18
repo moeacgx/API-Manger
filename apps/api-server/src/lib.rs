@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use api_manger_catalog::{
-    Catalog, CreateSite, CreateTag, CreateVendor, Error, GroupCatalogQuery, LineSearch,
-    ModelVendorRuleQuery, SaveGroupModelVendor, SaveModelVendorRule, SiteSearch,
+    Catalog, CatalogIndexRules, CreateSite, CreateTag, CreateVendor, Error, GroupCatalogQuery,
+    LineSearch, ModelVendorRuleQuery, SaveGroupModelVendor, SaveModelVendorRule, SiteSearch,
     domain::QuoteInput,
 };
 use axum::{
@@ -447,6 +447,14 @@ fn router_configured(
             get(model_vendor_rule).put(save_model_vendor_rule),
         )
         .route("/api/v1/catalog/groups/ranking", get(group_ranking))
+        .route(
+            "/api/v1/catalog/index-settings",
+            get(index_settings).put(save_index_settings),
+        )
+        .route(
+            "/api/v1/catalog/index-settings/preview",
+            post(preview_index_settings),
+        )
         .route("/api/v1/catalog/models", get(model_directory))
         .route("/api/v1/catalog/vendors", get(vendors).post(create_vendor))
         .route(
@@ -1024,6 +1032,51 @@ async fn group_ranking(
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.group_catalog(&q).await?))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveIndexSettings {
+    expected_version: i64,
+    rules: CatalogIndexRules,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewIndexSettings {
+    page: u32,
+    rules: CatalogIndexRules,
+}
+
+async fn index_settings(
+    Extension(state): Extension<AppState>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.index_settings().await?))
+}
+
+async fn save_index_settings(
+    Extension(state): Extension<AppState>,
+    Json(input): Json<SaveIndexSettings>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(
+        state
+            .catalog
+            .save_index_settings(input.expected_version, input.rules)
+            .await?,
+    ))
+}
+
+async fn preview_index_settings(
+    Extension(state): Extension<AppState>,
+    Json(input): Json<PreviewIndexSettings>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(
+        state
+            .catalog
+            .preview_index_settings(input.rules, input.page)
+            .await?,
+    ))
+}
+
 async fn vendors(Extension(state): Extension<AppState>) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.vendors().await?))
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useCatalogRuleLabel } from '@/lib/catalog-rule-labels'
 import { computed, ref, watch } from 'vue'
 import {
   ArrowLeft,
@@ -50,6 +51,8 @@ import { useGroupAnalysis } from '@/composables/useGroupAnalysis'
 import { useGroupIntake, type GateSite } from '@/composables/useGroupIntake'
 import { useTaxonomyPreview, type PreviewExpectation } from '@/composables/useTaxonomyPreview'
 import type { useSources } from '@/composables/useSources'
+
+const ruleLabel = useCatalogRuleLabel()
 
 const props = defineProps<{
   state: DetailState
@@ -262,7 +265,7 @@ function hasConflict(group: GroupInfo): boolean {
 }
 
 function tagNamesFor(keys: readonly string[]): string {
-  return keys.map((key) => tagLabels.value[key] ?? key).join('、')
+  return keys.map((key) => tagLabels.value[key] ?? ruleLabel(key, '标签名称暂不可用')).join('、')
 }
 
 function settingsHint(group: GroupInfo): string {
@@ -518,14 +521,14 @@ function errorCopy() {
                           : 'border-warning/40 bg-warning/5 text-warning'
                       "
                     >
-                      分类 {{ group.category_key ?? '待判断' }}
+                      分类 {{ ruleLabel(group.category_key) }}
                     </span>
                     <span
                       v-for="key in group.confirmed_tag_keys"
                       :key="key"
                       class="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px] break-words text-foreground"
                     >
-                      {{ tagLabels[key] ?? key }}
+                      {{ tagLabels[key] ?? ruleLabel(key, '标签名称暂不可用') }}
                     </span>
                   </div>
                 </div>

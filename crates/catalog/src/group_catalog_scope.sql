@@ -89,17 +89,30 @@ options AS (
         SELECT FROM catalog_apw_receipts r WHERE r.kind='group_rates' AND r.target_id=ag.group_id)
 ), tag_rules AS MATERIALIZED (
     SELECT coalesce(jsonb_agg(rule),'[]'::jsonb) AS rules FROM catalog_active_group_rules
+), index_policy AS MATERIALIZED (
+    -- 预览直接使用草稿（包括空词表），不能先套用旧规则，否则已排除的分组无法核对。
+    SELECT coalesce($20::text, match_field) AS match_field, coalesce($21::text[], keywords) AS keywords
+    FROM catalog_index_settings WHERE singleton
 ), candidates AS MATERIALIZED (
     SELECT i.*,s.name AS site_name,s.entry_url,s.authorization_state,g.category_key,g.version AS group_version,
-      description.text_value AS group_description,
+      hits.index_hits,description.text_value AS group_description,
       CASE WHEN $8 IN ('multiplier','multiplier_desc') AND length(i.raw_multiplier)<=80 AND i.raw_multiplier ~ '^-?[0-9]+(\.[0-9]+)?$'
            THEN i.raw_multiplier::numeric * CASE WHEN $8='multiplier_desc' AND NOT $18 THEN -1 ELSE 1 END END AS sort_multiplier,
       CASE WHEN s.id IS NULL THEN 'unknown' WHEN s.collected THEN 'collected' ELSE 'uncollected' END AS collection_state
     FROM identities i LEFT JOIN directory_sites s ON s.id=i.site_id
     LEFT JOIN catalog_groups g ON g.id=i.group_id
+    CROSS JOIN index_policy policy
+    -- 每个可见分组只匹配一次。预览保留命中行，目录在提前分页、搜索和模型聚合前排除命中行。
+    CROSS JOIN LATERAL (
+      SELECT CASE WHEN $22::boolean OR cardinality(policy.keywords)=0 THEN ARRAY[]::text[]
+             ELSE catalog_index_hits(policy.match_field,policy.keywords,i.group_name,s.name,
+                                     i.account_name,i.channel_data->>'name') END AS index_hits
+      OFFSET 0
+    ) hits
     CROSS JOIN LATERAL (SELECT coalesce(nullif(btrim(g.description),''),
       nullif(btrim(i.group_data->>'description'),''), btrim(i.group_data->>'desc'), '') AS text_value) description
     WHERE ($12::text IS NULL OR i.site_id=$12) AND ($13::text IS NULL OR i.account_id=$13)
+      AND (cardinality(hits.index_hits)>0) = ($20 IS NOT NULL)
       -- 在统计与分页前精确排除两个占位倍率，保留缺失值和其他小数。
       AND CASE WHEN length(i.raw_multiplier)<=80 AND i.raw_multiplier ~ '^-?[0-9]+(\.[0-9]+)?$'
                THEN i.raw_multiplier::numeric NOT IN (0,0.001) ELSE true END

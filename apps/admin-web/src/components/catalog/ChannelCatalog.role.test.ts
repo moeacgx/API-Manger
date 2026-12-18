@@ -51,22 +51,22 @@ afterEach(() => {
 })
 
 describe('目录页角色：分类写入口', () => {
-  it('只有精确 administrator 显示「分类配置」「稳定标签」，收藏入口保留', async () => {
+  it('只有精确 administrator 显示「标签规则」「标签管理」，收藏入口保留', async () => {
     stubBackend()
     const wrapper = mount(ChannelCatalog, { props: { role: 'administrator' }, attachTo: document.body })
     await flushPromises()
-    expect(button('分类配置')).toBe(true)
-    expect(button('稳定标签')).toBe(true)
+    expect(button('标签规则')).toBe(true)
+    expect(button('标签管理')).toBe(true)
 
     await wrapper.setProps({ role: 'reader' })
     await flushPromises()
-    expect(button('分类配置')).toBe(false)
-    expect(button('稳定标签')).toBe(false)
+    expect(button('标签规则')).toBe(false)
+    expect(button('标签管理')).toBe(false)
     expect(button('我的收藏')).toBe(true)
 
     await wrapper.setProps({ role: undefined })
     await flushPromises()
-    expect(button('分类配置')).toBe(false)
+    expect(button('标签规则')).toBe(false)
     wrapper.unmount()
   })
 
@@ -76,18 +76,18 @@ describe('目录页角色：分类写入口', () => {
     stubBackend(() => pending)
     const wrapper = mount(ChannelCatalog, { props: { role: 'administrator' }, attachTo: document.body })
     await flushPromises()
-    ;(Array.from(document.body.querySelectorAll('button')).find((entry) => entry.textContent?.trim() === '分类配置') as HTMLButtonElement).click()
+    ;(Array.from(document.body.querySelectorAll('button')).find((entry) => entry.textContent?.trim() === '标签规则') as HTMLButtonElement).click()
     await flushPromises()
-    expect(document.body.textContent).toContain('分类与标签配置')
+    expect(document.body.textContent).toContain('标签规则')
 
     await wrapper.setProps({ role: 'reader' })
     await flushPromises()
-    expect(document.body.textContent).not.toContain('分类与标签配置')
+    expect(document.body.textContent).not.toContain('标签规则')
 
     release(json(overview()))
     await flushPromises()
-    expect(document.body.textContent).not.toContain('分类与标签配置')
-    expect(button('分类配置')).toBe(false)
+    expect(document.body.textContent).not.toContain('标签规则')
+    expect(button('标签规则')).toBe(false)
     wrapper.unmount()
   })
 })

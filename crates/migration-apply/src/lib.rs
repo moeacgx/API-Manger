@@ -15,10 +15,10 @@ pub use postgres::*;
 pub const MAX_APPROVED_ITEMS: usize = 100;
 pub const MAX_STEP: usize = 20;
 pub const MAX_BATCH_BYTES: usize = 256 * 1024;
-/// 245 增加分组标签匹配规则和 Agent 兜底开关。
-pub const SCHEMA_VERSION: i64 = 202612070245;
+/// 246 增加全站目录索引排除规则。
+pub const SCHEMA_VERSION: i64 = 202612070246;
 #[cfg(feature = "isolated-fixture")]
-const SCHEMA_MIGRATION_COUNT: usize = 52;
+const SCHEMA_MIGRATION_COUNT: usize = 53;
 pub const LEDGER_MIGRATION_VERSION: i64 = 202612070121;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

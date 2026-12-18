@@ -814,45 +814,70 @@ impl Catalog {
         // Only the read projection changes. Intake uses its existing eligibility query.
         let directory_lines = LINE_SELECT.replace("JOIN catalog_sites s", "JOIN directory_sites s");
         let now = catalog_now();
-        let filter = " WHERE ($1::text IS NULL OR l.model_key=$1) AND ($2::text IS NULL OR g.category_key=$2) AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM catalog_group_tags t WHERE t.group_id=g.id AND t.tag_key=$3)) AND ($4::text IS NULL OR strpos(lower(l.model_name || ' ' || g.name || ' ' || s.name),lower($4))>0)";
-        let total = sqlx::query_scalar(&format!("SELECT count(*) FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id JOIN catalog_sites s ON s.id=g.site_id{filter}"))
-            .bind(&search.model_key).bind(&search.category_key).bind(&search.tag_key).bind(&search.q)
-            .fetch_one(&self.pool).await?;
+        let scope = format!(
+            "WITH viewer AS (SELECT $5::bigint actor_id,NULL::text site_id), {SITE_COLLECTION}, {}",
+            include_str!("archived_groups.sql")
+        );
+        // 线路选择器沿用原有用途。按模型进入详情时，使用与排行相同的上游原名，
+        // 避免把导入分组展示名里的渠道前缀当作分组名匹配。
+        let filter = "
+            LEFT JOIN catalog_account_groups ag ON ag.group_id=g.id
+            LEFT JOIN catalog_account_directory a ON a.id=ag.account_id AND a.site_id=g.site_id
+            CROSS JOIN catalog_index_settings policy
+            WHERE (ag.account_id IS NULL OR (a.id IS NOT NULL AND (a.actor_id IS NULL OR a.actor_id=$5)))
+              AND ($1::text IS NULL OR l.model_key=$1)
+              AND ($2::text IS NULL OR g.category_key=$2)
+              AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM catalog_group_tags t WHERE t.group_id=g.id AND t.tag_key=$3))
+              AND ($4::text IS NULL OR strpos(lower(l.model_name || ' ' || g.name || ' ' || s.name),lower($4))>0)
+              AND CASE WHEN $1 IS NULL OR cardinality(policy.keywords)=0 THEN true
+                  WHEN a.apw_batch IS NULL OR NOT EXISTS (SELECT FROM catalog_apw_receipts r
+                      WHERE r.kind='group_rates' AND r.target_id=g.id) THEN cardinality(catalog_index_hits(
+                      policy.match_field,policy.keywords,g.name,s.name,a.display_name,NULL))=0
+                  ELSE (g.id,a.id,ag.upstream_key) IN (
+                      SELECT av.group_id,av.account_id,av.group_data->>'id' FROM archived_values av
+                      LEFT JOIN catalog_sites origin ON origin.id=coalesce(av.site_id,av.account_site_id)
+                      CROSS JOIN catalog_index_settings rules
+                      WHERE av.actor_id=$5 AND cardinality(catalog_index_hits(
+                        rules.match_field,rules.keywords,av.group_data->>'name',origin.name,
+                        av.account_name,av.channel_data->>'name'))=0) END";
         let order = if search.sort.as_deref() == Some("multiplier") {
-            " ORDER BY CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.rank_multiplier>0 AND q.currency='CNY' AND q.billing_unit='token_reference' AND q.checked_at<=$5 AND q.valid_until>$5 THEN 0 ELSE 1 END, CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.rank_multiplier>0 AND q.currency='CNY' AND q.billing_unit='token_reference' AND q.checked_at<=$5 AND q.valid_until>$5 THEN q.rank_multiplier END ASC, l.id ASC"
+            " ORDER BY CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.rank_multiplier>0 AND q.currency='CNY' AND q.billing_unit='token_reference' AND q.checked_at<=$8 AND q.valid_until>$8 THEN 0 ELSE 1 END, CASE WHEN q.rank_ready AND q.rank_multiplier IS NOT NULL AND q.rank_multiplier>0 AND q.currency='CNY' AND q.billing_unit='token_reference' AND q.checked_at<=$8 AND q.valid_until>$8 THEN q.rank_multiplier END ASC, l.id ASC"
         } else {
             " ORDER BY s.name COLLATE \"C\", g.name COLLATE \"C\", l.model_name COLLATE \"C\", l.id COLLATE \"C\""
         };
-        // 目录查询的可选条件随请求变化，按当前参数规划，避免即时编译开销。
+        // 计数和分页共用同一快照，避免并发修改索引规则造成总数与明细错位。
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SET LOCAL jit=off").execute(&mut *tx).await?;
         sqlx::query("SET LOCAL plan_cache_mode=force_custom_plan")
             .execute(&mut *tx)
             .await?;
-        let rows = if search.sort.as_deref() == Some("multiplier") {
-            sqlx::query(&format!("WITH viewer AS (SELECT $8::bigint actor_id), {SITE_COLLECTION} {directory_lines}{filter}{order} LIMIT $6 OFFSET $7"))
-                .bind(&search.model_key)
-                .bind(&search.category_key)
-                .bind(&search.tag_key)
-                .bind(&search.q)
-                .bind(now)
-                .bind(limit)
-                .bind(offset)
-                .bind(actor)
-                .fetch_all(&mut *tx)
-                .await?
-        } else {
-            sqlx::query(&format!("WITH viewer AS (SELECT $7::bigint actor_id), {SITE_COLLECTION} {directory_lines}{filter}{order} LIMIT $5 OFFSET $6"))
-                .bind(&search.model_key)
-                .bind(&search.category_key)
-                .bind(&search.tag_key)
-                .bind(&search.q)
-                .bind(limit)
-                .bind(offset)
-                .bind(actor)
-                .fetch_all(&mut *tx)
-                .await?
-        };
+        let total = sqlx::query_scalar(&format!(
+            "{scope} SELECT count(*) FROM catalog_lines l JOIN catalog_groups g ON g.id=l.group_id
+             JOIN catalog_sites s ON s.id=g.site_id{filter}"
+        ))
+        .bind(&search.model_key)
+        .bind(&search.category_key)
+        .bind(&search.tag_key)
+        .bind(&search.q)
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await?;
+        let statement = format!("{scope} {directory_lines}{filter}{order} LIMIT $6 OFFSET $7");
+        let mut query = sqlx::query(&statement)
+            .bind(&search.model_key)
+            .bind(&search.category_key)
+            .bind(&search.tag_key)
+            .bind(&search.q)
+            .bind(actor)
+            .bind(limit)
+            .bind(offset);
+        if search.sort.as_deref() == Some("multiplier") {
+            query = query.bind(now);
+        }
+        let rows = query.fetch_all(&mut *tx).await?;
         tx.commit().await?;
         let items = rows
             .iter()

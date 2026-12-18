@@ -135,7 +135,9 @@ async function loadGroups(page = groupPage.value) {
   }
   groupLoading.value = true
   try {
-    const result = await fetchGroupCatalog({ scope: 'all', site_id: props.siteId, account_id: account.id, page, limit: 25 }, { signal: current.signal })
+    const result = await fetchGroupCatalog({
+      scope: 'all', site_id: props.siteId, account_id: account.id, source_records: true, page, limit: 25,
+    }, { signal: current.signal })
     if (seq !== groupGeneration || selectedId.value !== account.id) return
     if (result.items.some(row => row.site_id !== props.siteId || row.account_id !== account.id || row.record_kind !== 'account_group')) throw new Error('分组归属异常')
     groupRows.value = result.items
@@ -315,7 +317,7 @@ onBeforeUnmount(() => {
           :site-id="siteId" :account-id="selected.id" :account-name="selected.display_name" panel="accounts" />
         <section v-if="selected" class="space-y-2 border-t pt-3" aria-label="所选账号分组">
           <template v-if="!embedded">
-          <h4 class="text-sm font-medium">本地目录分组</h4>
+          <h4 class="text-sm font-medium">本地目录分组 <span class="text-xs font-normal text-muted-foreground">含索引已排除的分组</span></h4>
           <p v-if="groupLoading" role="status" class="text-xs text-muted-foreground">读取分组…</p>
           <p v-else-if="groupError" role="alert" class="text-xs text-destructive">{{ groupError }}</p>
           <p v-else-if="!groupRows.length" class="text-xs text-muted-foreground">没有与此账号关联的目录分组。其他账号的同名分组不会显示在此处。</p>

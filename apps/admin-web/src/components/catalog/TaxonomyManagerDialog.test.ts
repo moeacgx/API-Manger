@@ -94,27 +94,31 @@ describe('分类配置对话框', () => {
     wrapper.unmount()
   })
 
-  it('编辑：稳定键只读，保存带规则版本', async () => {
+  it('编辑隐藏内部标识，保存带原规则版本', async () => {
     const { api, wrapper } = await setup()
     q<HTMLButtonElement>('button[aria-label="编辑 Codex Plus"]')!.click()
     await flushPromises()
     expect(q('#rule-key')).toBeNull()
-    expect(body().textContent).toContain('不可修改')
+    expect(body().textContent).not.toContain('codex_plus')
     const name = q<HTMLInputElement>('#rule-name')!
     name.value = 'Codex Plus 会员'
     name.dispatchEvent(new Event('input'))
-    q<HTMLFormElement>('form[aria-label="编辑分类规则"]')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    q<HTMLFormElement>('form[aria-label="编辑标签"]')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flushPromises()
+    q<HTMLFormElement>('form[aria-label="编辑标签"]')!.dispatchEvent(new Event('submit', { cancelable: true }))
     await flushPromises()
     expect(api.updateTaxonomyRule.mock.calls[0]![2].expected_version).toBe(2)
     expect(api.updateTaxonomyRule.mock.calls[0]![2].configuration.name).toBe('Codex Plus 会员')
     wrapper.unmount()
   })
 
-  it('新增入口打开创建表单，稳定键可填', async () => {
+  it('新增入口先选择范围，内部标识没有输入框', async () => {
     const { wrapper } = await setup()
     q<HTMLButtonElement>('button[data-action="new-rule"]')!.click()
     await flushPromises()
-    expect(q('#rule-key')).not.toBeNull()
+    expect(q('#rule-key')).toBeNull()
+    expect(q('[data-category="codex"]')).not.toBeNull()
+    expect(q('#rule-name')).toBeNull()
     wrapper.unmount()
   })
 

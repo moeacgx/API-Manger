@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useCatalogRuleLabel } from '@/lib/catalog-rule-labels'
 import { computed } from 'vue'
 import {
   ChevronRight,
@@ -30,6 +31,8 @@ import StatusBadge from './StatusBadge.vue'
 // 返回入口、模型标题与概览都在详情页，避免同一层级出现两套标题。
 // 倍率仍是唯一主值，缺项不补 0，也不参与最低价比较。
 
+const ruleLabel = useCatalogRuleLabel()
+
 const props = withDefaults(
   defineProps<{
     state: ListState<LineItem>
@@ -56,7 +59,7 @@ const emit = defineEmits<{
 const tagNames = computed(() => new Map(props.tags.map((tag) => [tag.key, tag.name])))
 
 function tagLabel(key: string): string {
-  return tagNames.value.get(key) ?? key
+  return tagNames.value.get(key) ?? ruleLabel(key, '标签名称暂不可用')
 }
 
 function visibleTags(keys: readonly string[]): { shown: string[]; rest: number } {
@@ -255,7 +258,7 @@ const groups = computed<GroupBlock[]>(() => {
               </td>
               <td class="hidden px-4 py-2.5 sm:table-cell">
                 <div class="flex flex-wrap gap-1">
-                  <code v-for="key in row.categories" :key="key" class="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px]">{{ key }}</code>
+                  <code v-for="key in row.categories" :key="key" class="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px]">{{ ruleLabel(key) }}</code>
                   <span v-if="row.categories.length === 0" class="text-[11px] text-muted-foreground">待判断</span>
                 </div>
                 <div class="mt-1 flex flex-wrap gap-1">
@@ -311,7 +314,7 @@ const groups = computed<GroupBlock[]>(() => {
               <ChevronRight class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             </button>
             <p class="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
-              <code v-if="group.category" class="rounded border border-border bg-card px-1 py-0.5">{{ group.category }}</code>
+              <code v-if="group.category" class="rounded border border-border bg-card px-1 py-0.5">{{ ruleLabel(group.category) }}</code>
               <span v-else class="rounded border border-dashed px-1 py-0.5">待判断</span>
               <span>已上架 {{ group.listed }}/{{ group.lines.length }} 条</span>
               <span v-if="group.min" class="tabular-nums">最低 {{ group.min }}</span>

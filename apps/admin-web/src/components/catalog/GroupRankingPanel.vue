@@ -4,6 +4,9 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import SiteIcon from './SiteIcon.vue'
+import GroupTokenIcon from './GroupTokenIcon.vue'
+import GroupTagReview from './GroupTagReview.vue'
+import DirectoryChips from './DirectoryChips.vue'
 import { matchGroupTaxonomy } from '@/api/taxonomy'
 import { formatMultiplier, formatTimestamp } from '@/lib/catalog-format'
 import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
@@ -28,12 +31,15 @@ import {
 
 const props = defineProps<{
   policyVersion: number | null
+  initialModel?: string
+  initialTag?: string
   categories: string[]
   tags: TagItem[]
   reloadToken: number
   canManageVendors: boolean
 }>()
 const emit = defineEmits<{
+  settings: []
   'open-group': [target: { siteId: string; groupId: string }]
   'manage-accounts': [target: { siteId: string; siteName: string }]
 }>()
@@ -69,12 +75,12 @@ async function calculate(row: GroupCatalogRow) {
       ? '规则或分组已变化，请重新打开分类配置并刷新分组。' : '计算未确认，请核对管理权限和证据数量后重试。'
   } finally { matching.value = null }
 }
-const tagKey = ref('')
-const modelKey = ref('')
+const tagKey = ref(props.initialTag ?? '')
+const modelKey = ref(props.initialModel ?? '')
 const sort = ref<GroupCatalogResult['sort']>('multiplier')
 const filtersOpen = ref(false)
 const expanded = ref<string | null>(null)
-const applied = shallowRef<GroupCatalogQuery>({ scope: 'all', sort: 'multiplier' })
+const applied = shallowRef<GroupCatalogQuery>(requestQuery())
 const filterCount = computed(() => {
   const query = applied.value
   return [
@@ -91,6 +97,22 @@ const loading = ref(false)
 const error = ref<CatalogApiError | null>(null)
 const reference = ref<GroupCatalogRow | null>(null)
 const vendorItems = ref<VendorItem[]>([])
+const directoryVendors = ref<{ key: string; name: string }[]>([])
+const visibleVendors = computed(() => {
+  const entries = new Map(directoryVendors.value.map(item => [item.key, item]))
+  for (const item of vendorItems.value) entries.set(item.key, item)
+  return [...entries.values()]
+})
+const tagLabels = computed(() => new Map(props.tags.map(item => [item.key, item.name])))
+function quickFilter(key: string, type: 'vendor' | 'tag') {
+  if (type === 'vendor') vendor.value = key
+  else tagKey.value = key
+  applyFilters()
+}
+function switchSort() {
+  sort.value = result.value?.sort === 'multiplier' ? 'multiplier_desc' : 'multiplier'
+  applyFilters()
+}
 const vendorLoadError = ref(false)
 const attributionTarget = ref<{ row: GroupCatalogRow; modelKey: string; modelName: string; hasModelKey: boolean; current: GroupModelVendor | null } | null>(null)
 const vendorDialogOpen = ref(false)
@@ -159,6 +181,7 @@ async function load() {
       if (page.value > 1 && data.items.length === 0) throw new CatalogApiError('invalid_response')
     }
     result.value = data
+    directoryVendors.value = data.vendors ?? []
   } catch (cause) {
     if (current !== generation || request.signal.aborted) return
     error.value = cause instanceof CatalogApiError ? cause : new CatalogApiError('failed')
@@ -428,18 +451,12 @@ onBeforeUnmount(suspend)
           <span>排序</span>
           <select v-model="sort" class="h-10 w-full rounded-md border bg-background px-2">
             <option value="multiplier">原始倍率从低到高</option>
+            <option value="multiplier_desc">原始倍率从高到低</option>
             <option value="group">按站点和分组</option>
             <option value="price">同模型核验报价</option>
           </select>
         </label>
-        <label class="space-y-1">
-          <span>厂商</span>
-          <select v-model="vendor" class="h-10 w-full rounded-md border bg-background px-2">
-            <option value="">全部厂商</option>
-            <option value="unknown">厂商未知</option>
-            <option v-for="item in vendorItems" :key="item.key" :value="item.key">{{ item.name }}</option>
-          </select>
-        </label>
+
         <label class="space-y-1">
           <span>平台</span>
           <Input v-model="platform" placeholder="平台名称" />
@@ -451,13 +468,7 @@ onBeforeUnmount(suspend)
             <option v-for="category in categories" :key="category" :value="category">{{ category }}</option>
           </select>
         </label>
-        <label class="space-y-1">
-          <span>细标签</span>
-          <select v-model="tagKey" class="h-10 w-full rounded-md border bg-background px-2">
-            <option value="">全部标签</option>
-            <option v-for="tag in tags" :key="tag.key" :value="tag.key">{{ tag.name }}</option>
-          </select>
-        </label>
+
         <label class="space-y-1">
           <span>模型</span>
           <Input v-model="modelKey" :required="sort === 'price'" :placeholder="sort === 'price' ? '选择报价排序时必填' : '精确模型名或模型键'" />
@@ -478,6 +489,12 @@ onBeforeUnmount(suspend)
         </div>
       </div>
     </form>
+    <DirectoryChips :vendors="visibleVendors" :vendor="vendor" :tags="tags" :tag="tagKey"
+      @vendor="quickFilter($event, 'vendor')" @tag="quickFilter($event, 'tag')" />
+    <div v-if="modelKey || canManageVendors" class="flex flex-wrap items-center gap-2">
+      <Button v-if="modelKey" size="sm" variant="outline" @click="modelKey = ''; applyFilters()">{{ modelKey }} ×</Button>
+      <Button v-if="canManageVendors" class="ml-auto" variant="ghost" size="sm" @click="emit('settings')">标签规则</Button>
+    </div>
     <p v-if="matchError" role="alert" class="text-sm text-destructive">{{ matchError }}</p>
     <p v-else-if="matchNotice" role="status" class="text-sm">{{ matchNotice }}</p>
     <div v-if="error" class="flex flex-wrap items-center gap-3 rounded-md border border-destructive/40 p-3 text-sm text-destructive" role="alert">
@@ -497,8 +514,10 @@ onBeforeUnmount(suspend)
               <th scope="col" class="w-[35%] px-2 py-2.5 font-medium sm:px-4">站点名称</th>
               <th scope="col" class="px-2 py-2.5 font-medium sm:px-4">分组名称</th>
               <th scope="col" class="w-24 px-2 py-2.5 text-right font-medium sm:w-40 sm:px-4"
-                :aria-sort="result.sort === 'multiplier' ? 'ascending' : undefined">
-                {{ result.sort === 'price' ? '核验报价' : '分组倍率' }}<span v-if="result.sort === 'multiplier'" aria-hidden="true"> ↑</span>
+                :aria-sort="result.sort === 'multiplier' ? 'ascending' : result.sort === 'multiplier_desc' ? 'descending' : undefined">
+                <button type="button" class="text-primary" @click="switchSort">
+                  {{ result.sort === 'price' ? '核验报价' : '分组倍率' }}{{ result.sort === 'multiplier' ? ' ↑' : result.sort === 'multiplier_desc' ? ' ↓' : '' }}
+                </button>
               </th>
             </tr>
           </thead>
@@ -513,7 +532,12 @@ onBeforeUnmount(suspend)
                   <span class="min-w-0 [overflow-wrap:anywhere]">{{ row.site_name ?? '未映射站点' }}</span>
                 </button>
               </td>
-              <td class="px-2 py-2 [overflow-wrap:anywhere] sm:px-4">{{ row.group_name }}</td>
+              <td class="px-2 py-2 [overflow-wrap:anywhere] sm:px-4">{{ row.group_name }}
+                <GroupTokenIcon v-if="row.has_token" :previous="false" />
+                <span v-for="label in row.tag_keys.filter(key => (tagLabels.get(key) ?? key) !== row.group_name)" :key="label" class="ml-1 inline-flex rounded bg-primary/10 px-1.5 py-0.5 text-xs text-primary">{{ tagLabels.get(label) ?? label }}</span>
+                <span v-if="row.matched_tag && (tagLabels.get(row.matched_tag) ?? row.matched_tag) !== row.group_name" class="ml-1 inline-flex rounded bg-muted px-1.5 py-0.5 text-xs" title="规则匹配">{{ tagLabels.get(row.matched_tag) ?? row.matched_tag }}</span>
+                <span v-else-if="row.tag_pending" class="ml-1 text-xs text-warning">待判断</span>
+              </td>
               <td class="px-2 py-2 text-right font-semibold tabular-nums [overflow-wrap:anywhere] sm:px-4">
                 <template v-if="result.sort === 'price'">{{ row.rank_state === 'ranked' ? formatMultiplier(row.effective_multiplier) ?? '—' : '—' }}</template>
                 <template v-else>{{ formatMultiplier(row.raw_multiplier) ?? '—' }}</template>
@@ -529,6 +553,8 @@ onBeforeUnmount(suspend)
                     <RefreshCw aria-hidden="true" />{{ matching === row.row_id ? '计算中…' : '计算建议' }}
                   </Button>
                 </div>
+                <GroupTagReview v-if="canManageVendors && row.group_id && !row.tag_keys.length"
+                  :row="row" :version="policyVersion" :tags="tags" @saved="load" @settings="emit('settings')" />
                 <div class="grid gap-x-4 gap-y-1 sm:grid-cols-2">
                   <p>原始倍率 {{ formatMultiplier(row.raw_multiplier) ?? '—' }} · {{ row.account_source ? '历史导入' : row.record_kind === 'public_reference' ? '公开参考' : '站点目录' }}</p>
                   <p>模型报价 {{ row.quote_state === 'verified' ? formatMultiplier(row.effective_multiplier) : quoteReason(row.quote_state) }}<span v-if="result.sort === 'price'"> · {{ rankReason(row) }}</span></p>

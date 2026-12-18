@@ -107,9 +107,32 @@ const editorMode = ref<'create' | 'edit'>('create')
 /** First-use controls are independent of plan/history availability. */
 const view = ref<'evidence' | 'plans'>('evidence')
 const testKind = ref<CheckKind>('availability')
+const selectedChecks = ref<CheckKind[]>(['availability'])
+const multiSelect = ref(false)
+function toggleCheck(kind: CheckKind) {
+  if (!multiSelect.value) {
+    selectedChecks.value = [kind]
+  } else if (selectedChecks.value.includes(kind)) {
+    if (selectedChecks.value.length === 1) return
+    selectedChecks.value = selectedChecks.value.filter(value => value !== kind)
+  } else {
+    selectedChecks.value = [...selectedChecks.value, kind]
+  }
+  testKind.value = selectedChecks.value.includes(kind) ? kind : selectedChecks.value[0]!
+}
+function toggleMultiple() {
+  multiSelect.value = !multiSelect.value
+  if (!multiSelect.value) selectedChecks.value = [testKind.value]
+}
+function reuseChecks(kinds: CheckKind[]) {
+  selectedChecks.value = kinds
+  multiSelect.value = kinds.length > 1
+  testKind.value = kinds[0]!
+}
 
 function selectKind(kind: CheckKind) {
   testKind.value = qualityTestFor(kind).kind
+  if (!multiSelect.value) selectedChecks.value = [testKind.value]
 }
 const quickBusy = ref(false)
 const quickKey = ref<string | null>(null)
@@ -307,11 +330,15 @@ onDeactivated(() => {
     </Alert>
 
     <div v-if="view === 'evidence'" class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-sm font-semibold">测试项目 · 已选 {{ selectedChecks.length }} 项</h2>
+        <Button type="button" variant="outline" size="sm" :aria-pressed="multiSelect" :disabled="quickBusy" @click="toggleMultiple">{{ multiSelect ? '切换单选' : '多选测项' }}</Button>
+      </div>
       <div class="grid grid-cols-4 gap-1.5 lg:grid-cols-7" role="group" aria-label="选择测试项目">
-        <Button v-for="item in QUALITY_TESTS" :key="item.kind" :variant="testKind === item.kind ? 'default' : 'outline'" class="h-auto min-h-10 whitespace-normal px-1.5 py-2 text-xs" :aria-pressed="testKind === item.kind" :disabled="quickBusy" @click="testKind = item.kind">{{ item.label }}</Button>
+        <Button v-for="item in QUALITY_TESTS" :key="item.kind" :variant="selectedChecks.includes(item.kind) ? 'default' : 'outline'" class="h-auto min-h-10 whitespace-normal px-1.5 py-2 text-xs" :aria-pressed="selectedChecks.includes(item.kind)" :disabled="quickBusy" @click="toggleCheck(item.kind)">{{ item.label }}</Button>
       </div>
       <QuickTestPanel
-        :quality="quality" :api="api" :kind="testKind" @update:kind="selectKind"
+        :quality="quality" :api="api" :kind="selectedChecks[0]!" :selected-kinds="selectedChecks" @update:kind="selectKind" @update:kinds="reuseChecks"
         :initial-target="initialTarget" :initial-model-key="initialModelKey"
         :reuse-plan="reusePlan" :reuse-nonce="reuseNonce"
         @busy="quickBusy = $event" @execution-context="setQuickContext"
@@ -328,7 +355,7 @@ onDeactivated(() => {
           @cancel="onCancel" @candidate="onCandidate" @load-artifacts="loadArtifacts($event)"
           @download-artifact="(jobId, item) => downloadArtifactFile(jobId, item)" @dismiss-attempt="dismissAttempt()"
         />
-        <p v-else class="mt-1 text-sm text-muted-foreground">当前对象和测项尚未开始测试。启动后在此查看受理、阻断及逐线路回执；已完成证据见下方记录。</p>
+        <p v-else class="mt-1 text-sm text-muted-foreground">选择对象和测项后开始测试。</p>
       </section>
       <div class="flex flex-wrap items-end justify-between gap-2">
         <h2 class="text-sm font-semibold">测试记录与渠道对比</h2>

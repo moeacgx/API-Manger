@@ -9,6 +9,7 @@ fn rule(kind: RuleKind, key: &str, parent: Option<&str>) -> Rule {
         category_key: parent.map(str::to_owned),
         version: 1,
         configuration: RuleConfiguration {
+            group_match: None,
             name: key.into(),
             description: "用途配置".into(),
             include_keywords: vec![],

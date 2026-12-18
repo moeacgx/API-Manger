@@ -38,6 +38,15 @@ const c = useConsultation({ api: props.api, autoLoad: props.autoLoad })
 const { targets, chat } = c
 
 const question = ref('')
+const shortcuts = [
+  { label: '试测质量', text: '最近的模型试测表现如何？' },
+  { label: '异常分析', text: '最近哪些试测失败了，主要原因是什么？' },
+  { label: '复核建议', text: '根据现有试测结果，哪些情况需要人工复核？' },
+]
+function fillQuestion(text: string) {
+  question.value = text
+  void nextTick(() => document.getElementById('assistant-question')?.focus())
+}
 const pickerOpen = ref(false)
 const needTarget = ref(false)
 const messages = ref<HTMLElement | null>(null)
@@ -169,6 +178,10 @@ watch(
       >
         <MessageSquare class="size-10" aria-hidden="true" />
         <p class="text-sm">开始与运营助手对话</p>
+        <div v-if="!question" class="flex flex-wrap justify-center gap-2" role="group" aria-label="快捷提问">
+          <Button v-for="item in shortcuts" :key="item.label" type="button" size="sm" variant="outline"
+            @click="fillQuestion(item.text)">{{ item.label }}</Button>
+        </div>
       </div>
 
       <ol

@@ -68,8 +68,8 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('进入即聊天：只有可用的输入框', () => {
-  it('空态只有图标与短句；没有目标列表、示例问题、介绍卡或操作预览，也不自动提问', async () => {
+describe('进入即聊天：输入与快捷提问', () => {
+  it('快捷提问填入草稿，保留目标选择和显式发送', async () => {
     const api = makeApi()
     await open(api)
     expect(q('[data-testid=assistant-empty]')!.textContent).toContain('开始与运营助手对话')
@@ -80,7 +80,11 @@ describe('进入即聊天：只有可用的输入框', () => {
     expect(q('[data-testid=assistant-context]')).toBeNull()
     expect(q('h1')).toBeNull()
     expect(q('[data-testid=agent-action-panel]')).toBeNull()
-    expect(text()).not.toContain('为什么试测通过后仍要复核')
+    const shortcut = q<HTMLButtonElement>('[aria-label="快捷提问"] button')!
+    expect(shortcut.textContent).toContain('试测质量')
+    shortcut.click()
+    await flushPromises()
+    expect(q<HTMLTextAreaElement>('#assistant-question')!.value).toContain('试测')
     expect(api.fetchTargets).toHaveBeenCalledTimes(1)
     expect(api.consult).not.toHaveBeenCalled()
   })

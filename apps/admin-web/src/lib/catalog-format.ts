@@ -119,6 +119,14 @@ export function formatTimestamp(value: string | null | undefined): string {
 }
 
 /** Original group IDs remain per-row. Shared archive provenance is listed once. */
+// 仅移除与归档渠道编号匹配的导入前缀。
+export function groupDisplayName(group: GroupInfo): string {
+  const channel = group.raw_source?.channel_id
+  if (!channel || !group.name.startsWith(`#${channel} `)) return group.name
+  const separator = group.name.indexOf(' · ')
+  return separator < 0 ? group.name : group.name.slice(separator + 3).trim() || group.name
+}
+
 export function groupRawSourceKey(source: GroupRawSource): string {
   return JSON.stringify([source.source, source.channel_id, source.account_id, source.snapshot_id, source.captured_at])
 }

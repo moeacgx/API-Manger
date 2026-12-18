@@ -74,6 +74,7 @@ export interface ClassificationFailure {
 export type ActionResult<T> = { ok: true; value: T } | { ok: false; error: unknown }
 
 export interface UseCatalogOptions {
+  modelDirectory?: boolean
   discoverySource?: () => string | undefined
   api?: CatalogApi
   limit?: number
@@ -159,6 +160,10 @@ export function useCatalog(options: UseCatalogOptions = {}) {
   )
 
   async function loadLines() {
+    if (options.modelDirectory && !view.value.modelKey) {
+      cancelList()
+      return
+    }
     if (stopped) return
     const controller = new AbortController()
     listController?.abort()
@@ -278,11 +283,11 @@ export function useCatalog(options: UseCatalogOptions = {}) {
     void reload()
   }
 
-  function browseSites() {
+  function browseSites(tab: CatalogTab = 'all') {
     closeDetail()
-    view.value = { ...DEFAULT_VIEW, tab: 'all' }
+    view.value = { ...DEFAULT_VIEW, tab }
     notice.value = null
-    void loadSites()
+    void reload()
   }
 
   function submitSearch(q: string) {

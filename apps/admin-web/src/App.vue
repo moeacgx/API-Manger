@@ -11,6 +11,7 @@ import ChannelCatalog from '@/components/catalog/ChannelCatalog.vue'
 import FinanceOverviewPage from '@/components/finance/FinanceOverviewPage.vue'
 import IntakePage from '@/components/intake/IntakePage.vue'
 import OperationsAssistantWorkspace from '@/components/ops-assistant/OperationsAssistantWorkspace.vue'
+import OperationsDashboard from '@/components/operations/OperationsDashboard.vue'
 import OperationsHomePage from '@/components/operations/OperationsHomePage.vue'
 import QualityPage from '@/components/quality/QualityPage.vue'
 import type { LineItem } from '@/api/catalog'
@@ -75,6 +76,7 @@ watch(
   () => {
     intakeFocus.value = null
     channelIntent.value = null
+    siteDirectoryRequest.value = 0
     qualityTarget.value = null
     qualityModelKey.value = null
   },
@@ -85,7 +87,9 @@ watch(
 // 不会把迟到或旧的意图带进别的页面、别的会话。
 const channelIntent = ref<ChannelIntent | null>(null)
 const siteDirectoryRequest = ref(0)
-function browseSites() {
+const directoryTarget = ref<'all' | 'groups' | 'models' | 'collected'>('all')
+function browseSites(target: 'all' | 'groups' | 'models' | 'collected' = 'all') {
+  directoryTarget.value = target
   siteDirectoryRequest.value++
   navigate('catalog')
 }
@@ -185,6 +189,7 @@ function navigate(target: AppPage) {
         key="catalog"
         :role="session.user.role"
         :site-directory-request="siteDirectoryRequest"
+        :directory-target="directoryTarget"
         @open-quality="openQualityTarget"
         @detail-change="setCatalogDetail"
       />
@@ -221,10 +226,12 @@ function navigate(target: AppPage) {
         :role="session.user.role"
         @navigate="navigate"
         @open-job="openIntakeJob"
+        @directory="browseSites"
       />
       <OperationsAssistantWorkspace v-else-if="page === 'ops-assistant'" :role="session.user.role" />
       <FinanceOverviewPage v-else-if="page === 'finance'" />
-      <TrafficHistoryPage v-else-if="page === 'traffic'" />
+      <OperationsDashboard v-else-if="page === 'traffic'" @navigate="navigate" />
+      <TrafficHistoryPage v-else-if="page === 'traffic-history'" />
       <QualityPage v-else />
     </KeepAlive>
   </AppShell>

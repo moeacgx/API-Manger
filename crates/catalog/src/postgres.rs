@@ -672,6 +672,17 @@ impl Catalog {
         expected_version: i64,
         input: Classification,
     ) -> Result<(), Error> {
+        self.classify_with_policy(id, expected_version, input, None)
+            .await
+    }
+
+    pub async fn classify_with_policy(
+        &self,
+        id: &str,
+        expected_version: i64,
+        input: Classification,
+        expected_policy_version: Option<i64>,
+    ) -> Result<(), Error> {
         if expected_version < 1
             || input
                 .category_key
@@ -691,6 +702,16 @@ impl Catalog {
         } else {
             None
         };
+        if let Some(expected) = expected_policy_version {
+            let current: i64 = sqlx::query_scalar(
+                "SELECT version FROM catalog_taxonomy_policy WHERE singleton FOR SHARE",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if current != expected {
+                return Err(Error::Conflict);
+            }
+        }
         let version: Option<i64> =
             sqlx::query_scalar("SELECT version FROM catalog_groups WHERE id=$1 FOR UPDATE")
                 .bind(id)
@@ -802,6 +823,12 @@ impl Catalog {
         } else {
             " ORDER BY s.name COLLATE \"C\", g.name COLLATE \"C\", l.model_name COLLATE \"C\", l.id COLLATE \"C\""
         };
+        // 目录查询的可选条件随请求变化，按当前参数规划，避免即时编译开销。
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL jit=off").execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL plan_cache_mode=force_custom_plan")
+            .execute(&mut *tx)
+            .await?;
         let rows = if search.sort.as_deref() == Some("multiplier") {
             sqlx::query(&format!("WITH viewer AS (SELECT $8::bigint actor_id), {SITE_COLLECTION} {directory_lines}{filter}{order} LIMIT $6 OFFSET $7"))
                 .bind(&search.model_key)
@@ -812,7 +839,7 @@ impl Catalog {
                 .bind(limit)
                 .bind(offset)
                 .bind(actor)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?
         } else {
             sqlx::query(&format!("WITH viewer AS (SELECT $7::bigint actor_id), {SITE_COLLECTION} {directory_lines}{filter}{order} LIMIT $5 OFFSET $6"))
@@ -823,9 +850,10 @@ impl Catalog {
                 .bind(limit)
                 .bind(offset)
                 .bind(actor)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?
         };
+        tx.commit().await?;
         let items = rows
             .iter()
             .map(|row| line(row, now))

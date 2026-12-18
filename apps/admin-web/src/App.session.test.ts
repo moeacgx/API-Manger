@@ -25,6 +25,14 @@ interface Logged {
 const ADMIN: User = { id: 1, login: 'admin', role: 'administrator' }
 const SECRET = 'correct horse battery staple'
 
+function modelDirectory(name: string, path: string) {
+  return json({
+    items: [{ key: 'x', name, vendor: 'OpenAI', minimum: '0.2', sites: 1, groups: 1 }],
+    vendors: [{ key: 'openai', name: 'OpenAI' }],
+    total: 1, page: 1, limit: Number(new URL(path, 'http://localhost').searchParams.get('limit')),
+  })
+}
+
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -128,7 +136,7 @@ function makeServer(): FakeServer {
       if (path.startsWith('/api/v1/catalog') || path.startsWith('/api/v1/intake')) {
         if (!server.session) return json({ error: { code: 'unauthenticated', message: 'x' } }, 401)
         if (server.catalogMode === '403') return json({ error: { code: 'forbidden', message: 'x' } }, 403)
-        if (server.catalogMode === 'hold' && path.startsWith('/api/v1/catalog/lines')) {
+        if (server.catalogMode === 'hold' && (path.startsWith('/api/v1/catalog/lines') || path.startsWith('/api/v1/catalog/models?'))) {
           return new Promise<Response>((resolve, reject) => {
             held.push({ path, release: resolve })
             init?.signal?.addEventListener('abort', () =>
@@ -137,6 +145,7 @@ function makeServer(): FakeServer {
           })
         }
         if (path.startsWith('/api/v1/catalog/tags')) return json({ items: [] })
+        if (path.startsWith('/api/v1/catalog/models?')) return modelDirectory(server.lineName, path)
         if (path.startsWith('/api/v1/catalog/lines')) {
           return json({ items: [line(server.lineName)], total: 1, page: 1, limit: 25 })
         }
@@ -523,7 +532,7 @@ describe('401 清理与 403 保持', () => {
   it('401：取消在途请求、清掉旧数据并返回登录；重新登录后回到原页面并重新取数据', async () => {
     await loginAndOpen('渠道与分组')
     expect(document.body.textContent).toContain('OLD-MODEL')
-    const linesBefore = server.count('GET', '/api/v1/catalog/lines')
+    const modelsBefore = server.count('GET', '/api/v1/catalog/models?')
 
     // 服务端撤销了会话；下一次受保护请求得到 401。
     server.session = null
@@ -540,13 +549,13 @@ describe('401 清理与 403 保持', () => {
     expect(document.body.textContent).not.toContain('OLD-MODEL')
     expect(document.querySelector('nav[aria-label="主导航"]')).toBeNull()
     expect(document.querySelector('table')).toBeNull()
-    expect(server.count('GET', '/api/v1/catalog/lines')).toBe(linesBefore)
+    expect(server.count('GET', '/api/v1/catalog/models?')).toBe(modelsBefore)
 
     await submitLogin()
     // 回到失效前所在的已登记页面，并且是新会话重新取数据。
     expect(document.querySelector('nav[aria-label="主导航"]')).not.toBeNull()
     expect(document.querySelector('[aria-current="page"]')?.textContent?.trim()).toBe('渠道与分组')
-    expect(server.count('GET', '/api/v1/catalog/lines')).toBeGreaterThan(linesBefore)
+    expect(server.count('GET', '/api/v1/catalog/models?')).toBeGreaterThan(modelsBefore)
     expect(document.body.textContent).toContain('NEW-MODEL')
     expect(document.body.textContent).not.toContain('OLD-MODEL')
   })
@@ -632,7 +641,7 @@ describe('退出与旧响应', () => {
 
   it('退出未确认后重新检查：会话仍有效就回到工作台并重新取数据', async () => {
     await loginAndOpen('渠道与分组')
-    const before = server.count('GET', '/api/v1/catalog/lines')
+    const before = server.count('GET', '/api/v1/catalog/models?')
     server.logoutMode = '503'
     buttonByText('退出登录').click()
     await settle()
@@ -642,26 +651,26 @@ describe('退出与旧响应', () => {
     await settle()
 
     expect(document.querySelector('nav[aria-label="主导航"]')).not.toBeNull()
-    expect(server.count('GET', '/api/v1/catalog/lines')).toBeGreaterThan(before)
+    expect(server.count('GET', '/api/v1/catalog/models?')).toBeGreaterThan(before)
   })
 
   it('退出后迟来的旧响应不会写入页面，新会话看到的是新数据', async () => {
     server.catalogMode = 'hold'
     await mountApp()
     await submitLogin()
-    // 首页（运营首页）也会读取目录线路；这里只盯进入“渠道与分组”时挂起的那一次。
+    // 首页也会读取模型总数；这里只盯进入“渠道与分组”时挂起的那一次。
     const heldBefore = server.held.length
     buttonByText('渠道与分组').click()
     await settle()
     expect(server.held).toHaveLength(heldBefore + 1)
-    expect(document.body.textContent).toContain('正在载入模型线路')
+    expect(document.body.textContent).toContain('正在读取模型')
 
     buttonByText('退出登录').click()
     await settle()
     expect(document.querySelector('h1')?.textContent).toBe('登录 API-Manger')
 
     // 旧会话的响应现在才到达（即使 fetch 没有响应取消）。
-    server.held[heldBefore]!.release(json({ items: [line('STALE-MODEL')], total: 1, page: 1, limit: 25 }))
+    server.held[heldBefore]!.release(modelDirectory('STALE-MODEL', server.held[heldBefore]!.path))
     await settle()
     expect(document.body.textContent).not.toContain('STALE-MODEL')
 

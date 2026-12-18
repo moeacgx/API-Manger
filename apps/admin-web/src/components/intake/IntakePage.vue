@@ -426,7 +426,10 @@ const personal = usePersonal()
       </TabsList>
 
       <TabsContent value="rules" class="mt-4">
-        <TrialStage :rules="rules.items" />
+        <details class="mb-3 rounded-lg border bg-card p-3 text-sm">
+          <summary class="cursor-pointer font-medium">试测流程</summary>
+          <TrialStage :rules="rules.items" />
+        </details>
         <IntakeRulesPanel
           :state="rules"
           :groups="rulesByPurpose"
@@ -457,7 +460,7 @@ const personal = usePersonal()
             <span class="text-xs text-muted-foreground">任务 {{ focusOutsideId }}</span>
           </div>
           <p class="mt-1 text-xs leading-relaxed text-muted-foreground">
-            该任务不在当前试测队列分页中，下面按精确任务 ID 显示详情；不会跳转到其他任务。
+            此任务位于其他分页。
           </p>
           <p
             v-if="detailLoadingId === focusOutsideId"

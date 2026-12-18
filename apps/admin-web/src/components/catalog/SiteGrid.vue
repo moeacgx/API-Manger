@@ -143,7 +143,6 @@ onDeactivated(() => close(false))
           <Star :class="starred ? 'fill-current' : ''" aria-hidden="true" />本页仅收藏
         </Button>
         <span v-if="starred && pendingFavorites">仅显示已确认的收藏，完整列表见「我的收藏」。</span>
-        <span v-if="tab === 'all'">至少一个可见账号已保存登录信息即为已收录。</span>
         <span class="ml-auto" role="status">共 {{ state.total }} 个站点 · 本页 {{ state.items.length }} 个<template v-if="starred"> · 显示 {{ visible.length }} 个</template></span>
       </div>
       <ul v-if="visible.length" aria-label="站点卡片" data-testid="site-list" class="tiles grid min-w-0" :class="{ compact }" :aria-busy="refreshing">
@@ -165,7 +164,6 @@ onDeactivated(() => close(false))
                 <span class="size-1.5 rounded-full bg-current" />{{ collectionStatus(site.collection_state).text }}
               </span>
               <span v-if="admin && site.collection_state === 'collected'">已保存登录 {{ count(site.configured_count) }} 个账号</span>
-              <span v-else-if="admin">账号 {{ count(site.account_count) }}</span>
             </span>
           </button>
           <span class="absolute top-2 right-1.5">
@@ -178,8 +176,8 @@ onDeactivated(() => close(false))
               <Layers aria-hidden="true" />分组 <b>{{ count(site.group_count) }}</b>
             </Button>
             <template v-if="admin">
-              <Button variant="ghost" size="sm" aria-haspopup="dialog" :aria-label="`${site.name} ${site.collection_state === 'collected' ? '账号与接入' : '配置登录并收录'}，账号数 ${count(site.account_count)}`" @click="open(site, 'accounts', $event)">
-                <Users aria-hidden="true" />{{ site.collection_state === 'collected' ? '账号' : '收录' }} <b v-if="site.collection_state === 'collected'">{{ count(site.account_count) }}</b>
+              <Button variant="ghost" size="sm" aria-haspopup="dialog" :aria-label="`${site.name} ${site.collection_state === 'collected' ? '账号与接入' : '配置登录并收录'}，已接入账号数 ${count(site.configured_count)}`" @click="open(site, 'accounts', $event)">
+                <Users aria-hidden="true" />{{ site.collection_state === 'collected' ? '账号' : '收录' }} <b v-if="site.collection_state === 'collected'">{{ count(site.configured_count) }}</b>
               </Button>
               <Button variant="ghost" size="sm" aria-haspopup="dialog" :aria-label="`编辑 ${site.name} 资料`" @click="open(site, 'edit', $event)">
                 <Pencil aria-hidden="true" />编辑

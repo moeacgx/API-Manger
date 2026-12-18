@@ -24,9 +24,9 @@ describe('组合后的导航与角色边界', () => {
     ])
     const labels = PRIMARY_PAGES.map((id) => APP_PAGES.find((page) => page.id === id)!.label)
     expect(labels).toEqual(['首页', '渠道与分组', '模型测试', '渠道入库', '线上运营', '运营助手', '渠道管理'])
-    // 导航文字与页面标题分开：首页进入后标题仍是“运营首页”。
+    // 导航文字与页面标题分开：首页进入后标题仍是“系统一览”。
     expect(APP_PAGES.find((page) => page.id === 'operations')!.label).toBe('首页')
-    expect(pageTitle('operations')).toBe('运营首页')
+    expect(pageTitle('operations')).toBe('系统一览')
     expect(pageTitle('channels')).toBe('渠道管理')
     // 财务核对、排障页和设置不占首屏；运营助手已从二级移出，独立占一项。
     for (const id of ['finance', 'readiness', 'setup'] as const) {
@@ -34,17 +34,17 @@ describe('组合后的导航与角色边界', () => {
     }
   })
 
-  it('默认落点是首页（运营首页），运行状态不再是默认也不再主导航', () => {
+  it('默认落点是首页（系统一览），运行状态不再是默认也不再主导航', () => {
     expect(DEFAULT_PAGE).toBe('operations')
-    expect(pageTitle(DEFAULT_PAGE)).toBe('运营首页')
+    expect(pageTitle(DEFAULT_PAGE)).toBe('系统一览')
     expect(PRIMARY_PAGES).not.toContain('readiness')
     // 运行状态仍登记为可选排障页，可以按需打开并作为重新登录的合法落点。
     expect(resolveLandingPage('readiness', 'administrator')).toBe('readiness')
     expect(pagesForRole('administrator').map((page) => page.id)).toContain('readiness')
   })
 
-  it('线上运营区只保留流量历史与财务核对；运营助手独立成一级入口', () => {
-    expect(OPERATIONS_PAGES).toEqual(['traffic', 'finance'])
+  it('线上运营区包含报表、流量历史与财务核对；运营助手独立成一级入口', () => {
+    expect(OPERATIONS_PAGES).toEqual(['traffic', 'traffic-history', 'finance'])
     for (const id of OPERATIONS_PAGES) {
       expect(primaryPageOf(id)).toBe('traffic')
       expect(isPrimaryCurrent('traffic', id)).toBe(true)
@@ -53,9 +53,10 @@ describe('组合后的导航与角色边界', () => {
     expect(primaryPageOf('ops-assistant')).toBe('ops-assistant')
     expect(isPrimaryCurrent('ops-assistant', 'ops-assistant')).toBe(true)
     expect(isPrimaryCurrent('traffic', 'ops-assistant')).toBe(false)
-    // 流量历史是线上运营的默认内容，页面标题显示实际内容。
+    // 线上运营默认展示报表。
     expect(APP_PAGES.find((page) => page.id === 'traffic')!.label).toBe('线上运营')
-    expect(pageTitle('traffic')).toBe('流量历史')
+    expect(pageTitle('traffic')).toBe('线上运营')
+    expect(pageTitle('traffic-history')).toBe('流量历史')
     expect(pageTitle('finance')).toBe('财务核对')
     expect(pageTitle('ops-assistant')).toBe('运营助手')
     expect(primaryPageOf('channels')).toBe('channels')

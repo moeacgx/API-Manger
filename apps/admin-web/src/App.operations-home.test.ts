@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '@/App.vue'
 import { homePayload, json, line, linesPage } from '@/api/operations-fixtures'
 
-// 受控 fetch + 真实 App：运营首页只在已登录外壳里按导航进入；进入只读目录线路里的精确范围，
-// 选择后才读首页；不读取财务或流量范围；401 与退出会移除敏感视图数据；403 保留会话。
+// 受控 fetch + 真实 App：系统一览只在已登录外壳里按导航进入，汇总授权数据，
+// 401 与退出会移除敏感视图数据，403 保留会话。
 // 没有真实后端、浏览器或网络；服务端行为全部由下面的假服务给出。
 
 interface Logged {
@@ -129,12 +129,12 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('运营首页在真实外壳中的导航与读取边界', () => {
-  it('未登录访客不挂载运营首页，也不读取目录或运营接口', async () => {
+describe('系统一览在真实外壳中的导航与读取边界', () => {
+  it('未登录访客不挂载系统一览，也不读取目录或运营接口', async () => {
     await mountApp()
     expect(document.querySelector('h1')?.textContent).toBe('登录 API-Manger')
     expect(document.querySelector('nav[aria-label=主导航]')).toBeNull()
-    expect(bodyText()).not.toContain('运营首页（只读）')
+    expect(bodyText()).not.toContain('系统一览（只读）')
     expect(count('/api/v1/catalog')).toBe(0)
     expect(count('/api/v1/operations')).toBe(0)
   })
@@ -142,18 +142,21 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
   it('登录后默认落点是首页；进入首页自动读取首个已授权范围', async () => {
     await mountApp()
     await submitLogin()
-    // 首页就是默认落点：登录后直接读取自己的目录范围与运营首页数据。
+    // 首页就是默认落点：登录后直接读取自己的目录范围与系统一览数据。
     expect(currentNav()).toBe('首页')
-    expect(document.querySelector('h1')?.textContent).toBe('运营首页')
+    expect(document.querySelector('h1')?.textContent).toBe('系统一览')
     expect(currentNav()).toBe('首页')
 
     await openOperations()
     expect(currentNav()).toBe('首页')
     const reads = log.filter((entry) => entry.path.startsWith('/api/v1/catalog'))
     expect(reads.length).toBeGreaterThanOrEqual(1)
-    expect(reads[0]!.path).toBe('/api/v1/catalog/lines?sort=name&page=1&limit=100')
-    expect(reads[0]!.credentials).toBe('same-origin')
-    expect(reads[0]!.headers.get('authorization')).toBeNull()
+    expect(reads.map(read => read.path)).toContain('/api/v1/catalog/lines?sort=name&page=1&limit=100')
+    expect(reads.some(read => read.path.startsWith('/api/v1/catalog/models?') && read.path.includes('limit=1'))).toBe(true)
+    for (const read of reads) {
+      expect(read.credentials).toBe('same-origin')
+      expect(read.headers.get('authorization')).toBeNull()
+    }
     expect(bodyText()).toContain('fixture-model')
     expect(bodyText()).not.toContain('orphan-model')
 
@@ -166,12 +169,15 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
       expect(read.headers.get('authorization')).toBeNull()
     }
     expect(document.querySelector('[data-testid=ops-pending]')).not.toBeNull()
-    expect(bodyText()).toContain('待办')
+    expect(bodyText()).toContain('待处理事项')
+    expect(bodyText()).toContain('ready-job')
     expect(bodyText()).toContain('最近上新')
     expect(bodyText()).toContain('暂不可用')
-    // 这一页从不读取财务或流量范围。
-    expect(count('/api/v1/finance')).toBe(0)
-    expect(count('/api/v1/traffic')).toBe(0)
+    // 空目标列表无需继续读明细。
+    expect(count('/api/v1/finance/targets?limit=20')).toBe(1)
+    expect(count('/api/v1/traffic/targets?limit=20')).toBe(1)
+    expect(count('/api/v1/traffic/targets/')).toBe(0)
+    expect(count('/api/v1/finance/home')).toBe(0)
   })
 
   it('内部链接只回到已登记页面：财务核对只读自己的目标列表', async () => {
@@ -181,12 +187,12 @@ describe('运营首页在真实外壳中的导航与读取边界', () => {
     document.querySelector<HTMLButtonElement>('[data-testid=ops-open-finance]')!.click()
     await settle()
     expect(currentNav()).toBe('财务核对')
-    expect(count('/api/v1/finance/targets')).toBe(1)
+    expect(count('/api/v1/finance/targets')).toBe(2)
     expect(count('/api/v1/finance/home')).toBe(0)
-    expect(count('/api/v1/traffic')).toBe(0)
+    expect(count('/api/v1/traffic')).toBe(1)
   })
 
-  it('首页读取 401 清除视图并回到登录，重新登录回到运营首页但不带旧数据', async () => {
+  it('首页读取 401 清除视图并回到登录，重新登录回到系统一览但不带旧数据', async () => {
     await mountApp()
     await submitLogin()
     await openOperations()

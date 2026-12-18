@@ -511,6 +511,29 @@ impl Intake {
                     break;
                 }
             }
+            // 仅补充本页可见候选的厂商，沿用模型归属优先级，筛选不参与入队资格计算。
+            if !items.is_empty() {
+                let ids: Vec<&str> = items.iter().map(|item| item.candidate.line_id.as_str()).collect();
+                let vendors = sqlx::query_as::<_, (String, String)>(
+                    "SELECT l.id,v.name FROM catalog_lines l
+                     LEFT JOIN catalog_group_model_vendors mv ON mv.group_id=l.group_id AND mv.model_key=l.model_key
+                     LEFT JOIN catalog_latest_model_vendor k ON k.namespace='model_key' AND k.identifier=l.model_key
+                     LEFT JOIN catalog_latest_model_vendor n ON n.namespace='public_name' AND n.identifier=l.model_name
+                     JOIN catalog_vendors v ON v.active AND v.key=CASE
+                       WHEN mv.group_id IS NOT NULL THEN mv.vendor_key
+                       WHEN k.identifier IS NOT NULL AND n.identifier IS NOT NULL AND k.vendor_key IS DISTINCT FROM n.vendor_key THEN NULL
+                       ELSE coalesce(k.vendor_key,n.vendor_key) END
+                     WHERE l.id=ANY($1::text[])",
+                )
+                .bind(ids)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>();
+                for item in &mut items {
+                    item.vendor = vendors.get(&item.candidate.line_id).cloned();
+                }
+            }
             tx.commit().await?;
             Ok(Preview {
                 rule_id: rule.id,

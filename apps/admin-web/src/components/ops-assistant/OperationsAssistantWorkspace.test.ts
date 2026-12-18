@@ -157,14 +157,14 @@ afterEach(() => {
 })
 
 describe('默认聊天与工具按需加载', () => {
-  it('默认只有聊天：没有页签、侧栏或大标题可见；四个工具图标各有名称，未打开前不读取也不挂载', async () => {
+  it('默认展示聊天和四个有名称的工具入口，未打开前不读取也不挂载', async () => {
     const { agent, knowledge } = await open()
     expect(q('[data-testid=agent-workspace]')).not.toBeNull()
     expect(q('#assistant-question')).not.toBeNull()
     expect(q('[role=tablist]')).toBeNull()
     expect(q('[data-testid=agent-action-panel]')).toBeNull()
     expect(q('[data-testid=agent-tool-drawer]')).toBeNull()
-    expect(q('h1')!.className).toContain('sr-only')
+    expect(q('h1')!.className).not.toContain('sr-only')
     expect(q('h1')!.textContent).toBe('运营助手')
     const names = Array.from(document.querySelectorAll('[data-testid=agent-toolbar] button')).map((button) => button.getAttribute('aria-label'))
     expect(names).toEqual(['运行历史', '知识库', 'Agent 设置', '操作预览'])

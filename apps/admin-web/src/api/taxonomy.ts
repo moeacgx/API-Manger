@@ -20,7 +20,15 @@ export type RuleKind = 'category' | 'tag'
 export type Verdict = 'match' | 'no_match' | 'insufficient'
 
 /** 规则完整配置；更新时整体提交。 */
+export interface GroupMatch {
+  scope: string[]
+  field: 'both' | 'name' | 'desc'
+  mode: 'any' | 'all'
+  priority: number
+}
+
 export interface RuleConfiguration {
+  group_match?: GroupMatch
   name: string
   description: string
   include_keywords: string[]
@@ -48,6 +56,7 @@ export interface TaxonomyPolicy {
 }
 
 export interface TaxonomyOverview {
+  tag_agent_enabled?: boolean
   policy: TaxonomyPolicy
   public_variables: string[]
   own_variable: string
@@ -229,6 +238,32 @@ export function isUsableRequestKey(value: unknown): value is string {
 
 export function fetchTaxonomy(options: CatalogRequestOptions = {}): Promise<TaxonomyOverview> {
   return catalogRequest<TaxonomyOverview>('/taxonomy', { ...options })
+}
+
+export interface TagMatch {
+  tag: string | null
+  pending: boolean
+  suggestion?: string | null
+  reason: string
+  agent: 'off' | 'ready' | 'unavailable'
+}
+
+export function matchTag(
+  input: { expected_policy_version: number } & (
+    { name: string; description: string; draft: TaxonomyRule } |
+    { group_id: string; expected_group_version: number }
+  ),
+  signal: AbortSignal,
+) {
+  return catalogRequest<TagMatch>('/taxonomy/tag-match', {
+    method: 'POST', body: input, signal, timeoutMs: 15000,
+  })
+}
+
+export function setTagAgent(expected_version: number, enabled: boolean) {
+  return catalogRequest<void>('/taxonomy/tag-agent', {
+    method: 'PUT', body: { expected_version, enabled }, emptyOk: true,
+  })
 }
 
 export function createTaxonomyRule(

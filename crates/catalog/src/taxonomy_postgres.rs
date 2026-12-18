@@ -19,9 +19,9 @@ async fn policy(connection: &mut PgConnection) -> Result<Policy, TaxonomyError> 
     let mut rules = Vec::new();
     for kind in [RuleKind::Category, RuleKind::Tag] {
         let parent = if kind == RuleKind::Tag {
-            "category_key"
+            "category_key, group_match"
         } else {
-            "NULL::text AS category_key"
+            "NULL::text AS category_key,NULL::jsonb AS group_match"
         };
         let rows=sqlx::query(&format!("SELECT key,{parent},version,name,description,include_keywords,exclude_keywords,match_prompt,exclude_prompt,active,positive_examples,negative_examples FROM {} ORDER BY key LIMIT 129",kind.table())).fetch_all(&mut *connection).await?;
         for row in rows {
@@ -31,6 +31,11 @@ async fn policy(connection: &mut PgConnection) -> Result<Policy, TaxonomyError> 
                 category_key: row.try_get("category_key")?,
                 version: row.try_get("version")?,
                 configuration: RuleConfiguration {
+                    group_match: row
+                        .try_get::<Option<Value>, _>("group_match")?
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|_| invalid("分组标签匹配配置无效"))?,
                     name: row.try_get("name")?,
                     description: row.try_get("description")?,
                     include_keywords: serde_json::from_value(row.try_get("include_keywords")?)
@@ -217,6 +222,9 @@ impl Catalog {
         {
             return Err(invalid("稳定键、初始版本或父分类无效"));
         }
+        if rule.kind != RuleKind::Tag && rule.configuration.group_match.is_some() {
+            return Err(invalid("分组匹配仅适用于细标签"));
+        }
         rule.configuration.validate()?;
         let mut tx = self.pool.begin().await?;
         let actor = self.authorize_taxonomy(&mut tx, true, actor).await?;
@@ -245,7 +253,7 @@ impl Catalog {
         validate_rule_template(&rule, &p.template)?;
         let c = &rule.configuration;
         let (columns, values) = if rule.kind == RuleKind::Tag {
-            (",category_key", ",$11")
+            (",category_key,group_match", ",$11,$12")
         } else {
             ("", "")
         };
@@ -265,7 +273,11 @@ impl Catalog {
             .bind(serde_json::json!(c.negative_examples))
             .bind(c.active);
         if rule.kind == RuleKind::Tag {
-            query.bind(&rule.category_key).execute(&mut *tx).await?;
+            query
+                .bind(&rule.category_key)
+                .bind(c.group_match.as_ref().map(sqlx::types::Json))
+                .execute(&mut *tx)
+                .await?;
         } else {
             query.execute(&mut *tx).await?;
         }
@@ -303,12 +315,186 @@ impl Catalog {
         };
         validate_rule_template(&updated, &p.template)?;
         let c = configuration;
-        sqlx::query(&format!("UPDATE {} SET name=$2,description=$3,include_keywords=$4,exclude_keywords=$5,match_prompt=$6,exclude_prompt=$7,positive_examples=$8,negative_examples=$9,active=$10 WHERE key=$1",kind.table()))
-            .bind(key).bind(c.name).bind(c.description).bind(serde_json::json!(c.include_keywords)).bind(serde_json::json!(c.exclude_keywords)).bind(c.match_prompt).bind(c.exclude_prompt).bind(serde_json::json!(c.positive_examples)).bind(serde_json::json!(c.negative_examples)).bind(c.active).execute(&mut *tx).await?;
+        let options = if kind == RuleKind::Tag {
+            ",group_match=$11"
+        } else if c.group_match.is_some() {
+            return Err(invalid("分组匹配仅适用于细标签"));
+        } else {
+            ""
+        };
+        let sql = format!("UPDATE {} SET name=$2,description=$3,include_keywords=$4,exclude_keywords=$5,
+            match_prompt=$6,exclude_prompt=$7,positive_examples=$8,negative_examples=$9,active=$10{options}
+            WHERE key=$1", kind.table());
+        let mut update = sqlx::query(&sql)
+            .bind(key)
+            .bind(c.name)
+            .bind(c.description)
+            .bind(serde_json::json!(c.include_keywords))
+            .bind(serde_json::json!(c.exclude_keywords))
+            .bind(c.match_prompt)
+            .bind(c.exclude_prompt)
+            .bind(serde_json::json!(c.positive_examples))
+            .bind(serde_json::json!(c.negative_examples))
+            .bind(c.active);
+        if kind == RuleKind::Tag {
+            update = update.bind(c.group_match.map(sqlx::types::Json));
+        }
+        update.execute(&mut *tx).await?;
         self.audit_taxonomy(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }
+    pub async fn tag_settings(&self) -> Result<(Policy, bool), TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
+        self.authorize_taxonomy(&mut tx, false, fixture_audit())
+            .await?;
+        let current = policy(&mut tx).await?;
+        let enabled: bool = sqlx::query_scalar(
+            "SELECT tag_agent_enabled FROM catalog_taxonomy_policy WHERE singleton",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((current, enabled))
+    }
+
+    pub async fn set_tag_agent(&self, version: i64, enabled: bool) -> Result<(), TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        let actor = self
+            .authorize_taxonomy(&mut tx, true, fixture_audit())
+            .await?;
+        audit(&mut tx, &actor).await?;
+        let next: i64 = sqlx::query_scalar(
+            "UPDATE catalog_taxonomy_policy SET tag_agent_enabled=$1,
+            version=version+1 WHERE singleton AND version=$2 RETURNING version",
+        )
+        .bind(enabled)
+        .bind(version)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(TaxonomyError::Conflict)?;
+        sqlx::query("INSERT INTO catalog_taxonomy_history(revision,kind,rule_key,configuration,actor,source)
+            VALUES ($1,'policy','tag_agent',jsonb_build_object('tag_agent_enabled',$2::boolean),$3,$4)")
+            .bind(next).bind(enabled).bind(actor.actor).bind(actor.source).execute(&mut *tx).await?;
+        self.audit_taxonomy(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 试填和已有分组都由同一套 SQL 规则判断。传入草稿时只替换同键规则。
+    pub async fn suggest_group_tag(
+        &self,
+        version: i64,
+        group: Option<(&str, i64)>,
+        trial_name: &str,
+        trial_description: &str,
+        draft: Option<Rule>,
+    ) -> Result<Value, TaxonomyError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
+        self.authorize_taxonomy_inference(&mut tx).await?;
+        let mut policy = policy(&mut tx).await?;
+        if policy.version != version {
+            return Err(TaxonomyError::Stale);
+        }
+        let enabled: bool = sqlx::query_scalar(
+            "SELECT tag_agent_enabled FROM catalog_taxonomy_policy WHERE singleton",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let (name, description, category) = if let Some((id, expected)) = group {
+            if draft.is_some() {
+                return Err(invalid("试填与已保存分组不能一起提交"));
+            }
+            let user = self
+                .identity
+                .as_ref()
+                .ok_or(TaxonomyError::Unauthenticated)?
+                .lock(&mut tx)
+                .await?;
+            Self::check_group_owner(&mut tx, id, user.id).await?;
+            let row = sqlx::query(
+                "SELECT version,catalog_purpose_facts(id)->>'group' AS title, description, category_key,
+                EXISTS(SELECT FROM catalog_group_tags t WHERE t.group_id=g.id) AS confirmed
+                FROM catalog_groups g WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(TaxonomyError::NotFound)?;
+            if row.try_get::<i64, _>("version")? != expected
+                || row.try_get::<bool, _>("confirmed")?
+            {
+                return Err(TaxonomyError::Stale);
+            }
+            (
+                row.try_get::<String, _>("title")?,
+                row.try_get::<String, _>("description")?,
+                row.try_get::<Option<String>, _>("category_key")?,
+            )
+        } else {
+            if trial_name.trim().is_empty()
+                || trial_name.len() > 512
+                || trial_description.len() > 4000
+            {
+                return Err(invalid("请检查组名和描述长度"));
+            }
+            (trial_name.to_owned(), trial_description.to_owned(), None)
+        };
+        if let Some(rule) = draft {
+            if !valid_rule_key(&rule.key)
+                || rule.kind != RuleKind::Tag
+                || rule.configuration.group_match.is_none()
+            {
+                return Err(invalid("请检查标签配置"));
+            }
+            rule.configuration.validate()?;
+            policy
+                .rules
+                .retain(|r| r.kind != RuleKind::Tag || r.key != rule.key);
+            policy.rules.push(rule);
+        }
+        let mut rows = Vec::new();
+        for rule in &policy.rules {
+            let c = &rule.configuration;
+            let Some(options) = &c.group_match else {
+                continue;
+            };
+            if !c.active
+                || (category.is_some() && category != rule.category_key)
+                || !policy.rules.iter().any(|parent| {
+                    parent.kind == RuleKind::Category
+                        && parent.configuration.active
+                        && Some(&parent.key) == rule.category_key.as_ref()
+                })
+            {
+                continue;
+            }
+            rows.push(serde_json::json!({"key":rule.key,"scope":options.scope,"priority":options.priority,
+                "field":options.field,"mode":options.mode,"include":c.include_keywords,"exclude":c.exclude_keywords,
+                "label":c.name,"hint":c.match_prompt,"negative_hint":c.exclude_prompt,"category":rule.category_key}));
+        }
+        let result = sqlx::query("SELECT * FROM catalog_group_tag_match($1,$2,$3)")
+            .bind(&name)
+            .bind(&description)
+            .bind(sqlx::types::Json(&rows))
+            .fetch_one(&mut *tx)
+            .await?;
+        let eligible: Vec<String> = result.try_get("eligible")?;
+        rows.retain(|r| eligible.iter().any(|k| r["key"] == k.as_str()));
+        tx.commit().await?;
+        Ok(
+            serde_json::json!({"name":name,"description":description,"candidates":rows,"enabled":enabled,
+            "tag":result.try_get::<Option<String>,_>("matched_tag")?,"pending":result.try_get::<bool,_>("pending")?,
+            "reason":result.try_get::<String,_>("reason")?}),
+        )
+    }
+
     pub async fn update_taxonomy_template(
         &self,
         expected_version: i64,
@@ -804,6 +990,7 @@ impl Catalog {
             category_key: Some(input.category_key.clone()),
             version: 1,
             configuration: RuleConfiguration {
+                group_match: None,
                 name: input.name,
                 description: input.description,
                 include_keywords: vec![],

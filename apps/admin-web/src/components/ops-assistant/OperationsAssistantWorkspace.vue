@@ -84,28 +84,29 @@ onDeactivated(() => {
 
 <template>
   <div class="relative" data-testid="agent-workspace">
-    <h1 class="sr-only">运营助手</h1>
+    <h1 class="mb-3 text-2xl font-semibold">运营助手</h1>
 
     <div
-      class="absolute top-0 right-0 z-20 flex items-center gap-0.5"
+      class="mb-4 flex flex-wrap items-center gap-1 border-b pb-2"
       role="toolbar"
       aria-label="运营助手工具"
       data-testid="agent-toolbar"
     >
+      <span class="mr-2 rounded-lg bg-primary/10 px-3 py-2 text-sm font-medium text-primary">Agent 对话</span>
       <Button
         v-for="item in TOOLS"
         :key="item.id"
         type="button"
         variant="ghost"
         size="sm"
-        class="w-9 px-0 text-muted-foreground pointer-coarse:min-h-11 pointer-coarse:w-11"
+        class="px-2 text-muted-foreground pointer-coarse:min-h-11"
         :aria-label="item.label"
         :title="item.label"
         aria-haspopup="dialog"
         :data-testid="`agent-tool-${item.id}`"
         @click="openTool(item.id)"
       >
-        <component :is="item.icon" aria-hidden="true" />
+        <component :is="item.icon" aria-hidden="true" />{{ item.label }}
       </Button>
     </div>
 

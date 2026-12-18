@@ -26,7 +26,7 @@ import { describeCatalogError, isRetryable } from '@/lib/catalog-error'
 import {
   authorizationStatus,
   collectionStatus,
-  groupRawSources,
+  groupDisplayName,
   listingCounts,
   quotePrimary,
   rankLines,
@@ -37,7 +37,6 @@ import FavoriteButton from './FavoriteButton.vue'
 import SiteIcon from './SiteIcon.vue'
 import StatusBadge from './StatusBadge.vue'
 import GroupRawMultiplier from './GroupRawMultiplier.vue'
-import GroupRawSources from './GroupRawSources.vue'
 
 // 站点列表 + 站点详情：主从两栏，左边选站点，右边看当前站点的授权、分组与线路。
 // 列表只用 GET /catalog/sites 已有的摘要；选中某个站点才按站点 ID 读取一次同源详情
@@ -178,7 +177,6 @@ const paneGroups = computed<GroupInfo[]>(() =>
   pane.value.phase === 'ready' ? pane.value.detail.groups : [],
 )
 const paneListing = computed(() => listingCounts(paneGroups.value.flatMap((group) => group.lines)))
-const rawSources = computed(() => groupRawSources(paneGroups.value))
 
 /** 站点内最低可比倍率；没有可比报价时留空，不补 0。 */
 const paneMin = computed(() => {
@@ -505,7 +503,6 @@ function paneErrorCopy() {
                     <span class="text-[11px] text-muted-foreground">原站名称保持原样</span>
                   </div>
 
-                  <GroupRawSources :sources="rawSources" />
                   <ul v-if="paneGroups.length" class="mt-2 space-y-2">
                     <li
                       v-for="group in paneGroups"
@@ -514,7 +511,7 @@ function paneErrorCopy() {
                     >
                       <div class="flex flex-wrap items-baseline justify-between gap-1.5">
                         <p class="min-w-0 truncate text-xs font-medium text-foreground">
-                          {{ group.name }}
+                          {{ groupDisplayName(group) }}
                         </p>
                         <div class="flex items-center gap-1.5">
                           <code
@@ -534,7 +531,7 @@ function paneErrorCopy() {
                           </span>
                         </div>
                       </div>
-                      <GroupRawMultiplier :group="group" :sources="rawSources" />
+                      <GroupRawMultiplier :group="group" />
                       <p v-if="group.lines.length" class="mt-0.5 text-[10px] text-muted-foreground">
                         <template v-if="groupMin(group)">最低 {{ groupMin(group) }}</template>
                         <template v-else>暂无可比报价</template>

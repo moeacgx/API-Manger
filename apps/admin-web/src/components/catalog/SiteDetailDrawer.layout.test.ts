@@ -187,18 +187,13 @@ describe('站点抽屉：分组卡片层级', () => {
     wrapper.unmount()
   })
 
-  it('站点资料与来源默认收起，来源与刷新回执仍在同一抽屉里', async () => {
+  it('站点抽屉保留分组，移除原始字段和导入回执', async () => {
     const { wrapper } = await setUp()
-    const toggle = byText('站点资料与来源')!
-
-    expect(toggle.getAttribute('aria-expanded')).toBe('false')
-    expect(document.querySelector('#site-details')).not.toBeNull()
-
-    toggle.click()
-    await flushPromises()
-    expect(toggle.getAttribute('aria-expanded')).toBe('true')
-    expect(document.body.textContent).toContain('原始字段')
-    expect(document.body.textContent).toContain('来源与回执')
+    expect(document.body.textContent).toContain('Pro 号池')
+    expect(byText('站点资料与来源')).toBeUndefined()
+    expect(document.querySelector('#site-details')).toBeNull()
+    expect(document.body.textContent).not.toContain('原始字段')
+    expect(document.body.textContent).not.toContain('来源与回执')
     wrapper.unmount()
   })
 

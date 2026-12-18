@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Eye, LoaderCircle, TriangleAlert } from '@lucide/vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -30,9 +30,10 @@ const emit = defineEmits<{
 
 const ready = computed(() => (props.state.phase === 'ready' ? props.state.preview : null))
 
-const rows = computed(() =>
+const candidates = computed(() =>
   (ready.value?.items ?? []).map((item) => ({
     key: item.candidate.line_id,
+    vendor: item.vendor || '未分类',
     account: item.account_id,
     original: item.upstream_key,
     tags: item.candidate.confirmed_tags ?? [],
@@ -54,6 +55,21 @@ const rows = computed(() =>
   })),
 )
 
+const selectedTag = ref('')
+const selectedVendor = ref('')
+const maximum = ref('')
+const keyword = ref('')
+watch(() => ready.value?.rule_id, () => {
+  selectedVendor.value = selectedTag.value = maximum.value = keyword.value = ''
+})
+const vendors = computed(() => [...new Set(candidates.value.map(row => row.vendor))])
+const availableTags = computed(() => [...new Set(candidates.value.flatMap(row => row.tags))])
+const rows = computed(() => candidates.value.filter(row => {
+  if (selectedVendor.value && row.vendor !== selectedVendor.value) return false
+  if (selectedTag.value && !row.tags.includes(selectedTag.value)) return false
+  if (maximum.value !== '' && (row.multiplier == null || Number(row.multiplier) > Number(maximum.value))) return false
+  return [row.modelName, row.siteName, row.groupName].join(' ').toLowerCase().includes(keyword.value.trim().toLowerCase())
+}))
 function errorCopy() {
   return describeIntakeError(props.state.phase === 'error' ? props.state.error : null)
 }
@@ -66,7 +82,7 @@ function errorCopy() {
         <header class="grid gap-1 pr-8">
           <DialogTitle>规则预览</DialogTitle>
           <DialogDescription>
-            只读预览：不会创建任务、不会改变规则版本，也不会启用规则。入队时后端会重新计算资格，不采用这里的结论。
+            只读预览，入队前重新核对资格。
           </DialogDescription>
         </header>
 
@@ -93,6 +109,20 @@ function errorCopy() {
         </Alert>
 
         <template v-else-if="ready">
+          <div class="flex flex-wrap items-center gap-2 text-sm">
+            <input v-model="keyword" type="search" aria-label="搜索本页候选" placeholder="搜索本页站点、分组或模型" class="h-10 min-w-48 flex-1 rounded-lg border bg-card px-3" />
+            <input v-model="maximum" type="number" aria-label="本页倍率上限" min="0" step="any" placeholder="倍率上限" class="h-10 w-32 rounded-lg border bg-card px-3" />
+            <Button variant="outline" @click="keyword = ''; selectedTag = ''; selectedVendor = ''; maximum = ''">重置</Button>
+          </div>
+          <div v-if="vendors.length > 1 || selectedVendor" class="flex flex-wrap items-center gap-1" role="group" aria-label="本页厂商">
+            <span class="mr-1 text-xs text-muted-foreground">厂商</span>
+            <Button v-for="vendor in ['', ...vendors]" :key="vendor" variant="ghost" size="sm" :aria-pressed="vendor === selectedVendor"
+              class="aria-pressed:bg-primary/10 aria-pressed:text-primary" @click="selectedVendor = vendor">{{ vendor || '全部' }}</Button>
+          </div>
+          <div v-if="availableTags.length" class="flex flex-wrap items-center gap-1" aria-label="本页已确认标签">
+            <Button v-for="tag in availableTags" :key="tag" variant="ghost" size="sm" :aria-pressed="tag === selectedTag"
+              class="aria-pressed:bg-primary/10 aria-pressed:text-primary" @click="selectedTag = tag === selectedTag ? '' : tag">{{ tag }}</Button>
+          </div>
           <dl class="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <div class="rounded-md border bg-card p-3">
               <dt class="text-xs text-muted-foreground">规则版本</dt>

@@ -112,6 +112,7 @@ export interface Candidate {
 }
 
 export interface PreviewItem {
+  vendor?: string | null
   account_id?: string | null
   upstream_key?: string | null
   targets?: RuleTarget[]

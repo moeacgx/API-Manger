@@ -141,7 +141,7 @@ function saved(metadata: CatalogMetadata) {
               <select :value="accountId" :disabled="manager?.loading" class="h-10 min-w-0 flex-1 rounded-md border bg-background px-2" @change="filterAccount">
                 <option v-if="panel === 'groups'" value="">站点目录（全部分组）</option>
                 <option v-else disabled value="">选择账号查看令牌</option>
-                <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.display_name }} · {{ account.id }}</option>
+                <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.display_name }}{{ account.channel_id ? ` · 渠道 ${account.channel_id}` : '' }}{{ account.configured ? '' : ' · 待接入' }}</option>
               </select>
             </label>
             <p v-else-if="panel === 'tokens'" class="text-sm">尚未接入账号，无法关联令牌历史。</p>

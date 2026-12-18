@@ -22,6 +22,14 @@ let log: Logged[] = []
 let session: typeof ADMIN | { id: number; login: string; role: string } | null = null
 let wrappers: VueWrapper[] = []
 
+function modelDirectory(name: string, path: string) {
+  return json({
+    items: [{ key: 'x', name, vendor: 'OpenAI', minimum: '0.2', sites: 1, groups: 1 }],
+    vendors: [{ key: 'openai', name: 'OpenAI' }],
+    total: 1, page: 1, limit: Number(new URL(path, 'http://localhost').searchParams.get('limit')),
+  })
+}
+
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -83,6 +91,7 @@ const handler = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return json({ error: { code: 'unauthenticated', message: 'x' } }, 401)
   }
   if (path.startsWith('/api/v1/catalog/tags')) return json({ items: [] })
+  if (path.startsWith('/api/v1/catalog/models?')) return modelDirectory('MODEL-X', path)
   if (path.startsWith('/api/v1/catalog/lines')) {
     return json({ items: [line('MODEL-X', 'x')], total: 1, page: 1, limit: 25 })
   }
@@ -206,17 +215,17 @@ afterEach(() => {
 })
 
 describe('演示外壳：默认落点与顶部导航', () => {
-  it('登录后首次入口是首页，标题仍是“运营首页”，并只有一处当前页标记', async () => {
+  it('登录后首次入口是首页，标题仍是“系统一览”，并只有一处当前页标记', async () => {
     await mountApp()
     await submitLogin()
 
-    expect(document.querySelector('h1')?.textContent).toBe('运营首页')
+    expect(document.querySelector('h1')?.textContent).toBe('系统一览')
     expect(currentNav()).toBe('首页')
     expect(document.querySelectorAll('[aria-current="page"]')).toHaveLength(1)
-    // 首页自己的只读范围读取发生，但不预取财务或流量。
+    // 首页读取运营数据以及财务和流量目标。
     expect(count('/api/v1/operations')).toBeGreaterThanOrEqual(1)
-    expect(count('/api/v1/finance')).toBe(0)
-    expect(count('/api/v1/traffic')).toBe(0)
+    expect(count('/api/v1/finance/targets')).toBe(1)
+    expect(count('/api/v1/traffic/targets')).toBe(1)
   })
 
   it('顶部七个入口顺序与文字逐字一致，运营助手独立成一级入口', async () => {
@@ -252,16 +261,17 @@ describe('演示外壳：默认落点与顶部导航', () => {
     expect(document.querySelector('main#main')).not.toBeNull()
   })
 
-  it('线上运营默认展示流量历史，并在区内用次导航标记具体页面', async () => {
+  it('线上运营默认展示运营报表，并在区内用次导航标记具体页面', async () => {
     await mountApp()
     await submitLogin()
     buttonByText('线上运营').click()
     await settle()
 
-    expect(document.querySelector('h1')?.textContent).toBe('流量历史')
-    expect(currentNav()).toBe('流量历史')
+    expect(document.querySelector('h1')?.textContent).toBe('线上运营')
+    expect(currentNav()).toBe('线上运营')
     const section = document.querySelector('nav[aria-label="线上运营"]')!
     expect(Array.from(section.querySelectorAll('button')).map((b) => b.textContent?.trim())).toEqual([
+      '线上运营',
       '流量历史',
       '财务核对',
     ])
@@ -271,9 +281,9 @@ describe('演示外壳：默认落点与顶部导航', () => {
     )!
     expect(primary.getAttribute('aria-current')).toBe('true')
     expect(document.querySelectorAll('[aria-current="page"]')).toHaveLength(1)
-    // 流量页只读自己的目标列表，不读财务。
-    expect(count('/api/v1/traffic/targets')).toBe(1)
-    expect(count('/api/v1/finance')).toBe(0)
+    // 首页与报表各读取一次目标。
+    expect(count('/api/v1/traffic/targets')).toBe(2)
+    expect(count('/api/v1/finance/targets')).toBe(2)
   })
 
   it('运营助手是独立一级入口：点击后直接进入工作台，不再经过线上运营次导航', async () => {
@@ -407,8 +417,8 @@ describe('角色边界与两个目录页的状态隔离', () => {
     expect(Array.from(document.querySelectorAll('[role="tab"]'), el => el.textContent?.trim()))
       .toEqual(['模型目录', '站点分组排行', '全部站点', '已收录站点', '未收录站点'])
     expect(document.body.textContent).toContain('MODEL-X')
-    const lineReads = log.filter((entry) => entry.path.startsWith('/api/v1/catalog/lines'))
-    expect(lineReads.length).toBeGreaterThanOrEqual(1)
+    const modelReads = log.filter((entry) => entry.path.startsWith('/api/v1/catalog/models?'))
+    expect(modelReads.at(-1)?.path).toContain('limit=25')
 
     // 回到渠道管理：保留自己的“已收录”视图，没有被渠道与分组改成模型视图。
     buttonByText('渠道管理').click()

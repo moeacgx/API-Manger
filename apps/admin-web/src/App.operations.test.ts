@@ -109,7 +109,7 @@ function makeServer(): FakeServer {
         return json({ as_of: 1, items: [] })
       }
 
-      // 流量只读接口：进入只读目标列表，历史必须显式选择后才读。
+      // 流量历史页在手动选择后读取详情，报表页自动汇总。
       if (path.startsWith('/api/v1/traffic/targets')) {
         if (!server.session) return json({ error: { code: 'unauthenticated', message: 'x' } }, 401)
         if (server.trafficMode === 'forbidden') return json({ error: { code: 'forbidden', message: 'x' } }, 403)
@@ -181,10 +181,23 @@ async function submitLogin() {
   await settle()
 }
 
-async function loginAndOpen(page: string) {
+async function loginAndOpenHistory() {
   await mountApp()
   await submitLogin()
-  buttonByText(page).click()
+  buttonByText('线上运营').click()
+  await settle()
+  expect(currentNav()).toBe('线上运营')
+  expect(document.body.textContent).toContain('模型用量')
+  expect(document.body.textContent).toContain('渠道表现')
+  expect(server.count('GET', '/api/v1/finance/targets?limit=20')).toBe(2)
+  expect(server.count('GET', '/api/v1/traffic/targets?limit=20')).toBe(2)
+  for (const read of server.log.filter(entry => /^\/api\/v1\/(finance|traffic)\//.test(entry.path))) {
+    expect(read.credentials).toBe('same-origin')
+    expect(read.headers.has('authorization')).toBe(false)
+  }
+  // 以下逐项核对从流量历史开始的独立页面请求。
+  server.log.splice(0, server.log.length)
+  buttonByText('流量历史').click()
   await settle()
 }
 
@@ -219,9 +232,9 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
   })
 
   it('登录后导航可进入两页，各自用同源客户端只读自己的授权目标且互不查询', async () => {
-    await loginAndOpen('线上运营')
+    await loginAndOpenHistory()
 
-    // 线上运营默认落在流量历史：进入时只读取目标列表；未显式选择前不读取任何历史。
+    // 进入流量历史时只读取目标列表；未显式选择前不读取任何历史。
     expect(currentNav()).toBe('流量历史')
     expect(document.body.textContent).toContain('没有采集或写入控件')
     expect(document.body.textContent).toContain('请求模型 traffic-model')
@@ -254,7 +267,7 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
   })
 
   it('财务读取 401 会清除视图并结束会话，重新登录回到已登记的财务页', async () => {
-    await loginAndOpen('线上运营')
+    await loginAndOpenHistory()
     buttonByText('财务核对').click()
     await settle()
     expect(document.body.textContent).toContain('model-fin-1')
@@ -277,7 +290,7 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
   })
 
   it('主动退出会清空流量视图并回到默认页，而不是上次的运营页', async () => {
-    await loginAndOpen('线上运营')
+    await loginAndOpenHistory()
     expect(document.body.textContent).toContain('请求模型 traffic-model')
 
     buttonByText('退出登录').click()
@@ -294,7 +307,7 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
 
   it('财务 503 只停在该页并可重试，不会当作退出登录', async () => {
     server.financeMode = 'unavailable'
-    await loginAndOpen('线上运营')
+    await loginAndOpenHistory()
     buttonByText('财务核对').click()
     await settle()
 
@@ -312,7 +325,7 @@ describe('运营页在真实外壳中的导航与读取边界', () => {
 
   it('流量 403 保留会话并明确拒绝，不触发注销也不读取财务范围', async () => {
     server.trafficMode = 'forbidden'
-    await loginAndOpen('线上运营')
+    await loginAndOpenHistory()
 
     expect(currentNav()).toBe('流量历史')
     expect(document.body.textContent).toContain('没有读取这个目标的权限')

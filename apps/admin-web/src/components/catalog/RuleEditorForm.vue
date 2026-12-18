@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { LoaderCircle, Save, TriangleAlert } from '@lucide/vue'
-import type { RuleConfiguration, RuleKind, TaxonomyRule } from '@/api/taxonomy'
+import { matchTag, type TagMatch, type GroupMatch, type RuleConfiguration, type RuleKind, type TaxonomyRule } from '@/api/taxonomy'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -18,6 +18,9 @@ const props = defineProps<{
   variables?: string[]
   saving?: boolean
   errorText?: string | null
+  policyVersion?: number | null
+  agentEnabled?: boolean
+  rules?: TaxonomyRule[]
 }>()
 
 const emit = defineEmits<{
@@ -47,9 +50,90 @@ const excludePrompt = ref(initial?.exclude_prompt ?? '')
 const positive = ref((initial?.positive_examples ?? []).join('\n'))
 const negative = ref((initial?.negative_examples ?? []).join('\n'))
 const active = ref(initial?.active ?? true)
+const groupMode = ref(Boolean(initial?.group_match) || props.mode === 'create')
+const scope = ref(initial?.group_match?.scope.join(', ') ?? '')
+const field = ref<GroupMatch['field']>(initial?.group_match?.field ?? 'both')
+const modeChoice = ref<GroupMatch['mode']>(initial?.group_match?.mode ?? 'any')
+const priority = ref(initial?.group_match?.priority ?? 50)
+const previewName = ref('')
+const previewDescription = ref('')
+const previewResult = ref<TagMatch | null>(null)
+const previewError = ref('')
+const checking = ref(false)
+const usingGroups = computed(() => kind.value === 'tag' && groupMode.value)
+const stableKey = computed(() => props.rule?.key ?? key.value.trim().toLowerCase().replaceAll('-', '_'))
+const title = computed(() => name.value.trim())
+let pending: AbortController | undefined
+function invalidate() {
+  pending?.abort()
+  checking.value = false
+  previewResult.value = null
+  previewError.value = ''
+}
+watch([kind, parent, key, name, groupMode, scope, field, modeChoice, priority, includeKeywords,
+  excludeKeywords, matchPrompt, excludePrompt, positive, negative, description, active, previewName, previewDescription,
+  () => props.policyVersion, () => props.agentEnabled], invalidate, { flush: 'sync' })
+onBeforeUnmount(invalidate)
+function keywords(text: string) {
+  return text.split(/[,，、;；\n]+/).map(v => v.trim()).filter(Boolean)
+}
+function configurationDraft(): RuleConfiguration {
+  const split = usingGroups.value ? keywords : lines
+  return {
+    name: title.value, description: description.value.trim(),
+    include_keywords: split(includeKeywords.value), exclude_keywords: split(excludeKeywords.value),
+    match_prompt: matchPrompt.value.trim(), exclude_prompt: excludePrompt.value.trim(),
+    positive_examples: lines(positive.value), negative_examples: lines(negative.value), active: active.value,
+    ...(usingGroups.value && keywords(includeKeywords.value).length ? { group_match: {
+      scope: keywords(scope.value), field: field.value, mode: modeChoice.value, priority: Number(priority.value),
+    } } : {}),
+  }
+}
+function example(type: 'basic' | 'value') {
+  const tag = `codex-${type}`
+  if (props.mode === 'create') {
+    key.value = tag
+    name.value = tag
+    parent.value = props.categories?.find(item => item === 'codex') ?? ''
+    scope.value = 'codex'
+    includeKeywords.value = type === 'basic' ? 'basic,基础,入门' : 'value,性价比,经济,平价'
+    excludeKeywords.value = type === 'basic' ? '非基础,不含基础' : '非经济,非平价'
+    matchPrompt.value = type === 'basic' ? '适合入门和日常补全的基础线路' : '强调性价比和使用成本的线路'
+  }
+  previewName.value = 'codex-bak'
+  previewDescription.value = type === 'basic' ? '基础档，日常补全' : '适合长期使用，优先控制开销'
+}
+async function tryMatch() {
+  invalidate()
+  const parentKey = props.rule?.category_key ?? parent.value
+  if (!props.policyVersion || !parentKey || !previewName.value.trim() || !KEY_PATTERN.test(stableKey.value)
+    || !keywords(includeKeywords.value).length || !title.value || !active.value) {
+    previewError.value = '请填写标签、父分类、匹配词和试填组名，并启用规则。'
+    return
+  }
+  const controller = new AbortController()
+  pending = controller
+  checking.value = true
+  try {
+    const result = await matchTag({
+      expected_policy_version: props.policyVersion,
+      name: previewName.value.trim(), description: previewDescription.value.trim(),
+      draft: { kind: 'tag', key: stableKey.value, category_key: parentKey,
+        version: props.rule?.version ?? 1, configuration: configurationDraft() },
+    }, controller.signal)
+    if (!controller.signal.aborted) previewResult.value = result
+  } catch {
+    if (!controller.signal.aborted) previewError.value = '匹配失败，请检查规则或刷新配置。'
+  } finally {
+    if (!controller.signal.aborted) checking.value = false
+  }
+}
+function matchLabel(code: string) {
+  return code === stableKey.value ? title.value : props.rules?.find(rule => rule.key === code)?.configuration.name ?? code
+}
 const errors = ref<Partial<Record<'key' | 'name' | 'parent', string>>>({})
 const publicVariables = computed(() => (props.variables ?? []).filter(name => !['match_prompt', 'exclude_prompt', 'examples'].includes(name)))
-const ownVariable = computed(() => props.mode === 'edit' ? props.rule?.key ?? null : key.value.trim() || null)
+const ownVariable = computed(() => stableKey.value || null)
 
 function lines(text: string): string[] {
   return text
@@ -66,33 +150,27 @@ function submit() {
   if (props.saving) return
   const next: typeof errors.value = {}
   if (props.mode === 'create') {
-    if (!KEY_PATTERN.test(key.value.trim())) {
-      next.key = '稳定键以小写字母开头，只能用小写字母、数字和下划线，最多 64 个字符。'
+    if (!KEY_PATTERN.test(stableKey.value)) {
+      next.key = '使用小写字母开头，支持数字、短横线和下划线，最多 64 个字符。'
     }
     if (kind.value === 'tag' && !parent.value) next.parent = '选择细标签所属的父分类。'
   }
-  if (!name.value.trim()) next.name = '填写显示名。'
+  if (!title.value) next.name = '填写显示名。'
   errors.value = next
   if (next.key || next.name || next.parent) return
 
-  const configuration: RuleConfiguration = {
-    name: name.value.trim(),
-    description: description.value.trim(),
-    include_keywords: lines(includeKeywords.value),
-    exclude_keywords: lines(excludeKeywords.value),
-    match_prompt: matchPrompt.value.trim(),
-    exclude_prompt: excludePrompt.value.trim(),
-    positive_examples: lines(positive.value),
-    negative_examples: lines(negative.value),
-    active: active.value,
+  if (usingGroups.value && !keywords(includeKeywords.value).length) {
+    previewError.value = '请填写匹配词，或关闭分组匹配。'
+    return
   }
+  const configuration = configurationDraft()
   if (props.mode === 'edit') {
     emit('submit', { configuration })
     return
   }
   emit('submit', {
     kind: kind.value,
-    key: key.value.trim(),
+    key: stableKey.value,
     categoryKey: kind.value === 'tag' ? parent.value : null,
     configuration,
   })
@@ -122,7 +200,7 @@ const area =
       <div class="grid gap-1.5">
         <Label for="rule-key">稳定键</Label>
         <Input id="rule-key" v-model="key" autocomplete="off" spellcheck="false" :aria-invalid="errors.key ? 'true' : undefined" />
-        <p class="text-xs text-muted-foreground">创建后不可修改；分类与标签共用同一命名空间。</p>
+        <p class="text-xs text-muted-foreground">例如 codex-basic，短横线会转为下划线保存。</p>
         <p v-if="errors.key" class="text-sm text-danger">{{ errors.key }}</p>
       </div>
       <div v-if="kind === 'tag'" class="grid gap-1.5">
@@ -139,7 +217,7 @@ const area =
       <dd><code>{{ rule?.key }}</code></dd>
       <dt class="text-muted-foreground">父分类</dt>
       <dd><code v-if="rule?.category_key">{{ rule.category_key }}</code><span v-else>无（一级分类）</span></dd>
-      <dd class="col-span-2 text-xs text-muted-foreground">稳定键和父分类创建后不可修改；不再使用时请停用，而不是删除。</dd>
+      <dd class="col-span-2 text-xs text-muted-foreground">稳定键和父分类不可修改。</dd>
     </dl>
 
     <div class="grid gap-1.5">
@@ -151,24 +229,53 @@ const area =
       <Label for="rule-description">说明</Label>
       <Input id="rule-description" v-model="description" autocomplete="off" />
     </div>
+    <label v-if="kind === 'tag'" class="flex items-center gap-2 text-sm">
+      <input v-model="groupMode" type="checkbox" /> 按分组名称和描述匹配
+    </label>
+    <div v-if="usingGroups" class="grid gap-3 sm:grid-cols-2">
+      <div v-if="mode === 'create'" class="flex flex-wrap items-center gap-2 sm:col-span-2">
+        <span class="text-xs text-muted-foreground">套用示例</span>
+        <Button type="button" size="sm" variant="outline" @click="example('basic')">codex-basic</Button>
+        <Button type="button" size="sm" variant="outline" @click="example('value')">codex-value</Button>
+      </div>
+      <label class="grid gap-1 text-sm">适用范围<Input v-model="scope" placeholder="如 codex，留空匹配全部" /></label>
+      <label class="grid gap-1 text-sm">优先级（数值大者优先）<input v-model.number="priority" type="number" min="1" max="100" required :class="area" /></label>
+      <label class="grid gap-1 text-sm">检查字段<select v-model="field" :class="area"><option value="both">名称和描述</option><option value="name">仅名称</option><option value="desc">仅描述</option></select></label>
+      <label class="grid gap-1 text-sm">命中方式<select v-model="modeChoice" :class="area"><option value="any">任一词命中</option><option value="all">全部词命中</option></select></label>
+    </div>
     <div class="grid gap-3 sm:grid-cols-2">
       <div class="grid gap-1.5">
-        <Label for="rule-include-keywords">纳入关键词（每行一条，任一命中）</Label>
+        <Label for="rule-include-keywords">{{ usingGroups ? '匹配词（逗号或换行分隔）' : '纳入关键词（每行一条，任一命中）' }}</Label>
         <textarea id="rule-include-keywords" v-model="includeKeywords" rows="3" :class="area" />
       </div>
       <div class="grid gap-1.5">
-        <Label for="rule-exclude-keywords">排除关键词（每行一条）</Label>
+        <Label for="rule-exclude-keywords">{{ usingGroups ? '排除词（名称或描述命中即跳过）' : '排除关键词（每行一条）' }}</Label>
         <textarea id="rule-exclude-keywords" v-model="excludeKeywords" rows="3" :class="area" />
       </div>
     </div>
-    <p class="text-xs text-muted-foreground">
-      本地确定性匹配只读原组名称/说明和明确关联模型；排除词与纳入词同时命中时标为待核对。关键词只生成建议，不自动确认或改变入库范围。
-    </p>
-    <div class="grid gap-3 sm:grid-cols-2">
+    <div v-if="usingGroups" class="grid gap-3 rounded-lg border bg-muted/25 p-3 text-sm">
+      <h3 class="font-semibold">试匹配</h3>
+      <Input v-model="previewName" aria-label="试填组名" placeholder="分组名称" />
+      <Input v-model="previewDescription" aria-label="试填描述" placeholder="分组描述" />
+      <div class="flex flex-wrap items-center gap-2">
+        <Button type="button" size="sm" :disabled="checking || saving" @click="tryMatch">{{ checking ? '匹配中…' : '试匹配' }}</Button>
+        <span class="text-xs text-muted-foreground">{{ agentEnabled ? '未命中或同优先级冲突时，将组名、描述和候选规则交给 Agent。' : 'Agent 兜底已关闭' }}</span>
+      </div>
+      <p v-if="previewError" role="alert" class="text-destructive">{{ previewError }}</p>
+      <p v-if="previewResult" role="status">
+        <strong>{{ previewResult.tag ? matchLabel(previewResult.tag) : previewResult.suggestion ? `Agent 建议 ${matchLabel(previewResult.suggestion)}` : '待判断' }}</strong>
+        · {{ previewResult.reason }}{{ previewResult.agent === 'unavailable' ? ' · Agent 暂不可用' : '' }}
+      </p>
+    </div>
+    <div class="grid gap-3">
       <div class="grid gap-1.5">
-        <Label for="rule-match">匹配提示词</Label>
+        <Label for="rule-match">{{ usingGroups ? 'Agent 判断依据' : '匹配提示词' }}</Label>
         <textarea id="rule-match" v-model="matchPrompt" rows="3" :class="area" />
       </div>
+    </div>
+    <details class="space-y-3">
+      <summary class="cursor-pointer text-sm font-medium">高级提示词与示例</summary>
+      <div class="grid gap-3 sm:grid-cols-2">
       <div class="grid gap-1.5">
         <Label for="rule-exclude">排除条件</Label>
         <textarea id="rule-exclude" v-model="excludePrompt" rows="3" :class="area" />
@@ -182,16 +289,14 @@ const area =
         <textarea id="rule-negative" v-model="negative" rows="3" :class="area" />
       </div>
     </div>
-    <p class="text-xs text-muted-foreground">
-      可用模板变量：
-      <code v-for="name in publicVariables" :key="name" class="ml-1 rounded border px-1">{{ token(name) }}</code>
-      <code v-if="ownVariable" class="ml-1 rounded border px-1">{{ token(ownVariable) }}</code>
-      <span v-else>新增后也可用本规则稳定键。</span>
-      服务端拒绝未声明变量。提示词与例子用于人工审阅/后续提供者，本地匹配仅使用上面的关键词。
-    </p>
+      <p class="text-xs text-muted-foreground">模板变量
+        <code v-for="variable in publicVariables" :key="variable" class="ml-1 rounded bg-muted px-1">{{ token(variable) }}</code>
+        <code v-if="ownVariable" class="ml-1 rounded bg-muted px-1">{{ token(ownVariable) }}</code>
+      </p>
+    </details>
     <div class="flex items-center gap-2">
       <Checkbox id="rule-active" v-model="active" aria-label="启用这条规则" />
-      <Label for="rule-active">启用（停用后不再参与新分析，历史确认保留）</Label>
+      <Label for="rule-active">启用这条规则</Label>
     </div>
 
     <div class="flex flex-wrap justify-end gap-2">

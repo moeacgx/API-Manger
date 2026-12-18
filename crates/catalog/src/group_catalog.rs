@@ -27,6 +27,28 @@ impl Catalog {
     /// Persistent group projection from account-channel imports, live catalog groups,
     /// and the latest reviewed public source snapshots. It never creates eligibility.
     pub async fn group_catalog(&self, query: &GroupCatalogQuery) -> Result<Value, Error> {
+        self.directory_query(query, false).await
+    }
+
+    pub async fn model_directory(&self, query: &GroupCatalogQuery) -> Result<Value, Error> {
+        if query.section.is_some()
+            || query.sync_revision.is_some()
+            || query.model_key.is_some()
+            || !matches!(
+                query.sort.as_deref(),
+                Some("multiplier" | "multiplier_desc")
+            )
+        {
+            return Err(Error::Invalid);
+        }
+        self.directory_query(query, true).await
+    }
+
+    async fn directory_query(
+        &self,
+        query: &GroupCatalogQuery,
+        by_model: bool,
+    ) -> Result<Value, Error> {
         let page = i64::from(query.page.unwrap_or(1));
         let limit = i64::from(query.limit.unwrap_or(25));
         if page < 1
@@ -46,7 +68,6 @@ impl Catalog {
                     || query.vendor.is_some()
                     || query.platform.is_some()
                     || query.category_key.is_some()
-                    || query.tag_key.is_some()
                     || query.classification_state.is_some()
             })
             || !(1..=100).contains(&limit)
@@ -69,7 +90,7 @@ impl Catalog {
             || query
                 .sort
                 .as_deref()
-                .is_some_and(|v| !matches!(v, "group" | "multiplier" | "price"))
+                .is_some_and(|v| !matches!(v, "group" | "multiplier" | "multiplier_desc" | "price"))
         {
             return Err(Error::Invalid);
         }
@@ -77,6 +98,7 @@ impl Catalog {
         // installation() locks the session FOR UPDATE. Keep that lock out of the
         // catalog snapshot, then recheck expiry/revocation before returning data.
         let mut conn = self.pool.acquire().await?;
+        let mut can_read_tokens = false;
         let actor_id = if let Some(identity) = &self.identity {
             let mut auth = sqlx::Connection::begin(&mut *conn).await?;
             sqlx::query("SET LOCAL lock_timeout='1s'")
@@ -87,6 +109,7 @@ impl Catalog {
             {
                 return Err(Error::Forbidden);
             }
+            can_read_tokens = actor.role == api_manger_access::Role::Administrator;
             auth.commit().await?;
             Some(actor.id)
         } else if query.sync_revision.is_some() {
@@ -115,10 +138,15 @@ impl Catalog {
             .execute(&mut *tx)
             .await?;
         let statement = format!(
-            "WITH viewer AS (SELECT $11::bigint AS actor_id,$12::text AS site_id), {}, {}, {}",
+            "WITH viewer AS (SELECT $11::bigint AS actor_id,$12::text AS site_id,$19::boolean AS can_read_tokens), {}, {}, {} {}",
             crate::postgres::SITE_COLLECTION,
             include_str!("archived_groups.sql"),
-            include_str!("group_catalog.sql")
+            include_str!("group_catalog_scope.sql"),
+            if by_model {
+                include_str!("model_directory.sql")
+            } else {
+                include_str!("group_catalog.sql")
+            }
         );
         let result: Value = sqlx::query_scalar(&statement)
             .bind(query.scope.as_deref().unwrap_or("all"))
@@ -138,10 +166,15 @@ impl Catalog {
             .bind(&query.classification_state)
             .bind(&query.section)
             .bind(&query.sync_revision)
+            .bind(by_model)
+            .bind(can_read_tokens)
             .fetch_one(&mut *tx)
             .await?;
         if let Some(identity) = &self.identity {
             let actor = identity.installation(&mut tx, false).await?;
+            if can_read_tokens && actor.role != api_manger_access::Role::Administrator {
+                return Err(Error::Forbidden);
+            }
             if Some(actor.id) != actor_id {
                 return Err(Error::Unauthenticated);
             }

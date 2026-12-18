@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
-import { Box, ShieldCheck, SlidersHorizontal } from '@lucide/vue'
+import { Box, ShieldCheck, SlidersHorizontal, Tags } from '@lucide/vue'
 import type { AccessApi } from '@/api/access'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AssistantModelConnection from '../ops-assistant/AssistantModelConnection.vue'
 import AccessSettingsSection from './AccessSettingsSection.vue'
+import GroupTagSettings from '../catalog/GroupTagSettings.vue'
 import PlanDefaultsSection from './PlanDefaultsSection.vue'
 
 const props = defineProps<{ api?: AccessApi; ownerId?: number; role?: string }>()
 const admin = computed(() => props.role === 'administrator')
 const sections = [
   { value: 'defaults', label: '试测默认值', icon: SlidersHorizontal, adminOnly: true },
+  { value: 'tags', label: '分组标签', icon: Tags, adminOnly: true },
   { value: 'model', label: '模型连接', icon: Box, adminOnly: true },
   { value: 'security', label: '账号安全', icon: ShieldCheck, adminOnly: false },
 ] as const
@@ -82,6 +84,9 @@ onActivated(() => { active.value = true })
       <TabsContent v-if="admin" value="defaults" force-mount class="min-w-0 data-[state=inactive]:hidden">
         <PlanDefaultsSection />
       </TabsContent>
+      <TabsContent v-if="admin" value="tags" class="min-w-0">
+        <GroupTagSettings />
+      </TabsContent>
       <TabsContent v-if="admin" value="model" class="min-w-0 space-y-4 [overflow-wrap:anywhere]">
         <details
           class="rounded-lg border bg-card p-4 text-sm"
@@ -89,9 +94,9 @@ onActivated(() => { active.value = true })
           @toggle="expanded = ($event.currentTarget as HTMLDetailsElement).open"
         >
           <summary class="cursor-pointer rounded-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
-            运营助手暂不启用 <span class="ml-2 font-normal text-primary">{{ expanded ? '收起' : '查看说明与连接设置' }}</span>
+            运营助手模型 <span class="ml-2 font-normal text-primary">{{ expanded ? '收起' : '连接设置' }}</span>
           </summary>
-          <p class="mt-3 text-sm text-muted-foreground">模型连接独立于助手和操作审批。保存连接不会启用助手。上游账号与接入许可请到「渠道管理 → 全部站点 → 账号与接入」核对。</p>
+          <p class="mt-3 text-sm text-muted-foreground">用于运营对话与标签建议。</p>
           <AssistantModelConnection
             v-if="active && expanded && tab === 'model'" class="mt-4" :role="role"
             @dismiss-unavailable="expanded = false"
@@ -110,8 +115,9 @@ onActivated(() => { active.value = true })
     <section v-if="admin" class="space-y-4" aria-label="全局参数">
       <h2 class="text-lg font-semibold">全局参数</h2>
       <PlanDefaultsSection />
+      <GroupTagSettings />
       <AssistantModelConnection :role="role" />
-      <p class="text-sm text-muted-foreground">上游账号与接入许可请到「渠道管理 → 全部站点 → 账号与接入」核对。</p>
+      <p class="text-sm text-muted-foreground">站点账号请在渠道管理中设置。</p>
     </section>
     <AccessSettingsSection :api="api" />
   </section>

@@ -176,6 +176,10 @@ export interface GroupCatalogSourceReference {
 }
 
 export interface GroupCatalogRow {
+  has_token?: boolean
+  matched_tag?: string | null
+  tag_pending?: boolean
+  group_description?: string
   section_key?: string
   lowest_quote?: { model_key: string; checked_at: string; effective_multiplier: string } | null
   row_id: string
@@ -334,19 +338,20 @@ export interface GroupCatalogQuery {
   classification_state?: 'confirmed' | 'needs_review' | 'uncategorized'
   tag_key?: string
   model_key?: string
-  sort?: 'group' | 'multiplier' | 'price'
+  sort?: 'group' | 'multiplier' | 'multiplier_desc' | 'price'
   page?: number
   limit?: number
 }
 
 export interface GroupCatalogResult {
+  vendors?: { key: string; name: string }[]
   sync_revision?: string
   sections?: { key: string; name: string; count: number }[]
   items: GroupCatalogRow[]
   total: number
   page: number
   limit: number
-  sort: 'group' | 'multiplier' | 'price'
+  sort: 'group' | 'multiplier' | 'multiplier_desc' | 'price'
   counts: { all: number; collected: number; uncollected: number; unknown: number }
 }
 
@@ -377,6 +382,7 @@ export interface CreateTagInput {
 }
 
 export interface ClassificationInput {
+  expected_policy_version?: number
   /** 字符串为确认的用途；显式 null 表示“待判断”，此时 tag_keys 必须为空。 */
   category_key: string | null
   tag_keys: string[]
@@ -517,6 +523,24 @@ export function fetchLines(
     limit: query.limit ?? DEFAULT_LIMIT,
   })
   return request<PageResult<LineItem>>(`/lines${suffix}`, { ...options })
+}
+
+export interface ModelDirectoryRow {
+  key: string
+  name: string
+  vendor: string | null
+  sites: number
+  groups: number
+  minimum: string | null
+  effective_minimum?: string | null
+}
+export interface ModelDirectory extends PageResult<ModelDirectoryRow> {
+  vendors: { key: string; name: string }[]
+}
+export function fetchModelDirectory(query: GroupCatalogQuery, options: CatalogRequestOptions = {}) {
+  const suffix = buildQuery({ sort: query.sort ?? 'multiplier', q: query.q, category_key: query.category_key,
+    vendor: query.vendor, tag_key: query.tag_key, page: query.page, limit: query.limit })
+  return request<ModelDirectory>(`/models${suffix}`, options)
 }
 
 export function fetchGroupCatalog(

@@ -32,6 +32,13 @@ function makeLine(id: string, value: string | null) {
   }
 }
 
+function modelSummary(id: string, minimum: string | null, count = 1) {
+  return { key: `k-${id}`, name: `M-${id}`, vendor: 'OpenAI', sites: count, groups: count, minimum }
+}
+function directory(items: ReturnType<typeof modelSummary>[]) {
+  return json({ items, total: items.length, vendors: [{ key: 'openai', name: 'OpenAI' }], page: 1, limit: 25 })
+}
+
 function stubFetch(handler: (url: string) => Response) {
   const spy = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => handler(String(input)))
   vi.stubGlobal('fetch', spy)
@@ -47,6 +54,7 @@ describe('ChannelCatalog 页面', () => {
     const calls: RequestInit[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (url.includes('/catalog/models?')) return directory([modelSummary('pass', '0.2')])
       if (url.includes('/eligibility')) {
         calls.push(init ?? {})
         return json({ eligible: true, reasons: [], quote: { effective_multiplier: '0.2' } })
@@ -93,7 +101,7 @@ describe('ChannelCatalog 页面', () => {
               page: 1,
               limit: 25,
             })
-          : json({ items: [], total: 0, page: 1, limit: 25 }),
+          : directory([]),
     )
     const wrapper = mount(ChannelCatalog, {
       attachTo: document.body,
@@ -115,7 +123,7 @@ describe('ChannelCatalog 页面', () => {
 
   it('挂载即用会话 cookie 取数：同源、cache no-store，不带 Authorization', async () => {
     const spy = stubFetch((url) =>
-      url.includes('/tags') ? json({ items: [] }) : json({ items: [], total: 0, page: 1, limit: 25 }),
+      url.includes('/tags') ? json({ items: [] }) : directory([]),
     )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
     await flushPromises()
@@ -134,20 +142,15 @@ describe('ChannelCatalog 页面', () => {
     const spy = stubFetch((url) =>
       url.includes('/tags')
         ? json({ items: [] })
-        : json({
-            items: [makeLine('unknown', null), makeLine('high', '0.60'), makeLine('low', '0.20')],
-            total: 3,
-            page: 1,
-            limit: 25,
-          }),
+        : directory([modelSummary('low', '0.20'), modelSummary('high', '0.60'), modelSummary('unknown', null)]),
     )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
     await settle()
 
-    const lineCall = spy.mock.calls.find((call) => String(call[0]).includes('/lines'))
+    const lineCall = spy.mock.calls.find((call) => String(call[0]).includes('/catalog/models?'))
     expect(lineCall).toBeTruthy()
     const rows = wrapper.findAll('tbody tr')
-    const order = rows.map((row) => /^M-(\w+)$/.exec(row.find('td p').text().trim())?.[1])
+    const order = rows.map((row) => /^M-(\w+)$/.exec(row.find('td button').text().trim())?.[1])
     expect(order).toEqual(['low', 'high', 'unknown'])
     expect(wrapper.text()).toContain('0.20×')
     wrapper.unmount()
@@ -155,15 +158,15 @@ describe('ChannelCatalog 页面', () => {
 
   it('401：显示登录已失效说明，不提供重试按钮，也不显示空目录', async () => {
     stubFetch((url) =>
-      url.includes('/tags')
-        ? json({ items: [] })
-        : json({ error: { code: 'unauthorized', message: 'nope' } }, 401),
+      url.includes('/catalog/models?')
+        ? json({ error: { code: 'unauthorized', message: 'nope' } }, 401)
+        : json({ items: [] }),
     )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
     await settle()
 
     expect(wrapper.find('[role=alert]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('登录已失效')
+    expect(wrapper.get('[role=alert]').text()).toContain('登录已失效')
     expect(wrapper.text()).not.toContain('没有符合条件的模型线路')
     expect(wrapper.findAll('button').some((button) => button.text() === '重试')).toBe(false)
     wrapper.unmount()
@@ -183,7 +186,7 @@ describe('ChannelCatalog 页面', () => {
     wrapper.unmount()
   })
 
-  it('渠道管理：选中站点才读取该站点详情，右侧按站点→分组→线路显示', async () => {
+  it('已收录站点：从卡片打开分组，在当前页查看站点详情与模型', async () => {
     const detail = {
       site: {
         id: 's1',
@@ -247,27 +250,19 @@ describe('ChannelCatalog 页面', () => {
     })
     await flushPromises()
 
-    // 选中前不预取站点详情，也没有右侧内容。
-    expect(spy.mock.calls.some(([input]) => String(input).includes('/sites/s1'))).toBe(false)
-    expect(wrapper.find('[data-testid="site-detail-pane"]').text()).toContain('从左侧选择一个站点')
-
-    await wrapper.get('[aria-label="选择站点 已收录站点"]').trigger('click')
-    await flushPromises()
-
-    const pane = wrapper.find('[data-testid="site-detail-pane"]')
-    const paneText = pane.text()
-    expect(paneText).toContain('Plus 分组')
-    expect(paneText).toContain('codex')
-    expect(paneText).toContain('上架 1/1 条')
-    expect(paneText).toContain('最低 0.20×')
-    expect(paneText).toContain('M-gpt')
-    expect(spy.mock.calls.filter(([input]) => String(input).includes('/sites/s1'))).toHaveLength(1)
-
-    // 再次选中同一站点只保持选中，不重复请求。
-    await wrapper.get('[aria-label="选择站点 已收录站点"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="site-detail-pane"]').text()).toContain('Plus 分组')
-    expect(spy.mock.calls.filter(([input]) => String(input).includes('/sites/s1'))).toHaveLength(1)
+    expect(spy.mock.calls.some(([input]) => String(input).endsWith('/sites/s1'))).toBe(false)
+    expect(wrapper.find('[data-testid="site-detail-pane"]').exists()).toBe(false)
+    await wrapper.get('[data-site-id="s1"]').trigger('click')
+    await settle()
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+    expect(spy.mock.calls.some(([input]) => String(input).includes('/groups/ranking?') && String(input).includes('site_id=s1'))).toBe(true)
+    const full = [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === '完整详情')
+    expect(full).toBeDefined()
+    full!.click()
+    await settle()
+    expect(document.body.textContent).toContain('Plus 分组')
+    expect(document.body.textContent).toContain('M-gpt')
+    expect(spy.mock.calls.filter(([input]) => String(input).endsWith('/sites/s1'))).toHaveLength(1)
     wrapper.unmount()
   })
 
@@ -275,7 +270,7 @@ describe('ChannelCatalog 页面', () => {
     stubFetch((url) =>
       url.includes('/tags')
         ? json({ items: [] })
-        : json({ items: [], total: 0, page: 1, limit: 25 }),
+        : directory([]),
     )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
     await settle()
@@ -298,7 +293,8 @@ describe('ChannelCatalog 页面', () => {
       },
     ]
     const spy = stubFetch((url) =>
-      url.includes('/tags') ? json({ items: [] }) : json({ items: lines, total: 2, page: 1, limit: 25 }),
+      url.includes('/tags') ? json({ items: [] }) : url.includes('/catalog/models?')
+        ? directory([modelSummary('pass', '0.2', 2)]) : json({ items: lines, total: 2, page: 1, limit: 25 }),
     )
     const wrapper = mount(ChannelCatalog, { attachTo: document.body })
     await settle()

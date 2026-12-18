@@ -28,9 +28,8 @@ import {
   authorizationStatus,
   classificationDiff,
   collectionStatus,
-  formatRawValue,
   formatTimestamp,
-  groupRawSources,
+  groupDisplayName,
   listingCounts,
 } from '@/lib/catalog-format'
 import { upstreamReferencePrices } from '@/lib/upstream-price'
@@ -42,11 +41,9 @@ import FavoriteButton from './FavoriteButton.vue'
 import GroupAnalysisPanel from './GroupAnalysisPanel.vue'
 import GroupLinesPanel from './GroupLinesPanel.vue'
 import GroupRawMultiplier from './GroupRawMultiplier.vue'
-import GroupRawSources from './GroupRawSources.vue'
 import GroupTaxonomyPreview from './GroupTaxonomyPreview.vue'
 import SiteIcon from './SiteIcon.vue'
 import LowRatePanel from './LowRatePanel.vue'
-import SourcesPanel from './SourcesPanel.vue'
 import type { ModelLine } from '@/api/catalog'
 import type { FavoriteStatus } from '@/composables/useFavorites'
 import { useGroupAnalysis } from '@/composables/useGroupAnalysis'
@@ -66,7 +63,7 @@ const props = defineProps<{
   /** 个人收藏状态；不传时不显示收藏按钮。 */
   favoriteStatus?: (siteId: string) => FavoriteStatus
   favoritePending?: ReadonlySet<string>
-  /** 来源状态；不传时不显示来源与回执面板。 */
+  /** 用于展示上游参考价。 */
   sources?: ReturnType<typeof useSources>
   /** 分类政策版本，显式分析要带上；未读到时为 null。 */
   policyVersion?: number | null
@@ -96,8 +93,6 @@ const emit = defineEmits<{
   'favorite-remove': [id: string]
   'manual-intake': [line: ModelLine]
   'open-quality': [modelKey: string]
-  /** 结构化导入成功：目录需要重新读取当前站点与列表。 */
-  imported: []
   /** 打开展示资料编辑：只改名称（站点另可改图标），不改入口、授权或上架。 */
   'edit-metadata': [target: { kind: MetadataKind; id: string; name: string }]
   /** 打开手动新增：分组挂在当前站点下，线路挂在所选分组下；只给管理员。 */
@@ -107,8 +102,6 @@ const emit = defineEmits<{
 const editing = ref<string | null>(null)
 /** 分组内「分类与设置」的展开状态；编辑器、分析或预览打开时不受它控制。 */
 const openSettings = ref<ReadonlySet<string>>(new Set())
-/** 站点级「站点资料与来源」按需展开，默认收起。 */
-const detailsOpen = ref(false)
 /** 上游参考价按需展开；换站点或关闭抽屉后回到收起态。 */
 const priceExpanded = ref(false)
 
@@ -237,9 +230,6 @@ watch(
 const ready = computed(() => (props.state.phase === 'ready' ? props.state.detail : null))
 const site = computed(() => ready.value?.site ?? null)
 const groups = computed<GroupInfo[]>(() => ready.value?.groups ?? [])
-const rawSources = computed(() => groupRawSources(groups.value))
-const siteSources = computed(() => ready.value?.sources ?? [])
-const rawEntries = computed(() => (site.value ? Object.entries(site.value) : []))
 const listing = computed(() =>
   listingCounts(groups.value.flatMap((group) => group.lines)),
 )
@@ -247,7 +237,7 @@ const title = computed(() => site.value?.name ?? '站点详情')
 
 // 低倍率对比的数据：本站点所有分组的线路，附上所属分组名。
 const rateLines = computed(() =>
-  groups.value.flatMap((group) => group.lines.map((line) => ({ ...line, group_name: group.name }))),
+  groups.value.flatMap((group) => group.lines.map((line) => ({ ...line, group_name: groupDisplayName(group) }))),
 )
 
 // 只采用当前站点已加载的来源快照，避免切换站点时沿用上一站的报价。
@@ -258,7 +248,6 @@ const referencePrices = computed(() => {
       capabilities?.phase !== 'ready') return []
   return upstreamReferencePrices(history.items, capabilities.data?.sources ?? [])
 })
-/** 一次铺开太多行会挤占抽屉；超出部分不另造视图，仍可在「站点资料与来源」里分页查看。 */
 const PRICE_DISPLAY_LIMIT = 20
 const shownPrices = computed(() => referencePrices.value.slice(0, PRICE_DISPLAY_LIMIT))
 const hiddenPriceCount = computed(() => referencePrices.value.length - shownPrices.value.length)
@@ -339,7 +328,7 @@ function errorCopy() {
           <div class="min-w-0">
             <DialogTitle class="break-words">{{ title }}</DialogTitle>
             <DialogDescription v-if="site" class="break-all">{{ site.entry_url }}</DialogDescription>
-            <DialogDescription v-else>读取站点、分组、来源与模型线路</DialogDescription>
+            <DialogDescription v-else>读取站点、分组与模型线路</DialogDescription>
             <FavoriteButton
               v-if="site && favoriteStatus"
               class="mt-1 -ml-3"
@@ -474,7 +463,7 @@ function errorCopy() {
                 </li>
               </ul>
               <p v-if="hiddenPriceCount > 0" class="text-[11px] text-muted-foreground">
-                还有 {{ hiddenPriceCount }} 条记录，可在「站点资料与来源」里分页查看。
+                另有 {{ hiddenPriceCount }} 条参考价。
               </p>
             </template>
           </section>
@@ -497,7 +486,6 @@ function errorCopy() {
               </Button>
             </div>
 
-            <GroupRawSources :sources="rawSources" />
             <ul v-if="groups.length" class="mt-2 space-y-3">
               <li
                 v-for="group in groups"
@@ -509,7 +497,7 @@ function errorCopy() {
               >
                 <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
                   <div class="min-w-0">
-                    <p class="text-sm font-medium break-words text-foreground">{{ group.name }}</p>
+                    <p class="text-sm font-medium break-words text-foreground">{{ groupDisplayName(group) }}</p>
                     <p
                       v-if="group.description"
                       class="mt-0.5 line-clamp-2 text-xs break-words text-muted-foreground"
@@ -542,7 +530,7 @@ function errorCopy() {
                   </div>
                 </div>
 
-                <GroupRawMultiplier :group="group" :sources="rawSources" />
+                <GroupRawMultiplier :group="group" />
                 <div
                   v-if="hasConflict(group)"
                   class="mt-2 flex items-start gap-1.5 rounded-md border border-warning/40 bg-warning/5 px-2.5 py-1.5"
@@ -583,7 +571,7 @@ function errorCopy() {
                     class="flex w-full min-h-9 cursor-pointer flex-wrap items-center gap-x-2 gap-y-1 rounded py-1.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                     :aria-expanded="settingsOpen(group)"
                     :aria-controls="`group-settings-${group.id}`"
-                    :aria-label="`分类与设置：${group.name}`"
+                    :aria-label="`分类与设置：${groupDisplayName(group)}`"
                     @click="toggleSettings(group)"
                   >
                     <ChevronRight
@@ -613,7 +601,7 @@ function errorCopy() {
                         variant="outline"
                         size="sm"
                         :aria-expanded="preview.state.value.groupId === group.id && preview.state.value.phase !== 'idle'"
-                        :aria-label="`预览分类变量：${group.name}`"
+                        :aria-label="`预览分类变量：${groupDisplayName(group)}`"
                         @click="togglePreview(group)"
                       >
                         <Eye aria-hidden="true" />
@@ -623,7 +611,7 @@ function errorCopy() {
                         v-if="canEditMetadata"
                         variant="outline"
                         size="sm"
-                        :aria-label="`编辑分组资料：${group.name}`"
+                        :aria-label="`编辑分组资料：${groupDisplayName(group)}`"
                         @click="
                           emit('edit-metadata', { kind: 'group', id: group.id, name: group.name })
                         "
@@ -636,7 +624,7 @@ function errorCopy() {
                         v-if="canEditMetadata"
                         variant="outline"
                         size="sm"
-                        :aria-label="`在分组下添加模型：${group.name}`"
+                        :aria-label="`在分组下添加模型：${groupDisplayName(group)}`"
                         @click="emit('add-manual', { kind: 'line', parentId: group.id, parentName: group.name })"
                       >
                         <Plus aria-hidden="true" />
@@ -692,64 +680,6 @@ function errorCopy() {
           </section>
 
           <LowRatePanel :lines="rateLines" />
-
-          <div class="rounded-lg border bg-background">
-            <button
-              type="button"
-              class="flex w-full items-center gap-x-2 gap-y-1 rounded-lg p-3 text-left text-sm font-semibold text-foreground transition-colors hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-              :aria-expanded="detailsOpen"
-              aria-controls="site-details"
-              @click="detailsOpen = !detailsOpen"
-            >
-              <ChevronRight
-                class="size-4 shrink-0 transition-transform motion-reduce:transition-none"
-                :class="detailsOpen && 'rotate-90'"
-                aria-hidden="true"
-              />
-              站点资料与来源
-              <span class="text-xs font-normal text-muted-foreground">
-                原始字段、来源记录与刷新回执
-              </span>
-            </button>
-
-            <div v-show="detailsOpen" id="site-details" class="space-y-6 border-t p-3">
-              <section aria-labelledby="raw-fields-title">
-                <h3 id="raw-fields-title" class="text-sm font-semibold text-foreground">原始字段</h3>
-                <dl
-                  class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 rounded-md border bg-background p-3 text-sm sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)] sm:gap-y-2"
-                >
-                  <template v-for="[key, value] in rawEntries" :key="key">
-                    <dt class="font-mono text-xs break-all text-muted-foreground">{{ key }}</dt>
-                    <dd class="break-words">{{ formatRawValue(value) }}</dd>
-                  </template>
-                </dl>
-              </section>
-
-              <section aria-labelledby="sources-title">
-                <h3 id="sources-title" class="text-sm font-semibold text-foreground">来源</h3>
-                <ul v-if="siteSources.length" class="mt-2 space-y-2">
-                  <li
-                    v-for="(source, index) in siteSources"
-                    :key="`${source.url}-${index}`"
-                    class="rounded-md border bg-background p-3"
-                  >
-                    <SourceLink :name="source.name" :url="source.url" />
-                    <p class="mt-1 text-xs text-muted-foreground">
-                      采集于 {{ formatTimestamp(source.captured_at) }}
-                    </p>
-                  </li>
-                </ul>
-                <p v-else class="mt-2 text-sm text-muted-foreground">没有记录来源。</p>
-              </section>
-
-              <SourcesPanel
-                v-if="sources"
-                :site-id="site.id"
-                :sources="sources"
-                @imported="emit('imported')"
-              />
-            </div>
-          </div>
 
         </template>
       </div>

@@ -12,6 +12,7 @@ fn audit() -> Audit {
 }
 fn config(name: &str) -> RuleConfiguration {
     RuleConfiguration {
+        group_match: None,
         name: name.into(),
         description: "用途配置".into(),
         include_keywords: vec![],

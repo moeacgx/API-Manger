@@ -250,6 +250,28 @@ impl TrustedModelConnection {
         self.store.save(who, expected, saved).await?;
         Ok(receipt)
     }
+    pub(crate) async fn suggest_tag(
+        &self,
+        who: &RequestIdentity,
+        facts: serde_json::Value,
+    ) -> Option<String> {
+        let (admin, saved) = self.store.read(who, true).await.ok()?;
+        if !admin {
+            return None;
+        }
+        let saved = saved?;
+        let token = self
+            .keys
+            .open_agent(&saved.binding(), &saved.envelope)
+            .ok()?;
+        let answer = self
+            .client
+            .suggest_tag(&saved.base_url, &token, &saved.default_model, facts)
+            .await
+            .ok()?;
+        self.unchanged(who, saved.revision).await.then_some(answer)
+    }
+
     pub(crate) async fn explain(
         &self,
         who: &RequestIdentity,

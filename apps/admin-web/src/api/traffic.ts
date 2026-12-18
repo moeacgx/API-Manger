@@ -91,6 +91,9 @@ export interface TrafficCursor {
 }
 
 export interface TrafficMetrics {
+  input_tokens?: number
+  output_tokens?: number
+  total_tokens?: number
   retries?: number
   attempts: number
   attempt_eligible: number
@@ -329,6 +332,9 @@ function validateMetrics(value: unknown, status: number): TrafficMetrics {
     const item = record[field]
     if (item !== null && !isSafeInt(item)) throw invalidResponse(status)
     metrics[field] = item
+  }
+  for (const field of ['input_tokens', 'output_tokens', 'total_tokens'] as const) {
+    if (record[field] !== undefined) metrics[field] = requireSafeInt(record[field], status)
   }
   metrics.sample_sufficient = requireBoolean(record.sample_sufficient, status)
   if (record.retries !== undefined) metrics.retries = requireSafeInt(record.retries, status)

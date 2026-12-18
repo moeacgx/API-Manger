@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { LoaderCircle, Plus, Power, Save, SquarePen, TriangleAlert } from '@lucide/vue'
+import { setTagAgent } from '@/api/taxonomy'
 import type { RuleConfiguration, RuleKind, TaxonomyRule } from '@/api/taxonomy'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -24,6 +25,23 @@ const state = computed(() => props.taxonomy.overview.value)
 const history = computed(() => props.taxonomy.history.value)
 const failure = computed(() => props.taxonomy.failure.value)
 const saving = computed(() => props.taxonomy.saving.value)
+const switching = ref(false)
+const switchError = ref('')
+async function toggleAgent() {
+  const current = state.value.data
+  if (!current || switching.value || saving.value) return
+  switchError.value = ''
+  switching.value = true
+  try {
+    await setTagAgent(current.policy.version, !current.tag_agent_enabled)
+    await Promise.all([props.taxonomy.loadOverview(), props.taxonomy.loadHistory()])
+  } catch (error) {
+    switchError.value = describeCatalogError(error).title
+    await props.taxonomy.loadOverview()
+  } finally {
+    switching.value = false
+  }
+}
 const variables = computed(() => state.value.data?.public_variables ?? [])
 
 watch(
@@ -95,12 +113,20 @@ const categoryKeys = computed(() =>
           <div>
             <DialogTitle>分类与标签配置</DialogTitle>
             <DialogDescription>
-              稳定键和父分类创建后不可修改；不再使用的规则请停用。配置变更不会改写已确认的分类，也不改调度或入库资格。
+              按分组名称和描述匹配，人工确认优先。
             </DialogDescription>
           </div>
           <DialogClose as-child><Button variant="ghost" size="sm">关闭</Button></DialogClose>
         </header>
 
+        <div v-if="state.phase === 'ready' && mode.kind === 'list'" class="flex items-center justify-between gap-3 rounded-lg bg-muted/40 p-3">
+          <div><h3 class="font-medium">Agent 兜底</h3><p class="text-xs text-muted-foreground">未命中或同优先级冲突时，请已配置的模型建议标签。采纳后生效。</p></div>
+          <Button type="button" size="sm" :variant="state.data?.tag_agent_enabled ? 'default' : 'outline'" role="switch"
+            aria-label="Agent 兜底" :aria-checked="!!state.data?.tag_agent_enabled" :disabled="saving || switching" @click="toggleAgent">
+            {{ switching ? '保存中…' : state.data?.tag_agent_enabled ? '已开启' : '已关闭' }}
+          </Button>
+        </div>
+        <p v-if="switchError" class="text-destructive" role="alert">{{ switchError }}</p>
         <p v-if="state.phase === 'loading'" role="status" class="flex items-center gap-2 text-sm text-muted-foreground">
           <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
           正在读取分类政策…
@@ -116,7 +142,7 @@ const categoryKeys = computed(() =>
         <template v-if="state.phase === 'ready'">
           <section aria-labelledby="rules-title">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <h3 id="rules-title" class="text-sm font-semibold">规则（政策 v{{ taxonomy.policyVersion.value }}）</h3>
+              <h3 id="rules-title" class="text-sm font-semibold">匹配规则</h3>
               <Button v-if="mode.kind === 'list'" size="sm" data-action="new-rule" @click="mode = { kind: 'create' }">
                 <Plus aria-hidden="true" />
                 新增规则
@@ -125,6 +151,9 @@ const categoryKeys = computed(() =>
 
             <div v-if="mode.kind !== 'list'" class="mt-3 rounded-md border p-4">
               <RuleEditorForm
+                :policy-version="taxonomy.policyVersion.value"
+                :agent-enabled="!!state.data?.tag_agent_enabled"
+                :rules="taxonomy.rules.value"
                 :key="editScope()"
                 :mode="mode.kind"
                 :rule="mode.kind === 'edit' ? mode.rule : undefined"
@@ -138,7 +167,7 @@ const categoryKeys = computed(() =>
             </div>
 
             <p v-if="sections.length === 0" class="mt-3 text-sm text-muted-foreground">还没有一级分类。先新增一级分类，再为它添加细标签。</p>
-            <div v-for="section in sections" :key="section.category.key" class="mt-4">
+            <div v-for="section in mode.kind === 'list' ? sections : []" :key="section.category.key" class="mt-4">
               <ul class="divide-y border-y">
                 <li v-for="rule in [section.category, ...section.tags]" :key="`${rule.kind}:${rule.key}`" class="flex flex-wrap items-center gap-3 py-2" :class="rule.kind === 'tag' ? 'pl-5' : 'font-medium'">
                   <div class="min-w-0 flex-1">
@@ -158,6 +187,7 @@ const categoryKeys = computed(() =>
             </div>
           </section>
 
+          <details><summary class="cursor-pointer text-sm font-medium">高级设置与历史</summary>
           <section aria-labelledby="template-title" class="grid gap-2">
             <h3 id="template-title" class="text-sm font-semibold">公共模板</h3>
             <p class="text-xs text-muted-foreground">下列公共变量只读：变量一次性替换，未知变量会被服务端拒绝。分组预览在站点详情里，只读且不写入任何数据。</p>
@@ -187,6 +217,7 @@ const categoryKeys = computed(() =>
               <Button variant="outline" size="sm" data-action="more-revisions" :disabled="history.phase === 'loading'" @click="taxonomy.loadMoreHistory()">加载更多修订</Button>
             </div>
           </section>
+          </details>
         </template>
       </div>
     </DialogContent>

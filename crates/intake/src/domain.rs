@@ -175,6 +175,7 @@ pub fn rule_matches(rule: &Rule, candidate: &IntakeCandidate) -> bool {
 
 #[derive(Debug, Serialize)]
 pub struct PreviewItem {
+    pub vendor: Option<String>,
     pub targets: Vec<Target>,
     pub hidden_conflict: bool,
     pub account_id: Option<String>,
@@ -224,6 +225,7 @@ pub fn preview_item(
         reasons.push("target_conflict".into());
     }
     Ok(PreviewItem {
+        vendor: None,
         targets: vec![rule.spec.target.clone()],
         hidden_conflict: false,
         account_id: None,

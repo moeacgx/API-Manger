@@ -16,6 +16,7 @@ const props = defineProps<{
   quality: QualityController
   api?: QualityApi
   kind: CheckKind
+  selectedKinds?: CheckKind[]
   initialTarget?: LineItem | null
   initialModelKey?: string | null
   reusePlan?: PlanDetail | null
@@ -23,11 +24,14 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   'update:kind': [kind: CheckKind]
+  'update:kinds': [kinds: CheckKind[]]
   'execution-context': [key: string | null]
   busy: [value: boolean]
 }>()
 const client = props.api ?? qualityApi
-const item = computed(() => qualityTestFor(props.kind))
+const checks = computed(() => [...new Set(props.selectedKinds?.length ? props.selectedKinds : [props.kind])].map(qualityTestFor))
+const checkNames = computed(() => checks.value.map(item => item.label).join('、'))
+const cacheSelected = computed(() => checks.value.some(item => item.kind === 'cache_stability'))
 const query = ref(props.initialModelKey ?? '')
 const page = ref<QualityTargetPage | null>(null)
 const selectionOpen = ref(false)
@@ -57,7 +61,8 @@ let prepared: { key: string; spec: PlanSpec; signature: string; version: number 
 watch(busy, value => emit('busy', value), { flush: 'sync' })
 
 const reason = computed(() => {
-  if (item.value.blocker) return item.value.blocker
+  const blocked = checks.value.find(check => check.blocker)
+  if (blocked?.blocker) return blocked.blocker
   if (targetError.value) return targetError.value
   if (!selectedId.value) return '请选择目录中的测试对象。'
   if (inspecting.value) return '正在核对目标登记与权限…'
@@ -73,26 +78,26 @@ const built = computed(() => {
   const current = target.value
   if (!current) return null
   const draft = emptyDraft()
-  draft.name = planName.value.trim() || `${item.value.label} ${current.model_name}`
+  draft.name = planName.value.trim() || `${checkNames.value} ${current.model_name}`
   draft.rounds = rounds.value
   draft.interval_seconds = interval.value
   draft.minimum_observation_seconds = observation.value
   draft.maximum_concurrency = '1'
   draft.periodic_seconds = ''
-  draft.round_requests = samples.value
-  draft.cache_enabled = props.kind === 'cache_stability'
+  draft.round_requests = String(Number(samples.value) * checks.value.length)
+  draft.cache_enabled = cacheSelected.value
   draft.selections = [{
     line_id: current.line_id, group_id: current.group_id,
     site_name: current.site_name, group_name: current.group_name,
     model_name: current.model_name, model_key: current.model_key, listed: current.listed,
-    checks: [{ kind: item.value.kind, mode: 'required', samples: samples.value, minimum_samples: samples.value }],
+    checks: checks.value.map(item => ({ kind: item.kind, mode: 'required' as const, samples: samples.value, minimum_samples: samples.value })),
   }]
   return buildSpec(draft)
 })
 const budgetError = computed(() => {
   if (!built.value?.ok || !target.value || target.value.reason) return ''
   const spec = built.value.spec
-  const count = spec.rounds * Number(samples.value)
+  const count = spec.rounds * spec.round_requests
   if (count > spec.line_budget.requests || count * (target.value.request_token_ceiling ?? Infinity) > spec.line_budget.tokens ||
       count * (target.value.request_cost_micros_cny ?? Infinity) > spec.line_budget.cost_micros_cny) {
     return '预计保守预留超过本次预算上限。请减少轮数或样本数，或在管理方案中明确配置预算。'
@@ -103,14 +108,14 @@ const validation = computed(() => built.value && !built.value.ok ? built.value.e
 const disabled = computed(() => busy.value || props.quality.mutating.value || Boolean(reason.value || validation.value))
 const saveDisabled = computed(() => busy.value || props.quality.mutating.value || !target.value || !defaultsReady.value || !built.value?.ok || Boolean(validation.value))
 const budget = computed(() => built.value?.ok ? formatBudget(built.value.spec.line_budget) : '—')
-const signature = computed(() => JSON.stringify([selectedId.value, target.value?.registration_version, props.kind, rounds.value, interval.value, observation.value, samples.value]))
+const signature = computed(() => JSON.stringify([selectedId.value, target.value?.registration_version, checks.value.map(item => item.kind), rounds.value, interval.value, observation.value, samples.value]))
 watch(signature, () => {
   generation++
   prepared = null
   message.value = ''
   emit('execution-context', null)
 }, { flush: 'sync' })
-watch(() => props.kind, () => { samples.value = props.kind === 'cache_stability' ? '3' : '1' })
+watch(cacheSelected, enabled => { samples.value = enabled ? '3' : '1' })
 
 async function loadDefaults() {
   defaultsAbort?.abort()
@@ -265,11 +270,13 @@ async function applyReuse() {
   const plan = props.reusePlan
   if (!plan || busy.value) return
   const selection = plan.spec.selections[0]
-  if (plan.spec.selections.length !== 1 || !selection || selection.checks.length !== 1) {
-    message.value = '此方案包含多个对象或测项，请在管理方案中执行完整方案。'
+  if (plan.spec.selections.length !== 1 || !selection || !selection.checks.length || selection.checks.some(check =>
+    !check.required || check.samples !== selection.checks[0]!.samples || check.minimum_samples !== check.samples)) {
+    message.value = '此方案包含多对象或自定义采样，请在管理方案中执行。'
     return
   }
   emit('update:kind', selection.checks[0]!.kind)
+  emit('update:kinds', selection.checks.map(check => check.kind))
   await pick({ line_id: selection.line_id })
   rounds.value = String(plan.spec.rounds)
   interval.value = String(plan.spec.interval_seconds)
@@ -318,9 +325,11 @@ onBeforeUnmount(() => {
 <template>
   <section class="space-y-3 rounded-lg border bg-card p-3" aria-labelledby="quick-test-heading">
     <div>
-      <h2 id="quick-test-heading" class="text-sm font-semibold">{{ item.label }}</h2>
-      <p class="mt-1 text-sm">{{ item.description }}</p>
-      <p class="mt-1 text-xs text-muted-foreground">{{ item.requirements }}</p>
+      <h2 id="quick-test-heading" class="text-sm font-semibold">{{ checkNames }}</h2>
+      <details class="mt-1 text-xs text-muted-foreground">
+        <summary class="cursor-pointer">测试说明</summary>
+        <p v-for="item in checks" :key="item.kind" class="mt-1">{{ item.label }} · {{ item.description }} {{ item.requirements }}</p>
+      </details>
     </div>
     <form class="flex flex-wrap items-end gap-2" @submit.prevent="search(1)">
       <div class="min-w-0 flex-1"><Label for="quick-search">站点、账号、上游组或模型</Label><Input id="quick-search" v-model="query" :disabled="busy" placeholder="搜索真实目录对象" /></div>
@@ -333,32 +342,29 @@ onBeforeUnmount(() => {
         <button v-for="line in page.items" :key="line.line_id" type="button" :disabled="busy" :aria-pressed="selectedId === line.line_id" class="min-w-0 rounded-md border p-2 text-left text-xs focus-visible:outline-2 focus-visible:outline-ring" :class="selectedId === line.line_id ? 'border-primary bg-primary/5' : 'hover:bg-muted/40'" @click="pick(line)">
           <span class="block font-medium text-foreground">{{ line.model_name }} · {{ line.listed ? '模型线路已上架' : '模型线路未上架' }}</span>
           <span class="block break-words text-muted-foreground">{{ line.site_name }} / {{ line.account_name ?? '账号归属未知' }} / {{ line.group_name }}</span>
-          <span class="block break-all text-[10px] text-muted-foreground">账号 {{ line.account_id ?? '未绑定' }} · 组 {{ line.group_id }} · 线路 {{ line.line_id }}</span>
         </button>
       </div>
       <div class="flex items-center justify-between"><Button variant="ghost" size="sm" :disabled="page.page <= 1 || busy" @click="search(page!.page - 1)">上一页</Button><span class="text-xs text-muted-foreground">第 {{ page.page }} 页</span><Button variant="ghost" size="sm" :disabled="!page.has_more || busy" @click="search(page!.page + 1)">下一页</Button></div>
     </div>
     <div v-if="target" class="rounded-md border bg-muted/20 p-2 text-xs">
       <p class="font-medium break-words">已选 {{ target.site_name }} / {{ target.account_name ?? '账号归属未知' }} / {{ target.group_name }} / {{ target.model_name }}</p>
-      <p class="mt-1 break-all text-muted-foreground">账号 {{ target.account_id ?? '未绑定' }} · 组 {{ target.group_id }} · 线路 {{ target.line_id }}</p>
       <Button size="sm" variant="ghost" :disabled="busy" @click="search(1)">更换对象</Button>
-      <p class="mt-1 text-muted-foreground">{{ target.source ? sourceCopy(target.source).text : '尚无试测登记' }} · 目录上架不等于试测已获许可 · 登记版本 {{ target.registration_version ?? '—' }}</p>
+      <p class="mt-1 text-muted-foreground">{{ target.source ? sourceCopy(target.source).text : '尚无试测登记' }}</p>
     </div>
     <div class="grid grid-cols-2 gap-3 md:grid-cols-4">
       <div><Label for="quick-rounds">实际轮数</Label><Input id="quick-rounds" v-model="rounds" type="number" min="1" max="20" :disabled="busy || !defaultsReady" /></div>
-      <div><Label for="quick-samples">每轮样本 / 请求</Label><Input id="quick-samples" v-model="samples" type="number" min="1" max="32" :disabled="busy" /></div>
+      <div><Label for="quick-samples">每项每轮样本</Label><Input id="quick-samples" v-model="samples" type="number" min="1" max="32" :disabled="busy" /></div>
       <div><Label for="quick-interval">轮间隔（秒）</Label><Input id="quick-interval" v-model="interval" type="number" min="1" max="86400" :disabled="busy || !defaultsReady" /></div>
       <div><Label for="quick-observation">最小观察窗（秒）</Label><Input id="quick-observation" v-model="observation" type="number" min="0" max="604800" :disabled="busy || !defaultsReady" /></div>
     </div>
-    <p class="text-xs text-muted-foreground">轮数、间隔与观察窗读取全局默认值，可在启动前修改。单请求上限 3 秒、整轮 10 秒。累计预算上限 {{ budget }}。</p>
-    <p class="text-xs text-muted-foreground">{{ props.kind === 'cache_stability' ? '缓存要求至少一次命中，最大延迟 2000ms。' : '' }} 执行器的目标能力、适配器、作品存储及精确方案批准尚需运行时复核，当前检查不会推断这些配置已就绪。</p>
+    <p class="text-xs text-muted-foreground">每轮 {{ Number(samples) * checks.length }} 次请求 · 总预算 {{ budget }}。</p>
     <p v-if="reason || validation" role="status" class="text-sm text-warning">{{ reason || validation }} <Button v-if="defaultsError" variant="ghost" size="sm" @click="loadDefaults">重读默认值</Button><Button v-if="selectedId && targetError" variant="ghost" size="sm" @click="pick({ line_id: selectedId! })">重新核对目标</Button></p>
     <div class="flex flex-wrap items-end gap-2">
       <Button :disabled="disabled" @click="perform(true)">{{ busy ? '正在核对并提交…' : '开始测试' }}</Button>
       <div class="min-w-0 flex-1"><Label for="quick-plan-name">方案名称（保存时可改）</Label><Input id="quick-plan-name" v-model="planName" :disabled="busy" placeholder="可选，默认使用测项和模型名" /></div>
       <Button variant="outline" :disabled="saveDisabled" @click="perform(false)">保存为方案</Button>
     </div>
-    <p class="text-xs text-muted-foreground">点击开始才创建启用的非周期执行配置并提交一次任务，不启用周期调度。仅保存时方案保持停用。配置与回执保留以便追溯，202 只表示受理，重测可能再次计费。</p>
+    <p class="text-xs text-muted-foreground">开始测试会发送请求，重测可能再次计费。仅保存方案可稍后执行。</p>
     <p v-if="message" role="status" class="text-sm">{{ message }}</p>
   </section>
 </template>

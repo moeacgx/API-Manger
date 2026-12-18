@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { useOperationsHome } from '@/composables/useOperationsHome'
 import { useOperationsTodos } from '@/composables/useOperationsTodos'
 import type { AppPage } from '@/lib/app-pages'
+import OperationsDashboard from './OperationsDashboard.vue'
 import OperationsPendingPanel from './OperationsPendingPanel.vue'
 import OperationsPricePanel from './OperationsPricePanel.vue'
 import OperationsRecentPanel from './OperationsRecentPanel.vue'
@@ -32,7 +33,7 @@ const props = withDefaults(
   }>(),
   { autoLoad: true },
 )
-const emit = defineEmits<{ navigate: [page: AppPage]; openJob: [id: string] }>()
+const emit = defineEmits<{ navigate: [page: AppPage]; directory: [tab: 'all' | 'groups' | 'models' | 'collected']; openJob: [id: string] }>()
 
 const ops = useOperationsHome({ api: props.api, autoLoad: props.autoLoad, autoSelectDefault: true })
 const { choices, home } = ops
@@ -115,7 +116,9 @@ const priceReady = computed(() => home.value.phase === 'ready' && home.value.dat
 
 <template>
   <div class="space-y-4" data-testid="operations-home">
-    <p class="text-sm text-muted-foreground">先处理待办，再看新上游与分组成本。</p>
+    <OperationsDashboard v-if="autoLoad && !api" overview @navigate="emit('navigate',$event)" @directory="emit('directory',$event)" />
+    <details class="space-y-4" :open="!autoLoad || !!api">
+      <summary class="cursor-pointer text-sm font-medium">待处理事项、最近上新与分组成本</summary>
 
     <!-- 首屏第一块：待我处理（权威待复核结果 + 本机演示提醒）。 -->
     <OperationsPendingPanel
@@ -190,5 +193,6 @@ const priceReady = computed(() => home.value.phase === 'ready' && home.value.dat
         @open-finance="emit('navigate', 'finance')"
       />
     </section>
+    </details>
   </div>
 </template>

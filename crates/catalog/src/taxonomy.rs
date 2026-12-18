@@ -90,7 +90,18 @@ impl Audit {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GroupMatch {
+    pub scope: Vec<String>,
+    pub field: String,
+    pub mode: String,
+    pub priority: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleConfiguration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_match: Option<GroupMatch>,
     pub name: String,
     pub description: String,
     #[serde(default)]
@@ -105,6 +116,22 @@ pub struct RuleConfiguration {
 }
 impl RuleConfiguration {
     pub fn validate(&self) -> Result<(), TaxonomyError> {
+        if self.group_match.as_ref().is_some_and(|rule| {
+            !valid_keywords(&rule.scope)
+                || !matches!(rule.field.as_str(), "both" | "name" | "desc")
+                || !matches!(rule.mode.as_str(), "any" | "all")
+                || !(1..=100).contains(&rule.priority)
+                || self.include_keywords.is_empty()
+                || self.include_keywords.iter().any(|word| {
+                    self.exclude_keywords
+                        .iter()
+                        .any(|term| term.to_lowercase() == word.to_lowercase())
+                })
+        }) {
+            return Err(invalid(
+                "请核对范围、优先级和匹配词，排除词不能与匹配词重复",
+            ));
+        }
         if !valid_name(&self.name)
             || [&self.description, &self.match_prompt, &self.exclude_prompt]
                 .iter()
@@ -434,7 +461,8 @@ pub fn match_local_purpose_rules(
 ) -> Result<Vec<RuleMatchDecision>, TaxonomyError> {
     let mut decisions = Vec::with_capacity(context.policy.rules.len());
     for rule in &context.policy.rules {
-        if !rule.configuration.active {
+        // 专用分组标签按名称、描述和优先级计算，避免旧的子串匹配生成冲突建议。
+        if !rule.configuration.active || rule.configuration.group_match.is_some() {
             continue;
         }
         let include = rule

@@ -447,6 +447,7 @@ fn router_configured(
             get(model_vendor_rule).put(save_model_vendor_rule),
         )
         .route("/api/v1/catalog/groups/ranking", get(group_ranking))
+        .route("/api/v1/catalog/models", get(model_directory))
         .route("/api/v1/catalog/vendors", get(vendors).post(create_vendor))
         .route(
             "/api/v1/catalog/groups/{id}/vendor-attributions",
@@ -867,6 +868,7 @@ async fn require_admin(
         }
         return auth::HttpError(error).into_response();
     }
+    request.extensions_mut().insert(identity.clone());
     state.catalog = Catalog::authorized(state.pool.clone(), identity.clone());
     state.discovery =
         api_manger_discovery::Discovery::authorized(state.pool.clone(), identity.clone());
@@ -1009,6 +1011,12 @@ async fn sites(
     Query(q): Query<SiteSearch>,
 ) -> Result<impl IntoResponse, HttpError> {
     Ok(Json(state.catalog.sites(&q).await?))
+}
+async fn model_directory(
+    Extension(state): Extension<AppState>,
+    Query(q): Query<GroupCatalogQuery>,
+) -> Result<impl IntoResponse, HttpError> {
+    Ok(Json(state.catalog.model_directory(&q).await?))
 }
 async fn group_ranking(
     Extension(state): Extension<AppState>,
@@ -1164,6 +1172,7 @@ async fn create_tag(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClassificationInput {
+    expected_policy_version: Option<i64>,
     #[serde(deserialize_with = "Option::deserialize")]
     category_key: Option<String>,
     tag_keys: Vec<String>,
@@ -1180,7 +1189,12 @@ async fn classify(
     };
     state
         .catalog
-        .classify(&id, input.expected_version, classification)
+        .classify_with_policy(
+            &id,
+            input.expected_version,
+            classification,
+            input.expected_policy_version,
+        )
         .await?;
     Ok(Json(state.catalog.site_detail_for_group(&id).await?))
 }

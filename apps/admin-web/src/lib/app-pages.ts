@@ -13,6 +13,7 @@ export type AppPage =
   | 'quality'
   | 'intake'
   | 'traffic'
+  | 'traffic-history'
   | 'channels'
   | 'finance'
   | 'ops-assistant'
@@ -34,12 +35,13 @@ export interface AppPageItem {
 // 顺序与演示外壳一致：首页、渠道与分组、模型测试、渠道入库、线上运营、渠道管理。
 export const APP_PAGES: AppPageItem[] = [
   // 首页即运营首页：待办、最近上新与常用分组成本；登录后的默认落点。
-  { id: 'operations', label: '首页', title: '运营首页', icon: LayoutDashboard },
+  { id: 'operations', label: '首页', title: '系统一览', icon: LayoutDashboard },
   { id: 'catalog', label: '渠道与分组', title: '渠道与分组', icon: FolderTree },
   { id: 'quality', label: '模型测试', title: '模型测试', icon: FlaskConical },
   { id: 'intake', label: '渠道入库', title: '渠道入库', icon: Tags },
   // 线上运营默认展示当前流量历史；财务核对与运营助手是它区内的次级入口。
-  { id: 'traffic', label: '线上运营', title: '流量历史', icon: History },
+  { id: 'traffic', label: '线上运营', title: '线上运营', icon: History },
+  { id: 'traffic-history', label: '流量历史', title: '流量历史', icon: History },
   { id: 'channels', label: '渠道管理', title: '渠道管理', icon: FolderTree },
   { id: 'finance', label: '财务核对', title: '财务核对', icon: Banknote },
   { id: 'ops-assistant', label: '运营助手', title: '运营助手', icon: MessageSquare },
@@ -60,7 +62,7 @@ export const PRIMARY_PAGES: AppPage[] = [
 ]
 
 /** 线上运营区内的次级入口：保留流量历史与财务核对。 */
-export const OPERATIONS_PAGES: AppPage[] = ['traffic', 'finance']
+export const OPERATIONS_PAGES: AppPage[] = ['traffic', 'traffic-history', 'finance']
 
 /**
  * 模型测试证据卡片到「渠道管理」的一次性直达意图：只带精确站点 ID，不带站点名。

@@ -39,10 +39,14 @@ function controlledFetch() {
     if (path === '/api/v1/auth/session') {
       return Promise.resolve(json({ id: 1, login: 'admin', role: 'administrator' }))
     }
-    if (path.startsWith('/api/v1/catalog/lines')) return Promise.resolve(json({ items: [], total: 0, page: 1, limit: 100 }))
-    if (path.startsWith('/api/v1/catalog/tags')) return Promise.resolve(json({ items: [] }))
-    if (path.startsWith('/api/v1/operations/home')) return Promise.resolve(json({ as_of: 1, items: [] }))
-    return calls(input, init)
+    if (path === READINESS_ENDPOINT) return calls(input, init)
+    if (path.startsWith('/api/v1/finance/targets?') || path.startsWith('/api/v1/traffic/targets?')) {
+      return Promise.resolve(json({ items: [], next_cursor: null }))
+    }
+    if (path.startsWith('/api/v1/catalog/')) {
+      return Promise.resolve(json({ items: [], total: 0, page: 1, limit: 1, vendors: [] }))
+    }
+    return Promise.resolve(new Response(null, { status: 404 }))
   })
   vi.stubGlobal('fetch', routed)
   return { calls, pending }
@@ -87,7 +91,7 @@ describe('ReadinessPanel 键盘焦点（真实 App 与真实 fetch）', () => {
 
     // 登录后默认落在首页，启动阶段不请求健康检查。
     expect(calls).not.toHaveBeenCalled()
-    expect(document.querySelector('h1')?.textContent).toBe('运营首页')
+    expect(document.querySelector('h1')?.textContent).toBe('系统一览')
 
     await openReadinessFromAccountMenu()
     expect(calls).toHaveBeenCalledTimes(1)

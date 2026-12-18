@@ -19,13 +19,12 @@ import AddSiteDialog from './AddSiteDialog.vue'
 import CatalogFilters from './CatalogFilters.vue'
 import CatalogPagination from './CatalogPagination.vue'
 import ModelDetailView from './ModelDetailView.vue'
-import ModelLinesTable from './ModelLinesTable.vue'
+import ModelDirectoryPanel from './ModelDirectoryPanel.vue'
 import GroupRankingPanel from './GroupRankingPanel.vue'
 import SiteAccountManager from './SiteAccountManager.vue'
 import SiteDiscovery from './SiteDiscovery.vue'
 import ImportedChannelsDialog from './ImportedChannelsDialog.vue'
 import SiteDetailDrawer from './SiteDetailDrawer.vue'
-import SiteList from './SiteList.vue'
 import SiteGrid from './SiteGrid.vue'
 import TagManagerDialog from './TagManagerDialog.vue'
 import FavoritesDialog from './FavoritesDialog.vue'
@@ -53,6 +52,7 @@ const props = withDefaults(
     initialTab?: CatalogTab
     management?: boolean
     siteDirectoryRequest?: number
+    directoryTarget?: 'all' | 'groups' | 'models' | 'collected'
     heading?: string
     description?: string
     channelIntent?: ChannelIntent | null
@@ -78,7 +78,8 @@ function openQuality(target?: LineItem, modelKey?: string) {
 const canManageTaxonomy = computed(() => props.role === 'administrator')
 const discovering = ref(false)
 watch(canManageTaxonomy, (allowed) => { if (!allowed) discovering.value = false })
-const initialTab = props.management ? 'collected' : props.siteDirectoryRequest ? 'all' : props.initialTab
+const requestedTab = props.siteDirectoryRequest ? props.directoryTarget ?? 'all' : props.initialTab
+const initialTab = props.management ? 'collected' : requestedTab === 'groups' ? 'models' : requestedTab
 
 const {
   view,
@@ -117,7 +118,7 @@ const {
   reload,
   retryTags,
   dismissNotice,
-} = useCatalog({ initialTab })
+} = useCatalog({ initialTab, modelDirectory: true })
 
 // 个人收藏：所有者由服务端会话决定，已收藏状态以收藏列表为准。
 const favorites = useFavorites()
@@ -132,24 +133,32 @@ const {
 
 const favoritesOpen = ref(false)
 type DirectoryView = CatalogTab | 'groups'
-const directoryView = ref<DirectoryView>(initialTab)
+const directoryView = ref<DirectoryView>(props.management ? 'collected' : requestedTab)
 const showHeading = computed(() => !isModelDetail.value && (directoryView.value !== 'groups' || discovering.value))
 watch(() => props.siteDirectoryRequest, () => {
   if (props.management) return
   discovering.value = false
-  directoryView.value = 'all'
-  browseSites()
+  const tab = props.directoryTarget ?? 'all'
+  browseSites(tab === 'groups' ? 'models' : tab)
+  if (tab === 'groups') showGroupMatches('', '')
+  else directoryView.value = tab
 })
 const groupCatalogReloadToken = ref(0)
 const pendingRankedGroup = ref<{ siteId: string; groupId: string } | null>(null)
 const accountSite = ref<{ id: string; name: string } | null>(null)
 const accountManager = ref<InstanceType<typeof SiteAccountManager> | null>(null)
-const pendingSiteEditId = ref<string | null>(null)
+const rankingModel = ref('')
+const rankingTag = ref('')
+function showGroupMatches(key: string, tag: string) {
+  rankingModel.value = key
+  rankingTag.value = tag
+  directoryView.value = 'groups'
+  cancelList()
+}
 // Account archive projections must be read again after a role change.
 watch(() => props.role, () => {
   closeDetail()
   accountSite.value = null
-  pendingSiteEditId.value = null
   groupCatalogReloadToken.value++
   if (directoryView.value !== 'groups' && !discovering.value) void reload()
 })
@@ -170,10 +179,11 @@ const categories = computed(() => taxonomy.overview.value.phase === 'ready'
   ? taxonomy.rules.value.filter(r => r.kind === 'category' && r.configuration.active).map(r => r.key)
   : existingCategories.value)
 watch(directoryView, tab => {
-  if (tab === 'groups' && canManageTaxonomy.value) void taxonomy.loadOverview()
+  if ((tab === 'models' || tab === 'groups') && canManageTaxonomy.value) void taxonomy.loadOverview()
 })
 // The initial overview only supplies the editor version. It must not cancel
 // the ranking and tags already loading on entry.
+if (canManageTaxonomy.value && initialTab === 'models') void taxonomy.loadOverview()
 let knownPolicyVersion: number | null = null
 watch(taxonomy.policyVersion, version => {
   if (version === null) return
@@ -221,12 +231,6 @@ const metadataTarget = ref<MetadataTarget | null>(null)
 
 function onEditMetadata(target: MetadataTarget) {
   metadataTarget.value = target
-}
-
-function editCollectedSite(siteId: string) {
-  if (props.role !== 'administrator' || !isValidSiteId(siteId)) return
-  pendingSiteEditId.value = siteId
-  openSite(siteId)
 }
 
 /**
@@ -405,6 +409,8 @@ function onTab(value: string | number) {
   if (typeof value !== 'string') return
   if (props.management) return
   if (value === 'groups') {
+    rankingModel.value = ''
+    rankingTag.value = ''
     directoryView.value = 'groups'
     cancelList()
     return
@@ -456,26 +462,6 @@ watch(
   },
 )
 
-watch(
-  [detail, canEditMetadata],
-  ([current, canEdit]) => {
-    const siteId = pendingSiteEditId.value
-    if (!siteId) return
-    if (current.phase === 'closed' || current.phase === 'error' || (current.phase !== 'loading' && current.id !== siteId)) {
-      pendingSiteEditId.value = null
-      return
-    }
-    if (current.phase !== 'ready') return
-    if (!canEdit) {
-      pendingSiteEditId.value = null
-      return
-    }
-    pendingSiteEditId.value = null
-    onEditMetadata({ kind: 'site', id: siteId, name: current.detail.site.name })
-  },
-  { flush: 'post' },
-)
-
 function accessChanged(siteId: string) {
   groupCatalogReloadToken.value++
   if (directoryView.value !== 'groups') void reload()
@@ -507,7 +493,11 @@ watch(isModelDetail, (open) => emit('detail-change', open), { immediate: true })
 let resumed = false
 onActivated(() => {
   emit('detail-change', isModelDetail.value)
-  if (resumed && discovering.value) groupCatalogReloadToken.value++
+  if (resumed) {
+    groupCatalogReloadToken.value++
+    void retryTags()
+    if (canManageTaxonomy.value) void taxonomy.loadOverview()
+  }
   if (resumed && directoryView.value !== 'groups' && sites.value.phase !== 'loading') void reload()
   resumed = true
 })
@@ -673,7 +663,7 @@ function onSourceImported() {
 
       <div class="mt-4 space-y-4">
         <CatalogFilters
-          v-if="directoryView !== 'groups'"
+          v-if="directoryView !== 'groups' && directoryView !== 'models'"
           :tab="view.tab"
           :q="view.q"
           :category-key="view.categoryKey"
@@ -689,32 +679,13 @@ function onSourceImported() {
         />
 
         <TabsContent v-if="!management" value="models" class="space-y-4">
-          <ModelLinesTable
-            :state="lines"
-            :tags="tags.items"
-            :has-filters="hasFilters"
-            :busy="mutating"
-            :model-key="null"
-            @open-site="openSite"
-            @open-model="focusModel"
-            @manual-intake="manualLine = $event"
-            @open-quality="openQuality($event)"
-            @clear-filters="clearFilters"
-            @retry="reload"
-          />
-          <CatalogPagination
-            v-if="lines.phase === 'ready' && lines.items.length > 0"
-            :page="lines.page"
-            :limit="lines.limit"
-            :total="lines.total"
-            :count="lines.items.length"
-            :disabled="mutating"
-            @page="setPage"
-          />
+          <ModelDirectoryPanel v-if="directoryView === 'models'" :tags="tags.items" :categories="categories"
+            :reload-token="groupCatalogReloadToken" @groups="showGroupMatches" @detail="focusModel" />
         </TabsContent>
 
         <TabsContent v-if="!management" value="groups" class="space-y-4">
           <GroupRankingPanel
+            :initial-model="rankingModel" :initial-tag="rankingTag" @settings="taxonomyOpen = true"
             v-if="directoryView === 'groups'"
             :policy-version="taxonomy.policyVersion.value"
             :categories="categories"
@@ -726,10 +697,10 @@ function onSourceImported() {
           />
         </TabsContent>
 
-        <component :is="management ? 'div' : TabsContent" v-if="management || directoryView === 'all'" :value="directoryView" class="space-y-4">
+        <component :is="management ? 'div' : TabsContent" v-if="management || directoryView === 'all' || directoryView === 'uncollected' || directoryView === 'collected'" :key="directoryView" :value="directoryView" class="space-y-4">
           <SiteGrid
             :state="sites"
-            :tab="management ? 'collected' : 'all'"
+            :tab="management || directoryView === 'collected' ? 'collected' : directoryView === 'uncollected' ? 'uncollected' : 'all'"
             :role="role"
             :has-filters="view.q !== ''"
             :busy="mutating"
@@ -748,64 +719,8 @@ function onSourceImported() {
           />
         </component>
 
-        <TabsContent v-if="!management" value="collected" class="space-y-4">
-          <SiteList
-            :state="sites"
-            tab="collected"
-            :has-filters="view.q !== ''"
-            :busy="mutating"
-            :role="role"
-            :can-edit-site="role === 'administrator'"
-            :favorite-status="favoriteStatus"
-            :favorite-pending="favoritePending"
-            @open="openSite"
-            @collect="openAccountManager($event)"
-            @manage-accounts="openAccountManager($event)"
-            @edit-site="editCollectedSite"
-            @favorite-add="addFavorite"
-            @favorite-remove="removeFavorite"
-            @add-site="addOpen = true"
-            @clear-filters="clearFilters"
-            @retry="reload"
-          />
-          <CatalogPagination
-            v-if="sites.phase === 'ready' && sites.items.length > 0"
-            :page="sites.page"
-            :limit="sites.limit"
-            :total="sites.total"
-            :count="sites.items.length"
-            :disabled="mutating"
-            @page="setPage"
-          />
-        </TabsContent>
 
-        <TabsContent v-if="!management" value="uncollected" class="space-y-4">
-          <SiteList
-            :state="sites"
-            tab="uncollected"
-            :has-filters="view.q !== ''"
-            :busy="mutating"
-            :role="role"
-            :favorite-status="favoriteStatus"
-            :favorite-pending="favoritePending"
-            @open="openSite"
-            @collect="openAccountManager($event)"
-            @favorite-add="addFavorite"
-            @favorite-remove="removeFavorite"
-            @add-site="addOpen = true"
-            @clear-filters="clearFilters"
-            @retry="reload"
-          />
-          <CatalogPagination
-            v-if="sites.phase === 'ready' && sites.items.length > 0"
-            :page="sites.page"
-            :limit="sites.limit"
-            :total="sites.total"
-            :count="sites.items.length"
-            :disabled="mutating"
-            @page="setPage"
-          />
-        </TabsContent>
+
       </div>
     </Tabs>
 
@@ -831,7 +746,6 @@ function onSourceImported() {
       @add-manual="onAddManual"
       @manual-intake="onDrawerManualIntake"
       @open-quality="openQuality(undefined, $event)"
-      @imported="onSourceImported"
       @close="closeDetail"
       @show-model="compareFromSite"
       @back-to-site="returnToSite"

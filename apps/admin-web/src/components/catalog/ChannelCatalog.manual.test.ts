@@ -81,7 +81,11 @@ async function openDrawer() {
   tab.click()
   await flushPromises()
   await flushPromises()
-  ;[...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('打开分组'))!.click()
+  document.querySelector<HTMLButtonElement>('[data-site-id="s1"]')!.click()
+  await flushPromises()
+  const detail = [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === '完整详情')
+  expect(detail).toBeDefined()
+  detail!.click()
   await flushPromises()
   await flushPromises()
 }

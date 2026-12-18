@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/catalog/taxonomy", get(policy))
+        .route("/api/v1/catalog/taxonomy/tag-agent", put(set_tag_agent))
+        .route("/api/v1/catalog/taxonomy/tag-match", post(tag_match))
         .route("/api/v1/catalog/taxonomy/rules", post(create_rule))
         .route(
             "/api/v1/catalog/taxonomy/rules/{kind}/{key}",
@@ -137,9 +139,115 @@ struct EvidenceInput {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentSwitch {
+    expected_version: i64,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TagMatchInput {
+    expected_policy_version: i64,
+    group_id: Option<String>,
+    expected_group_version: Option<i64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    draft: Option<Rule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TagAdvice {
+    key: Option<String>,
+    reason: String,
+}
+
+async fn set_tag_agent(
+    Extension(s): Extension<AppState>,
+    Json(input): Json<AgentSwitch>,
+) -> Result<StatusCode, TaxonomyHttpError> {
+    s.catalog
+        .set_tag_agent(input.expected_version, input.enabled)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn tag_match(
+    Extension(s): Extension<AppState>,
+    Extension(identity): Extension<api_manger_access::authorization::RequestIdentity>,
+    model: Option<Extension<crate::agent_model_connection::TrustedModelConnection>>,
+    Json(input): Json<TagMatchInput>,
+) -> Result<Json<Value>, TaxonomyHttpError> {
+    let target = match (input.group_id.as_deref(), input.expected_group_version) {
+        (Some(group), Some(version)) if version > 0 => Some((group, version)),
+        (None, None) => None,
+        _ => return Err(TaxonomyError::Invalid("缺少分组版本".into()).into()),
+    };
+    let evaluate = || {
+        s.catalog.suggest_group_tag(
+            input.expected_policy_version,
+            target,
+            &input.name,
+            &input.description,
+            input.draft.clone(),
+        )
+    };
+    let evaluation = evaluate().await?;
+    let mut result = json!({"tag":evaluation["tag"],"reason":evaluation["reason"],
+        "pending":evaluation["pending"],"agent":"off"});
+    if evaluation["pending"] != true || evaluation["enabled"] != true {
+        return Ok(Json(result));
+    }
+    result["agent"] = json!("unavailable");
+    let Some(Extension(service)) = model else {
+        return Ok(Json(result));
+    };
+    let facts = json!({"name":evaluation["name"],"description":evaluation["description"],
+        "candidates":evaluation["candidates"]});
+    // 只提交规则所需文本。拒绝包含连接地址或访问凭据特征的输入。
+    let serialized = facts.to_string().to_ascii_lowercase();
+    if [
+        "://",
+        "bearer ",
+        "sk-",
+        "api_key",
+        "authorization:",
+        "cookie:",
+    ]
+    .iter()
+    .any(|term| serialized.contains(*term))
+    {
+        return Ok(Json(result));
+    }
+    let reply = service.suggest_tag(&identity, facts).await;
+    if evaluate().await? != evaluation {
+        return Err(TaxonomyError::Stale.into());
+    }
+    let Some(answer) = reply.and_then(|text| serde_json::from_str::<TagAdvice>(&text).ok()) else {
+        return Ok(Json(result));
+    };
+    let allowed = evaluation["candidates"].as_array().is_some_and(|items| {
+        answer
+            .key
+            .as_ref()
+            .is_none_or(|key| items.iter().any(|item| item["key"] == key.as_str()))
+    });
+    if allowed && !answer.reason.trim().is_empty() && answer.reason.chars().count() <= 200 {
+        result["agent"] = json!("ready");
+        result["suggestion"] = json!(answer.key);
+        result["reason"] = json!(answer.reason);
+    }
+    Ok(Json(result))
+}
+
 async fn policy(Extension(s): Extension<AppState>) -> Result<Json<Value>, TaxonomyHttpError> {
+    let (policy, enabled) = s.catalog.tag_settings().await?;
     Ok(Json(
-        json!({"policy":s.catalog.taxonomy_policy().await?,"public_variables":["tag_key","tag_name","tag_description","match_prompt","exclude_prompt","examples","group_name","group_description","model_names","source"],"own_variable":"每项规则仅可引用自己的稳定键","provider":"deterministic_fixture","schema":CONTEXT_VERSION}),
+        json!({"policy":policy,"tag_agent_enabled":enabled,"public_variables":["tag_key","tag_name","tag_description","match_prompt","exclude_prompt","examples","group_name","group_description","model_names","source"],"own_variable":"每项规则仅可引用自己的稳定键","provider":"deterministic_fixture","schema":CONTEXT_VERSION}),
     ))
 }
 async fn create_rule(

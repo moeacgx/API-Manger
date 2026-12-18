@@ -99,7 +99,7 @@ const personal = usePersonal()
 <template>
   <div :aria-busy="state.phase === 'loading'" class="space-y-3">
     <p v-if="state.phase === 'idle'" class="rounded-lg border bg-card p-4 text-sm">
-      尚未读取：这里显示同源后端返回的入库规则。
+      等待读取规则。
     </p>
 
     <div
@@ -128,7 +128,7 @@ const personal = usePersonal()
     >
       <p class="font-medium">还没有入库规则</p>
       <p class="mx-auto mt-1 max-w-prose text-sm text-muted-foreground">
-        新建规则后先预览命中；规则默认关闭，保存和预览都不会隐式启用。
+        新建规则后可预览匹配分组。
       </p>
     </div>
 
@@ -183,7 +183,6 @@ const personal = usePersonal()
               {{ ruleCount(purpose) }} 条规则<template v-if="!personal"> · {{ purpose.instances.length }} 个下游实例</template>
             </span>
           </h3>
-          <span class="text-[11px] text-muted-foreground">同一用途可指向多个目标分组</span>
         </div>
 
         <div

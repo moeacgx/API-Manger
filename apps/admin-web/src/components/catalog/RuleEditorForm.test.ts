@@ -49,12 +49,15 @@ describe('规则表单：新增', () => {
     await wrapper.get('#rule-key').setValue('codex_pro')
     await wrapper.get('#rule-name').setValue('Codex Pro')
     await wrapper.get('#rule-parent').setValue('codex')
+    await wrapper.get('#rule-include-keywords').setValue('pro,专业')
     await wrapper.get('#rule-positive').setValue('甲\n\n 乙 \n')
     await wrapper.get('form').trigger('submit')
     const payload = wrapper.emitted('submit')![0]![0] as Record<string, any>
     expect(payload).toMatchObject({ kind: 'tag', key: 'codex_pro', categoryKey: 'codex' })
     expect(payload.configuration.positive_examples).toEqual(['甲', '乙'])
     expect(payload.configuration.active).toBe(true)
+    expect(payload.configuration.include_keywords).toEqual(['pro', '专业'])
+    expect(payload.configuration.group_match).toMatchObject({ field: 'both', mode: 'any', priority: 50 })
   })
 
   it('一级分类没有父分类字段，提交 categoryKey 为 null', async () => {

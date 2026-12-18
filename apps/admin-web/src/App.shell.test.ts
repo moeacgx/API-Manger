@@ -348,7 +348,7 @@ describe('模型详情首屏与外壳标题', () => {
     await settle()
     expect(document.querySelector('h1')?.textContent).toBe('渠道与分组')
 
-    document.querySelector<HTMLButtonElement>('[aria-label="查看 MODEL-X 的分组"]')!.click()
+    document.querySelector<HTMLButtonElement>('[aria-label="查看 MODEL-X 的线路详情"]')!.click()
     await settle()
 
     // 详情页把模型名作为页面 H1；外壳的“渠道与分组”让位，一屏只有一个页面标题。

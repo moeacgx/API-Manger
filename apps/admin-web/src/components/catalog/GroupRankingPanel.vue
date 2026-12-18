@@ -547,6 +547,9 @@ onBeforeUnmount(suspend)
               <span v-for="label in row.tag_keys" :key="label" class="rounded bg-primary/10 px-1.5 py-0.5 text-xs text-primary">{{ tagLabels.get(label) ?? label }}</span>
               <span v-if="!row.tag_keys.length && row.matched_tag" class="rounded bg-muted px-1.5 py-0.5 text-xs" title="规则匹配">{{ tagLabels.get(row.matched_tag) ?? row.matched_tag }}</span>
               <span v-else-if="!row.tag_keys.length && row.tag_pending" class="text-xs text-warning">待判断</span>
+              <span v-if="row.group_description?.trim()" :title="row.group_description"
+                class="w-full text-xs text-muted-foreground [overflow-wrap:anywhere]"
+                :class="expanded === row.row_id ? 'whitespace-pre-line' : 'line-clamp-1'">{{ row.group_description }}</span>
             </span>
             <span class="max-w-28 rounded-md bg-primary/10 px-2 py-1 font-semibold text-primary tabular-nums [overflow-wrap:anywhere]">
               <template v-if="result.sort === 'price'">{{ row.rank_state === 'ranked' ? formatMultiplier(row.effective_multiplier) ?? '—' : '—' }}</template>

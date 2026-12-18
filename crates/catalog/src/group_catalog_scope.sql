@@ -12,7 +12,7 @@ options AS (
     SELECT p.site_id,p.source,p.stable_id,p.snapshot_id,p.url,p.captured_at,p.review_required,
       gd->>'key' AS group_key,coalesce(nullif(gd->>'name',''),gd->>'key') AS group_name,
       gd->>'multiplier' AS raw_multiplier,
-      jsonb_strip_nulls(jsonb_build_object('description',gd->>'description',
+      jsonb_strip_nulls(jsonb_build_object('description',coalesce(nullif(btrim(gd->>'description'),''),gd->>'desc'),
         'vendor_name',coalesce(nullif(gd->>'vendor_name',''),gd->>'vendor'))) AS group_data
     FROM snapshots p CROSS JOIN LATERAL jsonb_array_elements(
       CASE WHEN p.payload->'groups'->>'state'='reported' AND jsonb_typeof(p.payload->'groups'->'value')='array'
@@ -91,12 +91,14 @@ options AS (
     SELECT coalesce(jsonb_agg(rule),'[]'::jsonb) AS rules FROM catalog_active_group_rules
 ), candidates AS MATERIALIZED (
     SELECT i.*,s.name AS site_name,s.entry_url,s.authorization_state,g.category_key,g.version AS group_version,
-      coalesce(nullif(g.description,''),i.group_data->>'description','') AS group_description,
+      description.text_value AS group_description,
       CASE WHEN $8 IN ('multiplier','multiplier_desc') AND length(i.raw_multiplier)<=80 AND i.raw_multiplier ~ '^-?[0-9]+(\.[0-9]+)?$'
            THEN i.raw_multiplier::numeric * CASE WHEN $8='multiplier_desc' AND NOT $18 THEN -1 ELSE 1 END END AS sort_multiplier,
       CASE WHEN s.id IS NULL THEN 'unknown' WHEN s.collected THEN 'collected' ELSE 'uncollected' END AS collection_state
     FROM identities i LEFT JOIN directory_sites s ON s.id=i.site_id
     LEFT JOIN catalog_groups g ON g.id=i.group_id
+    CROSS JOIN LATERAL (SELECT coalesce(nullif(btrim(g.description),''),
+      nullif(btrim(i.group_data->>'description'),''), btrim(i.group_data->>'desc'), '') AS text_value) description
     WHERE ($12::text IS NULL OR i.site_id=$12) AND ($13::text IS NULL OR i.account_id=$13)
       -- 在统计与分页前精确排除两个占位倍率，保留缺失值和其他小数。
       AND CASE WHEN length(i.raw_multiplier)<=80 AND i.raw_multiplier ~ '^-?[0-9]+(\.[0-9]+)?$'
@@ -104,7 +106,7 @@ options AS (
       AND ($5::text IS NULL OR g.category_key=$5)
       AND ($6::text IS NULL OR EXISTS (
         SELECT FROM catalog_group_labels(i.group_id,i.group_name,
-          coalesce(nullif(g.description,''),i.group_data->>'description',''),g.category_key,(SELECT rules FROM tag_rules)) labels
+          description.text_value,g.category_key,(SELECT rules FROM tag_rules)) labels
         WHERE CASE $6 WHEN '@pending' THEN labels.pending
           WHEN '@none' THEN cardinality(labels.confirmed)=0 AND labels.inferred IS NULL AND NOT labels.pending
           ELSE $6=ANY(labels.confirmed) OR labels.inferred=$6 END))

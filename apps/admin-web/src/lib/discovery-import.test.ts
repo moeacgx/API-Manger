@@ -48,6 +48,18 @@ const text = (value: unknown) => JSON.stringify(value)
 const paths = (value: ReturnType<typeof inspectImportText>) => value.errors.map((item) => item.path)
 
 describe('结构化导入的本地检查', () => {
+  it('保留管理员分组描述，拒绝超过服务端字节上限的说明', () => {
+    const input = (description: string) => {
+      const doc = administratorDoc()
+      Object.assign(doc.items[0]!.record.facts.groups[0]!, { description })
+      return inspectImportText(text(doc), 'administrator')
+    }
+    const value = input('仅限对话')
+    expect(value.ok).toBe(true)
+    expect(value.request?.items?.[0]?.record).toMatchObject({ facts: { groups: [{ description: '仅限对话' }] } })
+    expect(paths(input('组'.repeat(1366)))).toContain('items[0].record.facts.groups[0].description')
+  })
+
   it('接受管理员资料并把缺省字段整理成可提交请求', () => {
     const result = inspectImportText(text(administratorDoc()), 'administrator')
     expect(result.ok).toBe(true)
@@ -120,6 +132,7 @@ describe('结构化导入的本地检查', () => {
                 ],
                 group_ratio: { default: 2 },
                 group_names: { default: '默认' },
+                usable_group: { default: ' 按量计费 ', invalid: { text: '无效' }, blank: '  ' },
               },
             },
           },
@@ -129,7 +142,7 @@ describe('结构化导入的本地检查', () => {
     )
     expect(result.ok).toBe(true)
     const record = result.request?.items?.[0]?.record
-    expect(record).toMatchObject({ kind: 'original_new_api', name: '原站' })
+    expect(record).toMatchObject({ kind: 'original_new_api', name: '原站', pricing: { usable_group: { default: '按量计费' } } })
     expect(JSON.stringify(record)).not.toContain('ignored')
     expect(result.summary).toMatchObject({ modelCount: 1, groupCount: 1 })
   })

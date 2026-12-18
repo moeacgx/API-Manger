@@ -279,6 +279,10 @@ function readModels(
   return count
 }
 
+function validGroupDescription(value: unknown): value is string {
+  return typeof value === 'string' && !value.includes('\0') && byteLength(value) <= 4096
+}
+
 function readGroups(raw: unknown, path: string, errors: ImportIssue[]): number {
   if (raw === undefined || raw === null) return 0
   if (!Array.isArray(raw)) {
@@ -294,7 +298,14 @@ function readGroups(raw: unknown, path: string, errors: ImportIssue[]): number {
       return
     }
     count++
-    unknownFields(entry, ['key', 'name', 'multiplier'], at, errors)
+    unknownFields(entry, ['key', 'name', 'description', 'desc', 'multiplier'], at, errors)
+    if ('description' in entry && 'desc' in entry) {
+      issue(errors, at, '分组描述只能填写 description 或 desc 其中一项。')
+    }
+    const field = 'description' in entry ? 'description' : 'desc'
+    if (entry[field] != null && !validGroupDescription(entry[field])) {
+      issue(errors, `${at}.${field}`, '分组描述必须是最多 4096 字节的文本，不能包含空字符。')
+    }
     if (!validName(entry.key)) issue(errors, `${at}.key`, '必须是非空文本，最多 200 字符。')
     optionalName(entry, 'name', at, errors)
     optionalDecimal(entry, 'multiplier', at, errors)
@@ -372,6 +383,16 @@ function canonicalNewApiPricing(raw: Record<string, unknown>): NewApiPricingInpu
       if (typeof value === 'string') names[key] = value
     }
     pricing.group_names = names
+  }
+  if (isPlainObject(raw.usable_group)) {
+    const descriptions: Record<string, string> = Object.create(null)
+    for (const [key, value] of Object.entries(raw.usable_group)) {
+      // 与公开采集使用相同的可选字段规则，异常备注不影响倍率导入。
+      if (typeof value !== 'string') continue
+      const description = value.trim()
+      if (description && validGroupDescription(description)) descriptions[key] = description
+    }
+    if (Object.keys(descriptions).length) pricing.usable_group = descriptions
   }
   return pricing
 }

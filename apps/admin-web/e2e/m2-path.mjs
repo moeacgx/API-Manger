@@ -404,8 +404,8 @@ try {
   proved('approval.current_decision_simulated_worker_task_and_audit_only')
   stage='390px 手动入队';await page.setViewportSize({width:390,height:844})
   stage='390px 手动入队/返回目录';await page.getByRole('button',{name:'渠道与分组',exact:true}).click()
-  // 当前目录是模型优先：先打开该模型的分组，手动入口在模型线路行里。
-  stage='390px 手动入队/打开模型分组';await page.getByRole('button',{name:'查看 首模型通过 的分组',exact:true}).click()
+  // 先点模型名进入线路详情，再从对应线路手动加入试测。
+  stage='390px 手动入队/打开线路详情';await page.getByRole('button',{name:'查看 首模型通过 的线路详情',exact:true}).click()
   stage='390px 手动入队/定位手动入口';await page.getByRole('button',{name:'把 首模型通过 手动加入试测',exact:true}).click()
   const manual=page.getByRole('dialog',{name:'手动加入试测',exact:true})
   stage='390px 手动入队/等待资格文本';await expect(manual).toContainText('当前折算倍率 0.2×')

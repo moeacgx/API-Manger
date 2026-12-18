@@ -91,6 +91,8 @@ export interface ImportDeclaredModel {
 export interface ImportGroup {
   key: string
   name?: string | null
+  description?: string | null
+  desc?: string | null
   multiplier?: string | null
 }
 
@@ -128,6 +130,7 @@ export interface NewApiPricingInput {
   data?: NewApiModelInput[] | null
   group_ratio?: Record<string, number> | null
   group_names?: Record<string, string> | null
+  usable_group?: Record<string, string> | null
 }
 
 export type ImportRecord =

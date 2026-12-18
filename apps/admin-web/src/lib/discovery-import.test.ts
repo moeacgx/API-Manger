@@ -56,7 +56,7 @@ describe('结构化导入的本地检查', () => {
     }
     const value = input('仅限对话')
     expect(value.ok).toBe(true)
-    expect(value.request?.items[0]?.record).toMatchObject({ facts: { groups: [{ description: '仅限对话' }] } })
+    expect(value.request?.items?.[0]?.record).toMatchObject({ facts: { groups: [{ description: '仅限对话' }] } })
     expect(paths(input('组'.repeat(1366)))).toContain('items[0].record.facts.groups[0].description')
   })
 

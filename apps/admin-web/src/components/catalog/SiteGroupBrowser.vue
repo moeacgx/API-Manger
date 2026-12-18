@@ -8,6 +8,7 @@ import { formatMultiplier } from '@/lib/catalog-format'
 import CatalogPagination from './CatalogPagination.vue'
 import GroupTokenIcon from './GroupTokenIcon.vue'
 import DirectoryChips from './DirectoryChips.vue'
+import VendorLogo from './VendorLogo.vue'
 
 const props = defineProps<{
   site: SiteSummary
@@ -128,7 +129,11 @@ watch([() => props.site.id, () => props.accountId, () => props.syncRevision, pag
       <nav v-if="sections.length" aria-label="按模型厂商筛选" class="flex flex-wrap gap-1">
         <Button v-for="choice in choices" :key="choice.key" :aria-pressed="section === choice.key"
           variant="ghost" size="sm" class="h-auto min-h-9 max-w-full justify-between whitespace-normal text-left aria-pressed:bg-muted aria-pressed:text-primary"
-          @click="select(choice.key)">{{ choice.name }} <span>{{ choice.count }}</span></Button>
+          @click="select(choice.key)">
+          <VendorLogo :vendor-key="choice.key" :name="choice.name" />
+          <span class="min-w-0 [overflow-wrap:anywhere]">{{ choice.name }}</span>
+          <span>{{ choice.count }}</span>
+        </Button>
       </nav>
       <DirectoryChips v-if="tags.length || tag" :tags="tags" :tag="tag" @tag="tag = $event; select('all')" />
       <div class="min-w-0 space-y-3" :class="{ 'col-span-full': !sections.length }">
@@ -138,7 +143,11 @@ watch([() => props.site.id, () => props.accountId, () => props.syncRevision, pag
           <p role="status" class="text-xs text-muted-foreground">共 {{ result.total }} 组</p>
           <div v-if="cards.length" class="grid items-start gap-3" :class="{ 'md:grid-cols-2': !compact && cards.length > 1 }">
             <section v-for="card in cards" :key="card.key" class="min-w-0 overflow-hidden rounded-lg border">
-              <h3 class="flex justify-between gap-2 bg-muted/60 px-3 py-2 font-semibold">{{ card.name }}<span class="shrink-0 text-xs font-normal text-muted-foreground">共 {{ card.count }} 组</span></h3>
+              <h3 class="flex items-center gap-2 bg-muted/60 px-3 py-2 font-semibold">
+                <VendorLogo :vendor-key="card.key" :name="card.name" />
+                <span class="min-w-0 [overflow-wrap:anywhere]">{{ card.name }}</span>
+                <span class="ml-auto shrink-0 text-xs font-normal text-muted-foreground">共 {{ card.count }} 组</span>
+              </h3>
               <div class="grid grid-cols-[minmax(0,1fr)_25%_25%] gap-1 px-3 py-2 text-xs text-muted-foreground">
                 <span>上游原组名</span><span>原始倍率</span><span>{{ selectedModel ? '模型折算倍率' : '最低折算倍率' }}</span>
               </div>
@@ -151,12 +160,13 @@ watch([() => props.site.id, () => props.accountId, () => props.syncRevision, pag
                     <GroupTokenIcon v-if="row.has_token || (syncRevision && tokenGroups?.has(row.upstream_key))" :previous="!!previousTokens" />
                     <span v-for="key in row.tag_keys.filter(item => (labels.get(item) ?? item) !== row.group_name)" :key="key" class="rounded bg-primary/10 px-1.5 text-xs text-primary">{{ labels.get(key) ?? key }}</span>
                     <span v-if="row.matched_tag && (labels.get(row.matched_tag) ?? row.matched_tag) !== row.group_name" class="rounded bg-muted px-1.5 text-xs">{{ labels.get(row.matched_tag) ?? row.matched_tag }}</span>
+                    <span v-if="row.group_description?.trim()" :title="row.group_description"
+                      class="line-clamp-1 w-full pl-3 text-xs text-muted-foreground [overflow-wrap:anywhere] group-open:line-clamp-none group-open:whitespace-pre-line">{{ row.group_description }}</span>
                   </span>
                   <span>{{ formatMultiplier(row.raw_multiplier) ?? '未知' }}</span>
                   <strong>{{ formatMultiplier(row.lowest_quote?.effective_multiplier) ?? '—' }}</strong>
                 </summary>
                 <div class="space-y-1 bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">
-                  <p v-if="row.group_description">{{ row.group_description }}</p>
                   <p v-for="model in row.models" :key="model.key ?? model.name">
                     <Button v-if="syncRevision && model.key && !selectedModel" size="sm" variant="ghost" class="min-h-7 max-w-full whitespace-normal px-1 py-0 text-left text-xs text-primary underline"
                       :aria-label="`查看当前账号中提供 ${model.key} 的分组`" @click="showModel(model.key)">{{ model.key }}</Button>

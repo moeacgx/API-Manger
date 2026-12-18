@@ -33,6 +33,10 @@ struct UpstreamGroup {
     id: Option<i64>,
     code: Option<String>,
     name: Option<String>,
+    #[serde(default)]
+    desc: Value,
+    #[serde(default)]
+    description: Value,
     ratio: Option<Value>,
 }
 
@@ -42,6 +46,8 @@ struct Group {
     code: Option<String>,
     key: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     raw_multiplier: Option<String>,
     models: Vec<String>,
 }
@@ -183,6 +189,8 @@ where
                 code: group.code.filter(|code| valid_label(code)),
                 key,
                 name,
+                description: crate::group_description(&group.description)
+                    .or_else(|| crate::group_description(&group.desc)),
                 raw_multiplier: multiplier(group.ratio),
                 models: models.into_iter().collect(),
             });

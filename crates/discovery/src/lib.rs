@@ -140,7 +140,34 @@ pub struct Model {
 pub struct Group {
     pub key: String,
     pub name: Option<String>,
+    #[serde(default, alias = "desc", skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub multiplier: Option<String>,
+}
+
+// 上游备注是可选的展示文本，空值或无法显示的内容不影响同组倍率。
+fn group_description(value: &serde_json::Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    if text.is_empty() || text.len() > 4096 || text.contains('\0') {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+fn usable_descriptions<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let data = serde_json::Value::deserialize(deserializer)?;
+    let mut descriptions = BTreeMap::new();
+    if let Some(groups) = data.as_object() {
+        for (key, value) in groups {
+            if let Some(text) = group_description(value) {
+                descriptions.insert(key.clone(), text);
+            }
+        }
+    }
+    Ok(descriptions)
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -157,6 +184,12 @@ pub struct NewApiPricing {
     pub data: Option<Vec<NewApiModel>>,
     pub group_ratio: Option<BTreeMap<String, serde_json::Number>>,
     pub group_names: Option<BTreeMap<String, String>>,
+    #[serde(
+        default,
+        deserialize_with = "usable_descriptions",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub usable_group: BTreeMap<String, String>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct NewApiModel {
@@ -249,7 +282,13 @@ fn validate_facts(facts: &Facts) -> Result<(), Error> {
             return Err(Error::Invalid);
         }
         for group in groups {
-            if !valid_name(&group.key) || group.name.as_ref().is_some_and(|n| !valid_name(n)) {
+            if !valid_name(&group.key)
+                || group.name.as_ref().is_some_and(|n| !valid_name(n))
+                || group
+                    .description
+                    .as_ref()
+                    .is_some_and(|d| d.len() > 4096 || d.contains('\0'))
+            {
                 return Err(Error::Invalid);
             }
             if let Some(ratio) = &group.multiplier {
@@ -322,6 +361,7 @@ fn newapi_facts(pricing: &NewApiPricing) -> Result<Facts, Error> {
                 Group {
                     key: key.clone(),
                     name: None,
+                    description: pricing.usable_group.get(key).cloned(),
                     multiplier: Some(value.to_string()),
                 },
             );
@@ -331,6 +371,7 @@ fn newapi_facts(pricing: &NewApiPricing) -> Result<Facts, Error> {
                 .or_insert_with(|| Group {
                     key: key.clone(),
                     name: None,
+                    description: pricing.usable_group.get(key).cloned(),
                     multiplier: None,
                 })
                 .name = Some(name.clone());

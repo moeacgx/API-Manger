@@ -37,8 +37,122 @@ struct HistoryState {
 pub fn router(pool: PgPool, auth: crate::auth::AuthConfig, config: TrafficHistoryConfig) -> Router {
     Router::new()
         .route("/api/v1/traffic/targets", get(targets::list))
+        .route("/api/v1/traffic/catalog-targets", get(catalog_targets))
         .route("/api/v1/traffic/targets/{target}/history", get(history))
+        .route(
+            "/api/v1/traffic/targets/{target}/catalog-history",
+            get(catalog_history),
+        )
         .with_state(HistoryState { pool, auth, config })
+}
+
+#[derive(sqlx::FromRow)]
+struct CatalogLink {
+    target: String,
+    line_id: String,
+    since: i64,
+}
+
+// 先在完整授权范围内排除归属冲突，再应用本页分组筛选。
+async fn catalog_links(
+    conn: &mut PgConnection,
+    actor: i64,
+    instances: &[i64],
+    groups: &[String],
+    model: Option<&str>,
+    target: Option<&str>,
+) -> Result<Vec<CatalogLink>, Response> {
+    sqlx::query_as(include_str!("traffic_history/catalog_links.sql"))
+        .bind(actor)
+        .bind(instances)
+        .bind(groups)
+        .bind(model)
+        .bind(target)
+        .fetch_all(conn)
+        .await
+        .map_err(|_| error_response(Error::Unavailable))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogQuery {
+    groups: String,
+    model: Option<String>,
+}
+
+async fn catalog_targets(
+    State(state): State<HistoryState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<CatalogQuery>,
+) -> Response {
+    let response = async {
+        state
+            .auth
+            .check_read_origin(&headers)
+            .map_err(|e| e.into_response())?;
+        let token = state
+            .auth
+            .session(&headers)
+            .map_err(|e| e.into_response())?;
+        let identity = RequestIdentity::from_cookie(&token).map_err(access_error)?;
+        if !state.config.enabled {
+            return Err(error_response(Error::Disabled));
+        }
+        let groups: Vec<String> =
+            serde_json::from_str(&query.groups).map_err(|_| error_response(Error::Invalid))?;
+        if groups.is_empty()
+            || groups.len() > 25
+            || groups.iter().any(|g| g.is_empty() || g.len() > 200)
+            || query
+                .model
+                .as_ref()
+                .is_some_and(|m| m.is_empty() || m.len() > 200)
+        {
+            return Err(error_response(Error::Invalid));
+        }
+        let mut tx = state
+            .pool
+            .begin()
+            .await
+            .map_err(|_| error_response(Error::Unavailable))?;
+        sqlx::query("SET LOCAL statement_timeout='3s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| error_response(Error::Unavailable))?;
+        sqlx::query("SET LOCAL lock_timeout='1s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| error_response(Error::Unavailable))?;
+        let actor = identity.lock(&mut tx).await.map_err(access_error)?;
+        if actor.role != api_manger_access::Role::Administrator {
+            return Err(error_response(Error::Unauthorized));
+        }
+        let instances = identity
+            .instances(&mut tx, Permission::Read)
+            .await
+            .map_err(access_error)?;
+        let links = catalog_links(
+            &mut tx,
+            actor.id,
+            &instances,
+            &groups,
+            query.model.as_deref(),
+            None,
+        )
+        .await?;
+        identity.lock(&mut tx).await.map_err(access_error)?;
+        tx.commit()
+            .await
+            .map_err(|_| error_response(Error::Unavailable))?;
+        let targets: Vec<_> = links.into_iter().map(|link| link.target).collect();
+        Ok(Json(targets).into_response())
+    }
+    .await;
+    let mut response = response.unwrap_or_else(|e| e);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn page_query(raw: Option<&str>) -> Result<PageQuery, Error> {
@@ -70,6 +184,25 @@ async fn history(
     headers: HeaderMap,
     Path(target): Path<String>,
     RawQuery(raw): RawQuery,
+) -> Response {
+    read_page(state, headers, target, raw, false).await
+}
+
+async fn catalog_history(
+    State(state): State<HistoryState>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    read_page(state, headers, target, raw, true).await
+}
+
+async fn read_page(
+    state: HistoryState,
+    headers: HeaderMap,
+    target: String,
+    raw: Option<String>,
+    catalog: bool,
 ) -> Response {
     let response = async {
         state
@@ -105,7 +238,19 @@ async fn history(
         let page = read_history_on(&mut tx, &target, &registration, query, now)
             .await
             .map_err(error_response)?;
-        let value = project(page);
+        let mut value = project(page);
+        if catalog {
+            let actor = identity.lock(&mut tx).await.map_err(access_error)?;
+            if actor.role != api_manger_access::Role::Administrator {
+                return Err(error_response(Error::Unauthorized));
+            }
+            // resolve 已锁定当前目标和实例授权，只复核该目标的目录绑定。
+            let links =
+                catalog_links(&mut tx, actor.id, &[], &[], None, Some(target.as_str())).await?;
+            if let Some(link) = links.first() {
+                value["catalog_link"] = json!({"line_id":link.line_id,"since":link.since});
+            }
+        }
         let bytes = serde_json::to_vec(&value).map_err(|_| error_response(Error::Unavailable))?;
         if bytes.len() > 524288 {
             return Err(error_response(Error::Unavailable));
@@ -243,6 +388,7 @@ pub(crate) async fn observation_authority_current(
 fn project(page: ObservationPage) -> serde_json::Value {
     let items:Vec<_>=page.items.into_iter().map(|item|{
         let metrics=item.sample.metrics.map(|m|json!({
+            "usage_samples":m.usage_sample_count,"cache_request_hit_rate":m.cache_request_hit_rate,
             "input_tokens":m.input_tokens_total,"output_tokens":m.output_tokens,"total_tokens":m.total_tokens,
             "attempts":m.channel_attempt_count,"retries":m.retry_count,"attempt_eligible":m.attempt_eligible_count,"successes":m.attempt_success_count,"failures":m.failure_count,"cancelled":m.client_cancelled_count,
             "quality_eligible":m.quality_eligible_count,"quality_successes":m.quality_success_count,"upstream_calls":m.upstream_call_count,"upstream_status_samples":m.upstream_status_sample_count,"upstream_429":m.upstream_429_count,"upstream_4xx":m.upstream_4xx_count,"upstream_5xx":m.upstream_5xx_count,

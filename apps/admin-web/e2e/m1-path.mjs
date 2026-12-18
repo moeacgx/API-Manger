@@ -277,8 +277,8 @@ try {
   await expect(page.getByRole('button', { name: '启用', exact: true })).toBeVisible()
   await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('button', { name: '渠道与分组', exact: true }).click()
-  // 「模型」汇总页每行只有「看分组」；手动加入试测在单模型详情的线路行里，需先进入该模型。
-  await page.getByRole('button', { name: '查看 首模型通过 的分组', exact: true }).click()
+  // 先点模型名进入线路详情，再从对应线路手动加入试测。
+  await page.getByRole('button', { name: '查看 首模型通过 的线路详情', exact: true }).click()
   await page.getByRole('button', { name: '把 首模型通过 手动加入试测', exact: true }).click()
   const manual = page.getByRole('dialog', { name: '手动加入试测', exact: true })
   await expect(manual).toContainText('当前折算倍率 0.2×')

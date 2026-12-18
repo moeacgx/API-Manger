@@ -62,3 +62,37 @@ pub(super) async fn catalog(
     .transpose()
     .map(|value| value.unwrap_or(Value::Null))
 }
+
+impl QualityJobs {
+    /// 只返回本页最新一次有可用性样本的线路，按该线路汇总七日数据。
+    pub async fn group_availability(
+        &self,
+        groups: &[String],
+        model: Option<&str>,
+    ) -> Result<Value, Error> {
+        if groups.is_empty()
+            || groups.len() > 25
+            || groups.iter().any(|g| g.is_empty() || g.len() > 200)
+            || model.is_some_and(|m| m.is_empty() || m.len() > 200)
+        {
+            return Err(Error::Invalid);
+        }
+        let mut tx = transaction(&self.pool).await?;
+        let identity = self.identity.as_ref().ok_or(Error::Unauthenticated)?;
+        let actor = identity.installation(&mut tx, false).await?;
+        if actor.role != api_manger_access::Role::Administrator {
+            return Err(Error::Forbidden);
+        }
+        let instances = identity.instances(&mut tx, Permission::Read).await?;
+        let result: Value = sqlx::query_scalar(include_str!("group_availability.sql"))
+            .bind(groups)
+            .bind(model)
+            .bind(actor.id)
+            .bind(&instances)
+            .fetch_one(&mut *tx)
+            .await?;
+        identity.lock(&mut tx).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+}

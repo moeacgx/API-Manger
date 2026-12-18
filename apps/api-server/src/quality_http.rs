@@ -34,6 +34,10 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/api/v1/quality/targets/{line}", get(target))
         .route("/api/v1/quality/targets", get(targets))
+        .route(
+            "/api/v1/quality/group-availability",
+            get(group_availability),
+        )
         .route("/api/v1/quality/plans", get(plans))
         .route("/api/v1/quality/plans/{key}", get(plan).put(save))
         .route("/api/v1/quality/plans/{key}/executions", post(enqueue))
@@ -106,6 +110,26 @@ async fn save_defaults(
 struct PlanQuery {
     after: Option<String>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupQuery {
+    groups: String,
+    model: Option<String>,
+}
+
+async fn group_availability(
+    Extension(state): Extension<AppState>,
+    Query(query): Query<GroupQuery>,
+) -> Result<impl IntoResponse, QualityHttpError> {
+    let groups: Vec<String> =
+        serde_json::from_str(&query.groups).map_err(|_| QualityError::Invalid)?;
+    let result = state
+        .quality
+        .group_availability(&groups, query.model.as_deref())
+        .await?;
+    Ok(([("cache-control", "no-store")], Json(result)))
+}
+
 async fn plans(
     Extension(s): Extension<AppState>,
     Query(q): Query<PlanQuery>,

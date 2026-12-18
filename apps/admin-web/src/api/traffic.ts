@@ -91,6 +91,8 @@ export interface TrafficCursor {
 }
 
 export interface TrafficMetrics {
+  usage_samples?: number
+  cache_request_hit_rate?: number | null
   input_tokens?: number
   output_tokens?: number
   total_tokens?: number
@@ -177,6 +179,7 @@ export interface TrafficObservation {
 }
 
 export interface TrafficHistoryPage {
+  catalog_link?: { line_id: string; since: number }
   items: TrafficObservation[]
   next: TrafficCursor | null
   state: TrafficState
@@ -225,6 +228,7 @@ export interface TrafficTargetQuery {
 }
 
 export interface TrafficHistoryQuery {
+  catalog?: boolean
   limit?: number
   cursor?: TrafficCursor | null
 }
@@ -333,8 +337,13 @@ function validateMetrics(value: unknown, status: number): TrafficMetrics {
     if (item !== null && !isSafeInt(item)) throw invalidResponse(status)
     metrics[field] = item
   }
-  for (const field of ['input_tokens', 'output_tokens', 'total_tokens'] as const) {
+  for (const field of ['input_tokens', 'output_tokens', 'total_tokens', 'usage_samples'] as const) {
     if (record[field] !== undefined) metrics[field] = requireSafeInt(record[field], status)
+  }
+  const hitRate = record.cache_request_hit_rate
+  if (hitRate !== undefined) {
+    if (!isNullableFinite(hitRate) || (hitRate !== null && hitRate > 1)) throw invalidResponse(status)
+    metrics.cache_request_hit_rate = hitRate
   }
   metrics.sample_sufficient = requireBoolean(record.sample_sufficient, status)
   if (record.retries !== undefined) metrics.retries = requireSafeInt(record.retries, status)
@@ -538,7 +547,12 @@ function validateHistoryPage(
   const record = requireRecord(value, status)
   const rawItems = record.items
   if (!Array.isArray(rawItems) || rawItems.length > MAX_TRAFFIC_LIMIT) throw invalidResponse(status)
+  const link = record.catalog_link == null ? null : requireRecord(record.catalog_link, status)
   return {
+    ...(link && { catalog_link: {
+      line_id: requireBoundedString(link.line_id, 200, status),
+      since: requireSafeInt(link.since, status),
+    } }),
     items: rawItems.map((item) => validateObservation(item, status)),
     next:
       record.next === null
@@ -635,6 +649,16 @@ export async function fetchTrafficTargets(
   return validateTargetsPage(parseBody(response), response.status)
 }
 
+export async function fetchCatalogTargets(groups: string[], model: string | undefined, signal: AbortSignal) {
+  const query = new URLSearchParams({ groups: JSON.stringify(groups) })
+  if (model) query.set('model', model)
+  const response = await get(`${TRAFFIC_BASE}/catalog-targets?${query}`, { signal })
+  ensureOk(response)
+  const items = parseBody(response)
+  if (!Array.isArray(items)) throw invalidResponse(response.status)
+  return items.map(item => requireBoundedString(item, MAX_TARGET_UTF8_BYTES, response.status))
+}
+
 export async function fetchTrafficHistory(
   target: string,
   query: TrafficHistoryQuery = {},
@@ -645,7 +669,8 @@ export async function fetchTrafficHistory(
   const params = new URLSearchParams()
   params.set('limit', String(limit))
   if (query.cursor) params.set('cursor', serializeHistoryCursor(query.cursor, target))
-  const url = `${TRAFFIC_BASE}/targets/${encodeURIComponent(target)}/history?${params.toString()}`
+  const path = query.catalog ? 'catalog-history' : 'history'
+  const url = `${TRAFFIC_BASE}/targets/${encodeURIComponent(target)}/${path}?${params.toString()}`
 
   const response = await get(url, options)
   ensureOk(response)

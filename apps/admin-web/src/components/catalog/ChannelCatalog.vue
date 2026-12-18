@@ -679,7 +679,7 @@ function onSourceImported() {
         />
 
         <TabsContent v-if="!management" value="models" class="space-y-4">
-          <ModelDirectoryPanel v-if="directoryView === 'models'" :tags="tags.items" :categories="categories"
+          <ModelDirectoryPanel v-if="directoryView === 'models'" :tags="tags.items"
             :reload-token="groupCatalogReloadToken" @groups="showGroupMatches" @detail="focusModel" />
         </TabsContent>
 
@@ -688,7 +688,6 @@ function onSourceImported() {
             :initial-model="rankingModel" :initial-tag="rankingTag" @settings="taxonomyOpen = true"
             v-if="directoryView === 'groups'"
             :policy-version="taxonomy.policyVersion.value"
-            :categories="categories"
             :tags="tags.items"
             :reload-token="groupCatalogReloadToken"
             :can-manage-vendors="canManageTaxonomy"

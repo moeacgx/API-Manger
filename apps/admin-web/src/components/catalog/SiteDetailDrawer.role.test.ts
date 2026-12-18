@@ -115,7 +115,8 @@ describe('站点抽屉角色：分类写入口与只读摘要', () => {
     mountDrawer(false)
     await flushPromises()
     const text = document.body.textContent ?? ''
-    expect(text).toContain('codex')
+    expect(text).toContain('Codex')
+    expect(text).not.toContain('codex')
     expect(text).toContain('隔离标签')
     expect(byText('确认 / 修订分类')).toBeUndefined()
     expect(byText('分类分析（离线夹具）')).toBeUndefined()

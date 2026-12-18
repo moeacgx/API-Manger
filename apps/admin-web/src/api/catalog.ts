@@ -532,6 +532,7 @@ export interface ModelDirectoryRow {
   sites: number
   groups: number
   minimum: string | null
+  effective_minimum?: string | null
 }
 export interface ModelDirectory extends PageResult<ModelDirectoryRow> {
   vendors: { key: string; name: string }[]

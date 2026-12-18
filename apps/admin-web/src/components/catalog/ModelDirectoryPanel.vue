@@ -93,7 +93,9 @@ watch([active, query, vendor, tag, category, page, descending, retry, () => prop
             <td class="max-w-64 px-3 py-3 [overflow-wrap:anywhere]"><button class="text-left font-medium hover:underline" :aria-label="`查看 ${row.name} 的分组`" @click="emit('detail', row.key)">{{ row.name }}</button><small class="block text-muted-foreground sm:hidden">{{ row.vendor ?? '未分类' }}</small></td>
             <td class="hidden px-2 sm:table-cell">{{ row.vendor ?? '未分类' }}</td><td class="px-2">{{ row.sites }}</td>
             <td class="px-2"><button class="whitespace-nowrap text-primary hover:underline" :aria-label="`查看 ${row.name} 的 ${row.groups} 个分组`" @click="emit('groups', row.key, tag)">{{ row.groups }} 个分组 ›</button></td>
-            <td class="px-3 text-right font-semibold text-primary">{{ formatMultiplier(row.minimum) ?? '—' }}</td>
+            <td class="px-3 text-right font-semibold text-primary"><template v-if="row.minimum != null">{{ formatMultiplier(row.minimum) ?? '—' }}</template>
+              <span v-else-if="row.effective_minimum != null" class="text-foreground">折算 {{ formatMultiplier(row.effective_minimum) }}</span>
+              <template v-else>—</template></td>
           </tr></tbody>
         </table>
       </div>

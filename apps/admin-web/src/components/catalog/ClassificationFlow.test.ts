@@ -87,6 +87,13 @@ function makeServer() {
       return json(group)
     }
     gets.push(url)
+    if (url.includes('/catalog/models?')) {
+      return json({
+        items: [{ key: 'gpt-x', name: 'GPT X', vendor: 'OpenAI', sites: 1, groups: 1, minimum: '0.20' }],
+        vendors: [{ key: 'openai', name: 'OpenAI' }],
+        total: 1, page: 1, limit: 25,
+      })
+    }
     if (url.includes('/tags')) return json({ items: tags })
     if (url.includes('/sites/s1')) return json({ site, groups: [group], sources: [] })
     if (url.includes('/sites')) return json({ items: [site], total: 1, page: 1, limit: 25 })
